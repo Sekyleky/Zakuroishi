@@ -42,8 +42,14 @@ games, or from crashing the device's graphics driver. Android's sandbox still ap
 
 This holds for the stable APK only. The nightly APK (version name containing `-nightly`) adds
 `INTERNET`, `REQUEST_INSTALL_PACKAGES` and `UPDATE_PACKAGES_WITHOUT_USER_ACTION` for its
-in-app updater. Android grants a permission to the whole app, so in the nightly build a
+in-app updater, and `ACCESS_NETWORK_STATE` for online artwork. Android grants a permission to the whole app, so in the nightly build a
 `title.so` can open network connections too. Use the stable APK if that matters to you.
+
+Online artwork is nightly only and off until you turn on Interface > Online artwork or choose
+Menu > Download artwork. It then requests pictures over HTTPS from `art.gametdb.com` (the URL
+holds the game's 4-character code) and `raw.githubusercontent.com` (the game's public name; if
+that fails, `cdn.jsdelivr.net`), plus a public game list from GitHub. Those servers see that
+and your IP address, with the app's name and version. No device ID, account, save or file is sent.
 
 ## Saves and the file picker
 

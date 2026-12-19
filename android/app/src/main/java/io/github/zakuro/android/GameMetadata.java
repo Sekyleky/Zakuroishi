@@ -42,19 +42,38 @@ public final class GameMetadata {
         return clean(new String(bytes, at, end - at, StandardCharsets.UTF_16LE));
     }
 
+    /** Fills `header` with the first NCCH header (partition 0 of an NCSD) and returns {base, partitionSize}; null when absent. */
+    private static long[] ncch(RandomAccessFile in, byte[] header) throws IOException {
+        long length = in.length(), base = 0, partitionSize = length;
+        if (length < 512) return null;
+        in.seek(0); in.readFully(header);
+        if (magic(header, 0x100, "NCSD")) {
+            base = u32(header, 0x120) * 512;
+            partitionSize = u32(header, 0x124) * 512;
+            if (base < 512 || partitionSize < 512 || !fits(base, partitionSize, length)) return null;
+            in.seek(base); in.readFully(header);
+        }
+        return magic(header, 0x100, "NCCH") ? new long[] {base, partitionSize} : null;
+    }
+
+    /** NCCH product code at 0x150, e.g. "CTR-P-A2BA" (printable ASCII only); "" when absent. */
+    static String productCode(File rom) {
+        try (RandomAccessFile in = new RandomAccessFile(rom, "r")) {
+            byte[] header = new byte[512];
+            if (ncch(in, header) == null) return "";
+            int end = 0x150;
+            while (end < 0x160 && header[end] > 0x20 && header[end] < 0x7f) end++;
+            return new String(header, 0x150, end - 0x150, StandardCharsets.US_ASCII);
+        } catch (IOException e) { return ""; }
+    }
+
     /** Reads at most two container headers, one ExeFS header and the first `bytes` of the SMDH icon file; null when absent. */
     private static byte[] smdh(File rom, int bytes) {
         try (RandomAccessFile in = new RandomAccessFile(rom, "r")) {
-            long length = in.length(), base = 0, partitionSize = length;
-            if (length < 512) return null;
-            byte[] header = new byte[512]; in.readFully(header);
-            if (magic(header, 0x100, "NCSD")) {
-                base = u32(header, 0x120) * 512;
-                partitionSize = u32(header, 0x124) * 512;
-                if (base < 512 || partitionSize < 512 || !fits(base, partitionSize, length)) return null;
-                in.seek(base); in.readFully(header);
-            }
-            if (!magic(header, 0x100, "NCCH") || (header[0x18f] & 4) == 0) return null;
+            byte[] header = new byte[512];
+            long[] part = ncch(in, header);
+            if (part == null || (header[0x18f] & 4) == 0) return null;
+            long base = part[0], partitionSize = part[1];
             long contentSize = u32(header, 0x104) * 512;
             long exefsOffset = u32(header, 0x1a0) * 512;
             long exefsSize = u32(header, 0x1a4) * 512;
@@ -80,6 +99,15 @@ public final class GameMetadata {
         // English is language slot 1: short[0x80], long[0x100], publisher[0x80].
         String title = utf16(icon, 0x288, 0x100);
         return title.isEmpty() ? utf16(icon, 0x208, 0x80) : title;
+    }
+
+    /** SMDH publisher: English slot (0x388), else the first non-empty language; "" when absent. */
+    static String romPublisher(File rom) {
+        byte[] s = smdh(rom, 0x2008);
+        if (s == null) return "";
+        String p = utf16(s, 0x388, 0x80);
+        for (int l = 0; p.isEmpty() && l < 16; l++) p = utf16(s, 0x188 + l * 0x200, 0x80);
+        return p;
     }
 
     static final int ICON = 48;

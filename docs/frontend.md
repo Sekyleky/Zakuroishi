@@ -1,5 +1,8 @@
 # Android library
 
+This describes the open-source interface in this repository, last shipped in 0.7.0. The published APKs
+from 0.8.0 on use a new, closed-source interface; see [Library and menu](android.md#library-and-menu-080).
+
 The launcher uses Android framework widgets, system fonts, warm neutral surfaces
 and an orange accent. Focus is an orange fill inside a ring, the same on buttons
 and game tiles. Light and dark colors follow the device setting. No web view, UI

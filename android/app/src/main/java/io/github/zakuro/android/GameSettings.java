@@ -48,8 +48,8 @@ final class GameSettings {
         return new Setting(group, key, label, value, min, max, null, help);
     }
     static final Setting[] ALL = {
-        flag("Display", "dual_display", "Bottom screen on second display", false, "Top screen on this display, bottom screen on a connected presentation display. Disconnecting restores the selected layout. Swap screens reverses the routing."),
-        choice("Display", "layout", "Screen layout", "stacked", "stacked|side_by_side|large_top|hybrid|custom|top_only|bottom_only", "Choose how the two screens share the display. Custom places each screen where the Custom settings below put it."),
+        flag("Display", "dual_display", "Bottom screen on second display", false, "Shows the 3DS bottom screen on the second display."),
+        choice("Display", "layout", "Screen layout", "stacked", "stacked|side_by_side|large_top|hybrid|custom|top_only|bottom_only", "How the two 3DS screens share one display."),
         flag("Display", "swap_screens", "Swap top and bottom screens", false, "Exchange their positions in the selected layout."),
         flag("Display", "external_stretch", "Fill second display", false, "Fill the physical second display independently of the main display. Can change the picture proportions."),
         choice("Display", "orientation", "Display orientation", "landscape", "auto|landscape|portrait", "Automatic follows device rotation. Landscape and Portrait follow the sensor within the selected orientation."),

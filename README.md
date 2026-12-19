@@ -128,7 +128,9 @@ different key than the published ones and does not update over them.
 
 Zakuro and the upstream Pocket Native work are credited in the source-backed
 [matrix source inventory](docs/feature-parity.md#sources-and-counting). This repository retains the
-[MIT license](LICENSE). Upstream desktop game reports remain in
+[MIT license](LICENSE). **From 0.8.0 the interface in the published APKs is closed source** and not in this
+repository: the source here is the emulator with the last open interface (0.7.0), so an APK built from it
+looks different from the published one. Upstream desktop game reports remain in
 [COMPATIBILITY.md](COMPATIBILITY.md); they are not Android device-test results.
 
 ## Support the project

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.8.0 — New 3DS-style interface (2026-12-19)
+
+Release notes: [0.8.0](releases/android-0.8.0.md). It installs over 0.7.0 and keeps games, settings
+and saves.
+
+- **The interface is closed source from this version on.** The emulator stays open under MIT. This
+  repository keeps the emulator and the last open interface (0.7.0); the published APKs add the new one.
+- **New 3DS HOME:** the library has been rebuilt from scratch. Opening the app is like opening a 3DS: a garnet hinge light comes on, both screens tilt up, and your games cascade out from the one you played last. The top screen is a shelf of thick, light-catching tiles; the selected tile lifts, tilts and is ringed in garnet. The bottom screen (or a panel, sheet or strip on single-screen devices) is a card for that game: your last scene, play time, save states and a Play button. The layout adapts live to dual screens, phones in portrait and landscape, foldables (unfolded, a foldable becomes a 3DS with a hinge band), tablets and small dual-screen handhelds, keeping your place when you rotate or fold. The app now runs full screen with its own clock and battery. **Controller change:** X now opens a game's options (the card flips over) and Y moves into the card and its saves; before, Y opened Settings and X opened Saves. Select searches, L2 and R2 change the grid size, L and R turn pages. B never leaves the app.
+- **New logo colours:** the garnet stone is redrawn as clean facets in the colours of the new interface, in the app, the launcher icon and the docs.
+- **Online artwork (nightly build only):** off by default; Menu > Appearance > Online artwork shows each game's cover, logo and title screen on its card, and Menu > Download artwork fetches them for the whole library. It sends the game's code to GameTDB and its name to libretro on GitHub, so the nightly APK also has `ACCESS_NETWORK_STATE` for the Wi-Fi only choice.
+
 ## 0.7.0 — Custom and Hybrid layouts, screen rotation, microphone, picture effects, 0.5× to 5× resolution (2026-11-26)
 
 Release notes: [0.7.0](releases/android-0.7.0.md). It installs over 0.6.1 and keeps games, settings

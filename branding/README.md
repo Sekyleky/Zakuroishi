@@ -1,15 +1,12 @@
 # Zakuroishi branding
 
-`zakuroishi.svg` is the user-supplied logo. The Android `brand_logo.xml` vector
-preserves the corrected logo's 22 colored paths, black canvas, CSS fill rules
-and 30480×30480 view box. SVG metadata is not
-executed or included in Android resources.
+`zakuroishi.svg` is the user-supplied logo, redrawn as 16 clean facets in the
+interface's garnet colours on a graphite tile (`docs/zakuroishi.svg` is a copy).
+`brand_logo.xml` and `brand_foreground.xml` are the same facets as Android vectors.
 
-The launcher uses an adaptive icon with the artwork inset by one sixth on each
-edge. Its foreground omits only the SVG's black canvas, using a matching black
-adaptive background under circular and rounded masks. The
-library header uses the full original logo. Both Windows and container APK builds
-compile these standard Android resources.
+The launcher uses an adaptive icon with the stone inset by one sixth on each edge
+over the matching `icon_background`, so round and rounded masks keep it whole. Both
+Windows and container APK builds compile these standard Android resources.
 
 The visible app name is Zakuroishi. Package `io.github.zakuro.android`, JNI names,
 deep links, frontend reference identifiers, backup formats and existing export

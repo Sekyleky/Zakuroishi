@@ -26,7 +26,7 @@ $tools = Join-Path $Sdk "build-tools/$BuildTools"
 $androidJar = Join-Path $Sdk "platforms/$Platform/android.jar"
 foreach ($file in @($CMake, "$Ndk/prebuilt/windows-x86_64/bin/make.exe", "$ndkBin/aarch64-linux-android30-clang.cmd", "$ndkBin/llvm-strip.exe",
     "$JavaHome/bin/javac.exe", "$JavaHome/bin/jar.exe", "$tools/aapt2.exe",
-    "$tools/aapt.exe", "$tools/d8.bat", "$tools/zipalign.exe", "$tools/apksigner.bat", $androidJar)) {
+    "$tools/aapt.exe", "$tools/lib/d8.jar", "$tools/zipalign.exe", "$tools/apksigner.bat", $androidJar)) {
     if (!(Test-Path -LiteralPath $file)) { throw "Missing tool: $file" }
 }
 $run = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8)
@@ -97,9 +97,9 @@ try {
         "$env:CARGO_TARGET_DIR/aarch64-linux-android/release/libzakuro_android.so")
     $manifest = Join-Path $repo 'android/app/src/main/AndroidManifest.xml'
     $nightly = $VersionName -match '-nightly'
-    # Nightly only: the updater's permissions. Stable keeps no INTERNET, so a title.so there cannot open network connections (SECURITY.md).
+    # Nightly only: the updater's and the online artwork's permissions (ACCESS_NETWORK_STATE: is this network unmetered?). Stable keeps no INTERNET, so a title.so there cannot open network connections (SECURITY.md).
     if ($nightly) {
-        $permissions = (@('INTERNET','REQUEST_INSTALL_PACKAGES','UPDATE_PACKAGES_WITHOUT_USER_ACTION') | ForEach-Object { "<uses-permission android:name=`"android.permission.$_`" />" }) -join ''
+        $permissions = (@('INTERNET','ACCESS_NETWORK_STATE','REQUEST_INSTALL_PACKAGES','UPDATE_PACKAGES_WITHOUT_USER_ACTION') | ForEach-Object { "<uses-permission android:name=`"android.permission.$_`" />" }) -join ''
         $text = (Get-Content -Raw -LiteralPath $manifest) -replace '(<uses-sdk [^>]*/>)', "`$1$permissions"
         $manifest = Join-Path $work 'AndroidManifest.xml'; Set-Content -LiteralPath $manifest -Value $text -NoNewline -Encoding utf8NoBOM
     }
@@ -111,7 +111,21 @@ try {
     Invoke-Tool "$JavaHome/bin/javac.exe" (@('-nowarn','--release','11','-classpath',$androidJar,'-d',"$work/classes") + $sources)
     # One jar instead of every class path: d8.bat goes through cmd.exe, whose command line is limited to 8191 characters.
     Invoke-Tool "$JavaHome/bin/jar.exe" @('cf',"$work/classes.jar",'-C',"$work/classes",'.')
-    Invoke-Tool "$tools/d8.bat" @('--min-api','30','--lib',$androidJar,'--output',"$work/dex","$work/classes.jar")
+    # R8 (inside d8.jar) renames and strips the Java code; only names used from outside stay: manifest classes, native methods, and every Game
+    # method whose name is a string in the Rust bridge. The .map beside the log turns a crash trace back into real names: keep it, never publish it.
+    $native = Get-ChildItem "$repo/crates/zakuro-android/src" -Filter '*.rs' -Recurse | ForEach-Object { [regex]::Matches((Get-Content -Raw -LiteralPath $_.FullName), '"([a-z]\w+)"') } |
+        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+    $java = Get-Content -Raw -LiteralPath "$repo/android/app/src/main/java/io/github/zakuro/android/Game.java"
+    $called = @($native | Where-Object { $java -match "\b$_\s*\(" })
+    if ($called -notcontains 'prepareSaves') { throw 'No native-called Game methods found for the R8 rules' }
+    $components = @([regex]::Matches((Get-Content -Raw -LiteralPath $manifest), '<(?:activity|service|receiver|provider)\s[^>]*?android:name="\.(\w+)"') | ForEach-Object { $_.Groups[1].Value })
+    $rules = @($components | ForEach-Object { "-keep class io.github.zakuro.android.$_ { <init>(); }" }) +
+        '-keepclasseswithmembers,includedescriptorclasses class * { native <methods>; }' +
+        "-keepclassmembers class io.github.zakuro.android.Game { $(($called | ForEach-Object { "*** $_(...);" }) -join ' ') }" +
+        '-keepattributes LineNumberTable' + '-renamesourcefileattribute' + "-repackageclasses ''" + '-allowaccessmodification'
+    Set-Content -LiteralPath "$work/r8.pro" -Value $rules -Encoding utf8NoBOM
+    Invoke-Tool "$JavaHome/bin/java.exe" @('-cp',"$tools/lib/d8.jar",'com.android.tools.r8.R8','--release','--min-api','30','--lib',$androidJar,
+        '--pg-conf',"$work/r8.pro",'--pg-map-output',($apk -replace '\.apk$','.map'),'--output',"$work/dex","$work/classes.jar")
     # Windows aapt2 emits backslashes in nested asset names; jar writes portable ZIP paths.
     New-Item -ItemType Directory -Force "$work/assets/licenses" | Out-Null
     foreach ($license in @('ADRENOTOOLS','LINKERNSBYPASS','LSFG','ZAKURO')) {

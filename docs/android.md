@@ -60,6 +60,8 @@ game or account details. The nightly APK declares `INTERNET`, `REQUEST_INSTALL_P
 `UPDATE_PACKAGES_WITHOUT_USER_ACTION` for this; the stable APK declares none of them and makes no
 network request (see [SECURITY](../SECURITY.md#network)).
 
+**Online artwork (nightly build only):** Menu > Appearance > Online artwork (Off by default, Wi-Fi only, Always) shows a game's cover, logo and title screen on its card; Menu > Download artwork fetches them for the whole library once. It sends the game's code to [GameTDB](https://www.gametdb.com/) and its name to libretro on GitHub (see [SECURITY](../SECURITY.md#network)).
+
 With authorized USB debugging:
 
 ```powershell
@@ -237,16 +239,19 @@ Only enhancements supported for that title/build are applied. A presentation cap
 of 120 is not a 120 FPS game patch: guest timing is unchanged. Games require
 compatible enhancement codes to change their own frame rate or remove outlines.
 
-## Library and menu (0.6.0)
+## Library and menu (0.8.0)
 
-The library shows games as tiles with their own icon, most recently played first, with play
-time. The focused game's details show under the header and, when a second screen is available,
-large there with **Play**, **Settings** and **Saves** buttons. The header has **Add game** and
-**Menu** (Start button). **Menu** holds **Default settings…**, Setup help, Frontends…, Storage…, Export diagnostics…,
-Export settings… and Import settings…; the nightly build adds **Check for updates…** (see
-[Install or update](#updates-from-inside-the-app-nightly-build-only)). On a tile, the touch-only **⋯** opens Settings and Saves. In the nightly build it
-also offers, where the home screen supports it, **Pin to home screen**, which adds an icon that
-starts that game. The entry was offered on the Thor; actually pinning was not run.
+Games are tiles with their own icon, most recently played first. The selected game's card, on the
+second screen or beside, below or over the grid, shows its last scene, play time, save states and
+**Play**. **A** plays, **X** opens the game's options (settings, files, save states), **Y** moves to the
+card and its saves, **Select** searches, **Start** opens the Menu, **L2/R2** change the tile size,
+**L/R** turn pages and **B** goes back. Touch works everywhere.
+
+The **Menu** holds Sort, Settings (the defaults for all games), Appearance (theme, sounds, motion and
+hints), Add games, Setup help, Frontends, Storage and the diagnostics and settings files; the nightly
+build adds **Check for updates…** (see [Install or update](#updates-from-inside-the-app-nightly-build-only))
+and **Download artwork**. Where the home screen supports it, a game's options also offer **Pin to home
+screen** in the nightly build.
 
 ## Settings and controls
 
@@ -466,8 +471,7 @@ requires testing on the handheld. No driver pack is included with the APK.
 
 ## Saves and recovery
 
-Each game in the library has a **Saves** button (also available under **Settings →
-Manage saves**). You do not need root access or an app-data file manager.
+Press **X** on a game and choose **Save states**, or use **Settings → Manage saves**. You do not need root access or an app-data file manager.
 
 - **Export ZIP…**: first save inside the game and exit to the library. Choose a
   destination in Android's file picker: Downloads, SD card, or an installed cloud
