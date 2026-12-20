@@ -249,6 +249,9 @@ second screen or beside, below or over the grid, shows its last scene, play time
 card and its saves, **Select** searches, **Start** opens the Menu, **L2/R2** change the tile size,
 **L/R** turn pages and **B** goes back. Touch works everywhere.
 
+On two-screen devices **L3** swaps the screens: the games go to the bottom screen, like on a 3DS, and
+the selected game's scene to the top one. Press it again to swap back.
+
 The **Menu** holds Sort, Settings (the defaults for all games), Appearance (theme, colour scheme, tiles, sounds, motion and
 hints), Add games, Setup help, Frontends, Storage and the diagnostics and settings files; the nightly
 build adds **Check for updates…** (see [Install or update](#updates-from-inside-the-app-nightly-build-only))

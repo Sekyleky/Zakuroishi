@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Checked on an AYN Thor (swap, library, exit from Super Mario 3D Land with A) and on an Android emulator in both themes.
+
+- **Games on the bottom screen:** on two-screen devices, **L3** swaps the screens. The games move to the bottom screen, laid out like a 3DS HOME menu: a toolbar, rows that scroll sideways and an Options | Play bar. The top screen shows the selected game's scene, name, saves and play time. Also in the Menu (Swap screens) and Settings > Interface > Bottom screen, and remembered.
+- **A confirms again:** in Exit, Restart, Load, Overwrite and the other questions, **A** pressed Cancel instead of the button it was shown on. **A** now confirms and **B** cancels.
+- **Search ignores accents:** "poke" finds "Pokémon".
+
 ## 0.8.2 — On-screen console for phones and foldables (2026-12-20)
 
 Release notes: [0.8.2](releases/android-0.8.2.md). It installs over 0.8.1 and keeps games, settings
