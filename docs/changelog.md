@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+Checked on an Android emulator at the AYN Thor's two screen sizes, at 640×480 and on a phone; not yet run on a device.
+
+- **Choose each game's artwork:** a game's options > Artwork picks its icon, cover, logo and background, from a picture on the device or, in the nightly build, from GameTDB and libretro. Icons are up to 512×512 instead of the game's own 48×48. Your choices survive a later Download artwork.
+- **Covers as tiles:** Menu > Appearance > Tile pictures shows covers instead of the game icons across the library.
+- **Download artwork asks first (nightly build only):** choose covers, logos and backgrounds, and whether covers become the tiles. It moved up in the Menu.
+- **SteamGridDB (nightly build only, optional):** add your own free key under Menu > Appearance for more pictures. The key stays on the device and goes only to SteamGridDB.
+- **Six colour schemes:** Menu > Appearance > Colour has Garnet (as before), Sapphire, Emerald, Amethyst, Amber and Onyx, in light and dark.
+- **Game files opens the Files page:** it opened Quick settings before.
+- **Settings no longer stack:** on two-screen devices, tapping the bottom screen while settings were open opened them again and again.
+- **Interface sounds can be heard:** they were about 16 dB too quiet and followed the ring volume; they now follow the media volume.
+
 ## 0.8.0 — New 3DS-style interface (2026-12-19)
 
 Release notes: [0.8.0](releases/android-0.8.0.md). It installs over 0.7.0 and keeps games, settings

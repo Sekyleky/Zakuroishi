@@ -60,7 +60,9 @@ game or account details. The nightly APK declares `INTERNET`, `REQUEST_INSTALL_P
 `UPDATE_PACKAGES_WITHOUT_USER_ACTION` for this; the stable APK declares none of them and makes no
 network request (see [SECURITY](../SECURITY.md#network)).
 
-**Online artwork (nightly build only):** Menu > Appearance > Online artwork (Off by default, Wi-Fi only, Always) shows a game's cover, logo and title screen on its card; Menu > Download artwork fetches them for the whole library once. It sends the game's code to [GameTDB](https://www.gametdb.com/) and its name to libretro on GitHub (see [SECURITY](../SECURITY.md#network)).
+**Online artwork (nightly build only):** Menu > Appearance > Online artwork (Off by default, Wi-Fi only, Always) shows a game's cover, logo and title screen on its card; Menu > Download artwork fetches them for the whole library once. It sends the game's code to [GameTDB](https://www.gametdb.com/) and its name to libretro on GitHub (see [SECURITY](../SECURITY.md#network)). It asks which kinds to fetch; that choice also applies to Online artwork.
+
+**Choosing artwork:** a game's options > Artwork (or its Settings > Files > Artwork) picks the icon, cover, logo and background. Every build can use a picture from the device; the nightly build also searches GameTDB and libretro, and SteamGridDB if you add your own free key under Menu > Appearance. Menu > Appearance > Tile pictures switches the library between game icons and covers; an icon you chose always wins.
 
 With authorized USB debugging:
 
@@ -247,7 +249,7 @@ second screen or beside, below or over the grid, shows its last scene, play time
 card and its saves, **Select** searches, **Start** opens the Menu, **L2/R2** change the tile size,
 **L/R** turn pages and **B** goes back. Touch works everywhere.
 
-The **Menu** holds Sort, Settings (the defaults for all games), Appearance (theme, sounds, motion and
+The **Menu** holds Sort, Settings (the defaults for all games), Appearance (theme, colour scheme, tiles, sounds, motion and
 hints), Add games, Setup help, Frontends, Storage and the diagnostics and settings files; the nightly
 build adds **Check for updates…** (see [Install or update](#updates-from-inside-the-app-nightly-build-only))
 and **Download artwork**. Where the home screen supports it, a game's options also offer **Pin to home
