@@ -282,6 +282,14 @@ struct Seen {
     at: Option<u32>,
 }
 
+/// the most draws held back for another pass, see record_or_hold.
+const HELD_MOST: usize = 256;
+
+/// whether two passes' color and depth surfaces share none.
+fn apart(a: (usize, Option<usize>), b: (usize, Option<usize>)) -> bool {
+    a.0 != b.0 && (a.1.is_none() || a.1 != b.1) && a.1 != Some(b.0) && b.1 != Some(a.0)
+}
+
 /// a draw as recorded, once what it reads is staged, so the same draw can
 /// go into the twins of its buffers later.
 #[derive(Clone, Copy)]
@@ -335,6 +343,8 @@ pub(super) struct Shading<'a> {
     pub(super) semantics: [u32; 24],
     /// left, bottom, width and height.
     pub(super) viewport: (f32, f32, f32, f32),
+    /// what clip x and y in perspective are multiplied by, for widescreen.
+    pub(super) narrows: Option<(f32, f32)>,
     /// the face culling register.
     pub(super) cull: u32,
 }
@@ -2083,6 +2093,15 @@ pub struct Hardware {
     /// whether anything that writes memory was recorded since the last
     /// barrier, without which another one adds nothing.
     unfenced: bool,
+    /// the tile_passes switch: full clears happen as a pass loads, draws to
+    /// other buffers wait for the open pass to end, and passes wait only for
+    /// what their fragments read. after Pocket Native's Vulkan renderer (MIT).
+    pub(super) tile_passes: bool,
+    /// surfaces waiting to be cleared whole, by the next pass into them or
+    /// before anything else uses them.
+    clears: Vec<(usize, vk::ClearValue)>,
+    /// draws into other buffers than those of the open pass, see record_or_hold.
+    held: Vec<Recorded>,
     renderings: u64,
     draws: u64,
     /// the pipelines compiled before, kept on disk between runs, so a
@@ -2338,6 +2357,9 @@ impl Hardware {
                     }),
                 barriers: 0,
                 unfenced: true,
+                tile_passes: crate::backend::renderer_options().map_or(true, |options| options.tile_passes),
+                clears: Vec::new(),
+                held: Vec::new(),
                 renderings: 0,
                 draws: 0,
                 pipeline_cache,
@@ -2802,13 +2824,32 @@ impl Hardware {
     /// makes everything recorded so far visible to everything after it,
     /// unless nothing was recorded since the last time.
     fn barrier(&mut self) {
+        self.barrier_before(vk::PipelineStageFlags2::ALL_COMMANDS);
+    }
+
+    /// the barrier before a pass. its vertices read nothing the GPU wrote, so
+    /// a GPU that draws in tiles can sort them while the pass before still runs.
+    /// the next full barrier waits for all that came before this one too.
+    fn pass_barrier(&mut self) {
+        self.barrier_before(match self.tile_passes {
+            true => {
+                vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+            }
+            false => vk::PipelineStageFlags2::ALL_COMMANDS,
+        });
+    }
+
+    fn barrier_before(&mut self, stages: vk::PipelineStageFlags2) {
         if !std::mem::take(&mut self.unfenced) {
             return;
         }
         let barrier = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
             .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_stage_mask(stages)
             .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
         self.barriers += 1;
         // what it takes is timed on its own, then the work before goes on
@@ -2821,15 +2862,93 @@ impl Hardware {
         }
     }
 
-    /// ends the rendering, and draws what waits to go into twins, before
-    /// anything else reads or writes them.
+    /// ends the rendering, and does all that waits for it, before anything
+    /// else reads or writes what is drawn into.
     fn end_rendering(&mut self) {
-        if self.rendering.take().is_some() {
-            // SAFETY: rendering was begun in this command buffer
-            unsafe { self.device.cmd_end_rendering(self.commands) };
+        self.end_passes();
+        if !self.clears.is_empty() {
+            self.clear_waiting();
+        }
+    }
+
+    /// records the clears no pass did as it began.
+    fn clear_waiting(&mut self) {
+        self.barrier();
+        self.unfenced = true;
+        self.uploads = true;
+        for (index, value) in std::mem::take(&mut self.clears) {
+            let surface = &self.surfaces[index];
+            let range = |aspect| [vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1)];
+            // SAFETY: recording, outside rendering, on an image in the
+            // general layout that allows transfers into it, with the field
+            // of the value its kind was made with
+            unsafe {
+                match surface.kind {
+                    Kind::Color(_) => self.device.cmd_clear_color_image(
+                        self.commands,
+                        surface.image.image,
+                        vk::ImageLayout::GENERAL,
+                        &value.color,
+                        &range(vk::ImageAspectFlags::COLOR),
+                    ),
+                    Kind::Depth(_) => self.device.cmd_clear_depth_stencil_image(
+                        self.commands,
+                        surface.image.image,
+                        vk::ImageLayout::GENERAL,
+                        &value.depth_stencil,
+                        &range(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL),
+                    ),
+                }
+            }
+        }
+    }
+
+    /// records a draw into the open pass, or holds it back while that one
+    /// draws into buffers of its own. a title going back and forth between
+    /// two buffers then has a pass for each rather than one every time.
+    fn record_or_hold(&mut self, recorded: Recorded) {
+        let into = (recorded.color, recorded.depth);
+        if self.tile_passes && self.rendering.is_some_and(|open| open != into && apart(open, into)) {
+            let held = self.held.iter().all(|held| (held.color, held.depth) == into || apart((held.color, held.depth), into));
+            if held && self.held.len() < HELD_MOST {
+                self.held.push(recorded);
+                return;
+            }
+        }
+        if self.rendering != Some(into) {
+            // the clears wait on, this pass may do them
+            self.end_passes();
+            self.pass_barrier();
+            self.begin_rendering(recorded.color, recorded.depth);
+        }
+        self.record(&recorded);
+    }
+
+    /// ends the rendering, then records the draws held back during it, a
+    /// pass for each of their buffers, and those waiting to go into twins.
+    fn end_passes(&mut self) {
+        self.end_pass();
+        while let Some(first) = self.held.first() {
+            let into = (first.color, first.depth);
+            let (now, later) = std::mem::take(&mut self.held).into_iter().partition(|held| (held.color, held.depth) == into);
+            self.held = later;
+            self.pass_barrier();
+            self.begin_rendering(into.0, into.1);
+            let now: Vec<Recorded> = now;
+            for recorded in &now {
+                self.record(recorded);
+            }
+            self.end_pass();
         }
         if !self.twin_draws.is_empty() {
             self.draw_twins();
+        }
+    }
+
+    fn end_pass(&mut self) {
+        if self.rendering.take().is_some() {
+            // SAFETY: rendering was begun in this command buffer
+            unsafe { self.device.cmd_end_rendering(self.commands) };
         }
     }
 
@@ -2858,7 +2977,7 @@ impl Hardware {
                     },
                     None => None,
                 };
-                self.begin_rendering_into(recorded.color, color, depth);
+                self.begin_rendering_into(recorded.color, color, depth, (None, None));
                 into = Some(buffers);
             }
             self.record(recorded);
@@ -3378,7 +3497,7 @@ impl Hardware {
             return Ok((texture.image.view, None));
         }
         self.mark(Work::Upload, false);
-        self.end_rendering();
+        self.end_passes();
         let image = self.image_levels(
             bound.width,
             bound.height,
@@ -3517,7 +3636,7 @@ impl Hardware {
     fn upload_picture(&mut self, picture: &crate::pack::Picture, copied: Option<Buffer>) -> Result<Image, String> {
         let (width, height) = (picture.width, picture.height);
         self.mark(Work::Upload, false);
-        self.end_rendering();
+        self.end_passes();
         let size = picture.texels.len() as u64;
         let (source, start, staging) = if let Some(copied) = copied {
             // its texels are in already, from another thread
@@ -3891,44 +4010,28 @@ impl Hardware {
                 continue;
             }
             let pixel = filled[..bpp].to_vec();
-            let (image, kind) = (surface.image.image, surface.kind);
+            let value = match surface.kind {
+                Kind::Color(format) => vk::ClearValue { color: vk::ClearColorValue { float32: format.decode(&pixel).map(|c| c as f32 / 255.0) } },
+                Kind::Depth(sample) => {
+                    let (depth, stencil) = match sample {
+                        2 => {
+                            let d16 = u16::from_le_bytes([pixel[0], pixel[1]]) as u64;
+                            (((d16 * 0xFF_FFFF + 0x7FFF) / 0xFFFF) as u32, 0)
+                        }
+                        3 => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), 0),
+                        _ => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), pixel[3] as u32),
+                    };
+                    vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: float_depth(depth), stencil } }
+                }
+            };
             self.begin()?;
             self.mark(Work::Clear, false);
-            self.end_rendering();
-            // SAFETY: recording, outside rendering, on an image in the
-            // general layout that allows transfers into it
-            unsafe {
-                match kind {
-                    Kind::Color(format) => {
-                        let rgba = format.decode(&pixel);
-                        let color = vk::ClearColorValue { float32: rgba.map(|c| c as f32 / 255.0) };
-                        let range = [vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .level_count(1)
-                            .layer_count(1)];
-                        self.unfenced = true;
-                        self.device.cmd_clear_color_image(self.commands, image, vk::ImageLayout::GENERAL, &color, &range);
-                    }
-                    Kind::Depth(sample) => {
-                        let (depth, stencil) = match sample {
-                            2 => {
-                                let d16 = u16::from_le_bytes([pixel[0], pixel[1]]) as u64;
-                                (((d16 * 0xFF_FFFF + 0x7FFF) / 0xFFFF) as u32, 0)
-                            }
-                            3 => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), 0),
-                            _ => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), pixel[3] as u32),
-                        };
-                        let value = vk::ClearDepthStencilValue { depth: float_depth(depth), stencil };
-                        let range = [vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
-                            .level_count(1)
-                            .layer_count(1)];
-                        self.unfenced = true;
-                        self.device.cmd_clear_depth_stencil_image(self.commands, image, vk::ImageLayout::GENERAL, &value, &range);
-                    }
-                }
+            self.end_passes();
+            self.clears.retain(|&(waiting, _)| waiting != index);
+            self.clears.push((index, value));
+            if !self.tile_passes {
+                self.clear_waiting();
             }
-            self.uploads = true;
             let surface = &mut self.surfaces[index];
             // the pixel stands in for the bytes rather than a copy of them,
             // and is all of it in between too
@@ -4052,6 +4155,12 @@ impl Hardware {
     #[cfg(test)]
     pub(super) fn heap_used(&self) -> u64 {
         self.heap_used
+    }
+
+    #[cfg(test)]
+    pub(super) fn renderings(&mut self) -> u64 {
+        self.end_passes();
+        self.renderings
     }
 
     /// whether draws always go through the generic fragment shader.
@@ -4296,7 +4405,8 @@ impl Hardware {
         }
         words.extend([unit.bool_uniforms as u32, unit.entry_point, 0, 0]);
         words.extend(shading.semantics);
-        words.extend([depth_map.scale.to_bits(), depth_map.offset.to_bits(), 0, 0]);
+        let (narrow_x, narrow_y) = shading.narrows.unwrap_or_default();
+        words.extend([depth_map.scale, depth_map.offset, narrow_x, narrow_y].map(f32::to_bits));
         let (x, y, width, height) = shading.viewport;
         words.extend([x, y, width, height].map(f32::to_bits));
         words.extend_from_slice(attributes.as_flattened());
@@ -4695,16 +4805,11 @@ impl Hardware {
 
         self.mark(Work::Draw, false);
         if self.uploads {
-            self.end_rendering();
-            self.barrier();
+            self.end_passes();
+            self.pass_barrier();
             self.uploads = false;
         }
         if real {
-            if self.rendering != Some((color, depth)) {
-                self.end_rendering();
-                self.barrier();
-                self.begin_rendering(color, depth);
-            }
             if color_mask != 0 {
                 self.surfaces[color].drew(rows);
                 self.surfaces[color].guard_writes(memory);
@@ -4795,11 +4900,12 @@ impl Hardware {
             count: vertex_count as u32,
             topology,
         };
+        let between = twin.then(|| Recorded { views: twin_views, ..recorded });
         if real {
-            self.record(&recorded);
+            self.record_or_hold(recorded);
         }
-        if twin {
-            self.twin_draws.push(Recorded { views: twin_views, ..recorded });
+        if let Some(between) = between {
+            self.twin_draws.push(between);
         }
         Ok(())
     }
@@ -4956,28 +5062,31 @@ impl Hardware {
 
     fn begin_rendering(&mut self, color: usize, depth: Option<usize>) {
         let views = (self.surfaces[color].image.view, depth.map(|d| self.surfaces[d].image.view));
-        self.begin_rendering_into(color, views.0, views.1);
+        let mut take = |index| self.clears.iter().position(|&(waiting, _)| waiting == index).map(|at| self.clears.swap_remove(at).1);
+        let clears = (take(color), depth.and_then(take));
+        self.begin_rendering_into(color, views.0, views.1, clears);
         self.rendering = Some((color, depth));
     }
 
     /// begins rendering into views the size of a color surface, its own
     /// image and its depth surface's or their twins.
-    fn begin_rendering_into(&mut self, color: usize, color_view: vk::ImageView, depth_view: Option<vk::ImageView>) {
+    fn begin_rendering_into(&mut self, color: usize, color_view: vk::ImageView, depth_view: Option<vk::ImageView>, clears: (Option<vk::ClearValue>, Option<vk::ClearValue>)) {
         self.renderings += 1;
         let surface = &self.surfaces[color];
         let area = vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: vk::Extent2D { width: scaled(surface.width, self.scale2), height: scaled(surface.height, self.scale2) },
         };
-        let attachment = |view: vk::ImageView| {
+        let attachment = |view: vk::ImageView, clear: Option<vk::ClearValue>| {
             vk::RenderingAttachmentInfo::default()
                 .image_view(view)
                 .image_layout(vk::ImageLayout::GENERAL)
-                .load_op(vk::AttachmentLoadOp::LOAD)
+                .load_op(if clear.is_some() { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD })
+                .clear_value(clear.unwrap_or_default())
                 .store_op(vk::AttachmentStoreOp::STORE)
         };
-        let colors = [attachment(color_view)];
-        let depth_attachment = depth_view.map(attachment);
+        let colors = [attachment(color_view, clears.0)];
+        let depth_attachment = depth_view.map(|view| attachment(view, clears.1));
         let mut info = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&colors);
         if let Some(depth_attachment) = &depth_attachment {
             info = info.depth_attachment(depth_attachment).stencil_attachment(depth_attachment);

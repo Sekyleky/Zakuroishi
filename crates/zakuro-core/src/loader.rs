@@ -102,14 +102,6 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
             log::info!("{} cheats in {}, {on} of them on", system.cheats.len(), path.display());
         }
     }
-    let build = crate::enhancements::build(&title);
-    let on = system.config.enhancements.get(&title.program_id()).cloned().unwrap_or_default();
-    let enhancements = crate::enhancements::cheats(title.program_id(), &build, &on);
-    if !enhancements.is_empty() {
-        let on: Vec<&str> = enhancements.iter().filter(|cheat| cheat.enabled).map(|cheat| cheat.name.as_str()).collect();
-        log::info!("{} enhancements for this build, {build}, on: {}", enhancements.len(), if on.is_empty() { "none".to_owned() } else { on.join(", ") });
-    }
-    system.cheats.extend(enhancements);
     system.memory = memory::Memory::new(system.config.new3ds, app_bytes);
     system.kernel = crate::kernel::Kernel::new(
         title.program_id(),
@@ -125,6 +117,19 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     };
     map_special_pages(&mut system, app_bytes, app_mem_type);
     let modded = map_code(&mut system, &title)?;
+    let build = crate::enhancements::build(&title);
+    let on = system.config.enhancements.get(&title.program_id()).cloned().unwrap_or_default();
+    let mut enhancements = crate::enhancements::cheats(title.program_id(), &build, &on);
+    // in the code as memory has it, mods and all
+    let mut code = vec![0; exheader.text.size as usize];
+    system.memory.read_bytes(exheader.text.address, &mut code);
+    let have: Vec<String> = enhancements.iter().map(|cheat| cheat.name.clone()).collect();
+    enhancements.extend(crate::enhancements::found(&code, exheader.text.address, &have, &on));
+    if !enhancements.is_empty() {
+        let on: Vec<&str> = enhancements.iter().filter(|cheat| cheat.enabled).map(|cheat| cheat.name.as_str()).collect();
+        log::info!("{} enhancements for this build, {build}, on: {}", enhancements.len(), if on.is_empty() { "none".to_owned() } else { on.join(", ") });
+    }
+    system.cheats.extend(enhancements);
     map_stack(&mut system, exheader.stack_size);
 
     system.kernel.heap_top = HEAP_VADDR;

@@ -41,6 +41,8 @@ struct State {
     console_changed: bool,
     /// the software keyboard's text and the button pressed, once typed.
     keyboard: Option<(String, usize)>,
+    /// the amiibo dump picked in the pause menu, empty to take the one there off.
+    amiibo: Option<String>,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     commands: VecDeque::new(),
@@ -58,6 +60,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     console: None,
     console_changed: false,
     keyboard: None,
+    amiibo: None,
 });
 
 pub struct Session;
@@ -181,6 +184,15 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeKeyboard(
     if let Some(waker) = &state.waker {
         waker.wake();
     }
+}
+
+pub fn amiibo_picked() -> Option<String> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).amiibo.take()
+}
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativeAmiibo(mut env: JNIEnv<'_>, _: JObject<'_>, path: JString<'_>) {
+    let path: String = env.get_string(&path).map(Into::into).unwrap_or_default();
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).amiibo = Some(path);
 }
 
 /// Low 4 bits are the command id, the rest is the save-state slot (0 for plain SAVE/LOAD).

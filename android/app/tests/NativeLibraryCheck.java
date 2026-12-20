@@ -66,6 +66,12 @@ public final class NativeLibraryCheck {
         check(newer.abi == 5 && newer.fastMemory, "ABI 5/fast memory not reported");
         check(newer.describe().contains("fast memory"), "Missing fast-memory description");
         rejects(newer::requireCompatible, "ABI 5 fast memory");
+        // low-performance mode's code has its own slot and its own ABI range; the normal engine's keeps title.so
+        newer.requireUsable(); good.requireUsable(); inspect(NativeFixture.elf(9, true)).requireUsable();
+        check(newer.file().equals("code/title-low.so") && good.file().equals("code/title.so"), "Game code in the other engine's slot");
+        rejects(inspect(NativeFixture.elf(4, true))::requireUsable, "low-performance ABI 4");
+        rejects(inspect(NativeFixture.elf(10, true))::requireUsable, "low-performance ABI 10");
+        rejects(inspect(NativeFixture.elf(9, false))::requireUsable, "normal ABI 9");
         inspect(NativeFixture.elf(5, false)).requireCompatible();
         rejects(inspect(NativeFixture.elf(4, true))::requireCompatible, "ABI 4 fast memory");
         rejects(inspect(NativeFixture.elf(3, false))::requireCompatible, "ABI 3");
@@ -132,8 +138,8 @@ public final class NativeLibraryCheck {
         inspect(NativeFixture.elf(5, false, 0)).requireCompatible();
         NativeLibrary.Info pocket = inspect(NativeFixture.elf(5, true, 5));
         check(pocket.fastMemory && pocket.generation == 5, "Generation after fastmem not found");
-        try { pocket.requireCompatible(); throw new AssertionError("Accepted Pocket Native"); }
-        catch (IOException expected) { check(expected.getMessage().contains("Pocket Native") && expected.getMessage().contains("zakuro-build-title"), "Pocket Native message"); }
+        try { pocket.requireCompatible(); throw new AssertionError("Accepted low-performance code"); }
+        catch (IOException expected) { check(expected.getMessage().contains("low-performance mode") && expected.getMessage().contains("zakuro-build-title"), "Low-performance code message"); }
         System.out.println("Native library checks passed: ABI, exports, architecture, bounds, table counts, generation, read-only sparse metadata");
     }
 }

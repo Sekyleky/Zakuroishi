@@ -1021,6 +1021,42 @@ fn prepare(seen: &Seen, fetched: Fetched) -> Option<Prepared> {
     Some(Prepared { shaded, order, placement })
 }
 
+/// how much narrower than itself the top screen's 3D is drawn, as f32 bits,
+/// see set_wide.
+static NARROW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+/// the top screen shows this wide, 400 being the console's shape, and games'
+/// 3D is drawn as much narrower, so that it comes out in shape and shows more
+/// to the sides. what games leave out at the sides of the console's screen
+/// can be missing there. after Pocket Native's widescreen (MIT).
+pub fn set_wide(top_width: f32) {
+    let narrow = if top_width.is_finite() && top_width > 400.0 { 400.0 / top_width } else { 1.0 };
+    NARROW.store(narrow.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// what clip x and y of a draw's vertices in perspective, w not 1, are
+/// multiplied by: in a viewport the top screen's shape, at its size or twice
+/// it one way, as games drawing for smoother edges have it, and testing
+/// depth, the scenery, where fades and bars over it don't and keep to the
+/// screen's edges.
+fn narrows(registers: &[u32], viewport: (f32, f32, f32, f32)) -> Option<(f32, f32)> {
+    narrows_by(f32::from_bits(NARROW.load(std::sync::atomic::Ordering::Relaxed)), registers, viewport)
+}
+
+fn narrows_by(narrow: f32, registers: &[u32], (_, _, width, height): (f32, f32, f32, f32)) -> Option<(f32, f32)> {
+    let depth = registers[REG_DEPTH_COLOR_MASK];
+    if narrow == 1.0 || depth & 1 == 0 || depth >> 4 & 7 == 1 {
+        return None;
+    }
+    let shaped = |long: f32, short: f32| [(1.0, 1.0), (2.0, 1.0), (1.0, 2.0)].iter().any(|(l, s)| (long / l * 3.0 - short / s * 5.0).abs() < 1.0);
+    // the screen is held on its side
+    match (shaped(height, width), shaped(width, height)) {
+        (true, _) => Some((1.0, narrow)),
+        (_, true) => Some((narrow, 1.0)),
+        _ => None,
+    }
+}
+
 /// the viewport's left, bottom, width and height, none where it has no
 /// extent to draw in.
 fn viewport(registers: &[u32]) -> Option<(f32, f32, f32, f32)> {
@@ -1042,6 +1078,14 @@ fn viewport(registers: &[u32]) -> Option<(f32, f32, f32, f32)> {
 /// a draw's shaded vertices assembled into triangles and placed on the
 /// screen, clipped to the volume and culled.
 fn place(registers: &[u32], shaded: &[Vertex], order: Option<&[usize]>, viewport: (f32, f32, f32, f32)) -> Placement {
+    let narrowed: Vec<Vertex>;
+    let shaded = match narrows(registers, viewport) {
+        Some((x, y)) => {
+            narrowed = shaded.iter().map(|&v| if v.clip[3] == 1.0 { v } else { Vertex { clip: [v.clip[0] * x, v.clip[1] * y, v.clip[2], v.clip[3]], ..v } }).collect();
+            &narrowed[..]
+        }
+        None => shaded,
+    };
     // GPUREG_PRIMITIVE_CONFIG bits [9:8], 0 = triangle list, 1 = strip,
     // 2 = fan, 3 = whatever the geometry shader emitted, which is a list.
     let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 0x3;
@@ -3376,6 +3420,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
                 primitives,
                 semantics: resources.semantics.get(registers),
                 viewport,
+                narrows: narrows(registers, viewport),
                 cull: cull_mode,
             };
             let drawn = hardware.draw(memory, &state.hardware(registers, hardware::Geometry::Shaded(&shading)));
@@ -4455,6 +4500,66 @@ mod tests {
             assert!(a.chunks(4).all(|pixel| pixel != [0; 4]), "every pixel drawn, shaded {shaded}");
             assert!(a == b, "shaded {shaded}, {a:?} against {b:?}");
         }
+    }
+
+    /// 3D the top screen's shape that tests depth is narrowed, nothing else.
+    #[test]
+    fn only_the_top_screens_scenery_is_narrowed() {
+        let top = (0.0, 0.0, 240.0, 400.0);
+        let mut registers = target_registers();
+        registers[REG_DEPTH_COLOR_MASK] = 1 | 4 << 4;
+        let wide = [top, (0.0, 0.0, 480.0, 400.0), (0.0, 0.0, 400.0, 240.0), (0.0, 0.0, 240.0, 320.0)].map(|viewport| narrows_by(0.8, &registers, viewport));
+        assert_eq!(wide, [Some((1.0, 0.8)), Some((1.0, 0.8)), Some((0.8, 1.0)), None]);
+        assert_eq!(narrows_by(1.0, &registers, top), None, "the console's shape");
+        registers[REG_DEPTH_COLOR_MASK] = 1 | 1 << 4;
+        assert_eq!(narrows_by(0.8, &registers, top), None, "a fade over it");
+    }
+
+    /// draws going back and forth between two buffers, with clears between
+    /// them, come out the same when each buffer gets them in a pass of its
+    /// own, and in fewer passes.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn lighter_passes_draw_the_same() {
+        const OTHER: u32 = COLOR + 0x1000;
+        let mut drawn = Vec::new();
+        for tile_passes in [false, true] {
+            let Ok(mut hardware) = hardware::Hardware::new() else { return };
+            hardware.tile_passes = tile_passes;
+            let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+            let mut gpu = ConsoleMemory::default();
+            for addr in [COLOR, OTHER] {
+                gpu.write(addr, &[0; 64 * 4]);
+            }
+            for k in 0..24usize {
+                if k == 10 || k == 11 || k == 17 {
+                    // a fill of one buffer halfway, the other's draws go on
+                    let (addr, fill) = (if k == 11 { OTHER } else { COLOR }, [k as u8 * 9, 3, 200, 255].repeat(64));
+                    gpu.write(addr, &fill);
+                    resources.hardware.as_mut().unwrap().filled(addr, &fill).unwrap();
+                }
+                let mut registers = target_registers();
+                if k % 2 == 1 {
+                    registers[REG_COLOR_BUFFER_ADDRESS] = OTHER >> 3;
+                    registers[REG_DEPTH_BUFFER_ADDRESS] = (DEPTH + 0x1000) >> 3;
+                }
+                // a triangle over part of the ones before, in a color of its own
+                let (x, y) = ((k % 5) as f32 * 0.3 - 1.0, (k % 7) as f32 * 0.2 - 1.0);
+                let color = [(k * 10) as f32 / 255.0, 1.0 - (k * 7) as f32 / 255.0, (k % 3) as f32 / 2.0, 1.0];
+                let vertex = |x: f32, y: f32| Vertex { clip: [x, y, -0.5, 1.0], color, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 3], texcoord0_w: 1.0 };
+                rasterize_shaded(&registers, &mut gpu, &mut resources, &[vertex(x, y), vertex(x + 1.0, y), vertex(x, y + 1.0)]);
+            }
+            let hardware = resources.hardware.as_mut().unwrap();
+            let passes = hardware.renderings();
+            hardware.flush(&mut gpu).unwrap();
+            let (mut a, mut b) = ([0u8; 64 * 4], [0u8; 64 * 4]);
+            gpu.read(COLOR, &mut a);
+            gpu.read(OTHER, &mut b);
+            assert!(a != b && a.chunks(4).any(|pixel| pixel != &a[..4]), "both buffers drawn");
+            drawn.push((a, b, passes));
+        }
+        assert!(drawn[0].0 == drawn[1].0 && drawn[0].1 == drawn[1].1, "{:?} against {:?}", drawn[0], drawn[1]);
+        assert!(drawn[1].2 < drawn[0].2 / 2, "{} passes against {}", drawn[1].2, drawn[0].2);
     }
 
     /// draws big enough that the ring passes RING_FLUSH, so the batch is

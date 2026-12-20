@@ -4,7 +4,7 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
-    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00403000" android:required="true" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00403000" android:required="false" />
     <application android:label="Zakuroishi" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:logo="@drawable/brand_logo" android:allowBackup="false" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.NoActionBar" android:hasCode="true">
         <profileable android:shell="true" />
         <activity android:name=".Launcher" android:exported="true">
@@ -33,6 +33,9 @@
         <receiver android:name=".Updater" android:exported="false" />
         <activity android:name=".Game" android:exported="false" android:launchMode="singleTask" android:process=":game" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density" >
             <meta-data android:name="android.app.lib_name" android:value="zakuro_android" />
+        </activity>
+        <activity android:name=".LowPowerGame" android:exported="false" android:launchMode="singleTask" android:process=":lowpower" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density" >
+            <meta-data android:name="android.app.lib_name" android:value="zakuro_lowpower" />
         </activity>
     </application>
 </manifest>

@@ -55,6 +55,7 @@ try {
     # GNU dlltool does not quote its temporary prefix when the target path has spaces.
     $env:CARGO_TARGET_DIR = Join-Path ([IO.Path]::GetTempPath()) 'zakuro-android-target'
     if ($env:CARGO_TARGET_DIR -match '\s') { throw 'Windows GNU build requires a TEMP path without spaces' }
+    $targetDir = $env:CARGO_TARGET_DIR
     Write-Host "Cargo cache: $env:CARGO_TARGET_DIR"
     New-Item -ItemType Directory -Force $env:CARGO_TARGET_DIR | Out-Null
     try {
@@ -97,6 +98,13 @@ try {
         '-p','zakuro-android','--lib','--features','zakuro-gpu/vulkan')
     Invoke-Tool "$ndkBin/llvm-strip.exe" @('-o',"$work/lib/arm64-v8a/libzakuro_android.so",
         "$env:CARGO_TARGET_DIR/aarch64-linux-android/release/libzakuro_android.so")
+    # Low-performance mode: Pocket Native's engine, a workspace of its own (its crates share names with ours).
+    $env:CARGO_TARGET_DIR = Join-Path $targetDir 'lowpower'
+    Invoke-Tool 'cargo' @('+1.95.0','build','--release','--locked','--target','aarch64-linux-android',
+        '--manifest-path',"$repo/lowpower/Cargo.toml",'-p','pocket-native-android')
+    Invoke-Tool "$ndkBin/llvm-strip.exe" @('-o',"$work/lib/arm64-v8a/libzakuro_lowpower.so",
+        "$env:CARGO_TARGET_DIR/aarch64-linux-android/release/libzakuro_lowpower.so")
+    $env:CARGO_TARGET_DIR = $targetDir
     $manifest = Join-Path $repo 'android/app/src/main/AndroidManifest.xml'
     $nightly = $VersionName -match '-nightly'
     # Nightly only: the updater's and the online artwork's permissions (ACCESS_NETWORK_STATE: is this network unmetered?). Stable keeps no INTERNET, so a title.so there cannot open network connections (SECURITY.md).
@@ -124,6 +132,8 @@ try {
     $rules = @($components | ForEach-Object { "-keep class io.github.zakuro.android.$_ { <init>(); }" }) +
         '-keepclasseswithmembers,includedescriptorclasses class * { native <methods>; }' +
         "-keepclassmembers class io.github.zakuro.android.Game { $(($called | ForEach-Object { "*** $_(...);" }) -join ' ') }" +
+        '-keepclassmembers class io.github.zakuro.android.LowPowerGame { *** finishWith(...); *** refreshAt(...); }' +
+        '-keepclassmembers class io.github.zakuro.android.LowPowerScreen { *** show(...); }' +
         '-keepattributes LineNumberTable' + '-renamesourcefileattribute' + "-repackageclasses ''" + '-allowaccessmodification'
     Set-Content -LiteralPath "$work/r8.pro" -Value $rules -Encoding utf8NoBOM
     Invoke-Tool "$JavaHome/bin/java.exe" @('-cp',"$tools/lib/d8.jar",'com.android.tools.r8.R8','--release','--min-api','30','--lib',$androidJar,
@@ -133,6 +143,11 @@ try {
     foreach ($license in @('ADRENOTOOLS','LINKERNSBYPASS','LSFG','ZAKURO')) {
         Copy-Item -LiteralPath "$repo/android/app/src/main/assets/licenses/$license.txt" -Destination "$work/assets/licenses/$license.txt"
     }
+    Copy-Item -LiteralPath "$repo/lowpower/LICENSE" -Destination "$work/assets/licenses/POCKETNATIVE.txt"
+    Copy-Item -LiteralPath "$repo/lowpower/CREDITS.md" -Destination "$work/assets/licenses/POCKETNATIVE-CREDITS.txt"
+    Copy-Item -LiteralPath "$repo/lowpower/assets/fonts/OFL.txt" -Destination "$work/assets/licenses/MPLUSROUNDED.txt"
+    Copy-Item -Recurse -LiteralPath "$repo/lowpower/titles" -Destination "$work/assets/titles"
+    Get-ChildItem "$work/assets/titles" -Recurse -Directory -Filter overrides | Remove-Item -Recurse # C for the PC builder only
     Invoke-Tool "$JavaHome/bin/jar.exe" @('--update','--file',"$work/unsigned.apk",'--no-manifest',
         '--no-compress','-C',"$work/dex",'classes.dex','-C',$work,'lib','-C',$work,'assets')
     Invoke-Tool "$tools/zipalign.exe" @('-P','16','-f','4',"$work/unsigned.apk","$work/aligned.apk")
@@ -186,9 +201,11 @@ try {
     try {
         $entries = @($archive.Entries | ForEach-Object FullName)
         if ('lib/arm64-v8a/libzakuro_android.so' -notin $entries) { throw 'Native library missing' }
-        $allowedAssets = @('assets/licenses/ADRENOTOOLS.txt','assets/licenses/LINKERNSBYPASS.txt','assets/licenses/LSFG.txt','assets/licenses/ZAKURO.txt')
-        if (@($entries | Where-Object { $_ -match '^assets/' -and !$_.EndsWith('/') -and $_ -notin $allowedAssets }).Count) { throw 'Unexpected bundled assets' }
+        $allowedAssets = @('assets/licenses/ADRENOTOOLS.txt','assets/licenses/LINKERNSBYPASS.txt','assets/licenses/LSFG.txt','assets/licenses/ZAKURO.txt',
+            'assets/licenses/POCKETNATIVE.txt','assets/licenses/POCKETNATIVE-CREDITS.txt','assets/licenses/MPLUSROUNDED.txt')
+        if (@($entries | Where-Object { $_ -match '^assets/' -and $_ -notmatch '^assets/titles/(patches\.txt|[0-9A-F]{16}/(profile\.toml|patches\.txt|shaders\.txt))$' -and !$_.EndsWith('/') -and $_ -notin $allowedAssets }).Count) { throw 'Unexpected bundled assets' }
         if (@($entries | Where-Object { $_ -match '\.(dll|spv|dxbc)$' }).Count) { throw 'Shader or DLL files in the APK' }
+        if ('lib/arm64-v8a/libzakuro_lowpower.so' -notin $entries) { throw 'Low-performance engine missing' }
         if ('lib/arm64-v8a/liblsfg_bridge.so' -notin $entries) { throw 'Frame generation bridge missing' }
         foreach ($library in @('libadrenotools.so','libhook_impl.so','libmain_hook.so','libfile_redirect_hook.so','libgsl_alloc_hook.so')) {
             if ("lib/arm64-v8a/$library" -notin $entries) { throw "Driver support missing: $library" }

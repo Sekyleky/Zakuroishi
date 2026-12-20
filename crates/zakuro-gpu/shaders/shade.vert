@@ -417,6 +417,10 @@ void main() {
     run();
 
     vec4 position = vec4(semantic(0u, 0.0), semantic(1u, 0.0), semantic(2u, 0.0), semantic(3u, 0.0));
+    // widescreen, see narrows in raster.rs
+    if (depth_map.z != 0.0 && position.w != 1.0) {
+        position.xy *= depth_map.zw;
+    }
     // the PICA places vertices on a sixteenth of a pixel, halves to even
     // the way translated programs place them too
     if (position.w > 1e-5) {

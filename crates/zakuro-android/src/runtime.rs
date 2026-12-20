@@ -107,6 +107,7 @@ impl Surface {
         self.presenter.set_layout(geometry::layout(settings));
         self.presenter.set_orientation(geometry::orientation(settings));
         self.presenter.set_top_width(settings.top_width);
+        zakuro_gpu::raster::set_wide(if settings.widen_3d { settings.top_width } else { 400.0 });
         self.presenter
             .set_scaling(geometry::filter(settings), settings.integer_scale);
         self.presenter.set_stereo(geometry::stereo(settings));
@@ -842,6 +843,18 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         platform::message(app, "Game has not started yet");
                     }
                 }
+            }
+        }
+        if zakuro_core::services::host_archive::storage_full() {
+            platform::message(app, "No space left: the game could not save. Free some storage and save again.");
+        }
+        if let Some((system, path)) = system.as_mut().and_then(|system| Some((system, bridge::amiibo_picked()?))) {
+            use zakuro_core::services::nfc;
+            let amiibo = nfc::Amiibo::open(std::path::Path::new(&path));
+            if amiibo.is_none() && !path.is_empty() {
+                platform::message(app, "That file is not an amiibo dump (532, 540 or 572 bytes).");
+            } else {
+                nfc::place(system, amiibo);
             }
         }
         // a title waiting on the software keyboard gets an Android text dialog

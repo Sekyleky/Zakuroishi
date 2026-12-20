@@ -43,9 +43,8 @@ game code and drivers you import run with the app's access.
 **Start here:** [Install, import and play](docs/android.md). For an existing import
 that reports an incompatible native library, use the
 [native-code compatibility and repair guide](docs/native-library.md). An ARM64
-file from Pocket Native is not automatically compatible: this host uses upstream
-3dsrecomp's ABI 5 (and still runs ABI 4), while the inspected Pocket Native
-fastmem generator's own ABI 5 needs a fast-memory context this host lacks.
+file from Pocket Native runs only in
+[Low-performance mode](docs/android.md#low-performance-mode), which uses Pocket Native's engine.
 
 ## Documentation
 

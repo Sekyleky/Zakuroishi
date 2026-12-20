@@ -220,12 +220,31 @@ select a matching Android `title.so`. This copies only the replacement library,
 keeps a backup of the previous library, and preserves the ROM, pack and saves.
 Restart the game afterward.
 
-The inspected Pocket Native fast-memory library is numbered ABI 5 but is not
-upstream 3dsrecomp's ABI 5: it needs a fast-memory context this host does not
-provide. Renaming it or changing its ABI number is not a fix. Use the pinned
-[build-title tool and compatibility guide](native-library.md) to rebuild it.
+A Pocket Native library is numbered like upstream 3dsrecomp's but needs a
+fast-memory context the normal mode does not provide. Since 0.8.4 it is imported
+as the game code of [Low-performance mode](#low-performance-mode) instead; for the
+normal mode, rebuild with the pinned
+[build-title tool and compatibility guide](native-library.md).
 Errors now include the native loader's reason instead of requiring logcat for
 the basic diagnosis. `adb logcat` remains useful for detailed renderer failures.
+
+## Low-performance mode
+
+For handhelds too slow for the normal mode, and for GPUs without Vulkan 1.3. With
+**Performance → Low-performance mode** on, the game runs with
+[Pocket Native](https://github.com/whovian64/pocket-native)'s engine: an OpenGL ES 3.1
+renderer tuned for Mali GPUs, a Vulkan one when a custom driver is chosen, and game code
+written mostly as ARM64 instead of C. It is off by default and set per game.
+
+1. Build the game's code for this mode on a PC, from your own decrypted ROM:
+   `pwsh tools/build-low-title.ps1 <rom> <new-folder>`. A `title.so` that Pocket Native
+   built (its interface 5 to 9) works too.
+2. In the game's settings choose **Add or replace native game code** and pick that
+   `title.so`. It is kept beside the normal game code; neither replaces the other.
+3. Turn on **Low-performance mode** and start the game.
+
+In-game saves are shared with the normal mode. Save states, updates, DLC, rooms and most
+of the settings here are not: this mode has its own in-game menu.
 
 ## HD textures and game enhancements
 
@@ -240,6 +259,25 @@ Build-specific enhancements appear after the native runtime identifies the game.
 Only enhancements supported for that title/build are applied. A presentation cap
 of 120 is not a 120 FPS game patch: guest timing is unchanged. Games require
 compatible enhancement codes to change their own frame rate or remove outlines.
+
+Besides the codes made for one version of a game, **60 FPS** and **No Outlines** also show up
+for games whose code has what three patterns from Pocket Native look for, whatever the version.
+They are off until you turn them on, and not tested with every game they fit.
+
+### True widescreen
+
+With **Display → Top screen shape** at 16:9 or 21:9, 3D scenes are drawn wider instead of
+stretched, so you see more at the sides. Menus, text and other 2D still stretch, and things a
+game leaves out at the edge of the normal screen can pop in. **Show more 3D in wide shapes**
+turns it off, for a game that looks wrong or one with a widescreen code of its own. At 5:3 it
+does nothing.
+
+### Amiibo
+
+Put your own amiibo dumps (`.bin`, 532, 540 or 572 bytes) in
+`Android/data/io.github.zakuro.android/files/amiibo`, open the game's amiibo screen, then
+pause → **Amiibo…** and pick one. What a game writes to an amiibo is kept in `amiibo/data`;
+the dump itself is never changed. No keys are needed.
 
 ## Library and menu (0.8.0)
 
@@ -336,6 +374,10 @@ uses mailbox, with the guest timer controlling game speed. The app asks Android 
 a 60 Hz panel mode and steady CPU clocks. Expect more battery use and heat at
 3×. If a game stutters, report the logcat `benchmark` line (see the
 [benchmark protocol](benchmark.md#reading-the-benchmark-line)).
+
+**Lighter render passes** (Advanced, on by default) joins the drawing a game splits up and
+clears screens as a pass starts, which mobile GPUs do for free. The picture is the same; turn
+it off only to compare or if something draws wrong.
 
 For fast-forward, choose **Performance → Game speed limit (%) → Unlimited**
 (or a 2×/3×/4× limit), then save and restart. Normal is 100%; a higher limit is a

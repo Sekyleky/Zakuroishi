@@ -1,0 +1,131 @@
+package io.github.zakuro.android;
+
+import android.app.NativeActivity;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.hardware.display.DisplayManager;
+import android.net.Uri;
+import android.os.Bundle;
+import android.view.Display;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.widget.Toast;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * A game in low-performance mode, in a process of its own: Pocket Native's engine (lowpower/) with the activity it had there
+ * (MIT, lowpower/LICENSE), fitted to this app's imports and saves. GameLaunch puts the files in the intent, android_main reads them.
+ */
+public final class LowPowerGame extends NativeActivity {
+    /** held until the process ends, which is how every game of this activity ends */
+    private static SaveArchive.Guard saves;
+
+    @Override
+    protected void onCreate(Bundle state) {
+        String orientation = getIntent().getStringExtra("orientation"), id = getIntent().getStringExtra("game_id");
+        // with a second screen built in, the sensor is in the other half
+        boolean hinged = getSystemService(DisplayManager.class).getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION).length > 0;
+        setRequestedOrientation("portrait".equals(orientation) ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                : hinged ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                : "landscape".equals(orientation) ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // before super.onCreate, which starts the native side: it opens the save files
+        try {
+            if (saves == null) saves = SaveArchive.lock(getFilesDir(), id);
+            SaveArchive.recover(getFilesDir(), id);
+        } catch (Exception e) {
+            Toast.makeText(this, "Cannot open saves. " + e.getMessage(), Toast.LENGTH_LONG).show();
+            getIntent().removeExtra("rom"); // the native side ends the process without a game
+        }
+        super.onCreate(state);
+        hideBars();
+    }
+
+    /** Another game chosen while one plays: this one stays, its progress may be unsaved. */
+    @Override
+    protected void onNewIntent(Intent next) {
+        super.onNewIntent(next);
+        if (!java.util.Objects.equals(getIntent().getStringExtra("game_id"), next.getStringExtra("game_id")))
+            Toast.makeText(this, "Quit this game from its menu first.", Toast.LENGTH_LONG).show();
+    }
+
+    @Override
+    protected void onStop() {
+        LowPowerScreen.hide(this);
+        super.onStop();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        LowPowerScreen.back(this);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) {
+            hideBars();
+        }
+    }
+
+    private void hideBars() {
+        WindowInsetsController bars = getWindow().getInsetsController();
+        if (bars != null) {
+            bars.hide(WindowInsets.Type.systemBars());
+            bars.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        }
+    }
+
+    /**
+     * the display's mode at its size refreshing at least so many times a
+     * second, the fastest where none does, from the game's thread; 0 for the
+     * one the system picks. A rate the window only asks for, some displays
+     * keep at 60.
+     */
+    public void refreshAt(float rate) {
+        runOnUiThread(() -> {
+            Display display = getDisplay();
+            if (display == null) {
+                return;
+            }
+            Display.Mode current = display.getMode();
+            Display.Mode chosen = null;
+            for (Display.Mode mode : rate > 0 ? display.getSupportedModes() : new Display.Mode[0]) {
+                if (mode.getPhysicalWidth() != current.getPhysicalWidth() || mode.getPhysicalHeight() != current.getPhysicalHeight()) {
+                    continue;
+                }
+                boolean enough = mode.getRefreshRate() >= rate - 1;
+                if (chosen == null
+                        || enough && (chosen.getRefreshRate() < rate - 1 || mode.getRefreshRate() < chosen.getRefreshRate())
+                        || !enough && chosen.getRefreshRate() < rate - 1 && mode.getRefreshRate() > chosen.getRefreshRate()) {
+                    chosen = mode;
+                }
+            }
+            WindowManager.LayoutParams attributes = getWindow().getAttributes();
+            int id = chosen == null ? 0 : chosen.getModeId();
+            if (attributes.preferredDisplayModeId != id) {
+                attributes.preferredDisplayModeId = id;
+                getWindow().setAttributes(attributes);
+            }
+        });
+    }
+
+    /**
+     * ends the game, from the game's thread, its exit code 3 asking for it
+     * again: waits until the activity is finishing, so that the process may
+     * end right after.
+     */
+    public void finishWith(int code) {
+        CountDownLatch done = new CountDownLatch(1);
+        runOnUiThread(() -> {
+            // FrontendLaunch, in the app's own process, waits for this one to let go of the saves
+            if (code == 3) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("zakuro://game/" + getIntent().getStringExtra("game_id")), this, FrontendLaunch.class).putExtra("again", true));
+            finish();
+            done.countDown();
+        });
+        try { done.await(1, TimeUnit.SECONDS); } catch (InterruptedException ignored) { }
+    }
+}

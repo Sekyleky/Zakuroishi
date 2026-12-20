@@ -191,11 +191,22 @@ public final class ImportPlanCheck {
         ImportPlan full = ImportPlan.inspect(valid(), "root");
         GameImport.requireNativeCode(full, false); GameImport.requireNativeCode(full, true);
         // A bad library beside the ROM is still refused, not skipped.
-        for (byte[] bytes : new byte[][]{elf(62), NativeFixture.elf(5, true), new byte[64]}) {
+        for (byte[] bytes : new byte[][]{elf(62), NativeFixture.elf(4, true), new byte[64]}) {
             Tree bad = new Tree(); bad.file("root", "rom", "game.3ds", romHeader(FOUR_GIB), FOUR_GIB);
             bad.file("root", "code", "title.so", bytes);
             rejects(() -> ImportPlan.inspect(bad, "root"), "bad library beside ROM");
         }
+        // Low-performance mode's code goes to its own slot, beside the normal code or alone; two of them are refused.
+        Tree both = new Tree(); both.file("root", "rom", "game.3ds", romHeader(FOUR_GIB), FOUR_GIB);
+        both.directory("root", "a", "a"); both.file("a", "low", "title.so", NativeFixture.elf(8, true));
+        ImportPlan lowOnly = ImportPlan.inspect(both, "root");
+        check(lowOnly.code == null && item(lowOnly, "low").destination.equals("code/title-low.so"), "Low-performance code in the wrong slot");
+        GameImport.requireNativeCode(lowOnly, false);
+        both.file("root", "code", "title.so", NativeFixture.elf(8, false));
+        ImportPlan pair = ImportPlan.inspect(both, "root");
+        check(item(pair, "low").destination.equals("code/title-low.so") && item(pair, "code").destination.equals("code/title.so"), "The two engines' code is not kept apart");
+        both.directory("root", "b", "b"); both.file("b", "low2", "title.so", NativeFixture.elf(5, true));
+        rejects(() -> ImportPlan.inspect(both, "root"), "two low-performance libraries");
         // No ROM is still an error.
         Tree none = new Tree(); none.file("root", "code", "title.so", NativeFixture.elf(4, false));
         rejects(() -> ImportPlan.inspect(none, "root"), "library without ROM");
@@ -276,7 +287,7 @@ public final class ImportPlanCheck {
         final Tree overflow = tree; rejects(() -> ImportPlan.inspect(overflow, "root"), "byte size overflow");
     }
     private static void incompatibleCode() throws Exception {
-        for (byte[] bytes : new byte[][]{elf(183), NativeFixture.elf(5, true),
+        for (byte[] bytes : new byte[][]{elf(183), NativeFixture.elf(10, true),
                 NativeFixture.elf(9, false), NativeFixture.elf(4, true)}) {
             Tree tree = valid();
             tree.blobs.get("code").prefix = bytes;
@@ -392,7 +403,7 @@ public final class ImportPlanCheck {
         check(nativePlan.code.id.equals("code") && nativePlan.bytes == code.length
                 && item(nativePlan, "code").destination.equals("code/title.so"), "Wrong native replacement plan");
         check(nativeOnly.listed.isEmpty() && nativeOnly.opens == 1, "Native replacement scanned other source files");
-        nativeOnly.blobs.get("code").prefix = NativeFixture.elf(5, true);
+        nativeOnly.blobs.get("code").prefix = NativeFixture.elf(4, true);
         rejects(() -> ImportPlan.nativeCode(nativeOnly,
                 new ImportPlan.Entry("code", "replacement.so", false, code.length), TITLE), "ABI 5 replacement");
 

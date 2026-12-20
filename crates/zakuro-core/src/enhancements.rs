@@ -9,6 +9,10 @@ use crate::cheats::Cheat;
 /// about it, and its code.
 const LIST: &str = include_str!("enhancements.txt");
 
+/// Pocket Native's patches that fit any game with the code they look for, a
+/// line each, "name = patch", see found.
+const FOUND: &str = include_str!("found.txt");
+
 /// one enhancement for a game.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Enhancement {
@@ -76,6 +80,25 @@ pub fn cheats(program_id: u64, build: &str, on: &[String]) -> Vec<Cheat> {
             cheat
         })
         .collect()
+}
+
+/// the enhancements for what its code, at base, has that one of the patches
+/// looks for, without those named in have, which it has codes of its own for.
+pub fn found(code: &[u8], base: u32, have: &[String], on: &[String]) -> Vec<Cheat> {
+    let mut cheats: Vec<Cheat> = Vec::new();
+    for (name, patch) in FOUND.lines().filter_map(|line| line.split_once(" = ")) {
+        if have.iter().any(|have| have.contains(name)) || cheats.iter().any(|cheat| cheat.name == name) {
+            continue;
+        }
+        if let Some(codes) = crate::found::find(patch, code, base, 60) {
+            let lines = codes.iter().map(|(address, value)| format!("{address:08X} {value:08X}")).collect();
+            let mut cheat = Cheat::new(name, lines, vec!["Found by the game's code, with a patch from Pocket Native. Not tested with every game it fits.".to_owned()]);
+            cheat.builtin = true;
+            cheat.enabled = on.iter().any(|on| on == name);
+            cheats.push(cheat);
+        }
+    }
+    cheats
 }
 
 #[cfg(test)]

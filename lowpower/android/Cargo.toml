@@ -1,0 +1,20 @@
+[package]
+name = "pocket-native-android"
+description = "The low-performance mode's game activity on Android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# the shared library the game's NativeActivity loads, libzakuro_lowpower.so,
+# empty anywhere but Android
+[lib]
+name = "zakuro_lowpower"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+pocket-native = { path = "../frontend" }
+zakuro-gpu = { workspace = true, features = ["vulkan"] }
+log.workspace = true
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+jni = "0.21"

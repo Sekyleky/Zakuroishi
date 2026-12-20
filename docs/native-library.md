@@ -72,8 +72,10 @@ from 3dsrecomp. From 0.4.0 on, the commit is also pinned in `Cargo.toml`.
 | Unreleased | `730fbac` | ABI 4 to 8 | ABI 8 (generation 6) |
 
 An ABI-4 library runs on 0.2.0 and later without svcs in place; rebuild it to get ABI 5.
-Releases before 0.1.4 are not covered here. Pocket Native's own ABI-5 libraries are
-rejected by every version.
+Releases before 0.1.4 are not covered here. Pocket Native's own libraries (they export
+`recomp_fastmem`) never run in the normal mode. Up to 0.8.3 they were rejected; from 0.8.4 on
+they are imported as the code for
+[Low-performance mode](android.md#low-performance-mode), interface 5 to 9, beside the normal code.
 
 ## Build matching code safely
 

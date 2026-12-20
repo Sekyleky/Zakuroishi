@@ -155,6 +155,8 @@ pub struct Advanced {
     pub filter: Filter,
     pub integer_scale: bool,
     pub top_width: f32,
+    /// 3D drawn wider for a wide top screen rather than stretched.
+    pub widen_3d: bool,
     /// console pixels between the screens, stacked or side by side.
     pub screen_gap: i32,
     /// the bottom screen's size in large top, percent of the console's.
@@ -221,6 +223,8 @@ pub struct Advanced {
     pub new_3ds: bool,
     pub skip_idle_loops: bool,
     #[serde(alias = "recompiled")]
+    /// low-performance mode: the launcher starts lowpower/ instead, this engine never sees it on
+    pub low_power: bool,
     pub aot: bool,
     pub speed_limit: i32,
     pub fast_forward_speed: i32,
@@ -260,6 +264,8 @@ pub struct Advanced {
     pub shade_ahead: bool,
     /// upstream after 0.2.32: keep unchanged vertex arrays on the GPU across batches.
     pub kept_arrays: bool,
+    /// Fewer, lighter render passes, see zakuro-gpu's RendererOptions.
+    pub tile_passes: bool,
     /// save each new texture as a PNG in the data folder's dump/textures/<title id>, for packs.
     pub dump_textures: bool,
     /// the desktop queue (~125 ms target, drift trim, time stretch, fades); off is 0.2.0's.
@@ -296,6 +302,7 @@ impl Default for Advanced {
             filter: Filter::Smooth,
             integer_scale: false,
             top_width: 400.0,
+            widen_3d: true,
             screen_gap: 0,
             small_screen: 50,
             top_x: 27,
@@ -350,6 +357,7 @@ impl Default for Advanced {
             language: 1,
             new_3ds: false,
             skip_idle_loops: true,
+            low_power: false,
             aot: true,
             speed_limit: 100,
             fast_forward_speed: 150,
@@ -376,6 +384,7 @@ impl Default for Advanced {
             warm_before_start: false,
             shade_ahead: true,
             kept_arrays: true,
+            tile_passes: true,
             dump_textures: false,
             audio_queue_managed: true,
             low_latency_audio: false,
@@ -418,6 +427,7 @@ impl Advanced {
             // upstream 0.2.31's default; no Android setting for it yet
             shade_ahead: self.shade_ahead,
             kept_arrays: self.kept_arrays,
+            tile_passes: self.tile_passes,
             frame_generation: self.frame_generation,
         }
     }
@@ -655,7 +665,8 @@ mod tests {
         assert!(Advanced::parse(r#"{"warm_before_start":true}"#).unwrap().warm_before_start);
         assert!(options.shade_ahead);
         assert!(!Advanced::parse(r#"{"shade_ahead":false}"#).unwrap().renderer_options().shade_ahead);
-        assert!(options.kept_arrays);
+        assert!(options.kept_arrays && options.tile_passes);
+        assert!(!Advanced::parse(r#"{"tile_passes":false}"#).unwrap().renderer_options().tile_passes);
         assert!(!Advanced::parse(r#"{"kept_arrays":false}"#).unwrap().renderer_options().kept_arrays);
         assert!(!settings.dump_textures && Advanced::parse(r#"{"dump_textures":true}"#).unwrap().dump_textures);
         let off = Advanced::parse(r#"{"pooled_uploads":false,"upload_size_budget":false,"threaded_picture_copy":false,"fast_texture_decode":false}"#).unwrap().renderer_options();

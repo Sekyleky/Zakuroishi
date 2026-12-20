@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+New from [Pocket Native](https://github.com/whovian64/pocket-native) (MIT), whose authors are credited in
+`lowpower/CREDITS.md` and in the app:
+
+- **Low-performance mode** (per game, off by default): runs a game with Pocket Native's engine, for handhelds too
+  slow for the normal mode or without Vulkan 1.3. OpenGL ES 3.1 tuned for Mali GPUs, or Vulkan with a custom
+  driver, and game code written mostly as ARM64. It needs game code built for it, with
+  `tools/build-low-title.ps1` or Pocket Native itself. In-game saves are shared with the normal mode; save
+  states, updates and DLC are not. See [docs/android.md](android.md#low-performance-mode).
+- **True widescreen:** with a 16:9 or 21:9 top screen, 3D scenes show more at the sides instead of being
+  stretched. Menus and text still stretch. On by default for wide shapes, Settings > Display.
+- **Amiibo:** your own dumps from `files/amiibo`, picked in the pause menu. What games write is kept beside
+  them, the dumps never change.
+- **60 FPS and No Outlines for more versions of games,** found by the game's code instead of by its version.
+- **Lighter render passes:** fewer, cheaper render passes for mobile GPUs, with the same picture. Settings >
+  Advanced.
+- **Saves:** a game whose save finds no storage left is told so, and so are you, instead of carrying on as if
+  it saved. Saved files are written through to storage when the game closes them.
+- **Games:** Mario Kart 7 finds a Mii, Monster Hunter 3 Ultimate's extra data calls work, games can read other
+  games' saves (Fantasy Life), and homebrew sees a missing SD card file as missing.
+
 ## 0.8.3 — Games on the bottom screen (2026-12-20)
 
 Release notes: [0.8.3](releases/android-0.8.3.md). It installs over 0.8.2 and keeps games, settings

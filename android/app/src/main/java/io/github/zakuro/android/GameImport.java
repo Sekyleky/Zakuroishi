@@ -36,7 +36,7 @@ final class GameImport {
     }
     /** Stable builds refuse a game folder without native code before anything is copied (nightly only: ROM-only import). */
     static void requireNativeCode(ImportPlan plan, boolean nightly) throws IOException {
-        if (plan.code == null && !nightly) throw new IOException(NEEDS_NATIVE_CODE);
+        if (plan.files.stream().noneMatch(item -> item.destination.startsWith("code/")) && !nightly) throw new IOException(NEEDS_NATIVE_CODE);
     }
     /** Free space that must remain after an import or replacement: the larger of 256 MiB and 5% of what is copied. */
     static long margin(long bytes) { return Math.max(256L << 20, bytes / 20); }
@@ -145,9 +145,10 @@ final class GameImport {
                 item.checkHeader(input);
                 if (item.destination.equals("game/game.3ds") && !plan.titleId.equals(ImportPlan.title(input)))
                     throw new IOException("The game changed after inspection. Try adding it again.");
-                if (item.destination.equals("code/title.so") && !ImportPlan.arm64(input))
-                    throw new IOException("The native library changed after inspection.");
-                if (item.destination.equals("code/title.so")) NativeLibrary.inspect(input).requireCompatible();
+                if (item.destination.startsWith("code/")) {
+                    NativeLibrary.Info info = NativeLibrary.inspect(input); info.requireUsable();
+                    if (!item.destination.equals(info.file())) throw new IOException("The native library changed after inspection.");
+                }
                 input.position(0); mkdir(dest.getParentFile());
                 try (FileOutputStream output = new FileOutputStream(dest)) {
                     long copied = 0;
@@ -194,6 +195,8 @@ final class GameImport {
                 try (SeekableByteChannel channel = Files.newByteChannel(executable.toPath())) { NativeLibrary.inspect(channel).requireCompatible(); }
                 if (!executable.setReadOnly()) throw new IOException("Cannot secure title.so");
             }
+            File low = new File(stage, NativeLibrary.LOW_POWER);
+            if (low.exists() && !low.setReadOnly()) throw new IOException("Cannot secure title-low.so");
             String name = GameMetadata.romTitle(rom);
             if (name.isEmpty()) name = GameMetadata.choose(plan.rom.name, folderName(context.getContentResolver(), tree), plan.titleId);
             GameMetadata.store(stage, name);
@@ -247,17 +250,18 @@ final class GameImport {
             public SeekableByteChannel open(String ignored) throws IOException { return openDocument(resolver, uri); }
         };
         ImportPlan plan = ImportPlan.nativeCode(source, new ImportPlan.Entry("code", "title.so", false, -1), id);
-        File stage = componentStage(context, plan, new File(version, "code/title.so").length());
+        String slot = plan.files.get(0).destination; // title.so, or low-performance mode's own
+        File stage = componentStage(context, plan, new File(version, slot).length());
         try {
             copy(source, plan, stage, progress);
-            File code = new File(stage, "code/title.so");
-            try (SeekableByteChannel channel = Files.newByteChannel(code.toPath())) { NativeLibrary.inspect(channel).requireCompatible(); }
+            File code = new File(stage, slot);
+            try (SeekableByteChannel channel = Files.newByteChannel(code.toPath())) { NativeLibrary.inspect(channel).requireUsable(); }
             if (!code.setReadOnly()) throw new IOException("Cannot secure native game code");
-            File target = new File(version, "code/title.so");
+            File target = new File(version, slot);
             synchronized (POINTER_LOCK) {
                 if (!active(context, id).equals(version)) throw new IOException("The game changed while importing. Select it again.");
                 // Android may deny hard links; copy only the old library so target replacement remains atomic.
-                File backup = new File(target.getParentFile(), "title.so.previous-" + UUID.randomUUID());
+                File backup = new File(target.getParentFile(), target.getName() + ".previous-" + UUID.randomUUID());
                 boolean committed = false;
                 try {
                     mkdir(target.getParentFile());
@@ -727,6 +731,7 @@ final class GameImport {
     static String codeReport(File code) throws IOException {
         NativeLibrary.Info info;
         try (SeekableByteChannel channel = Files.newByteChannel(code.toPath())) { info = NativeLibrary.inspect(channel); }
+        if (info.fastMemory) return "For low-performance mode. Turn it on in this game's Performance settings.\n\n" + identity("title.so", sha256(code));
         String note = info.outdated() ? "This title.so was made by an older generator (generation " + info.generation + ", current " + NativeLibrary.GENERATION
                 + "). It runs, but rebuild it with zakuro-build-title for better performance.\n\n" : "";
         return note + identity("title.so", sha256(code));

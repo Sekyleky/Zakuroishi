@@ -1,0 +1,632 @@
+//! turning the functions discovery found into C.
+//!
+//! every function becomes a C function that can be entered at any of its
+//! labels. guest calls are C calls, and anything the code cannot follow on
+//! its own, an svc, an unknown target, a full budget, returns all the way
+//! out to the host, which picks up again from r15.
+
+pub mod a64;
+mod arm;
+mod thumb;
+mod vfp;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+use crate::discover::{Analysis, Function, Mode, Program};
+use crate::overrides::Override;
+
+pub use recomp_abi::HEADER;
+
+/// what the lowering of one instruction may refer to.
+pub(crate) struct Scope<'a> {
+    /// the labels of the function being written.
+    pub labels: &'a BTreeSet<u32>,
+    /// the C function that runs each function, by entry with bit 0 set
+    /// for Thumb.
+    pub functions: &'a BTreeMap<u32, String>,
+    /// what the names of the functions start with, which keeps modules apart.
+    pub prefix: &'a str,
+    /// whether the code moves, so that addresses are offsets from where the
+    /// host loaded it.
+    pub relative: bool,
+    /// the instructions left to the interpreter, which can end the code's
+    /// run, so that it gets entered again right after them.
+    pub interpreted: &'a std::cell::RefCell<Vec<u32>>,
+}
+
+impl Scope<'_> {
+    /// an address as C.
+    fn at(&self, address: u32) -> String {
+        if self.relative { format!("(module_base + 0x{address:X}u)") } else { format!("0x{address:08X}u") }
+    }
+
+    /// the C function that runs the function at target, if there is one.
+    fn function(&self, target: u32, thumb: bool) -> Option<String> {
+        self.functions.get(&(target | thumb as u32)).cloned()
+    }
+}
+
+fn name(prefix: &str, entry: u32, thumb: bool) -> String {
+    format!("{prefix}{}_{entry:08X}", if thumb { 't' } else { 'f' })
+}
+
+macro_rules! emit {
+    ($out:expr, $($arg:tt)*) => {
+        writeln!($out, $($arg)*).unwrap()
+    };
+}
+
+/// a call, with link the return address as lr holds it, bit 0 set when
+/// the caller is Thumb.
+fn call(out: &mut String, scope: &Scope, link: u32, target: u32, thumb: bool) -> bool {
+    let caller_thumb = link & 1 != 0;
+    let lr = if caller_thumb { format!("{} | 1", scope.at(link & !1)) } else { scope.at(link) };
+    emit!(out, "    ctx->r[14] = {lr}; ctx->r[15] = {};", scope.at(target));
+    if thumb != caller_thumb {
+        emit!(out, "    ctx->thumb = {};", thumb as u8);
+    }
+    match scope.function(target, thumb) {
+        Some(name) => emit!(out, "    CALL({name});"),
+        None => emit!(out, "    CALL(recomp_call);"),
+    }
+    let check = if caller_thumb { "RETURNED_T" } else { "RETURNED" };
+    emit!(out, "    {check}({});", scope.at(link & !1));
+    true
+}
+
+/// a branch without link, to a label of this function if it is one.
+fn jump(out: &mut String, scope: &Scope, target: u32, thumb: bool) -> bool {
+    if scope.labels.contains(&target) {
+        emit!(out, "    goto L_{target:08X};");
+    } else if let Some(name) = scope.function(target, thumb) {
+        // a tail call
+        emit!(out, "    ctx->r[15] = {}; CALL({name}); return;", scope.at(target));
+    } else {
+        emit!(out, "    target = {}; goto dispatch;", scope.at(target));
+    }
+    false
+}
+
+/// where a source file says which of its functions stay apart.
+const APART: &str = "/* apart */\n";
+
+/// instructions per source file, so the files compile in parallel.
+const FILE_SIZE: usize = 20_000;
+
+/// the most instructions a function becomes C with: Star Fox 64 3D's European
+/// release had discovery run one to about 400,000, two million lines no C
+/// compiler got through, where the biggest in the tested games is about 22,000.
+/// a bigger one is left to the interpreter.
+const MOST_INSTRUCTIONS: usize = 100_000;
+
+/// whether a function becomes C, which it does unless its entry turned
+/// out not to be code or it is too big to compile.
+pub fn recompiles(entry: u32, function: &Function) -> bool {
+    function.labels.contains(&entry) && function.instructions.len() <= MOST_INSTRUCTIONS
+}
+
+/// an address as the host looks it up, bit 0 set for Thumb.
+fn key(address: u32, mode: Mode) -> u32 {
+    address | (mode == Mode::Thumb) as u32
+}
+
+/// the functions whose code another function already has, each with the
+/// entry of the function that runs it. a jump table's cases and the target
+/// of a tail call turn up both ways, as functions of their own and inside
+/// the function that reaches them.
+fn containers(functions: &BTreeMap<u32, &Function>) -> BTreeMap<u32, u32> {
+    let mut owners: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (&entry, function) in functions {
+        for &label in &function.labels {
+            owners.entry(label).or_default().push(entry);
+        }
+    }
+    // a function only moves into a bigger one, so the links cannot loop
+    let rank = |entry: u32| (functions[&entry].instructions.len(), std::cmp::Reverse(entry));
+    let mut parent = BTreeMap::new();
+    for (&entry, function) in functions {
+        let contains = |other: u32| {
+            let code = &functions[&other].instructions;
+            function.instructions.iter().all(|address| code.binary_search(address).is_ok())
+        };
+        let best = owners[&entry]
+            .iter()
+            .copied()
+            .filter(|&other| functions[&other].mode == function.mode && rank(other) > rank(entry))
+            .filter(|&other| contains(other))
+            .max_by_key(|&other| rank(other));
+        if let Some(best) = best {
+            parent.insert(entry, best);
+        }
+    }
+    parent
+        .keys()
+        .map(|&entry| {
+            let mut container = parent[&entry];
+            while let Some(&next) = parent.get(&container) {
+                container = next;
+            }
+            (entry, container)
+        })
+        .collect()
+}
+
+/// a program to write as C, the executable or one of its modules.
+pub struct Unit<'a> {
+    /// the module's name, None for the executable, whose code does not move.
+    pub module: Option<&'a str>,
+    pub program: &'a Program,
+    pub analysis: &'a Analysis,
+}
+
+/// the C sources for the units, the executable first, as file names and
+/// contents. the overrides take the place of the functions they replace,
+/// which overrides.h lets them still call.
+pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)> {
+    generate_with(units, overrides, std::env::var_os("RECOMP_A64").is_some_and(|value| value == "1"))
+}
+
+/// generate, with the executable's ARM functions also written as AArch64
+/// assembly where a64 is set, see a64.rs.
+pub fn generate_with(units: &[Unit], overrides: &[Override], a64: bool) -> Vec<(String, String)> {
+    let mut files = vec![("recomp.h".to_owned(), HEADER.to_owned())];
+    let mut assembly: Vec<String> = Vec::new();
+    let mut assembled = None;
+    // the executable's translated functions, for calls through a register
+    // to find their way in
+    let mut inner: Vec<u32> = Vec::new();
+    let mut sources: Vec<String> = Vec::new();
+    let mut source = String::new();
+    // the executable's functions in it, told apart before anything calls them
+    let mut apart = String::new();
+    // the headers the file being written includes
+    let mut included = BTreeSet::new();
+    let mut size = 0;
+    let mut tables = String::from("#include \"recomp.h\"\n");
+    let mut modules = String::new();
+    let mut originals = String::new();
+    let mut original_headers = BTreeSet::new();
+    // the executable's code by the functions that run it, for the host to
+    // know which of them a change to it changes
+    let mut ranges: Vec<[u32; 3]> = Vec::new();
+    let mut replacing = String::new();
+
+    for (index, unit) in units.iter().enumerate() {
+        let prefix = if unit.module.is_some() { format!("m{index:03}_") } else { String::new() };
+        let header = format!("{}functions.h", prefix);
+        for (entry, function) in &unit.analysis.functions {
+            if function.instructions.len() > MOST_INSTRUCTIONS && function.labels.contains(entry) {
+                eprintln!("the function at {entry:08X} has {} instructions, too many to compile: the interpreter runs it", function.instructions.len());
+            }
+        }
+        let mut functions: BTreeMap<u32, &Function> =
+            unit.analysis.functions.iter().filter(|&(&entry, f)| recompiles(entry, f)).map(|(&e, f)| (e, f)).collect();
+        let containers = containers(&functions);
+        let mut names: BTreeMap<u32, String> = functions
+            .iter()
+            .map(|(&entry, f)| {
+                let home = containers.get(&entry).copied().unwrap_or(entry);
+                (key(entry, f.mode), name(&prefix, home, f.mode == Mode::Thumb))
+            })
+            .collect();
+        functions.retain(|entry, _| !containers.contains_key(entry));
+
+        // calls go to the functions written by hand, which reach the
+        // generated ones through a function that enters them where they
+        // replace them
+        let replaced: Vec<&Override> = overrides.iter().filter(|o| o.module.as_deref() == unit.module).collect();
+        for &item in &replaced {
+            let Some(original) = names.insert(item.address, item.name.clone()) else { continue };
+            let address = item.address & !1;
+            if unit.module.is_none() {
+                let home = containers.get(&address).copied().unwrap_or(address);
+                emit!(replacing, "    {{0x{:08X}u, 0x{:08X}u, {original}}},", item.address, home | item.address & 1);
+            }
+            let at = if unit.module.is_some() { format!("{prefix}base + 0x{address:X}u") } else { format!("0x{address:08X}u") };
+            emit!(originals, "static inline void {}(Context *ctx) {{", item.original);
+            emit!(originals, "    ctx->r[15] = {at};");
+            emit!(originals, "    ctx->thumb = {};", item.address & 1);
+            emit!(originals, "    {original}(ctx);");
+            emit!(originals, "}}\n");
+            original_headers.insert(header.clone());
+        }
+
+        // each function's labels with those after what it interprets: written
+        // once to see what goes to the interpreter, the code can stop after
+        // any of those, and the host comes back in right after
+        let relative = unit.module.is_some();
+        let mut resumed: BTreeMap<u32, Function> = BTreeMap::new();
+        for (&entry, function) in &functions {
+            let interpreted = std::cell::RefCell::new(Vec::new());
+            let scope = Scope { labels: &function.labels, functions: &names, prefix: &prefix, relative, interpreted: &interpreted };
+            write_function(&mut String::new(), unit.program, &scope, entry, function);
+            let mut resumable = (*function).clone();
+            for address in interpreted.take() {
+                let at = function.instructions.iter().position(|&a| a == address);
+                if let Some(&next) = at.and_then(|i| function.instructions.get(i + 1)) {
+                    resumable.labels.insert(next);
+                }
+            }
+            resumed.insert(entry, resumable);
+        }
+
+        // the executable's functions worth writing as assembly, which calls
+        // and their entries go to from then on
+        let translated: BTreeSet<u32> = if a64 {
+            functions
+                .keys()
+                .copied()
+                .filter(|&entry| names.get(&entry) == Some(&name(&prefix, entry, false)))
+                .filter(|entry| a64::worth(unit.program, *entry, &resumed[entry], &resumed[entry].labels, &names, &prefix))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        for &entry in &translated {
+            names.insert(entry, a64::name(&prefix, entry));
+        }
+        if unit.module.is_none() {
+            inner.extend(&translated);
+        }
+
+        let mut prototypes = String::new();
+        if unit.module.is_some() {
+            emit!(prototypes, "extern uint32_t {prefix}base;");
+        }
+        for item in &replaced {
+            emit!(prototypes, "void {}(Context *ctx);", item.name);
+        }
+        for (&entry, function) in &functions {
+            emit!(prototypes, "void {}(Context *ctx);", name(&prefix, entry, function.mode == Mode::Thumb));
+        }
+        for &entry in &translated {
+            emit!(prototypes, "void {}(Context *ctx);", a64::name(&prefix, entry));
+        }
+        files.push((header.clone(), prototypes));
+
+        let include = format!("#include \"{header}\"\n\n");
+        let mut written = 0;
+        for (&entry, function) in functions.iter().filter(|_| unit.module.is_none()) {
+            let home = key(entry, function.mode) | if translated.contains(&entry) { recomp_abi::live::TRANSLATED } else { 0 };
+            for &address in &function.instructions {
+                let size = match function.mode {
+                    Mode::Arm => 4,
+                    Mode::Thumb => {
+                        let half = |at| unit.program.text.read16(at).unwrap_or(0);
+                        crate::thumb::decode(half(address), Some(half(address + 2)), address).1
+                    }
+                };
+                match ranges.last_mut() {
+                    Some([_, end, last]) if *last == home && *end == address => *end += size,
+                    _ => ranges.push([address, address + size, home]),
+                }
+            }
+        }
+        let mut starts: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        for (&entry, function) in &functions {
+            if source.is_empty() {
+                source.push_str("#include \"recomp.h\"\n#ifdef RECOMP_FASTMEM\n#undef RECOMP_VIEW\n#define RECOMP_VIEW(ctx) view\n#endif\n");
+                source.push_str(APART);
+            }
+            if included.insert(index) {
+                source.push_str(&include);
+            }
+            let interpreted = std::cell::RefCell::new(Vec::new());
+            let resumable = &resumed[&entry];
+            let scope = Scope { labels: &resumable.labels, functions: &names, prefix: &prefix, relative, interpreted: &interpreted };
+            let c_name = name(&prefix, entry, false);
+            let mut c = true;
+            if translated.contains(&entry) {
+                // a file for each unit: its local labels go by address
+                if assembly.last().is_none_or(|_| written >= FILE_SIZE) || assembled != Some(index) {
+                    assembly.push(a64::prelude(relative));
+                    assembled = Some(index);
+                    written = 0;
+                }
+                let mut text = String::new();
+                let (taken, needs_c) = a64::write(&mut text, unit.program, entry, resumable, &resumable.labels, &names, &c_name, &prefix);
+                let taken: BTreeSet<u32> = taken.into_iter().collect();
+                // every block taken, the C would only hand on what isn't
+                // its own: none of it, unless something calls it by name
+                if !needs_c && taken == resumable.labels && !names.values().any(|name| *name == c_name) && !replaced.iter().any(|item| item.address == entry) {
+                    text = text.replace(&format!("\tb {c_name}\n"), "\tb recomp_out\n").replace(&format!("\t.long {c_name} - .\n"), "\t.long 0\n");
+                    c = false;
+                }
+                assembly.last_mut().expect("a file to write into").push_str(&text);
+                starts.insert(entry, taken);
+                written += function.instructions.len();
+            }
+            if c {
+                if unit.module.is_none() {
+                    emit!(apart, "RECOMP_APART void {}(Context *ctx);", name(&prefix, entry, function.mode == Mode::Thumb));
+                }
+                write_function(&mut source, unit.program, &scope, entry, resumable);
+                size += function.instructions.len();
+            }
+            if size >= FILE_SIZE {
+                sources.push(std::mem::take(&mut source).replacen(APART, &std::mem::take(&mut apart), 1));
+                included.clear();
+                size = 0;
+            }
+        }
+
+        // every label the host can resume at, preferring the function that
+        // starts there
+        let mut entries: BTreeMap<u32, String> = BTreeMap::new();
+        for (&entry, function) in &functions {
+            let owner = name(&prefix, entry, function.mode == Mode::Thumb);
+            // the host comes back into the assembly where it takes the block
+            let taken = starts.get(&entry);
+            for &label in resumed.get(&entry).map_or(&function.labels, |resumable| &resumable.labels) {
+                let here = if taken.is_some_and(|taken| taken.contains(&label)) { a64::name(&prefix, entry) } else { owner.clone() };
+                let slot = entries.entry(key(label, function.mode)).or_insert_with(|| here);
+                if label == entry {
+                    *slot = if translated.contains(&entry) { a64::name(&prefix, entry) } else { owner.clone() };
+                }
+            }
+        }
+        for item in &replaced {
+            entries.insert(item.address, item.name.clone());
+        }
+        tables.push_str(&include);
+        let table = match unit.module {
+            Some(module) => {
+                emit!(tables, "uint32_t {prefix}base;");
+                emit!(
+                    modules,
+                    "    {{\"{}\", &{prefix}base, 0x{:X}u, {}, {prefix}entries}},",
+                    recomp_abi::mods::c_string(module),
+                    unit.program.text.end(),
+                    entries.len()
+                );
+                format!("static const Entry {prefix}entries[]")
+            }
+            None => {
+                emit!(tables, "RECOMP_EXPORT const uint32_t recomp_entry_count = {};", entries.len());
+                "RECOMP_EXPORT const Entry recomp_entries[]".to_owned()
+            }
+        };
+        emit!(tables, "{table} = {{");
+        for (label, owner) in entries {
+            emit!(tables, "    {{0x{label:08X}u, {owner}}},");
+        }
+        emit!(tables, "}};\n");
+    }
+    if !source.is_empty() {
+        sources.push(source.replacen(APART, &apart, 1));
+    }
+
+    if !replacing.is_empty() {
+        emit!(tables, "#ifdef __ELF__\nRECOMP_EXPORT const Replaced recomp_replaced[] = {{\n{replacing}    {{0, 0, 0}},\n}};\n#endif");
+    }
+    files.push(("ranges.c".to_owned(), recomp_abi::live::source(&ranges)));
+
+    if a64 {
+        // the way out of a translated function the host took out
+        if let Some(first) = assembly.first_mut().filter(|_| !inner.is_empty()) {
+            first.push_str(a64::TAKEN_OUT);
+        }
+        // what the assembly of a function the C isn't written for hands on
+        emit!(tables, "void recomp_out(Context *ctx) {{\n    CALL(recomp_call);\n}}\n");
+        // the translated function at an address of the executable, the way in
+        // for another, kept in the cache of the call that asked
+        for entry in &inner {
+            emit!(tables, "void b_{entry:08X}(void);");
+        }
+        emit!(tables, "static const struct {{ uint32_t address; void (*inner)(void); }} a64_inner[] = {{");
+        for entry in &inner {
+            emit!(tables, "    {{0x{entry:08X}u, b_{entry:08X}}},");
+        }
+        emit!(tables, "    {{0xFFFFFFFFu, 0}},\n}};");
+        // looked up by a hash of the address, a slot or two, where a search
+        // through the table missed the cache at each of its fifteen steps:
+        // a call through a register to one of a few targets in turn asks
+        // every time
+        let bits = (inner.len() * 2).max(16).next_power_of_two().trailing_zeros();
+        let mut slots = vec![0u32; 1 << bits];
+        for (index, &entry) in inner.iter().enumerate() {
+            let mut slot = a64_slot(entry, bits);
+            while slots[slot] != 0 {
+                slot = (slot + 1) & ((1 << bits) - 1);
+            }
+            slots[slot] = index as u32 + 1;
+        }
+        emit!(tables, "static const uint32_t a64_slots[] = {{");
+        for row in slots.chunks(16) {
+            emit!(tables, "    {},", row.iter().map(u32::to_string).collect::<Vec<_>>().join(", "));
+        }
+        emit!(tables, "}};");
+        emit!(tables, "typedef struct {{ uint32_t address, pad; void (*inner)(void); }} A64Cache;");
+        emit!(tables, "void recomp_a64_find(A64Cache *cache, uint32_t address) {{");
+        emit!(tables, "    for (uint32_t slot = (address * 0x9E3779B1u) >> {};; slot = (slot + 1) & {}u) {{", 32 - bits, (1u32 << bits) - 1);
+        emit!(tables, "        uint32_t index = a64_slots[slot];");
+        emit!(tables, "        if (index == 0) return;");
+        emit!(tables, "        if (a64_inner[index - 1].address == address) {{");
+        emit!(tables, "            cache->inner = a64_inner[index - 1].inner;");
+        emit!(tables, "            cache->address = address;");
+        emit!(tables, "            return;");
+        emit!(tables, "        }}");
+        emit!(tables, "    }}");
+        emit!(tables, "}}\n");
+    }
+    emit!(tables, "RECOMP_EXPORT const uint32_t recomp_abi = RECOMP_ABI;");
+    // code built to reach memory straight through the host's view of it
+    emit!(tables, "#ifdef RECOMP_FASTMEM\nRECOMP_EXPORT const uint32_t recomp_fastmem = 1;\nRECOMP_EXPORT uint8_t recomp_shared = 1;\n#endif");
+    emit!(tables, "RECOMP_EXPORT const uint32_t recomp_module_count = {};", units.len() - 1);
+    emit!(tables, "RECOMP_EXPORT const Module recomp_modules[] = {{\n{modules}}};");
+    files.push(("entries.c".to_owned(), tables));
+    if !overrides.is_empty() {
+        let mut header = String::from("/* what overrides include, see docs/overrides.md. */\n\n#include \"recomp.h\"\n");
+        for included in &original_headers {
+            emit!(header, "#include \"{included}\"");
+        }
+        emit!(header, "\n/* the generated functions the overrides replace. */\n\n{originals}");
+        files.push(("overrides.h".to_owned(), header));
+    }
+    files.extend(sources.into_iter().enumerate().map(|(i, source)| (format!("code{i:03}.c"), source)));
+    files.extend(assembly.into_iter().enumerate().map(|(i, text)| (format!("a64_{i:03}.S"), text)));
+    files
+}
+
+fn write_function(out: &mut String, program: &Program, scope: &Scope, entry: u32, function: &Function) {
+    let mut body = String::new();
+    write_body(&mut body, program, scope, entry, function);
+    let head = format!("void {}(Context *ctx) {{\n    uint8_t *const view = ctx->fastmem;\n", name(scope.prefix, entry, function.mode == Mode::Thumb));
+    match flags_in_locals(&body) {
+        Some(body) => {
+            out.push_str("#undef RECOMP_SYNC_OUT\n#undef RECOMP_SYNC_IN\n");
+            out.push_str("#define RECOMP_SYNC_OUT() RECOMP_FLAGS_OUT()\n#define RECOMP_SYNC_IN() RECOMP_FLAGS_IN()\n");
+            out.push_str(&head);
+            out.push_str("    RECOMP_FLAGS_DECL\n");
+            out.push_str(&body);
+            out.push_str("#undef RECOMP_SYNC_OUT\n#undef RECOMP_SYNC_IN\n");
+            out.push_str("#define RECOMP_SYNC_OUT() do {} while (0)\n#define RECOMP_SYNC_IN() do {} while (0)\n");
+        }
+        None => {
+            out.push_str(&head);
+            out.push_str(&body);
+        }
+    }
+}
+
+/// a function's body with the flags named by the F_ macros, which built with
+/// RECOMP_FLAG_LOCALS are locals the compiler keeps in registers and drops
+/// when nothing reads them before they are set again, stored to the context
+/// only where code outside the function can see them. None when the function
+/// never touches them.
+fn flags_in_locals(body: &str) -> Option<String> {
+    const CONDITIONS: [&str; 14] = ["C_EQ", "C_NE", "C_CS", "C_CC", "C_MI", "C_PL", "C_VS", "C_VC", "C_HI", "C_LS", "C_GE", "C_LT", "C_GT", "C_LE"];
+    let mut out = String::with_capacity(body.len() + body.len() / 8);
+    let mut used = CONDITIONS.iter().any(|condition| body.contains(condition));
+    let mut rest = body;
+    while let Some(at) = rest.find("ctx->") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 5..];
+        let mut chars = after.chars();
+        match (chars.next(), chars.next()) {
+            (Some(flag @ ('n' | 'z' | 'c' | 'v')), next) if !next.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') => {
+                out.push_str("F_");
+                out.push(flag.to_ascii_uppercase());
+                rest = &after[1..];
+                used = true;
+            }
+            _ => {
+                out.push_str("ctx->");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    used.then(|| out.replace("return;", "{ RECOMP_SYNC_OUT(); return; }"))
+}
+
+fn write_body(out: &mut String, program: &Program, scope: &Scope, entry: u32, function: &Function) {
+    let thumb = function.mode == Mode::Thumb;
+    let state = if thumb { "ctx->thumb" } else { "!ctx->thumb" };
+    if scope.relative {
+        emit!(out, "    const uint32_t module_base = {}base;", scope.prefix);
+    }
+    emit!(out, "    uint32_t target = ctx->r[15];");
+    emit!(out, "    if (LIKELY(target == {} && {state})) goto L_{entry:08X};", scope.at(entry));
+    emit!(out, "dispatch:");
+    let offset = if scope.relative { "target - module_base" } else { "target" };
+    emit!(out, "    if ({state}) switch ({offset}) {{");
+    for label in &function.labels {
+        emit!(out, "    case 0x{label:08X}u: goto L_{label:08X};");
+    }
+    emit!(out, "    }}");
+    // somewhere else, the host knows where
+    emit!(out, "    ctx->r[15] = target;");
+    emit!(out, "    CALL(recomp_call);");
+    emit!(out, "    return;");
+
+    let instructions = &function.instructions;
+    for (i, &address) in instructions.iter().enumerate() {
+        if function.labels.contains(&address) {
+            let run = instructions[i + 1..].iter().take_while(|a| !function.labels.contains(a)).count() + 1;
+            emit!(out, "L_{address:08X}:");
+            emit!(out, "    BUDGET({}, {run});", scope.at(address));
+        }
+        let (continues, size) = if thumb {
+            let op = program.text.read16(address).unwrap_or(0) as u32;
+            let second = program.text.read16(address + 2).unwrap_or(0) as u32;
+            let size = crate::thumb::decode(op as u16, Some(second as u16), address).1;
+            emit!(out, "    /* {address:08X} {op:04X} */");
+            (thumb::lower(out, scope, address, op, second), size)
+        } else {
+            let op = program.text.read32(address).unwrap_or(0);
+            emit!(out, "    /* {address:08X} {op:08X} */");
+            (arm::lower(out, scope, address, op), 4)
+        };
+        let next = address + size;
+        if continues && instructions.get(i + 1) != Some(&next) {
+            emit!(out, "    target = {}; goto dispatch;", scope.at(next));
+        }
+    }
+    emit!(out, "}}\n");
+}
+
+/// the first slot of recomp_a64_find's table to look in for address, as its
+/// C works it out: the top bits of the address times the golden ratio.
+fn a64_slot(address: u32, bits: u32) -> usize {
+    (address.wrapping_mul(0x9E37_79B1) >> (32 - bits)) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discover::{self, Source};
+    use crate::image::Segment;
+
+    const BASE: u32 = 0x0010_0000;
+
+    /// the files for a function that calls another, the callee replaced.
+    fn generated(overrides: &[Override]) -> BTreeMap<String, String> {
+        // bl BASE + 8, bx lr, bx lr
+        let words = [0xEB00_0000u32, 0xE12F_FF1E, 0xE12F_FF1E];
+        let program = Program {
+            text: Segment { base: BASE, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() },
+            seeds: vec![(BASE, Source::Entry)],
+            slots: None,
+        };
+        let analysis = discover::analyze(&program);
+        let units = [Unit { module: None, program: &program, analysis: &analysis }];
+        generate(&units, overrides).into_iter().collect()
+    }
+
+    #[test]
+    fn a_function_too_big_to_compile_is_left_to_the_interpreter() {
+        let function = |count: usize| Function {
+            source: crate::discover::Source::Entry,
+            mode: Mode::Arm,
+            instructions: (0..count as u32).map(|i| 0x100000 + i * 4).collect(),
+            labels: [0x100000].into(),
+        };
+        assert!(recompiles(0x100000, &function(MOST_INSTRUCTIONS)));
+        assert!(!recompiles(0x100000, &function(MOST_INSTRUCTIONS + 1)));
+    }
+
+    #[test]
+    fn overrides_take_the_place_of_what_they_replace() {
+        let replaced = Override {
+            module: None,
+            address: BASE + 8,
+            name: "override_0x00100008".to_owned(),
+            original: "original_0x00100008".to_owned(),
+        };
+        let files = generated(std::slice::from_ref(&replaced));
+        let code = &files["code000.c"];
+        assert!(code.contains("CALL(override_0x00100008);"));
+        assert!(files["functions.h"].contains("void override_0x00100008(Context *ctx);"));
+        assert!(files["entries.c"].contains("{0x00100008u, override_0x00100008},"));
+        let header = &files["overrides.h"];
+        assert!(header.contains("static inline void original_0x00100008(Context *ctx) {"));
+        assert!(header.contains("f_00100008(ctx);"));
+
+        // without overrides nothing changes
+        let plain = generated(&[]);
+        assert!(plain["code000.c"].contains("CALL(f_00100008);"));
+        assert!(!plain.contains_key("overrides.h"));
+    }
+}

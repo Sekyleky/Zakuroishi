@@ -10,6 +10,10 @@ import java.util.*;
 final class NativeLibrary {
     /** recomp_abi::ABI of the pinned 3dsrecomp, and OLDEST_ABI, the oldest code it still runs. */
     static final int ABI = 8, OLDEST_ABI = 4;
+    /** The same for low-performance mode: ABI_MODS and OLDEST_ABI in lowpower/recompiler/abi. Its tables have the same sizes. */
+    static final int LOW_ABI = 9, LOW_OLDEST_ABI = 5;
+    /** Low-performance mode's game code inside an import, beside the normal mode's code/title.so. */
+    static final String LOW_POWER = "code/title-low.so";
     /** recomp_abi::GENERATION of the pinned 3dsrecomp; older libraries run but are slower (recompiled.rs: outdated). */
     static final int GENERATION = 6;
     /** size_of::<Entry>() and size_of::<Module>() on AArch64 (abi/src/lib.rs at 730fbac, repr(C)). */
@@ -22,8 +26,16 @@ final class NativeLibrary {
         String describe() { return "ABI " + abi + (fastMemory ? " with Pocket Native fast memory" : ""); }
         /** Libraries made before they said which generator built them report 0. */
         boolean outdated() { return generation < GENERATION; }
+        /** Where an import keeps it. The two engines call game code differently, so one's code must never reach the other. */
+        String file() { return fastMemory ? LOW_POWER : "code/title.so"; }
+        /** Code either engine runs, each its own. */
+        void requireUsable() throws IOException {
+            if (!fastMemory) requireCompatible();
+            else if (abi < LOW_OLDEST_ABI || abi > LOW_ABI) throw new IOException("This low-performance title.so uses " + describe()
+                    + ". Low-performance mode runs ABI " + LOW_OLDEST_ABI + " to " + LOW_ABI + ". Rebuild it with tools/build-low-title.ps1.");
+        }
         void requireCompatible() throws IOException {
-            if (fastMemory) throw new IOException("This title.so was built for Pocket Native (it exports recomp_fastmem), not for Zakuroishi. "
+            if (fastMemory) throw new IOException("This title.so was built for low-performance mode (it exports recomp_fastmem), which the normal mode cannot run. "
                     + "Rebuild this game with zakuro-build-title, then choose Replace native game code. The ROM and saves do not need replacing.");
             if (abi < OLDEST_ABI || abi > ABI) throw new IOException("This title.so uses " + describe()
                     + ". Zakuroishi Android requires ABI " + OLDEST_ABI + " to " + ABI + " without fast memory. Rebuild this game's native code with Zakuroishi's build-title tool, then choose Replace native game code. The ROM and saves do not need replacing.");

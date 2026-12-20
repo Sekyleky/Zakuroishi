@@ -148,7 +148,9 @@ impl HostArchive {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
         if !create {
-            return Err(errors::FS_FILE_NOT_FOUND);
+            // homebrew knows this one as a missing file on the SD card, the
+            // other makes its first save look broken
+            return Err(if self.root.ends_with("sdmc") { errors::FS_NOT_FOUND } else { errors::FS_FILE_NOT_FOUND });
         }
         std::fs::File::create(&host).map_err(io_error)?;
         Ok(host)
@@ -162,8 +164,12 @@ impl HostArchive {
         if !Self::parent_exists(&host) {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
-        let file = std::fs::File::create(&host).map_err(io_error)?;
-        file.set_len(size).map_err(io_error)
+        std::fs::File::create(&host).and_then(|file| file.set_len(size)).map_err(|error| {
+            // none rather than one of the wrong size, which the title would
+            // take for its save
+            let _ = std::fs::remove_file(&host);
+            io_error(error)
+        })
     }
 
     pub fn delete_file(&self, path: &str) -> Result<(), ResultCode> {
@@ -224,6 +230,9 @@ impl HostArchive {
     /// lists a directory, sorted by name so the order is stable.
     pub fn list(&self, path: &str) -> Result<Vec<DirectoryEntry>, ResultCode> {
         let host = self.resolve(path)?;
+        if host.is_file() {
+            return Err(errors::FS_UNEXPECTED_FILE_OR_DIRECTORY);
+        }
         if !host.is_dir() {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
@@ -264,21 +273,34 @@ pub fn read_at(path: &Path, offset: u64, buffer: &mut [u8]) -> usize {
 }
 
 /// writes data at offset, growing the file if needed.
-pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> usize {
-    let result = std::fs::OpenOptions::new()
+pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> Result<(), ResultCode> {
+    std::fs::OpenOptions::new()
         .write(true)
         .open(path)
         .and_then(|mut file| {
             file.seek(SeekFrom::Start(offset))?;
             file.write_all(data)
-        });
-    match result {
-        Ok(()) => data.len(),
-        Err(error) => {
-            log::error!("fs: writing {path:?} failed: {error}");
-            0
-        }
+        })
+        .map_err(|error| {
+            log::error!("fs: writing {path:?} failed");
+            io_error(error)
+        })
+}
+
+/// makes what was written to a file reach the storage, a handheld's power
+/// can go any moment after a save.
+pub fn flush(path: &Path) {
+    // opened to write, which Windows flushes no file without
+    if let Err(error) = std::fs::OpenOptions::new().write(true).open(path).and_then(|file| file.sync_all()) {
+        log::warn!("fs: flushing {path:?} failed: {error}");
     }
+}
+
+static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// whether a save found no room since this was last asked.
+pub fn storage_full() -> bool {
+    FULL.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn size_of(path: &Path) -> u64 {
@@ -295,12 +317,46 @@ pub fn set_size(path: &Path, size: u64) -> Result<(), ResultCode> {
 
 fn io_error(error: std::io::Error) -> ResultCode {
     log::error!("fs: host filesystem error: {error}");
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        FULL.store(true, std::sync::atomic::Ordering::Relaxed);
+        return errors::FS_NO_SPACE;
+    }
     errors::FS_NOT_IMPLEMENTED
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdmc_missing_files_use_the_libctru_errno_compatible_result() {
+        let base = scratch("sdmc-missing-file");
+        let archive = HostArchive::sdmc(&base);
+        std::fs::create_dir_all(base.join("sdmc")).unwrap();
+        assert_eq!(archive.open_file("/emerald3ds.sav", false), Err(errors::FS_NOT_FOUND));
+        assert_eq!(archive.open_file("/missing/file", false), Err(errors::FS_PATH_NOT_FOUND));
+        let created = archive.open_file("/emerald3ds.sav", true).unwrap();
+        assert_eq!(archive.open_file("/emerald3ds.sav", false), Ok(created));
+        // The result expected by existing retail save-archive callers stays.
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        let retail = HostArchive::at(base.join("other"));
+        assert_eq!(retail.open_file("/absent", false), Err(errors::FS_FILE_NOT_FOUND));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn opening_a_saved_file_as_a_directory_distinguishes_it_from_a_missing_replay() {
+        let base = scratch("replay");
+        let archive = HostArchive::save_data(&base, 0x0004_0000_0003_0800);
+        archive.format(FormatInfo::default()).unwrap();
+        archive.create_directory("/replay").unwrap();
+        let replay = "//replay/replay04.dat";
+        assert_eq!(archive.list(replay), Err(errors::FS_PATH_NOT_FOUND));
+        archive.create_file(replay, 32).unwrap();
+        assert_eq!(archive.list(replay), Err(errors::FS_UNEXPECTED_FILE_OR_DIRECTORY));
+        assert!(archive.open_file(replay, false).is_ok());
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("zakuro-archive-{name}-{}", std::process::id()));
@@ -341,7 +397,7 @@ mod tests {
         assert_eq!(archive.create_file("/missing/x", 4), Err(errors::FS_PATH_NOT_FOUND));
 
         let host = archive.open_file("/dir/data.bin", false).unwrap();
-        assert_eq!(write_at(&host, 2, b"abcd"), 4);
+        assert_eq!(write_at(&host, 2, b"abcd"), Ok(()));
         assert_eq!(size_of(&host), 6);
         let mut buffer = [0u8; 8];
         assert_eq!(read_at(&host, 0, &mut buffer), 6);

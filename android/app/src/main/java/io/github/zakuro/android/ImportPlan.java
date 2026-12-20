@@ -111,7 +111,7 @@ final class ImportPlan {
         int pngs = 0;
         for (Item item : scan.assets) if (item.destination.toLowerCase(Locale.ROOT).endsWith(".png")) pngs++;
         if (pngs == 0) scan.assets.removeIf(item -> item.destination.startsWith("textures/"));
-        Entry rom = scan.roms.get(0), code = null;
+        Entry rom = scan.roms.get(0), code = null, low = null;
         String title;
         try (SeekableByteChannel file = source.open(rom.id)) {
             rom = sized(rom, file); title = title(file);
@@ -121,17 +121,23 @@ final class ImportPlan {
             try (SeekableByteChannel file = source.open(candidate.id)) {
                 Entry sized = sized(candidate, file);
                 if (!arm64(file)) continue;
-                try { NativeLibrary.inspect(file).requireCompatible(); }
+                NativeLibrary.Info info;
+                try { info = NativeLibrary.inspect(file); info.requireUsable(); }
                 catch (IOException e) { incompatible = e.getMessage(); continue; }
+                if (info.fastMemory) {
+                    if (low != null) throw new IOException("Multiple low-performance title.so files. Select one build.");
+                    low = sized; continue;
+                }
                 if (code != null) throw new IOException("Multiple ARM64 title.so files. Select one Android build.");
                 code = sized;
             }
         }
         // No library at all is a ROM-only import (interpreter); a library that is present must be valid.
-        if (code == null && !scan.libraries.isEmpty()) throw new IOException(incompatible != null ? incompatible : "No valid ARM64 title.so found. A desktop build cannot be used on Android.");
+        if (code == null && low == null && !scan.libraries.isEmpty()) throw new IOException(incompatible != null ? incompatible : "No valid ARM64 title.so found. A desktop build cannot be used on Android.");
         List<Item> files = new ArrayList<>();
         files.add(new Item(rom, "game/game.3ds"));
         if (code != null) files.add(new Item(code, "code/title.so"));
+        if (low != null) files.add(new Item(low, NativeLibrary.LOW_POWER));
         for (Item asset : scan.assets) {
             try (SeekableByteChannel file = source.open(asset.source.id)) {
                 Entry entry = sized(asset.source, file);
@@ -152,8 +158,8 @@ final class ImportPlan {
     static ImportPlan nativeCode(Source source, Entry entry, String titleId) throws IOException {
         try (SeekableByteChannel file = source.open(entry.id)) {
             Entry code = sized(entry, file);
-            NativeLibrary.inspect(file).requireCompatible();
-            return new ImportPlan(titleId, null, code, Collections.singletonList(new Item(code, "code/title.so")), code.size);
+            NativeLibrary.Info info = NativeLibrary.inspect(file); info.requireUsable();
+            return new ImportPlan(titleId, null, code, Collections.singletonList(new Item(code, info.file())), code.size);
         }
     }
     static ImportPlan texturePack(Source source, String rootId, String titleId) throws IOException {

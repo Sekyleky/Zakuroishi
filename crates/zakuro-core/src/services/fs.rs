@@ -24,6 +24,11 @@ pub const ARCHIVE_SDMC: u32 = 0x0000_0009;
 /// that ARCHIVE_SELF_NCCH gives.
 pub const ARCHIVE_NCCH: u32 = 0x2345_678A;
 
+/// another title's save data, by media type and program id, or by media type
+/// and unique id.
+pub const ARCHIVE_OTHER_SAVEDATA: u32 = 0x5678_90B2;
+pub const ARCHIVE_OTHER_SAVEDATA_PERMITTED: u32 = 0x5678_90B4;
+
 /// media the NCCH archive's path can select.
 const MEDIA_NAND: u8 = 0;
 const MEDIA_SDMC: u8 = 1;
@@ -309,6 +314,10 @@ fn host_archive_for(system: &System, archive_id: u32, path: &[u8]) -> Option<Hos
             Some(HostArchive::system_save_data(base, id))
         }
         ARCHIVE_SDMC => Some(HostArchive::sdmc(base)),
+        ARCHIVE_OTHER_SAVEDATA => Some(HostArchive::save_data(base, word(4) as u64 | ((word(8) as u64) << 32))),
+        ARCHIVE_OTHER_SAVEDATA_PERMITTED => {
+            Some(HostArchive::save_data(base, 0x0004_0000_0000_0000 | (word(4) as u64) << 8))
+        }
         _ => None,
     }
 }
@@ -324,8 +333,11 @@ fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<Ho
         return Ok(archive);
     }
     let id = path.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
-    if archive_id == ARCHIVE_SHARED_EXTDATA && id == PLAY_COINS && !archive.exists() {
-        make_play_coins(&archive)?;
+    if archive_id == ARCHIVE_SHARED_EXTDATA && id == PLAY_COINS {
+        if !archive.exists() {
+            make_play_coins(&archive)?;
+        }
+        make_mii_database(&archive, &system.config.username)?;
     }
     if archive.exists() {
         return Ok(archive);
@@ -336,9 +348,25 @@ fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<Ho
     })
 }
 
-/// the shared extra data holding the play coins, which every console has
-/// and titles open without ever creating it.
+/// the shared extra data holding the play coins and the Mii database, which
+/// every console has and titles open without ever creating it.
 const PLAY_COINS: u32 = 0xF000_000B;
+
+/// the Mii database with the console's Mii, when there is none: Mario Kart 7
+/// stops at "There are currently no Mii characters" without one. one with no
+/// Mii in any of its hundred places is the title's own, from versions that
+/// had none to give it.
+fn make_mii_database(archive: &HostArchive, name: &str) -> Result<(), ResultCode> {
+    let file = archive.resolve("CFL_DB.dat")?;
+    let empty = match std::fs::read(&file) {
+        Ok(db) => db.get(8..8 + 100 * 0x5C).is_some_and(|miis| miis.iter().all(|&byte| byte == 0)),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !empty {
+        return Ok(());
+    }
+    std::fs::write(file, super::mii_selector::database(name)).map_err(|_| errors::FS_NOT_FORMATTED)
+}
 
 /// makes the play coins' extra data the way a console that never walked
 /// anywhere has it, a magic, 42 coins, no steps and the date they were
@@ -682,8 +710,10 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
         }
 
         // CreateExtSaveData(media type, id low, id high, unknown,
-        //   directories, files, size limit u64, icon size, <icon>)
-        0x0851 => {
+        //   directories, files, size limit u64, icon size, <icon>), and
+        //   the older one MH3U calls, (media type, id low, id high, icon
+        //   size, directories, files, <icon>)
+        0x0830 | 0x0851 => {
             let path: Vec<u8> = (1..4)
                 .flat_map(|i| buffer.get(&mut system.memory, i).to_le_bytes())
                 .collect();
@@ -693,8 +723,9 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
                 files: buffer.get(&mut system.memory, 6),
                 duplicate_data: false,
             };
-            let icon_descriptor = buffer.get(&mut system.memory, 10);
-            let icon_ptr = buffer.get(&mut system.memory, 11);
+            let icon = if command == 0x0830 { 7 } else { 10 };
+            let icon_descriptor = buffer.get(&mut system.memory, icon);
+            let icon_ptr = buffer.get(&mut system.memory, icon + 1);
             let result = match host_archive_for(system, ARCHIVE_EXTDATA, &path) {
                 // creating extra data that is already there leaves its
                 // contents alone.
@@ -710,11 +741,13 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // DeleteExtSaveData(media type, id low, id high, unknown)
-        0x0852 => {
-            let path: Vec<u8> = (1..4)
+        // DeleteExtSaveData(media type, id low, id high, unknown), and the
+        //   older one, (media type, id low)
+        0x0835 | 0x0852 => {
+            let mut path: Vec<u8> = (1..if command == 0x0835 { 3 } else { 4 })
                 .flat_map(|i| buffer.get(&mut system.memory, i).to_le_bytes())
                 .collect();
+            path.resize(12, 0);
             let result = host_archive_for(system, ARCHIVE_EXTDATA, &path)
                 .ok_or(errors::FS_INVALID_PATH)
                 .and_then(|archive| archive.delete());
@@ -838,19 +871,22 @@ fn file_command(
             let size = buffer.get(&mut system.memory, 3);
             let source = buffer.get(&mut system.memory, 6);
 
-            let written = match backing {
+            let (result, written) = match backing {
                 Some(FileBacking::Host(path)) => {
                     let mut data = vec![0u8; size as usize];
                     system.memory.read_bytes(source, &mut data);
-                    host_archive::write_at(&path, offset, &data) as u32
+                    match host_archive::write_at(&path, offset, &data) {
+                        Ok(()) => (0, size),
+                        Err(code) => (code.0, 0),
+                    }
                 }
                 // anything else is read-only, the ROM image and the
                 // generated system archives have nowhere to put writes.
-                _ => 0,
+                _ => (0, 0),
             };
 
             buffer.set(&mut system.memory, 0, Header::new(command, 2, 2).0);
-            buffer.set(&mut system.memory, 1, 0);
+            buffer.set(&mut system.memory, 1, result);
             buffer.set(&mut system.memory, 2, written);
             buffer.set(&mut system.memory, 3, (size << 4) | 0xA);
             buffer.set(&mut system.memory, 4, source);
@@ -881,14 +917,20 @@ fn file_command(
             buffer.reply(&mut system.memory, command, &[0]);
             true
         }
-        // close
-        0x0808 => {
-            system.services.fs.files.remove(&file_id);
+        // close and Flush, what the title wrote goes to the card, a
+        // handheld's power can go any moment after a save
+        0x0808 | 0x0809 => {
+            if let Some(FileBacking::Host(path)) = &backing {
+                host_archive::flush(path);
+            }
+            if command == 0x0808 {
+                system.services.fs.files.remove(&file_id);
+            }
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // SetAttributes / Flush / SetPriority, host writes are already durable.
-        0x0807 | 0x0809 | 0x080A => {
+        // SetAttributes / SetPriority
+        0x0807 | 0x080A => {
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
@@ -1252,3 +1294,82 @@ fn decode_path(system: &mut System, path_type: u32, path_size: u32, path_ptr: u3
 /// kept so the descriptor helper stays in scope for the mapped-buffer replies
 /// above, which build their descriptors by hand.
 pub const _MAPPED_BUFFER_RW: u32 = Descriptor::static_buffer(0, 0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::tests::system_with_thread;
+    use crate::services::{handle_request, Target};
+
+    /// MH3U makes its extra data on the SD card with the older calls,
+    /// deleting it first, and asks for an SD card when they fail.
+    #[test]
+    fn older_extra_data_calls_make_and_delete_it() {
+        let (mut system, buffer) = system_with_thread();
+        let dir = std::env::temp_dir().join(format!("zakuro-extdata-{}", std::process::id()));
+        system.services.fs.user_dir = dir.clone();
+        let call = |system: &mut System, words: &[u32]| {
+            for (index, &word) in (0..).zip(words) {
+                buffer.set(&mut system.memory, index, word);
+            }
+            handle_request(system, Target::service("fs:USER".into(), 0));
+            buffer.get(&mut system.memory, 1)
+        };
+        let archive = HostArchive::ext_data(&dir, 0xAE4, false);
+        buffer.set(&mut system.memory, 3, 0xDEAD);
+        call(&mut system, &[Header::new(0x0835, 2, 0).0, 1, 0xAE4]);
+        assert_eq!(call(&mut system, &[Header::new(0x0830, 6, 2).0, 1, 0xAE4, 0, 0x36C0, 0x40, 0x40, 0x36C0 << 4 | 0xA, 0x1000]), 0);
+        assert!(archive.exists());
+        assert_eq!(buffer.get(&mut system.memory, 3), 0x1000);
+        buffer.set(&mut system.memory, 3, 0xDEAD);
+        assert_eq!(call(&mut system, &[Header::new(0x0835, 2, 0).0, 1, 0xAE4]), 0);
+        assert!(!archive.exists());
+        assert!(system.services.unimplemented.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Fantasy Life reads another title's save by its unique id: not
+    /// formatted while that title never saved, there once it did.
+    #[test]
+    fn another_titles_save_opens_by_unique_id() {
+        use zakuro_cpu::Bus;
+        let (mut system, buffer) = system_with_thread();
+        let dir = std::env::temp_dir().join(format!("zakuro-othersave-{}", std::process::id()));
+        system.services.fs.user_dir = dir.clone();
+        let path = system.kernel.thread(system.kernel.current_thread.unwrap()).tls + 0x400;
+        system.memory.write32(path, 1);
+        system.memory.write32(path + 4, 0x1132);
+        let open = |system: &mut System| {
+            let words = [Header::new(0x080C, 3, 2).0, ARCHIVE_OTHER_SAVEDATA_PERMITTED, PATH_BINARY, 8, 8 << 14 | 2, path];
+            for (index, word) in (0..).zip(words) {
+                buffer.set(&mut system.memory, index, word);
+            }
+            handle_request(system, Target::service("fs:USER".into(), 0));
+            buffer.get(&mut system.memory, 1)
+        };
+        assert_eq!(open(&mut system), errors::FS_NOT_FORMATTED.0);
+        HostArchive::save_data(&dir, 0x0004_0000_0011_3200).format(FormatInfo::default()).unwrap();
+        assert_eq!(open(&mut system), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_mii_database_with_no_mii_gets_one_and_any_other_stays() {
+        let dir = std::env::temp_dir().join(format!("zakuro-mii-database-{}", std::process::id()));
+        let archive = HostArchive::ext_data(&dir, PLAY_COINS as u64, true);
+        archive.format(FormatInfo::default()).unwrap();
+        let file = archive.resolve("CFL_DB.dat").unwrap();
+        let made = super::super::mii_selector::database("Player");
+        let mut db = made.clone();
+        db[8..8 + 0x5C].fill(0);
+        std::fs::write(&file, &db).unwrap();
+        make_mii_database(&archive, "Player").unwrap();
+        assert!(std::fs::read(&file).unwrap() == made);
+        // the user's own, a Mii in a later place
+        db[8 + 0x5C * 3] = 3;
+        std::fs::write(&file, &db).unwrap();
+        make_mii_database(&archive, "Player").unwrap();
+        assert!(std::fs::read(&file).unwrap() == db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -4,6 +4,7 @@
 pub mod camera;
 pub mod cheats;
 pub mod enhancements;
+mod found;
 pub mod cro;
 pub mod download_play;
 pub mod hints;
