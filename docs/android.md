@@ -309,8 +309,10 @@ save and load states (quick slot and slots 1-9; X quick-saves and Y quick-loads)
 restart, screen swap, gyro recalibration and settings. B or Cancel in a list or
 question goes back to the pause menu. The **HUD** tile shows or hides the clock and
 battery at once and remembers it for the game. **Screenshot** saves both screens, the top
-above the bottom, as one PNG in `Pictures/Zakuroishi` (host-checked, not run on device). Optional
-on-screen controls provide buttons and sticks. Controller settings include
+above the bottom, as one PNG in `Pictures/Zakuroishi` (host-checked, not run on device). Without a
+gamepad an on-screen console draws a handheld around the game, with both screens, sticks and
+buttons; **Settings > Controls** turns it off and picks its style (Zakuroishi, Classic, New or
+Simple). Controller settings include
 Nintendo/Xbox face layout, remapping, stick dead zone, C-stick/touch cursor and
 stick-generated motion. Bottom-screen touch remains available on the game image.
 

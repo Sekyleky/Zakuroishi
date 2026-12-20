@@ -36,6 +36,9 @@ struct State {
     second_window: Option<ndk::native_window::NativeWindow>,
     second_changed: bool,
     second_touch: Option<(f32, f32, u32, u32)>,
+    /// where the on-screen console shows the screens; it outlives a session's input, not the session.
+    console: Option<[[f32; 3]; 2]>,
+    console_changed: bool,
     /// the software keyboard's text and the button pressed, once typed.
     keyboard: Option<(String, usize)>,
 }
@@ -44,6 +47,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     input: VirtualInput {
         buttons: 0,
         touch: None,
+        screen: None,
         sticks: [None; 2],
         keys: std::collections::BTreeSet::new(),
     },
@@ -51,6 +55,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     second_window: None,
     second_changed: false,
     second_touch: None,
+    console: None,
+    console_changed: false,
     keyboard: None,
 });
 
@@ -72,6 +78,7 @@ impl Drop for Session {
         state.second_window = None;
         state.second_changed = false;
         state.second_touch = None;
+        state.console = None;
         state.input = VirtualInput::default();
         state.commands.clear();
     }
@@ -95,6 +102,56 @@ pub fn clear_input() {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     state.input = VirtualInput::default();
     state.second_touch = None;
+}
+
+/// the places the on-screen console keeps free for the top and bottom screen, see geometry::console.
+pub fn console() -> Option<[[f32; 3]; 2]> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).console
+}
+/// whether they changed since the last call.
+pub fn console_changed() -> bool {
+    std::mem::take(&mut STATE.lock().unwrap_or_else(|e| e.into_inner()).console_changed)
+}
+/// The on-screen console's cut-outs: left, top and width of the top and the bottom screen as shares of the main
+/// window. A width of 0 or less, or anything that is no number, hides the console.
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativeConsole(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    top_x: jfloat,
+    top_y: jfloat,
+    top_width: jfloat,
+    bottom_x: jfloat,
+    bottom_y: jfloat,
+    bottom_width: jfloat,
+) {
+    let places = [[top_x, top_y, top_width], [bottom_x, bottom_y, bottom_width]];
+    let places = places
+        .iter()
+        .all(|place| place.iter().all(|share| (0.0..=1.0).contains(share)) && place[2] > 0.0)
+        .then_some(places);
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.console != places {
+        state.console = places;
+        state.console_changed = true;
+        if let Some(waker) = &state.waker {
+            waker.wake();
+        }
+    }
+}
+/// A finger on one of the on-screen console's screens, as a share of the main window; NaN once lifted.
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativeConsoleTouch(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    x: jfloat,
+    y: jfloat,
+) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.input.screen = (x.is_finite() && y.is_finite()).then_some([x, y]);
+    if let Some(waker) = &state.waker {
+        waker.wake();
+    }
 }
 
 /// what the pause menu's room dialog shows, kept current by the runtime (room::status).

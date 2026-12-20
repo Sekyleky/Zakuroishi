@@ -148,6 +148,9 @@ pub fn resolution(extra: i32) -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Advanced {
+    /// where the on-screen console shows the screens, see geometry::console; never a setting.
+    #[serde(skip)]
+    pub console: Option<[[f32; 3]; 2]>,
     pub layout: Layout,
     pub filter: Filter,
     pub integer_scale: bool,
@@ -288,6 +291,7 @@ pub struct Advanced {
 impl Default for Advanced {
     fn default() -> Self {
         Self {
+            console: None,
             layout: Layout::Stacked,
             filter: Filter::Smooth,
             integer_scale: false,

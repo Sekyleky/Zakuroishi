@@ -28,6 +28,11 @@ use zakuro_gpu::{
 
 // Keep a NativeWindow reference until its Vulkan surface has been destroyed.
 struct Window(NativeWindow);
+/// the main window's settings: its display's, or the on-screen console's while that shows.
+fn main_view(settings: &Advanced, second: bool) -> Advanced {
+    geometry::console(geometry::display(settings, false, second), bridge::console())
+}
+
 /// A fixed 60 Hz source lets a 120 Hz panel hold an even 2-vsync cadence.
 fn request_frame_rate(window: &Window, rate: f32) {
     // Exported by libnativewindow, not libandroid; ndk-sys alone leaves it unresolved at dlopen.
@@ -583,7 +588,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         _ => false,
                     };
                     if let (false, Some(window)) = (reattached, app.native_window()) {
-                        match Surface::new(window, &geometry::display(&settings, false, second.is_some()), driver.entry.clone()) {
+                        match Surface::new(window, &main_view(&settings, second.is_some()), driver.entry.clone()) {
                             Ok(mut s) => {
                                 s.load_picture_shader(app);
                                 // Keep the default mailbox path at every speed; the guest timer controls game speed.
@@ -799,7 +804,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         platform::message(app, settings.layout.label());
                     }
                     if let Some(surface) = &mut surface {
-                        surface.configure(&geometry::display(&settings, false, second.is_some()));
+                        surface.configure(&main_view(&settings, second.is_some()));
                     }
                     if let Some(external) = &mut second {
                         external.configure(&geometry::display(&settings, true, true));
@@ -882,11 +887,16 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
             }
             if let Some(main) = &mut surface {
-                main.configure(&geometry::display(&settings, false, second.is_some()));
+                main.configure(&main_view(&settings, second.is_some()));
             }
             input.state.touch = None;
             input.finger = None;
             bridge::clear_input();
+        }
+        if bridge::console_changed() {
+            if let Some(main) = &mut surface {
+                main.configure(&main_view(&settings, second.is_some()));
+            }
         }
         if let Some(sensors) = &mut sensors {
             sensors.set_active(
@@ -1093,6 +1103,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             configured.touch =
                 geometry::touch(&external.settings, width, height, x, y).or(configured.touch);
         }
+        if let Some([x, y]) = virtual_input.screen {
+            let (width, height) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
+            configured.touch = s.touch(x * width, y * height).or(configured.touch);
+        }
         system.set_input(configured);
         if benchmark_frames == 0 {
             benchmark_start = Instant::now();
@@ -1167,7 +1181,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     if !matches!(error, PresentError::OutOfDate) {
                         platform::message(app, &format!("Second display disconnected: {error}"));
                         second = None;
-                        s.configure(&geometry::display(&settings, false, false));
+                        s.configure(&main_view(&settings, false));
                         bridge::clear_input();
                         platform::close_second_display(app);
                     }

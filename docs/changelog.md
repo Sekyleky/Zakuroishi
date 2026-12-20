@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+Checked on an AYN Thor with Super Mario 3D Land (the console forced on, held sideways) and on an Android emulator at phone, foldable and tablet sizes without a game; not yet played on a phone or a foldable.
+
+- **On-screen console for phones and foldables:** without a gamepad, the app draws a handheld around the game: a foldable becomes a clamshell with a hinge, a phone held upright a pocket console, and a phone on its side a wide one. Both screens, Circle Pad, D-pad, C-stick, ABXY, L, R, ZL, ZR, Select, Start and Home (the pause menu) are there, several fingers work at once, and it follows folding and turning. It replaces the old touch buttons, is on by default and hides while a gamepad is connected or built in. Both are in Settings > Controls.
+- **Four console styles:** Settings > Controls > Console style has Zakuroishi (jewel buttons in your theme colour), Classic (after the first 3DS, so without C-stick, ZL and ZR), New (after the New 3DS, with coloured buttons) and Simple (only see-through buttons and bigger screens).
+- **The bottom screen stays live:** on two-screen devices, tapping Game settings, Artwork, Game files or Saves while another window is open now switches to it. Unsaved changes are asked about first.
+- **Back no longer flashes** when L and R switch settings pages.
+
 ## 0.8.1 — Choose your artwork, six colour schemes, interface fixes (2026-12-20)
 
 Release notes: [0.8.1](releases/android-0.8.1.md). It installs over 0.8.0 and keeps games, settings

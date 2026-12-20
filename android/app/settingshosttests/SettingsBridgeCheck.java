@@ -39,7 +39,7 @@ public final class SettingsBridgeCheck {
             throw new AssertionError("Layout is not the Java layout choices or Hybrid/Custom has no label");
         // the Custom layout's places: clamped like the Java ranges and given to the presenter with the spacing
         if(!settings.contains("*place = (*place).clamp(0, 100);") || !settings.contains("self.top_size = self.top_size.clamp(10, 100);") || !settings.contains("self.bottom_size = self.bottom_size.clamp(10, 100);")
-                || !Files.readString(root.resolve("crates/zakuro-android/src/geometry.rs")).contains("custom: [[settings.top_x, settings.top_y, settings.top_size], [settings.bottom_x, settings.bottom_y, settings.bottom_size]]"))
+                || !Files.readString(root.resolve("crates/zakuro-android/src/geometry.rs")).contains("custom: settings.console.unwrap_or([[settings.top_x, settings.top_y, settings.top_size], [settings.bottom_x, settings.bottom_y, settings.bottom_size]]"))
             throw new AssertionError("Custom layout places are not clamped like the Java ranges or not given to the presenter");
         // screen rotation: the Java choices are the Rust ScreenRotation, given to the presenter, the touch and the cursor
         for(GameSettings.Setting setting:GameSettings.ALL) if(setting.key.equals("screen_rotation") && !String.join("|",setting.choices).equals("normal|clockwise|counterclockwise|upside_down"))
@@ -119,7 +119,7 @@ public final class SettingsBridgeCheck {
                 || !platform.contains("\"([IJ)V\"") || !platform.contains("JValue::Long(target_nanos)"))
             throw new AssertionError("Performance hint target signature mismatch");
         for(GameSettings.Setting setting:GameSettings.ALL) {
-            if(setting.key.equals("show_clock") || Arrays.asList("touch_controls","touch_auto_hide","show_battery","show_pause_button","orientation").contains(setting.key)) continue; // Java overlay settings.
+            if(setting.key.equals("show_clock") || Arrays.asList("touch_controls","console_style","touch_auto_hide","show_battery","show_pause_button","orientation").contains(setting.key)) continue; // Java overlay settings.
             if(!Pattern.compile("pub\\s+"+setting.key+"\\s*:").matcher(settings).find())
                 throw new AssertionError("No native advanced setting: "+setting.key);
         }

@@ -216,7 +216,7 @@ Reference mechanisms: PN `Settings`, `GameSettings`, `menu::sections/change`,
 | `stick_motion` | **Wired**: same key, I; gated stick tilt suppresses C-stick and replaces device motion for that sample. Default differs: Android off, PN on. |
 | `tilt_button` | **Wired**: same seven-choice key plus `stick_motion_gate` and custom `motion_gate` binding. S `TiltButton::keycode/guest_bits` and I handle physical/virtual gates; legacy gate=false means always. |
 | `tilt_sensitivity` | **Wired**: `stick_motion_sensitivity`, I tilt gain. |
-| `touch_controls` | **Partial**: Java `touch_controls`, Game `overlays`, virtual guest button mask and two sticks through JNI. `touch_auto_hide` and InputDeviceListener now hide/release virtual controls for attached gamepads. Fixed positions/sizes; no PN edit/move/resize editor. |
+| `touch_controls` | **Partial**: Java `touch_controls`, Game `overlays`, virtual guest button mask and two sticks through JNI. `touch_auto_hide` and InputDeviceListener now hide/release virtual controls for attached gamepads. In the published app it is the on-screen console, which places itself for the device and has four styles (`console_style`); no PN edit/move/resize editor. |
 | `texture_packs` | **Wired**: J `textures` → `texture_packs` Intent, P/R `Config.texture_packs`, imported title-specific directory. Optional import and malformed-pack handling: **Host passed**. |
 | Game `language` | **Wired**: `language` 0–11 → R `Config.language`; language availability remains title dependent. |
 | Game `region` | **Wired**: `region=-1` automatic or 0–6 override applied after core title-region selection. |

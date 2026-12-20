@@ -105,6 +105,8 @@ impl Microphone for BlowMicrophone {
 pub struct VirtualInput {
     pub buttons: u32,
     pub touch: Option<(u16, u16)>,
+    /// a finger on a screen of the on-screen console, as a share of the main window.
+    pub screen: Option<[f32; 2]>,
     pub sticks: [Option<[f32; 2]>; 2],
     pub keys: BTreeSet<i32>,
 }

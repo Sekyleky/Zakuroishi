@@ -20,6 +20,21 @@ pub fn display(settings: &Advanced, external: bool, connected: bool) -> Advanced
     result
 }
 
+/// the main window while the on-screen console shows: both screens in its cut-outs, whatever layout,
+/// rotation or stretch is set. 3D that splits the window has no room there and shows flat.
+pub fn console(mut settings: Advanced, places: Option<[[f32; 3]; 2]>) -> Advanced {
+    if places.is_some() {
+        settings.console = places;
+        settings.layout = Layout::Custom;
+        settings.screen_rotation = ScreenRotation::Normal;
+        settings.stretch = false;
+        if matches!(settings.stereo, StereoMode::SideBySide | StereoMode::HalfSideBySide) {
+            settings.stereo = StereoMode::Off;
+        }
+    }
+    settings
+}
+
 pub fn layout(settings: &Advanced) -> ScreenLayout {
     match settings.layout {
         Layout::Stacked => ScreenLayout::Stacked,
@@ -35,7 +50,7 @@ pub fn spacing(settings: &Advanced) -> zakuro_gpu::backend::ScreenSpacing {
     zakuro_gpu::backend::ScreenSpacing {
         gap: settings.screen_gap as f32,
         small: settings.small_screen as f32 / 100.0,
-        custom: [[settings.top_x, settings.top_y, settings.top_size], [settings.bottom_x, settings.bottom_y, settings.bottom_size]].map(|place| place.map(|percent| percent as f32 / 100.0)),
+        custom: settings.console.unwrap_or([[settings.top_x, settings.top_y, settings.top_size], [settings.bottom_x, settings.bottom_y, settings.bottom_size]].map(|place| place.map(|percent| percent as f32 / 100.0))),
     }
 }
 pub fn filter(settings: &Advanced) -> ScreenFilter {
@@ -143,6 +158,23 @@ pub fn point(settings: &Advanced, v: Viewport, [x, y]: [f32; 2]) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_console_puts_both_screens_in_its_cutouts_and_takes_their_touches() {
+        let set = Advanced::parse(r#"{"layout":"top_only","screen_rotation":"clockwise","stretch":true,"stereo":"side_by_side"}"#).unwrap();
+        assert_eq!(console(set.clone(), None), set);
+        let shown = console(set, Some([[0.0, 0.05, 1.0], [0.1, 0.4, 0.8]]));
+        let places = places(&shown, 1000, 2000, true);
+        let at = |want: Shown| places.iter().find(|(_, shown)| *shown == want).unwrap().0;
+        let near = |v: Viewport, want: [f32; 4]| [v.x, v.y, v.width, v.height].iter().zip(want).all(|(a, b)| (a - b).abs() < 0.1);
+        assert!(near(at(Shown::Top), [0.0, 100.0, 1000.0, 600.0]));
+        assert!(near(at(Shown::Bottom), [100.0, 800.0, 800.0, 600.0]));
+        assert_eq!(touch(&shown, 1000, 2000, 500.0, 1100.0), Some((160, 120)));
+        assert_eq!(touch(&shown, 1000, 2000, 500.0, 300.0), None);
+        // swapped, the top cut-out holds the bottom screen and its touches
+        let swapped = Advanced { swap_screens: true, ..shown };
+        assert_eq!(touch(&swapped, 1000, 2000, 500.0, 400.0), Some((160, 120)));
+        assert_eq!(touch(&swapped, 1000, 2000, 500.0, 1100.0), None);
+    }
     #[test]
     fn physical_displays_split_swap_and_restore_configured_layout() {
         for swap in [false, true] {
