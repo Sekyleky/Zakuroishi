@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.8.1 — Choose your artwork, six colour schemes, interface fixes (2026-12-20)
+
+Release notes: [0.8.1](releases/android-0.8.1.md). It installs over 0.8.0 and keeps games, settings
+and saves.
+
 Checked on an Android emulator at the AYN Thor's two screen sizes, at 640×480 and on a phone; not yet run on a device.
 
 - **Choose each game's artwork:** a game's options > Artwork picks its icon, cover, logo and background, from a picture on the device or, in the nightly build, from GameTDB and libretro. Icons are up to 512×512 instead of the game's own 48×48. Your choices survive a later Download artwork.
