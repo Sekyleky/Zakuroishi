@@ -65,6 +65,8 @@ try {
     }
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$ndkBin/aarch64-linux-android30-clang.cmd"
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = '-C link-arg=-Wl,-z,max-page-size=16384'
+    # Shorter source paths in panic messages. Flags split on spaces, so a user folder with one stays as is.
+    if ($env:USERPROFILE -notmatch '\s') { $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS += " --remap-path-prefix=$env:USERPROFILE=~" }
     $env:CC_aarch64_linux_android = $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
     $env:AR_aarch64_linux_android = "$ndkBin/llvm-ar.exe"
     $driverBuild = Join-Path $env:CARGO_TARGET_DIR 'adrenotools'

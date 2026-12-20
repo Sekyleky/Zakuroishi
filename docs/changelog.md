@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.8.2 — On-screen console for phones and foldables (2026-12-20)
+
+Release notes: [0.8.2](releases/android-0.8.2.md). It installs over 0.8.1 and keeps games, settings
+and saves.
+
 Checked on an AYN Thor with Super Mario 3D Land (the console forced on, held sideways) and on an Android emulator at phone, foldable and tablet sizes without a game; not yet played on a phone or a foldable.
 
 - **On-screen console for phones and foldables:** without a gamepad, the app draws a handheld around the game: a foldable becomes a clamshell with a hinge, a phone held upright a pocket console, and a phone on its side a wide one. Both screens, Circle Pad, D-pad, C-stick, ABXY, L, R, ZL, ZR, Select, Start and Home (the pause menu) are there, several fingers work at once, and it follows folding and turning. It replaces the old touch buttons, is on by default and hides while a gamepad is connected or built in. Both are in Settings > Controls.
