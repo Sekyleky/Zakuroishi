@@ -5,6 +5,7 @@
 Checked on an AYN Thor (swap, library, exit from Super Mario 3D Land with A) and on an Android emulator in both themes.
 
 - **Games on the bottom screen:** on two-screen devices, **L3** swaps the screens. The games move to the bottom screen, laid out like a 3DS HOME menu: a toolbar, rows that scroll sideways and an Options | Play bar. The top screen shows the selected game's scene, name, saves and play time. Also in the Menu (Swap screens) and Settings > Interface > Bottom screen, and remembered.
+- **Real backgrounds (nightly build only, optional):** with your own free SteamGridDB or TheGamesDB key, downloaded backgrounds are artwork at up to 1920 pixels instead of a 400 × 240 screenshot, and missing logos are filled in. Add a key under Menu > Appearance. Each key stays on the device and goes only to its own site.
 - **A confirms again:** in Exit, Restart, Load, Overwrite and the other questions, **A** pressed Cancel instead of the button it was shown on. **A** now confirms and **B** cancels.
 - **Search ignores accents:** "poke" finds "Pokémon".
 

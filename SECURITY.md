@@ -49,9 +49,9 @@ Online artwork is nightly only and off until you turn on Interface > Online artw
 Menu > Download artwork. It then requests pictures over HTTPS from `art.gametdb.com` (the URL
 holds the game's 4-character code) and `raw.githubusercontent.com` (the game's public name; if
 that fails, `cdn.jsdelivr.net`), plus a public game list from GitHub. A search in a game's Artwork
-screen asks the same servers. If you add your own SteamGridDB key, that search also sends the game's
-name and the key to `www.steamgriddb.com`, and loads pictures from its image servers without the key.
-The key is stored in the app's private files and is left out of exported settings and diagnostics. Those servers see that
+screen asks the same servers. If you add your own SteamGridDB or TheGamesDB key, downloads and searches
+also send the game's name and that site's key to `www.steamgriddb.com` or `api.thegamesdb.net`, and load
+pictures from their image servers without the key. Keys are stored in the app's private files and left out of exported settings and diagnostics. Those servers see that
 and your IP address, with the app's name and version. No device ID, account, save or file is sent.
 
 ## Saves and the file picker

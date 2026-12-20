@@ -60,9 +60,9 @@ game or account details. The nightly APK declares `INTERNET`, `REQUEST_INSTALL_P
 `UPDATE_PACKAGES_WITHOUT_USER_ACTION` for this; the stable APK declares none of them and makes no
 network request (see [SECURITY](../SECURITY.md#network)).
 
-**Online artwork (nightly build only):** Menu > Appearance > Online artwork (Off by default, Wi-Fi only, Always) shows a game's cover, logo and title screen on its card; Menu > Download artwork fetches them for the whole library once. It sends the game's code to [GameTDB](https://www.gametdb.com/) and its name to libretro on GitHub (see [SECURITY](../SECURITY.md#network)). It asks which kinds to fetch; that choice also applies to Online artwork.
+**Online artwork (nightly build only):** Menu > Appearance > Online artwork (Off by default, Wi-Fi only, Always) shows a game's cover, logo and background; Menu > Download artwork fetches them for the whole library once. It sends the game's code to [GameTDB](https://www.gametdb.com/) and its name to libretro on GitHub (see [SECURITY](../SECURITY.md#network)). It asks which kinds to fetch; that choice also applies to Online artwork.
 
-**Choosing artwork:** a game's options > Artwork (or its Settings > Files > Artwork) picks the icon, cover, logo and background. Every build can use a picture from the device; the nightly build also searches GameTDB and libretro, and SteamGridDB if you add your own free key under Menu > Appearance. Menu > Appearance > Tile pictures switches the library between game icons and covers; an icon you chose always wins.
+**Choosing artwork:** a game's options > Artwork (or its Settings > Files > Artwork) picks the icon, cover, logo and background. Every build can use a picture from the device; the nightly build also searches GameTDB and libretro, and SteamGridDB or TheGamesDB if you add your own free key under Menu > Appearance. With a key, Online artwork and Download artwork also use those sites for backgrounds and missing logos, instead of a gameplay screenshot. Menu > Appearance > Tile pictures switches the library between game icons and covers; an icon you chose always wins.
 
 With authorized USB debugging:
 
