@@ -1,5 +1,7 @@
 # Zakuroishi: 3DS emulator for Android handhelds
 
+[![Support Zakuroishi on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20Zakuroishi-B3203F?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/sekyleky)
+
 A Nintendo 3DS emulator for Android built on static recompilation, made for dual-screen handhelds such as the
 **AYN Thor**. Games run as ahead-of-time recompiled native ARM64 code, with a Vulkan renderer, HD
 texture packs, frame generation and each screen on its own display. Nothing is decompiled: each
