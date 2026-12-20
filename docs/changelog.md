@@ -2,7 +2,12 @@
 
 ## Unreleased
 
-Checked on an AYN Thor (swap, library, exit from Super Mario 3D Land with A) and on an Android emulator in both themes.
+## 0.8.3 — Games on the bottom screen (2026-12-20)
+
+Release notes: [0.8.3](releases/android-0.8.3.md). It installs over 0.8.2 and keeps games, settings
+and saves.
+
+Checked on an AYN Thor (swap, library, exit from Super Mario 3D Land with A, SteamGridDB artwork for ten games) and on an Android emulator in both themes. TheGamesDB was not tried with a real key.
 
 - **Games on the bottom screen:** on two-screen devices, **L3** swaps the screens. The games move to the bottom screen, laid out like a 3DS HOME menu: a toolbar, rows that scroll sideways and an Options | Play bar. The top screen shows the selected game's scene, name, saves and play time. Also in the Menu (Swap screens) and Settings > Interface > Bottom screen, and remembered.
 - **Real backgrounds (nightly build only, optional):** with your own free SteamGridDB or TheGamesDB key, downloaded backgrounds are artwork at up to 1920 pixels instead of a 400 × 240 screenshot, and missing logos are filled in. Add a key under Menu > Appearance. Each key stays on the device and goes only to its own site.
