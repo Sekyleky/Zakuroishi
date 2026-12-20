@@ -1,6 +1,6 @@
 # Zakuroishi: 3DS emulator for Android handhelds
 
-An experimental Nintendo 3DS emulator for Android, built for dual-screen handhelds such as the
+A Nintendo 3DS emulator for Android built on static recompilation, made for dual-screen handhelds such as the
 **AYN Thor**. Games run as ahead-of-time recompiled native ARM64 code, with a Vulkan renderer, HD
 texture packs, frame generation and each screen on its own display. Nothing is decompiled: each
 game's code is recompiled once on a PC with [3dsrecomp](https://github.com/fearkov/3dsrecomp).
@@ -22,7 +22,7 @@ ABI-5 native code built on a computer (ABI-4 builds still run); only the nightly
 folder with just the ROM, which then runs more slowly in the interpreter. The APK does not compile
 games on your handheld. **HD texture packs are optional.**
 
-Experimental Android frontend for [Zakuro](https://github.com/fearkov/zakuro), merged with
+Android frontend for [Zakuro](https://github.com/fearkov/zakuro), merged with
 upstream v0.2.32 (`c856685`). It runs legally obtained
 decrypted 3DS games with separately built native game code. It includes no games,
 firmware, keys or texture packs.
@@ -86,9 +86,9 @@ per-title path. Settings are saved only on confirmation.
 The [feature matrix](docs/feature-parity.md) maps every audited source setting to
 its actual consumer or an explicit limitation. Pocket Native's GLES-specific
 speed hacks are not automatically equivalent to this Vulkan backend; unsupported
-heuristics are not presented as working controls. This is an experimental test
+heuristics are not presented as working controls. This is a preview
 build, with [host and device checks](docs/testing.md). No performance
-claim is made beyond what the testing record measures.
+claim is made beyond what the changelog and release notes record.
 
 ## Verify the signing certificate
 

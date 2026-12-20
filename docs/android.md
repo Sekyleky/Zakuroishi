@@ -4,7 +4,7 @@ From 0.1.9 the app is named **Zakuroishi**, with a new launcher logo. It updates
 the existing Zakuro Android installation in place; do not uninstall to rename it.
 The package, game imports and save paths are unchanged.
 
-Zakuro Android is an experimental ARM64 frontend merged with upstream Zakuro v0.2.32
+Zakuro Android is an ARM64 frontend merged with upstream Zakuro v0.2.32
 (`c856685`). It is a developer preview. In 0.6.0 each
 game needs a native build made on a PC; the nightly build can also import a game without one
 (slower, see below). It requires Android 11 or newer and a Vulkan 1.3 driver with the
