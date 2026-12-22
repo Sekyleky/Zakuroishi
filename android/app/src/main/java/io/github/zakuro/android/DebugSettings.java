@@ -61,7 +61,8 @@ public final class DebugSettings extends BroadcastReceiver {
     /** One-line JSON of the settings a script can change. */
     static String json(GameSettings s) {
         StringBuilder out = new StringBuilder("{\"resolution\":").append(s.resolution).append(",\"textures\":").append(s.textures)
-            .append(",\"driver\":\"").append(s.driver).append("\",\"advanced\":{");
+            .append(",\"driver\":\"").append(s.driver).append("\",\"game_mods\":\"")
+            .append(String.join("+", s.gameMods)).append("\",\"advanced\":{");
         boolean first = true;
         for (GameSettings.Setting setting : GameSettings.ALL) {
             if (!first) out.append(','); first = false;
@@ -77,6 +78,11 @@ public final class DebugSettings extends BroadcastReceiver {
         for (Map.Entry<String, Object> change : changes.entrySet()) {
             String key = change.getKey(); Object value = change.getValue();
             switch (key) {
+                case "game_mods":
+                    if (!(value instanceof String)) throw new IllegalArgumentException("Expected mod IDs joined with +");
+                    if (!value.equals("")) for (String mod : ((String) value).split("\\+", -1))
+                        if (!GameSettings.MOD_IDS.contains(mod)) throw new IllegalArgumentException("Unknown mod " + mod);
+                    staged.put(key, value); break;
                 case "resolution":
                     if (!(value instanceof Number) || ((Number) value).doubleValue() != Math.rint(((Number) value).doubleValue())
                         || ((Number) value).intValue() < 0 || ((Number) value).intValue() > GameSettings.MAX_RESOLUTION) throw new IllegalArgumentException("resolution must be an integer 0 (0.5x) to " + GameSettings.MAX_RESOLUTION);
@@ -104,6 +110,10 @@ public final class DebugSettings extends BroadcastReceiver {
         }
         for (Map.Entry<String, Object> change : staged.entrySet()) {
             switch (change.getKey()) {
+                case "game_mods":
+                    s.gameMods.clear();
+                    for (String mod : ((String) change.getValue()).split("\\+")) s.toggleMod(mod, true);
+                    break;
                 case "resolution": s.resolution = (Integer) change.getValue(); break;
                 case "textures": s.textures = (Boolean) change.getValue(); break;
                 case "driver": s.driver = (String) change.getValue(); break;

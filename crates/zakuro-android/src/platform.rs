@@ -300,6 +300,9 @@ pub fn close_second_display(app: &AndroidApp) {
             .map(|_| ())
     });
 }
+pub fn state_key(app: &AndroidApp, key: &str) {
+    java_text(app, "setModStateKey", key);
+}
 pub fn message(app: &AndroidApp, text: &str) {
     log::info!("{text}");
     java_text(app, "showNativeMessage", text);
@@ -368,6 +371,13 @@ pub fn report_error(app: &AndroidApp, error: &str) -> bool {
         .map(|_| ())
     })
     .is_ok()
+}
+
+pub fn refresh_hz(app: &AndroidApp) -> f32 {
+    with_activity(app, |env, activity| {
+        let display = env.call_method(activity, "getDisplay", "()Landroid/view/Display;", &[])?.l()?;
+        env.call_method(display, "getRefreshRate", "()F", &[])?.f()
+    }).ok().filter(|hz| (24.0..=360.0).contains(hz)).unwrap_or(60.0)
 }
 
 pub fn rotation(app: &AndroidApp) -> Result<i32, String> {

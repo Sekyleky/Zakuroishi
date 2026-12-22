@@ -8,6 +8,10 @@ mod audio;
 mod audio_queue;
 #[cfg(target_os = "android")]
 mod bridge;
+#[cfg(target_os = "android")]
+mod compiler;
+#[cfg(any(target_os = "android", test))]
+mod game_mods;
 #[cfg(any(target_os = "android", test))]
 mod driver;
 #[cfg(any(target_os = "android", test))]

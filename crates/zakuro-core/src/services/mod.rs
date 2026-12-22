@@ -96,6 +96,13 @@ pub fn handle_request(system: &mut System, target: Target) {
     let command = header.command_id();
     let name = target.name().to_owned();
 
+    // Only services whose effects can be rolled back may run ahead. Opening an
+    // archive can create directories or seed system files, even for a read.
+    if system.speculating() && !speculation_safe(&name, command) {
+        system.abort_speculation();
+        return;
+    }
+
     log::trace!(
         "IPC {name} cmd 0x{command:04X} ({} normal, {} translate)",
         header.normal_params(),
@@ -132,6 +139,20 @@ pub fn handle_request(system: &mut System, target: Target) {
         } else {
             unimplemented(system, &buffer, header, &name);
         }
+    }
+}
+
+/// Host effects in any new service must be reviewed before allowing it here.
+fn speculation_safe(name: &str, command: u16) -> bool {
+    match name {
+        "srv:" | "srv:pm" | "gsp::Gpu" | "hid:USER" | "hid:SPVR" | "dsp::DSP"
+        | "cfg:u" | "cfg:s" | "cfg:i" | "y2r:u" => true,
+        "APT:U" | "APT:A" | "APT:S" => matches!(command,
+            0x0005 | 0x0006 | 0x0009 | 0x000B | 0x000D | 0x000E | 0x0043 |
+            0x0050 | 0x0056 | 0x0058 | 0x0101..=0x0103),
+        "FSFile" => matches!(command, 0x0802 | 0x0804 | 0x0806 | 0x080B | 0x080C),
+        "FSDirectory" => matches!(command, 0x0801 | 0x0802),
+        _ => false,
     }
 }
 

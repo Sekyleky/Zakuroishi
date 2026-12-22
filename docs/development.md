@@ -103,6 +103,23 @@ The earlier host's Docker backend failed at its inaccessible inference socket;
 Desktop being open did not establish a running engine. The Windows path was
 used successfully without resetting/updating Docker or stopping other services.
 
+Both Android builders use Python 3 (`py -3` on Windows) to fetch the
+[pinned Azahar RF data](https://github.com/rfandango/azahar-rf/tree/c6b535df8e9e157a91fa0f82ff7ab5872749cd73/src/android/app/src/main/assets/bundled_mods).
+`android/scripts/provision-mods.py` checks the digest of the selected files,
+then emits 38 title directories, 76 manifests and the upstream license and
+attribution. To verify a local checkout, run
+`python3 android/scripts/provision-mods.py --source <checkout> --output <empty-directory>`.
+The standard engine uses the primary and revision-zero code hashes. Header-only
+variants for external code overhauls are excluded.
+
+Both builders provision `assets/llvm-18.1.8-android.tar.zst` from the official
+[Pocket Native v0.7.1 APK](https://github.com/whovian64/pocket-native/releases/tag/v0.7.1).
+They verify both the release APK and extracted archive against pinned SHA-256
+digests before packaging. The archive includes the LLVM, Clang and LLD licenses.
+Windows caches the archive under the output directory's `toolchain-cache/`,
+and Docker caches it in the `zakuro-android-work` volume. The first build needs
+network access; subsequent builds reuse the verified archive.
+
 Both paths build the pinned vendored adrenotools and its four hook libraries,
 with static libc++ and 16 KB LOAD alignment. Source provenance and BSD licenses
 are retained in `android/third_party/libadrenotools`; license notices are packaged

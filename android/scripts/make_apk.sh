@@ -10,7 +10,7 @@ test -d "$java"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/classes" "$work/dex" "$work/lib/arm64-v8a"
-# Only license notices are bundled; game files and driver packs remain user supplied.
+# Game files and driver packs remain user supplied.
 "$BUILD_TOOLS_BIN/aapt2" compile --dir "$app/src/main/res" -o "$work/resources.zip"
 "$BUILD_TOOLS_BIN/aapt2" link -o "$work/unsigned.apk" --manifest "$manifest" -I "$ANDROID_JAR" -A "$app/src/main/assets" "$work/resources.zip"
 mapfile -t sources < <(find "$java" -name '*.java' | LC_ALL=C sort)
@@ -25,6 +25,20 @@ for library in libadrenotools.so libhook_impl.so libmain_hook.so libfile_redirec
     "$NDK_BIN/llvm-strip" -o "$work/lib/arm64-v8a/$library" "${found[0]}"
 done
 (cd "$work/dex" && zip -q "$work/unsigned.apk" classes.dex)
+llvm=llvm-18.1.8-android.tar.zst
+llvm_hash=4231acf7da2a290502cf2296f16fb27bb45531be0f692c9a91536a595b6b0116
+mkdir -p "$work/assets"
+python3 /src/android/scripts/provision-mods.py --output "$work/assets/mods"
+(cd "$work" && zip -q -r -D unsigned.apk assets/mods)
+if ! echo "$llvm_hash  /work/$llvm" | sha256sum -c --status; then
+    curl -fsSL 'https://github.com/whovian64/pocket-native/releases/download/v0.7.1/pocket-native.apk' -o "$work/pocket-native.apk"
+    echo "73def4df0766ac402c75cdea2f16305421b3bde6c1b99e08c01db75480bfca7b  $work/pocket-native.apk" | sha256sum -c -
+    unzip -p "$work/pocket-native.apk" "assets/$llvm" > "$work/assets/$llvm"
+    echo "$llvm_hash  $work/assets/$llvm" | sha256sum -c -
+    cp "$work/assets/$llvm" "/work/$llvm"
+fi
+cp "/work/$llvm" "$work/assets/$llvm"
+(cd "$work" && zip -q -0 unsigned.apk "assets/$llvm")
 (cd "$work" && zip -q -r -0 unsigned.apk lib)
 "$BUILD_TOOLS_BIN/zipalign" -P 16 -f 4 "$work/unsigned.apk" "$work/aligned.apk"
 umask 077
@@ -48,7 +62,10 @@ grep -q "package: name='io.github.zakuro.android'" "$work/badging"
 grep -q "launchable-activity: name='io.github.zakuro.android.Launcher'" "$work/badging"
 unzip -Z1 "$out" > "$work/entries"
 grep -qx 'lib/arm64-v8a/libzakuro_android.so' "$work/entries"
-if grep '^assets/' "$work/entries" | grep -Ev '^assets/licenses/(ADRENOTOOLS|LINKERNSBYPASS|LSFG|ZAKURO)\.txt$'; then
+grep -qx 'assets/mods/LICENSE.txt' "$work/entries"
+grep -qx 'assets/mods/ATTRIBUTION.txt' "$work/entries"
+grep -qx "assets/$llvm" "$work/entries"
+if grep '^assets/' "$work/entries" | grep -Ev '^assets/(mods/((ATTRIBUTION|LICENSE)\.txt|[0-9A-F]{16}/(options\.txt|[a-z0-9]+/(mod\.ini|code(_rev0|_pr)?\.ips)))|licenses/(ADRENOTOOLS|LINKERNSBYPASS|LSFG|ZAKURO)\.txt|llvm-18\.1\.8-android\.tar\.zst)$'; then
     echo 'Unexpected bundled assets' >&2; exit 1
 fi
 for library in libadrenotools.so libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do

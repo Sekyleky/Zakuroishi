@@ -29,6 +29,7 @@ pub struct PhysicalMemory {
     allocated: Vec<bool>,
     /// region boundaries as page indices into allocated.
     regions: [(u32, u32); 3],
+    speculation: Option<std::collections::HashMap<u32, Box<[u8]>>>,
 }
 
 impl PhysicalMemory {
@@ -60,17 +61,46 @@ impl PhysicalMemory {
                 (app_pages, system_pages),
                 (app_pages + system_pages, base_pages),
             ],
+            speculation: None,
+        }
+    }
+
+    pub(super) fn begin_speculation(&mut self) {
+        assert!(self.speculation.is_none());
+        self.speculation = Some(Default::default());
+    }
+
+    pub(super) fn end_speculation(&mut self, rollback: bool) {
+        let Some(pages) = self.speculation.take() else { return };
+        if rollback {
+            for (addr, bytes) in pages {
+                self.host_slice_mut(addr, bytes.len() as u32).unwrap().copy_from_slice(&bytes);
+            }
+        }
+    }
+
+    pub(super) fn note_write(&mut self, addr: u32, size: u32) {
+        if self.speculation.is_none() || size == 0 { return }
+        let first = addr & !PAGE_MASK;
+        let last = addr.saturating_add(size - 1) & !PAGE_MASK;
+        for page in (first..=last).step_by(PAGE_SIZE as usize) {
+            if self.speculation.as_ref().unwrap().contains_key(&page) { continue }
+            let Some(bytes) = self.host_slice_untracked(page, PAGE_SIZE) else { continue };
+            let bytes = bytes.to_vec().into_boxed_slice();
+            self.speculation.as_mut().unwrap().insert(page, bytes);
         }
     }
 
     /// the kernel's read-only configuration page, at the start of AXI WRAM.
     pub fn config_mem_mut(&mut self) -> &mut [u8] {
+        self.note_write(CONFIG_MEM_VADDR, CONFIG_MEM_SIZE);
         let offset = (CONFIG_MEM_VADDR - AXI_WRAM_PADDR) as usize;
         &mut self.axi_wram[offset..offset + CONFIG_MEM_SIZE as usize]
     }
 
     /// the page the kernel keeps updating with time, battery and wifi state.
     pub fn shared_page_mut(&mut self) -> &mut [u8] {
+        self.note_write(SHARED_PAGE_VADDR, SHARED_PAGE_SIZE);
         let offset = (SHARED_PAGE_VADDR - AXI_WRAM_PADDR) as usize;
         &mut self.axi_wram[offset..offset + SHARED_PAGE_SIZE as usize]
     }
@@ -213,6 +243,24 @@ impl PhysicalMemory {
     }
 
     pub fn host_slice_mut(&mut self, paddr: u32, size: u32) -> Option<&mut [u8]> {
+        self.host_slice_untracked(paddr, size)?;
+        self.note_write(paddr, size);
+        self.host_slice_untracked(paddr, size)
+    }
+
+    pub fn host_slice(&self, paddr: u32, size: u32) -> Option<&[u8]> {
+        let (base, store): (u32, &[u8]) = match paddr {
+            p if (VRAM_PADDR..VRAM_PADDR + VRAM_SIZE).contains(&p) => (VRAM_PADDR, &self.vram),
+            p if (DSP_RAM_PADDR..DSP_RAM_PADDR + DSP_RAM_SIZE).contains(&p) => (DSP_RAM_PADDR, &self.dsp_ram),
+            p if (AXI_WRAM_PADDR..AXI_WRAM_PADDR + AXI_WRAM_SIZE).contains(&p) => (AXI_WRAM_PADDR, &self.axi_wram),
+            p if p >= FCRAM_PADDR => (FCRAM_PADDR, &self.fcram),
+            _ => return None,
+        };
+        let offset = (paddr - base) as usize;
+        store.get(offset..offset.checked_add(size as usize)?)
+    }
+
+    pub(super) fn host_slice_untracked(&mut self, paddr: u32, size: u32) -> Option<&mut [u8]> {
         let (base, store): (u32, &mut Box<[u8]>) = match paddr {
             p if (VRAM_PADDR..VRAM_PADDR + VRAM_SIZE).contains(&p) => (VRAM_PADDR, &mut self.vram),
             p if (DSP_RAM_PADDR..DSP_RAM_PADDR + DSP_RAM_SIZE).contains(&p) => {

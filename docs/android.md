@@ -5,9 +5,7 @@ the existing Zakuro Android installation in place; do not uninstall to rename it
 The package, game imports and save paths are unchanged.
 
 Zakuro Android is an ARM64 frontend merged with upstream Zakuro v0.2.32
-(`c856685`). It is a developer preview. In 0.6.0 each
-game needs a native build made on a PC; the nightly build can also import a game without one
-(slower, see below). It requires Android 11 or newer and a Vulkan 1.3 driver with the
+(`c856685`). It is a developer preview. It can build native game code offline. It requires Android 11 or newer and a Vulkan 1.3 driver with the
 renderer features described in [Development](development.md). The app includes
 no ROMs, native game code, firmware, keys, or texture packs.
 
@@ -74,20 +72,24 @@ adb -s DEVICE_SERIAL shell am start -n io.github.zakuro.android/.Launcher
 ## Add a game
 
 1. Prepare one folder containing your original decrypted `.3ds`, `.cci` or `.cxi`
-   ROM and, for full speed, its matching Android ARM64 **ABI 8** `title.so` (ABI 4 to 7 builds still run).
-   The 0.6.0 download needs the `title.so` and refuses a folder without one before copying
-   anything. In the nightly build the folder may hold only the ROM (see **Without native code**
-   below).
-2. Choose **Add game** and select that folder. Leave **Include texture pack** off
+   ROM. You can include a matching Android ARM64 **ABI 8** `title.so` (ABI 4 to 7 also work).
+2. Choose **Add games**. Leave **Build native code if missing** on to compile the base
+   game offline with the standard engine. A supplied library for either engine skips
+   compilation. Select the folder and leave **Include texture pack** off
    for the original graphics. Textures are optional and can be attached later.
 3. The app inspects the ROM, native interface, selected asset headers and sizes,
    checks available space, then copies only the validated selection. Invalid
    inputs are rejected before staging. Copy progress shows actual bytes/files.
-4. Choose **Play**. Settings are saved per game; resolution starts at 1x.
+4. For a build, keep the app open. After copying, allow at least 2 GiB free or the ROM
+   size, whichever is larger. Large games may require more space or memory. A failed
+   build leaves the previous import active. To rebuild an existing game, use
+   **Settings → Game files → Native code → Build on device**. This replaces standard
+   code with a base-ROM build, excluding code changes from mods and updates.
+5. Choose **Play**. Settings are saved per game; resolution starts at 1x.
 
 The importer accepts a nested build folder but rejects multiple games or multiple
 compatible native libraries. Keep desktop, Linux and old Pocket Native builds out
-of the selected folder. It does not compile a ROM on the handheld. A folder with a `title.so` that is the wrong
+of the selected folder. A folder with a `title.so` that is the wrong
 architecture or ABI, or one of several, is refused, never imported as ROM-only. Native code
 executes inside the app: use only builds you trust (see [Security](../SECURITY.md)).
 
@@ -97,15 +99,12 @@ Other build outputs, source files and unrelated files are not copied.
 
 ## Without native code (nightly build only)
 
-In the nightly build (version name containing `-nightly`), a folder holding only the decrypted ROM
-can be imported. This import has not been run on a device yet. Installing 0.6.0 over the nightly
-keeps a game imported this way; only new imports need native code. The game runs in the interpreter, which
-is slower. Measured once on one device (an AYN Thor), one scene each, interpreter only: New Super
+In nightly builds, turn off **Build native code if missing** and select a folder
+with only the decrypted ROM to run in the slower interpreter. Measured once on one device (an AYN Thor), one scene each, interpreter only: New Super
 Mario Bros. 2 100%, Super Mario 3D Land 97-98%, Pokémon Ultra Moon about 74%. Other games and
 scenes will differ. To add native code later, open the game's **Settings → Game files** and choose
-**Replace native game code** with a `title.so` built for that game (see
-[native library](native-library.md#importing-without-native-code)). A PC build is what gives full
-speed.
+**Build on device** or **Replace native game code** with a `title.so` built for that game (see
+[native library](native-library.md#importing-without-native-code)).
 
 ## Local wireless (nightly build only)
 
@@ -139,6 +138,46 @@ Stable builds have
 no network permission and do not show these settings.
 
 ## Mods
+
+### Built-in game mods
+
+Open a supported game's **Settings → Mods**, choose one frame rate and any
+additional options, save and restart. All options start off. These mods run
+on the standard engine. The original ROM and native library stay untouched.
+The loader checks the effective decompressed executable, including any update,
+against the patch's SHA-256. A different build or conflicting code mod skips
+the entire selection with a message. The region list identifies candidate
+games. Individual revisions still have to match.
+
+| Game | Options | Regions |
+| --- | --- | --- |
+| Dragon Quest VIII | 60 or 120 FPS | EUR, USA, JPN |
+| Fire Emblem Awakening | 60 or 120 FPS, 16:9 | EUR, USA, JPN |
+| Kid Icarus Uprising | 60 or 120 FPS | EUR, USA |
+| Kirby Planet Robobot | 120 FPS | EUR, USA, JPN, KOR |
+| Mario Kart 7 | 120 FPS, 16:9 | EUR, USA, JPN, KOR, TWN |
+| Metroid Samus Returns | 60 or 120 FPS | EUR, USA, JPN |
+| New Super Mario Bros. 2 | 120 FPS | EUR, USA, JPN, KOR |
+| Super Mario 3D Land | 60 or 120 FPS, 16:9 | EUR, USA, JPN, KOR, TWN |
+| Zelda A Link Between Worlds | 120 FPS | EUR, USA |
+| Zelda Majora's Mask 3D | 60 or 120 FPS | EUR, USA, KOR |
+| Zelda Ocarina of Time 3D | 60 or 120 FPS, right-stick free camera | EUR, USA, KOR |
+| Theatrhythm Final Fantasy Curtain Call | High detail models | USA |
+| Xenoblade Chronicles 3D | High detail models | EUR, JPN |
+
+120 FPS doubles the guest display refresh rate. Frame generation and interpolation
+are disabled at that rate. Actual performance depends on the device, display,
+scene and game. Avoid combining these options with cheats that control frame rate
+or camera position. Some native functions may fall back to interpretation.
+
+Each combination of patches and game code has its own quick state and numbered
+slots. Restore the same selection to use those states again. In-game saves are
+shared. Back up your saves before testing.
+
+The APK bundles patch data from [Azahar RF](https://github.com/rfandango/azahar-rf/tree/c6b535df8e9e157a91fa0f82ff7ab5872749cd73/src/android/app/src/main/assets/bundled_mods).
+The data, its GPLv3 license and attribution are in `assets/mods/`.
+
+### Importing your own mods
 
 Open a game's **Settings → Game files** and choose **Import mod…**, then select the mod's
 folder. The importer finds the mod whichever level you pick: the folder that holds
@@ -315,6 +354,15 @@ cap, shader warm-up, custom driver), Controls, Button mapping, Motion,
 Audio, System, and Advanced (renderer, shader, HD-texture and driver
 troubleshooting switches, and switches kept for testing). Save
 applies changes; Cancel discards them. Runtime-affecting changes need a restart.
+
+**Performance → Run-ahead (1 frame)** predicts the next picture using the current
+input. If input changes, the game replays that frame before advancing. Sound stays
+on the confirmed timeline. This costs extra CPU and GPU time and defaults to off.
+Use normal speed with frame generation off. Run-ahead skips 120 Hz gameplay,
+multiplayer, camera and microphone use, and frames that would write to storage.
+When prediction is too slow, it pauses for 3 to 30 seconds before trying again.
+Lowering rendering resolution can help.
+
 A game without native code runs in the interpreter whatever its compiled-code switch says.
 The [feature matrix](feature-parity.md) identifies supported backend behavior
 and settings still requiring a port.

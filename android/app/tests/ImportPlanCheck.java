@@ -182,14 +182,16 @@ public final class ImportPlanCheck {
         for (ImportPlan.Item item : plan.files) check(!item.destination.equals("code/title.so"), "ROM-only plan copies a library");
         check(item(plan, "rom").destination.equals("game/game.3ds") && tree.blobs.get("code").opens == 0, "ROM-only plan wrong ROM or opened a library");
         // Only a ROM in the folder: nothing else is needed.
+        check(GameImport.buildSpace(1024) == (2L << 30) && GameImport.buildSpace(FOUR_GIB) == FOUR_GIB, "Build space floor");
         Tree bare = new Tree(); bare.file("root", "rom", "game.3ds", romHeader(FOUR_GIB), FOUR_GIB);
         ImportPlan bareRom = ImportPlan.inspect(bare, "root");
         check(bareRom.code == null && bareRom.files.size() == 1 && bareRom.bytes == FOUR_GIB, "Bare ROM plan is wrong");
         // The stable build refuses a ROM-only plan before copying; the nightly takes it. A plan with code passes in both.
-        rejects(() -> GameImport.requireNativeCode(bareRom, false), "ROM-only plan in the stable build");
-        GameImport.requireNativeCode(bareRom, true);
+        rejects(() -> GameImport.shouldBuild(bareRom, false, false), "ROM-only plan in the stable build");
+        check(!GameImport.shouldBuild(bareRom, true, false), "Nightly interpreter import triggered a build");
+        check(GameImport.shouldBuild(bareRom, false, true) && GameImport.shouldBuild(bareRom, true, true), "Missing ROM compilation");
         ImportPlan full = ImportPlan.inspect(valid(), "root");
-        GameImport.requireNativeCode(full, false); GameImport.requireNativeCode(full, true);
+        check(!GameImport.shouldBuild(full, false, true), "Existing game code was rebuilt");
         // A bad library beside the ROM is still refused, not skipped.
         for (byte[] bytes : new byte[][]{elf(62), NativeFixture.elf(4, true), new byte[64]}) {
             Tree bad = new Tree(); bad.file("root", "rom", "game.3ds", romHeader(FOUR_GIB), FOUR_GIB);
@@ -201,7 +203,7 @@ public final class ImportPlanCheck {
         both.directory("root", "a", "a"); both.file("a", "low", "title.so", NativeFixture.elf(8, true));
         ImportPlan lowOnly = ImportPlan.inspect(both, "root");
         check(lowOnly.code == null && item(lowOnly, "low").destination.equals("code/title-low.so"), "Low-performance code in the wrong slot");
-        GameImport.requireNativeCode(lowOnly, false);
+        check(!GameImport.shouldBuild(lowOnly, false, true), "Low-power import triggered a standard build");
         both.file("root", "code", "title.so", NativeFixture.elf(8, false));
         ImportPlan pair = ImportPlan.inspect(both, "root");
         check(item(pair, "low").destination.equals("code/title-low.so") && item(pair, "code").destination.equals("code/title.so"), "The two engines' code is not kept apart");
@@ -470,6 +472,7 @@ public final class ImportPlanCheck {
         try { ImportPlan.romfsMod(zip, "root", TITLE); throw new AssertionError("zip accepted"); }
         catch (IOException e) { check(e.getMessage().contains("Extract the ZIP"), "zip hint missing"); }
         // the picked folder is itself romfs
+        check(GameImport.buildSpace(1024) == (2L << 30) && GameImport.buildSpace(FOUR_GIB) == FOUR_GIB, "Build space floor");
         Tree bare = new Tree(); bare.directory("root", "d", "data"); bare.file("d", "f", "a.bin", new byte[]{1});
         check(ImportPlan.romfsMod(bare, "root", "RomFS", TITLE).files.get(0).destination.equals("data/mods/" + TITLE + "/romfs/data/a.bin"), "bare romfs folder");
         Tree twice = new Tree(); twice.file("root", "c1", "code.ips", new byte[]{1}); twice.directory("root", "x", "exefs"); twice.file("x", "c2", "code.ips", new byte[]{1});

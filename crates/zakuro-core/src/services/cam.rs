@@ -503,6 +503,10 @@ fn set_contexts(system: &mut System, cameras_select: u32, contexts_select: u32, 
 }
 
 /// tells the frontend's camera whether any port captures.
+pub(crate) fn active(system: &System) -> bool {
+    system.services.cam.ports.iter().any(|port| port.capturing || port.lands_at.is_some())
+}
+
 pub(crate) fn capturing(system: &mut System) {
     let on = system.services.cam.ports.iter().any(|port| port.capturing);
     if let Some(camera) = &mut system.camera {

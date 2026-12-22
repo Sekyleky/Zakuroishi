@@ -5,9 +5,10 @@ use std::{
 };
 
 /// `data/states/<PROGRAM_ID>/<slot>.state`; slot 0 is the quick state.
-pub fn state_path(data: &Path, program_id: u64, slot: u8) -> PathBuf {
+pub fn state_path(data: &Path, program_id: u64, slot: u8, key: &str) -> PathBuf {
     data.join("states")
         .join(format!("{program_id:016X}"))
+        .join(key)
         .join(format!("{slot}.state"))
 }
 
@@ -52,10 +53,11 @@ mod tests {
         let data = Path::new("data");
         let id = 0x00040000001B5100;
         assert_eq!(
-            state_path(data, id, 0),
+            state_path(data, id, 0, ""),
             data.join("states").join("00040000001B5100").join("0.state")
         );
-        assert_eq!(state_path(data, id, 7).file_name().unwrap(), "7.state");
+        assert_eq!(state_path(data, id, 7, "patched"), data.join("states/00040000001B5100/patched/7.state"));
+        assert_eq!(state_path(data, id, 7, "").file_name().unwrap(), "7.state");
     }
     #[test]
     fn replaces_a_slot_and_preserves_it_when_parent_is_unwritable() {

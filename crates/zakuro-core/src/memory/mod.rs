@@ -109,6 +109,21 @@ pub struct Memory {
     watched: zakuro_common::hash::IntMap<u32, u64>,
     /// the watches so far.
     watches: u64,
+    speculation: Option<Speculation>,
+}
+
+// Physical stores are also written directly by devices, so a page fault in the CPU
+// tables alone cannot capture every write.
+struct Speculation {
+    allocation: (Vec<bool>, [(u32, u32); 3]),
+    tables: Option<[Vec<*mut u8>; 2]>,
+    guards: BTreeMap<VAddr, VAddr>,
+    write_guards: BTreeMap<VAddr, VAddr>,
+    mappings: BTreeMap<VAddr, Mapping>,
+    watched: zakuro_common::hash::IntMap<u32, u64>,
+    watches: u64,
+    faults: BTreeMap<VAddr, u32>,
+    faulted: u64,
 }
 
 /// what the CPU's writes wrote over, byte by byte.
@@ -181,6 +196,7 @@ impl Memory {
     /// the memory map as a saved state had it, with nothing the GPU drew
     /// held back from the CPU.
     pub fn load_map(&mut self, state: MapState) -> Result<(), String> {
+        self.note_map_change();
         if !self.phys.set_allocation(state.allocated, state.regions) {
             return Err("the console's memory is not the size the state has".into());
         }
@@ -230,6 +246,74 @@ impl Memory {
             write_log: None,
             watched: zakuro_common::hash::IntMap::default(),
             watches: 0,
+            speculation: None,
+        }
+    }
+
+    /// Begin a single non-nested speculative frame. Keep the backing allocations
+    /// stable because CPU page tables and device code hold pointers into them.
+    pub fn begin_speculation(&mut self) {
+        assert!(self.speculation.is_none());
+        self.speculation = Some(Speculation {
+            allocation: self.phys.allocation(),
+            tables: None,
+            guards: self.guards.clone(),
+            write_guards: self.write_guards.clone(),
+            mappings: self.mappings.clone(),
+            watched: self.watched.clone(),
+            watches: self.watches,
+            faults: self.faults.clone(),
+            faulted: self.faulted,
+        });
+        self.phys.begin_speculation();
+        self.cpu_write_table.fill(std::ptr::null_mut());
+    }
+
+    pub fn rollback_speculation(&mut self) {
+        let Some(snapshot) = self.speculation.take() else { return };
+        self.phys.end_speculation(true);
+        assert!(self.phys.set_allocation(snapshot.allocation.0, snapshot.allocation.1));
+        if let Some([read, write]) = snapshot.tables {
+            self.read_table.copy_from_slice(&read);
+            self.write_table.copy_from_slice(&write);
+        }
+        self.guards = snapshot.guards;
+        self.write_guards = snapshot.write_guards;
+        self.mappings = snapshot.mappings;
+        self.watched = snapshot.watched;
+        self.watches = snapshot.watches;
+        self.faults = snapshot.faults;
+        self.faulted = snapshot.faulted;
+        self.restore_cpu_tables();
+    }
+
+    pub fn commit_speculation(&mut self) {
+        if self.speculation.is_none() { return }
+        self.phys.end_speculation(false);
+        self.speculation = None;
+        // The committed guards are already live. Reopen other pages lazily on
+        // first write instead of rebuilding both CPU tables between predictions.
+    }
+
+    fn note_map_change(&mut self) {
+        if self.speculation.as_ref().is_some_and(|s| s.tables.is_none()) {
+            self.speculation.as_mut().unwrap().tables = Some([self.read_table.clone(), self.write_table.clone()]);
+        }
+    }
+
+    fn restore_cpu_tables(&mut self) {
+        self.cpu_read_table.copy_from_slice(&self.read_table);
+        self.cpu_write_table.copy_from_slice(&self.write_table);
+        for (&from, &to) in &self.guards {
+            self.cpu_read_table[(from >> PAGE_BITS) as usize..=((to - 1) >> PAGE_BITS) as usize].fill(std::ptr::null_mut());
+        }
+        for (&from, &to) in &self.write_guards {
+            self.cpu_write_table[(from >> PAGE_BITS) as usize..=((to - 1) >> PAGE_BITS) as usize].fill(std::ptr::null_mut());
+        }
+        for &page in self.watched.keys() {
+            for addr in aliases(&self.mappings, page) {
+                self.cpu_write_table[(addr >> PAGE_BITS) as usize] = std::ptr::null_mut();
+            }
         }
     }
 
@@ -268,7 +352,7 @@ impl Memory {
             if self.watched.remove(&page).is_some() {
                 for vaddr in aliases(&self.mappings, page) {
                     let index = (vaddr >> PAGE_BITS) as usize;
-                    if !guarded_page(&self.write_guards, index) {
+                    if self.speculation.is_none() && !guarded_page(&self.write_guards, index) {
                         self.cpu_write_table[index] = self.write_table[index];
                     }
                 }
@@ -389,6 +473,7 @@ impl Memory {
         permission: Permission,
         state: MemoryState,
     ) {
+        self.note_map_change();
         // services hand out blocks sized to their contents rather than to a
         // page, so round up rather than refusing.
         let vaddr = vaddr & !PAGE_MASK;
@@ -397,7 +482,7 @@ impl Memory {
         for page in 0..size / PAGE_SIZE {
             let page_vaddr = vaddr + page * PAGE_SIZE;
             let page_paddr = paddr + page * PAGE_SIZE;
-            let Some(host) = self.phys.host_slice_mut(page_paddr, PAGE_SIZE) else {
+            let Some(host) = self.phys.host_slice_untracked(page_paddr, PAGE_SIZE) else {
                 log::error!("map: no physical memory at 0x{page_paddr:08X}");
                 continue;
             };
@@ -411,7 +496,7 @@ impl Memory {
             }
             if permission.contains(Permission::WRITE) {
                 self.write_table[index] = ptr;
-                if !guarded_page(&self.write_guards, index) && !self.watched.contains_key(&(page_paddr >> PAGE_BITS)) {
+                if self.speculation.is_none() && !guarded_page(&self.write_guards, index) && !self.watched.contains_key(&(page_paddr >> PAGE_BITS)) {
                     self.cpu_write_table[index] = ptr;
                 }
             }
@@ -455,6 +540,7 @@ impl Memory {
     }
 
     pub fn unmap(&mut self, vaddr: VAddr, size: u32) {
+        self.note_map_change();
         for page in 0..size / PAGE_SIZE {
             let index = ((vaddr + page * PAGE_SIZE) >> PAGE_BITS) as usize;
             self.read_table[index] = std::ptr::null_mut();
@@ -539,6 +625,7 @@ impl Memory {
         for address in [vaddr, vaddr.wrapping_add(3)] {
             let pointer = self.read_table[(address >> PAGE_BITS) as usize];
             if let Some(paddr) = (!pointer.is_null()).then(|| self.phys.paddr_of(pointer)).flatten() {
+                self.phys.note_write(paddr, 1);
                 self.wrote_physical(paddr, 1);
             }
         }
@@ -619,6 +706,7 @@ impl Memory {
             let addr = vaddr.wrapping_add(done as u32);
             let offset = (addr & PAGE_MASK) as usize;
             let chunk = (PAGE_SIZE as usize - offset).min(data.len() - done);
+            self.note_speculative_write(addr, chunk as u32);
             match self.page_write(addr) {
                 Some(page) => {
                     page[offset..offset + chunk].copy_from_slice(&data[done..done + chunk]);
@@ -651,7 +739,7 @@ impl Memory {
 
     /// reads straight from physical memory, zeroes where nothing backs it.
     pub fn read_physical(&mut self, paddr: u32, out: &mut [u8]) -> bool {
-        match self.phys.host_slice_mut(paddr, out.len() as u32) {
+        match self.phys.host_slice(paddr, out.len() as u32) {
             Some(slice) => {
                 out.copy_from_slice(slice);
                 true
@@ -807,7 +895,21 @@ impl Memory {
     fn cpu_page_write_guarded(&mut self, addr: VAddr, len: u32) -> Option<&mut [u8]> {
         self.wrote_page(addr);
         self.unguard_writes(addr, len);
+        self.note_speculative_write(addr, len);
+        let index = (addr >> PAGE_BITS) as usize;
+        if !guarded_page(&self.write_guards, index) && !self.watched_page(index) {
+            self.cpu_write_table[index] = self.write_table[index];
+        }
         self.page_write(addr)
+    }
+
+    #[cold]
+    fn note_speculative_write(&mut self, addr: VAddr, len: u32) {
+        if self.speculation.is_none() { return }
+        let ptr = self.write_table[(addr >> PAGE_BITS) as usize];
+        if let Some(base) = self.phys.paddr_of(ptr) {
+            self.phys.note_write(base + (addr & PAGE_MASK), len);
+        }
     }
 
     /// has the GPU write back what it drew where a write of the CPU falls,
@@ -818,7 +920,7 @@ impl Memory {
             // SAFETY: as in unguard
             unsafe { (sync.sync_write)(sync.gpu, sync.linear_base, self, from, to - from) };
             for index in (from >> PAGE_BITS) as usize..=((to - 1) >> PAGE_BITS) as usize {
-                if !guarded_page(&self.write_guards, index) && !self.watched_page(index) {
+                if self.speculation.is_none() && !guarded_page(&self.write_guards, index) && !self.watched_page(index) {
                     self.cpu_write_table[index] = self.write_table[index];
                 }
             }
@@ -1026,6 +1128,29 @@ impl Bus for Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speculation_restores_aliases_physical_writes_and_mapping() {
+        let mut memory = Memory::new(false, 0x4000);
+        let block = memory.phys.allocate(MemoryRegion::Application, 0x2000).unwrap();
+        memory.map(0x10000, block.addr, 0x2000, Permission::RW, MemoryState::Private);
+        memory.map(0x20000, block.addr, 0x1000, Permission::RW, MemoryState::Alias);
+        memory.write32(0x10000, 0x12345678);
+        memory.begin_speculation();
+        assert!(memory.write32_privileged(0x10000, 0xabcdef01));
+        memory.write32(0x20000, 0x12345678);
+        memory.write32(0x20000, 0xabcdef01);
+        memory.phys.host_slice_mut(block.addr + 0x1000, 1).unwrap()[0] = 42;
+        memory.unmap(0x10000, 0x2000);
+        memory.rollback_speculation();
+        assert_eq!(memory.read32(0x10000), 0x12345678);
+        assert_eq!(memory.read8(0x11000), 0);
+        assert_eq!(memory.read32(0x20000), 0x12345678);
+        memory.begin_speculation();
+        memory.write8(0x10000, 9);
+        memory.commit_speculation();
+        assert_eq!(memory.read8(0x20000), 9);
+    }
 
     /// a GPU that writes back 0xAB over what it is asked for, counting.
     struct Drawn {

@@ -455,6 +455,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let launch = platform::launch(app)?;
     let _session = bridge::Session::start(app);
     let mut settings = launch.advanced.clone();
+    if settings.run_ahead && (settings.interpolate || settings.frame_generation || settings.dump_textures) {
+        platform::message(app, "Run-ahead disabled for interpolation, frame generation or texture dumping.");
+        settings.run_ahead = false;
+    }
     if !launch.rooms {
         settings.room_mode = crate::settings::RoomMode::Off; // stable: no network permission, a room stored by a nightly is ignored
     }
@@ -506,6 +510,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     // The main presenter while Android has taken its window away (app switch).
     let mut parked: Option<Surface> = None;
     let mut system: Option<System> = None;
+    let mut state_key = String::new();
     let mut hold: Option<Instant> = None;
     let (mut pace_since, mut pace_frames, mut panel_outruns_60) = (Instant::now(), 0u32, false);
     let mut audio: Option<Audio> = None;
@@ -516,14 +521,18 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let (mut resumed, mut focused, mut destroy) = (false, false, false);
     let mut rotation = platform::rotation(app).unwrap_or(0);
     let mut failure = None;
-    let frame_time = Duration::from_secs_f64(zakuro_core::CYCLES_PER_FRAME as f64 / 268_111_856.0);
+    let mut frame_time = Duration::from_secs_f64(zakuro_core::CYCLES_PER_FRAME as f64 / 268_111_856.0);
     let mut emulation_interval = settings.emulation_interval(frame_time);
     let mut effective_speed = settings.speed_limit;
     let mut display_paced = effective_speed == 100 && settings.frame_cap == 60;
-    let present_interval = settings.presentation_interval();
+    let mut present_interval = settings.presentation_interval();
     let mut next_present = Instant::now();
+    let mut next_secondary = next_present;
+    let mut panel_hz = 60.0;
     let mut stats_start = Instant::now();
     let mut stats_frames = 0u32;
+    let mut predicted_frames = 0u32;
+    let mut run_ahead_budget = crate::pacing::RunAheadBudget::default();
     let mut stats_cycles = 0u64;
     let mut next_frame = Instant::now();
     let mut retry_audio = Instant::now();
@@ -686,6 +695,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 Ok((server, connection, said)) => {
                     platform::message(app, &said);
                     if let Some(system) = &mut system {
+                        system.discard_prediction()?;
                         link_room(system, &connection, &room_settings, &launch);
                     }
                     (_room_server, room) = (server, Some(connection));
@@ -710,6 +720,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             platform::message(app, "Left the room: it closed or the connection was lost. The game runs without local wireless.");
         }
         for command in bridge::pending() {
+            if let Some(system) = &mut system {
+                system.discard_prediction()?;
+            }
             match command {
                 Command::Pause => {
                     paused = true;
@@ -821,7 +834,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                             .as_ref()
                             .map(|title| title.program_id())
                             .unwrap_or(0);
-                        let path = crate::storage::state_path(&launch.data, id, slot);
+                        let path = crate::storage::state_path(&launch.data, id, slot, &state_key);
                         let result = if matches!(command, Command::Save(_)) {
                             system
                                 .save_state()
@@ -849,6 +862,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             platform::message(app, "No space left: the game could not save. Free some storage and save again.");
         }
         if let Some((system, path)) = system.as_mut().and_then(|system| Some((system, bridge::amiibo_picked()?))) {
+            system.discard_prediction()?;
             use zakuro_core::services::nfc;
             let amiibo = nfc::Amiibo::open(std::path::Path::new(&path));
             if amiibo.is_none() && !path.is_empty() {
@@ -860,6 +874,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         // a title waiting on the software keyboard gets an Android text dialog
         if let Some(system) = &mut system {
             if let Some((text, button)) = bridge::keyboard_answer() {
+                system.discard_prediction()?;
                 let refused = system.keyboard_request().is_some_and(|request| {
                     button + 1 >= request.buttons.len() && !request.accepts(&text)
                 });
@@ -955,8 +970,48 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 device,
                 ..Config::default()
             };
-            let mut loaded =
-                zakuro_core::loader::load(&launch.game, config).map_err(|e| e.to_string())?;
+            let mut active = crate::game_mods::Applied::default();
+            let mut loaded = zakuro_core::loader::load_with_patch(&launch.game, config, |title, image| {
+                if settings.game_mods.is_empty() {
+                    return None;
+                }
+                let assets = app.asset_manager();
+                let read = |name: &str| {
+                    let mut asset = assets.open(&std::ffi::CString::new(name).ok()?)?;
+                    Some(asset.buffer().ok()?.to_vec())
+                };
+                match crate::game_mods::apply(title.program_id(), image, &settings.game_mods, read) {
+                    Ok(applied) => {
+                        active = applied;
+                        Some(active.bss)
+                    }
+                    Err(reason) => {
+                        platform::message(app, &format!("Built-in mods skipped: {reason}."));
+                        None
+                    }
+                }
+            }).map_err(|e| e.to_string())?;
+            // Snapshots include guest code and timing. Never restore one into another patch set.
+            state_key = active.state_key;
+            platform::state_key(app, &state_key);
+            if active.high_refresh {
+                if settings.run_ahead {
+                    platform::message(app, "Run-ahead disabled for 120 FPS game mods.");
+                    settings.run_ahead = false;
+                }
+                loaded.set_guest_refresh_rate(120);
+            }
+            if active.free_camera {
+                settings.right_stick = RightStick::CStick;
+            }
+            if active.wide {
+                settings.top_width = 240.0 * 16.0 / 9.0;
+                settings.widen_3d = true;
+                s.configure(&main_view(&settings, second.is_some()));
+                if let Some(external) = &mut second {
+                    external.configure(&geometry::display(&settings, true, true));
+                }
+            }
             if settings.region >= 0 {
                 loaded.config.region = settings.region as u8;
             }
@@ -1039,6 +1094,21 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             if !loaded.gpu.shows_directly() {
                 log::warn!("Vulkan renderer is not sharing the presentation device");
             }
+            let guest_rate = loaded.guest_refresh_rate();
+            frame_time = Duration::from_secs_f64(loaded.guest_frame_cycles() as f64 / 268_111_856.0);
+            let mut paced = settings.clone();
+            paced.speed_limit = effective_speed;
+            emulation_interval = paced.emulation_interval(frame_time);
+            // A 60 Hz display must not halve the speed of a 120 Hz guest.
+            display_paced = guest_rate == 60 && effective_speed == 100 && settings.frame_cap == 60;
+            present_interval = if guest_rate == 120 && settings.frame_cap == 60 {
+                Duration::from_secs_f64(1.0 / 120.0)
+            } else {
+                settings.presentation_interval()
+            };
+            s.set_rate(guest_rate as f32);
+            let target = if emulation_interval.is_zero() { frame_time / 4 } else { emulation_interval };
+            platform::start_performance_hints(app, target.as_nanos() as i64);
             // Built here, not at the first picture: the build takes ~0.5 s on the presenting thread.
             // A top picture of another size rebuilds it there.
             // ponytail: stereo 3D is not known at load time, so a 3D game may still prebuild a graph it never uses.
@@ -1084,7 +1154,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             None
         };
         let system = system.as_mut().unwrap();
-        let interpolate = settings.interpolate_on_main(second.is_some())
+        let interpolate = system.guest_refresh_rate() == 60 && settings.interpolate_on_main(second.is_some())
             && s.shared
             && system.gpu.shows_directly();
         if system.gpu.interpolates() != interpolate {
@@ -1104,13 +1174,16 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             let mut paced = settings.clone();
             paced.speed_limit = speed;
             emulation_interval = paced.emulation_interval(frame_time);
-            display_paced = speed == 100 && settings.frame_cap == 60;
+            display_paced = system.guest_refresh_rate() == 60 && speed == 100 && settings.frame_cap == 60;
             next_frame = Instant::now();
             let target = if emulation_interval.is_zero() { frame_time / 4 } else { emulation_interval };
             platform::start_performance_hints(app, target.as_nanos() as i64);
             log::info!("Fast-forward speed changed: {}%", speed);
         }
-        blowing.store(input.held(&settings, &virtual_input, Binding::Blow), std::sync::atomic::Ordering::Relaxed);
+        let blow = input.held(&settings, &virtual_input, Binding::Blow);
+        if blowing.swap(blow, std::sync::atomic::Ordering::Relaxed) != blow {
+            system.discard_prediction()?;
+        }
         let mut configured = input.configured(&settings, &virtual_input, motion);
         if let (Some(external), Some((x, y, width, height))) = (&second, bridge::second_touch()) {
             configured.touch =
@@ -1120,17 +1193,33 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             let (width, height) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
             configured.touch = s.touch(x * width, y * height).or(configured.touch);
         }
-        system.set_input(configured);
         if benchmark_frames == 0 {
+            predicted_frames = 0;
             benchmark_start = Instant::now();
         }
         let core_start = Instant::now();
         for part in &zakuro_gpu::FRAME_NS {
             part.store(0, std::sync::atomic::Ordering::Relaxed);
         }
-        let cycles_before = system.cpu.cycles;
-        let outcome = system.run_frame();
-        let cycles = system.cpu.cycles.saturating_sub(cycles_before);
+        let (outcome, cycles) = system.advance_frame(configured)?;
+        let sound = system.take_audio();
+        if settings.run_ahead && outcome == FrameOutcome::Completed && speed == 100
+            && joining.is_none() && (display_paced || Instant::now() >= next_present)
+            && run_ahead_budget.ready()
+        {
+            // Some games continuously poll a muted microphone. Predict silence
+            // without reading host samples or advancing the blow noise source.
+            let silent = !blow && settings.microphone != crate::settings::MicrophoneSource::Device;
+            let mic = if silent { system.microphone.take() } else { None };
+            let prediction = system.predict_frame();
+            if silent {
+                system.microphone = mic;
+            }
+            if prediction? {
+                predicted_frames += 1;
+            }
+            run_ahead_budget.record(core_start.elapsed());
+        }
         stats_cycles += cycles;
         benchmark_cycles += cycles;
         let work = core_start.elapsed();
@@ -1139,7 +1228,6 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         // which would read as a full 16.7 ms frame and over-boost the clocks.
         platform::report_frame(app, work.as_nanos() as i64);
         worst_core = worst_core.max(core_start.elapsed());
-        let sound = system.take_audio();
         if audio.as_ref().is_some_and(Audio::disconnected) {
             audio = None;
         }
@@ -1168,10 +1256,17 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let generating = settings.frame_generation && !failed && display_paced && s.shared && settings.frame_cap == 60;
         let generation = frame_generation.as_ref().filter(|_| generating);
         s.presenter.set_frame_generation(generation);
-        s.set_rate(generation.map_or(60.0, |options| options.per_tick() as f32 * 60.0));
+        s.set_rate(generation.map_or(system.guest_refresh_rate() as f32, |options| options.per_tick() as f32 * 60.0));
         s.presenter.set_vsync((settings.vsync_pacing || generating) && display_paced);
         s.presenter.set_short_queue(settings.short_vsync_queue);
         let vsync = s.presenter.waits_for_display() && display_paced;
+        // A FIFO-only surface can block until the physical display refreshes.
+        // The panel can switch to 120 Hz after the frame-rate request.
+        let present_interval = if system.guest_refresh_rate() == 120 && s.presenter.waits_for_display() {
+            present_interval.max(Duration::from_secs_f64(1.0 / panel_hz))
+        } else {
+            present_interval
+        };
         if vsync || present_start >= next_present {
             match s.present(
                 system,
@@ -1185,7 +1280,13 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 Err(PresentError::OutOfDate) => {}
                 Err(e) => return Err(e.to_string()),
             }
-            if let Some(external) = &mut second {
+            // A slower touch display must not cap the main screen at 60 Hz.
+            let limit_second = system.guest_refresh_rate() == 120
+                && second.as_ref().is_some_and(|s| s.presenter.waits_for_display());
+            if let Some(external) = second.as_mut().filter(|_| !limit_second || present_start >= next_secondary) {
+                if limit_second {
+                    next_secondary = (next_secondary + Duration::from_secs_f64(1.0 / 60.0)).max(present_start);
+                }
                 // Separate Vulkan devices cannot consume the main renderer's image views.
                 if let Err(error) = external.present(
                     system,
@@ -1206,10 +1307,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         present_time += present;
         let frame = core_start.elapsed();
         (hud_work, hud_worst, hud_frames) = (hud_work + work, hud_worst.max(frame), hud_frames + 1);
-        hud_slow += u32::from(frame > Duration::from_millis(20));
+        hud_slow += u32::from(frame > frame_time.mul_f64(1.2));
         worst_frame = worst_frame.max(frame);
-        slow_frames += u32::from(frame > Duration::from_micros(16_000));
-        if frame > Duration::from_millis(25)
+        slow_frames += u32::from(frame > frame_time.mul_f64(0.96));
+        if frame > frame_time.mul_f64(1.5)
             && last_hitch_log.is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
         {
             last_hitch_log = Some(Instant::now());
@@ -1220,7 +1321,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             hitch_compiles = now;
             log::info!("frame hitch timestamp_ms={timestamp_ms} core_ms={:.2} present_ms={:.2} total_ms={:.2} core_over_budget={} present_over_budget={} pipelines_compiled={} programs_compiled={}",
                 work.as_secs_f64() * 1000.0, present.as_secs_f64() * 1000.0, frame.as_secs_f64() * 1000.0,
-                work > Duration::from_nanos(16_666_667), present > Duration::from_nanos(16_666_667),
+                work > frame_time, present > frame_time,
                 since.0, since.1);
             // where this frame's emulation time went (nested: gpu holds decode/vertices/upload/submit)
             let parts: Vec<String> = zakuro_gpu::FRAME_PARTS.iter().zip(&zakuro_gpu::FRAME_NS)
@@ -1229,8 +1330,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         benchmark_frames += 1;
         if stats_start.elapsed() >= Duration::from_secs(1) {
+            if system.guest_refresh_rate() == 120 {
+                panel_hz = f64::from(platform::refresh_hz(app));
+            }
             let elapsed = stats_start.elapsed();
-            let (fps, speed) = emulation_rates(stats_cycles, elapsed);
+            let (fps, speed) = emulation_rates(stats_cycles, elapsed, system.guest_frame_cycles());
             // pictures the game itself drew: Ultra Moon shows 60 refreshes but 30 of these
             let game = zakuro_core::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
             let game_fps = game.wrapping_sub(hud_game) as f64 / elapsed.as_secs_f64();
@@ -1257,13 +1361,16 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             stats_start = Instant::now();
         }
         if benchmark_frames == 300 {
+            if settings.run_ahead {
+                log::info!("Run-ahead predicted {predicted_frames}/300 frames");
+            }
             let waits = zakuro_gpu::take_wait_stats();
             let by = zakuro_gpu::take_caller_stats();
             let ms = |i: usize| format!("{}/{:.1}ms", by[i].0, by[i].1.as_secs_f64() * 1000.0);
             let elapsed = benchmark_start.elapsed().as_secs_f64();
             let (audio_ms, underruns) = audio.as_ref().map_or((0.0, 0), Audio::take_stats);
             let short_presses = std::mem::take(&mut input.short_presses);
-            let (fps, speed) = emulation_rates(benchmark_cycles, benchmark_start.elapsed());
+            let (fps, speed) = emulation_rates(benchmark_cycles, benchmark_start.elapsed(), system.guest_frame_cycles());
             let (game_now, distinct_now) = (
                 zakuro_core::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed),
                 pictures_shown(),

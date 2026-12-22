@@ -7,10 +7,13 @@ the app's private process and can access the app's files and saves.
 
 ## Importing without native code
 
-Nightly build only. In 0.6.0 a game folder without a `title.so` is refused before
-anything is copied. In the nightly build a game can be imported with just its decrypted
-ROM (`.3ds`, `.cci` or `.cxi`) and no `title.so`; that import has not been run on a
-device yet. The game then runs in the interpreter, which is slower. Measured once on
+With **Build native code if missing** enabled, the app compiles the decrypted base
+ROM for the standard engine and validates the resulting library before activation.
+The bundled LLVM tools come from [Pocket Native 0.7.1](https://github.com/whovian64/pocket-native/releases/tag/v0.7.1).
+Translation uses Zakuroishi's pinned 3dsrecomp and its ABI 8 interface.
+
+In nightly builds, turn that option off to import a ROM alone. The game then runs
+in the slower interpreter. Measured once on
 the single test device, one scene each, interpreter only (the `aot` switch off on games
 that have native code):
 
@@ -21,7 +24,7 @@ that have native code):
 | Pokémon Ultra Moon | about 74% |
 
 Other games and scenes will differ. To add native code later, use the game's
-"Replace native game code" action and pick a `title.so` built for this game; it is
+"Build on device" action or choose "Replace native game code" and pick a `title.so` built for this game; it is
 checked exactly like one imported with the game, and with no previous library there
 is nothing to back up. A folder that contains a `title.so` that is the wrong
 architecture, an incompatible ABI, or one of several is still refused; it is never

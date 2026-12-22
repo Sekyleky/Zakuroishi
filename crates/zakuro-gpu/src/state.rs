@@ -113,6 +113,17 @@ impl Gpu {
         Ok(())
     }
 
+    /// A failed readback cannot serve as a rollback point.
+    pub fn checkpoint_memory<M: GpuMemory>(&mut self, memory: &mut M) -> Result<(), String> {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.sync(memory, 0, u32::MAX).map_err(|error| error.to_string())?;
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = memory;
+        Ok(())
+    }
+
     /// writes back everything the host's GPU drew that memory does not have
     /// yet, for a saved state to take memory as it stands.
     pub fn write_back_all<M: GpuMemory>(&mut self, memory: &mut M) {

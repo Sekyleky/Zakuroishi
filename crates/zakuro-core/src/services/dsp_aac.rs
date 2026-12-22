@@ -38,6 +38,11 @@ pub struct Aac {
 
 /// a request's answer.
 pub fn answer(system: &mut System, request: &[u8]) -> [u8; MESSAGE] {
+    // The host decoder retains overlap samples that cannot be rewound.
+    if system.speculating() {
+        system.abort_speculation();
+        return [0; MESSAGE];
+    }
     let mut message = [0u8; MESSAGE];
     message[..request.len().min(MESSAGE)].copy_from_slice(&request[..request.len().min(MESSAGE)]);
     let half = |at: usize| u16::from_le_bytes([message[at], message[at + 1]]);

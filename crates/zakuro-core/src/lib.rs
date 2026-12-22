@@ -17,6 +17,7 @@ pub mod microphone;
 pub mod mods;
 pub mod replay;
 pub mod room;
+mod run_ahead;
 pub mod recompiled;
 pub mod services;
 pub mod state;
@@ -233,6 +234,9 @@ pub struct System {
     pub(crate) boot_clock: u64,
     /// cycle count at which the next end-of-frame work is due.
     next_frame_boundary: u64,
+    guest_refresh_rate: u32,
+    prediction: Option<Box<run_ahead::Prediction>>,
+    prediction_aborted: bool,
     /// cycle count at which the DSP next finishes an audio frame.
     next_audio_frame: u64,
     /// cycle count at which the scheduler is next forced to run.
@@ -338,6 +342,9 @@ impl System {
             frames: 0,
             boot_clock,
             next_frame_boundary: CYCLES_PER_FRAME,
+            guest_refresh_rate: 60,
+            prediction: None,
+            prediction_aborted: false,
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
             next_preempt: PREEMPT_INTERVAL,
             profile: None,
@@ -383,6 +390,23 @@ impl System {
 
     // -- the run loop -------------------------------------------------------
 
+    /// Sets the nominal guest LCD refresh rate, keeping the CPU and DSP clocks fixed.
+    pub fn set_guest_refresh_rate(&mut self, hz: u32) {
+        let hz = if hz == 120 { 120 } else { 60 };
+        if self.guest_refresh_rate != hz {
+            self.guest_refresh_rate = hz;
+            self.next_frame_boundary = self.cpu.cycles + self.guest_frame_cycles();
+        }
+    }
+
+    pub fn guest_refresh_rate(&self) -> u32 {
+        self.guest_refresh_rate
+    }
+
+    pub fn guest_frame_cycles(&self) -> u64 {
+        CYCLES_PER_FRAME * 60 / u64::from(self.guest_refresh_rate)
+    }
+
     /// runs one frame's worth of emulation.
     pub fn run_frame(&mut self) -> FrameOutcome {
         // HID samples its inputs on its own, whether or not anyone pressed
@@ -402,7 +426,7 @@ impl System {
                 StepOutcome::Faulted => return FrameOutcome::Faulted,
             }
         }
-        self.next_frame_boundary = self.cpu.cycles + CYCLES_PER_FRAME;
+        self.next_frame_boundary = self.cpu.cycles + self.guest_frame_cycles();
         self.end_frame();
         FrameOutcome::Completed
     }
@@ -420,7 +444,7 @@ impl System {
         // fire the end-of-frame work on schedule even when a tool is stepping,
         // or a title waiting on vertical blank would never be woken.
         if self.cpu.cycles >= self.next_frame_boundary {
-            self.next_frame_boundary = self.cpu.cycles + CYCLES_PER_FRAME;
+            self.next_frame_boundary = self.cpu.cycles + self.guest_frame_cycles();
             self.end_frame();
         }
         if self.cpu.cycles >= self.next_audio_frame {
@@ -434,7 +458,7 @@ impl System {
 
         if self.kernel.current_thread.is_none() {
             // everything is blocked.
-            let mut limit = deadline.unwrap_or(self.cpu.cycles + CYCLES_PER_FRAME);
+            let mut limit = deadline.unwrap_or(self.next_frame_boundary).min(self.next_frame_boundary);
             // an audio thread waits on the DSP's interrupt, which only fires
             // at an audio frame boundary, skipping past one would lose it.
             if self.services.dsp.running {
@@ -1035,7 +1059,7 @@ impl System {
     fn end_frame(&mut self) {
         self.idle_interrupted(false);
         self.frames += 1;
-        if self.frames.is_multiple_of(hints::SAVE_EVERY) {
+        if !self.speculating() && self.frames.is_multiple_of(hints::SAVE_EVERY) {
             if let Some(hints) = &mut self.hints {
                 hints.save();
             }
@@ -1194,7 +1218,11 @@ impl System {
         format: u32,
     ) {
         if screen == 0 {
-            GAME_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(prediction) = self.prediction.as_mut() {
+                prediction.swaps += 1;
+            } else {
+                GAME_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         self.gpu
             .set_framebuffer(screen, active, left, right, stride, format);
@@ -1412,7 +1440,7 @@ impl System {
         };
         // what the screen had a presentation ago goes up now, always that
         // one, so each picture stays up as long as the title kept it
-        let show = self.showing[index].replace(now).unwrap_or(now);
+        let show = if self.speculating() { now } else { self.showing[index].replace(now).unwrap_or(now) };
         let (image, scale2) = self.gpu.scaled_picture(show).or_else(|| self.gpu.scaled_picture(now))?;
         if index == 0 && is_new(&mut self.pacing.put_up, (now, false)) {
             DISTINCT_PICTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1687,6 +1715,25 @@ mod tests {
     use kernel::object::KObject;
     use kernel::thread::ThreadStatus;
     use zakuro_cpu::Bus;
+
+    #[test]
+    fn guest_refresh_rate_changes_vblank_without_changing_the_clock() {
+        let mut system = System::new(Config::default());
+        assert_eq!(system.guest_refresh_rate(), 60);
+        assert_eq!(system.run_frame(), FrameOutcome::Completed);
+        assert_eq!(system.cpu.cycles, CYCLES_PER_FRAME);
+        let audio_boundary = system.next_audio_frame;
+        system.set_guest_refresh_rate(120);
+        assert_eq!(system.guest_frame_cycles(), CYCLES_PER_FRAME / 2);
+        assert_eq!(system.next_audio_frame, audio_boundary);
+        assert_eq!(system.run_frame(), FrameOutcome::Completed);
+        assert_eq!(system.run_frame(), FrameOutcome::Completed);
+        assert_eq!(system.cpu.cycles, CYCLES_PER_FRAME * 2);
+        assert_eq!(system.frames, 3);
+        system.set_guest_refresh_rate(0);
+        assert_eq!(system.guest_refresh_rate(), 60);
+        assert_eq!(system.next_frame_boundary, CYCLES_PER_FRAME * 3);
+    }
 
     #[test]
     fn distinct_pictures_follow_the_picture_and_its_between() {

@@ -64,7 +64,17 @@ fn load_dlc(title: &Title, paths: &[std::path::PathBuf]) -> Vec<zakuro_fs::Dlc> 
 /// is what the retail kernel does.
 const STACK_TOP: u32 = SHARED_MEMORY_VADDR;
 
-pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<System, LoadError> {
+pub fn load(path: impl AsRef<std::path::Path>, config: Config) -> Result<System, LoadError> {
+    load_with_patch(path, config, |_, _| None)
+}
+
+/// Patch the effective executable before mapping and validating native functions.
+/// A successful patch returns its minimum BSS allocation in bytes.
+pub fn load_with_patch(
+    path: impl AsRef<std::path::Path>,
+    mut config: Config,
+    patch: impl FnOnce(&Title, &mut Vec<u8>) -> Option<u32>,
+) -> Result<System, LoadError> {
     let mut title = Title::load(path)?;
     log::info!("loaded {}", title.describe());
     let updated = config.update.as_ref().is_some_and(|update| attach_update(&mut title, update));
@@ -116,7 +126,11 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
         _ => exheader.system_mode as u32,
     };
     map_special_pages(&mut system, app_bytes, app_mem_type);
-    let modded = map_code(&mut system, &title)?;
+    let (mut image, external) = crate::mods::code(&title, system.config.data_dir.as_deref())?;
+    let bss = patch(&title, &mut image);
+    let modded = external || bss.is_some();
+    map_code(&mut system, &title, &image, bss.unwrap_or(0))?;
+    drop(image);
     let build = crate::enhancements::build(&title);
     let on = system.config.enhancements.get(&title.program_id()).cloned().unwrap_or_default();
     let mut enhancements = crate::enhancements::cheats(title.program_id(), &build, &on);
@@ -364,9 +378,8 @@ fn map_special_pages(system: &mut System, app_bytes: u32, app_mem_type: u32) {
     );
 }
 
-/// maps the code segments, saying whether a mod changed them.
-fn map_code(system: &mut System, title: &Title) -> Result<bool, LoadError> {
-    let (code, modded) = crate::mods::code(title, system.config.data_dir.as_deref())?;
+/// Map the executable, including any extra BSS requested by a boot patch.
+fn map_code(system: &mut System, title: &Title, code: &[u8], patch_bss: u32) -> Result<(), LoadError> {
     let exheader = &title.exheader;
 
     let segments = [
@@ -427,7 +440,8 @@ fn map_code(system: &mut System, title: &Title) -> Result<bool, LoadError> {
     // BSS starts right where .data's bytes end, in the rest of its last page,
     // and must start zeroed. what does not fit there gets pages of its own.
     let bss_start = exheader.data.address + exheader.data.num_pages * PAGE_SIZE;
-    let bss_end = exheader.data.address + exheader.data.size + exheader.bss_size;
+    let bss_end = (exheader.data.address + exheader.data.size + exheader.bss_size)
+        .max(bss_start.checked_add(patch_bss).ok_or(LoadError::ShortCodeImage)?);
     if bss_end > bss_start {
         let bss_size = zakuro_common::bits::align_up(bss_end - bss_start, PAGE_SIZE);
         let block = system
@@ -458,7 +472,7 @@ fn map_code(system: &mut System, title: &Title) -> Result<bool, LoadError> {
         }
     }
 
-    Ok(modded)
+    Ok(())
 }
 
 fn map_stack(system: &mut System, stack_size: u32) {
@@ -507,6 +521,28 @@ mod tests {
         let path = std::env::temp_dir().join(format!("zakuro-loader-{}-{test}.cxi", std::process::id()));
         std::fs::write(&path, out).unwrap();
         path
+    }
+
+    #[test]
+    fn a_boot_patch_reaches_text_and_additional_bss_without_changing_the_rom() {
+        let game = rom("boot-patch", &[1; 8]);
+        let mut bytes = std::fs::read(&game).unwrap();
+        put(&mut bytes, 0x230, &0x0010_1000u32.to_le_bytes());
+        std::fs::write(&game, &bytes).unwrap();
+        let mut system = load_with_patch(&game, Config::default(), |title, image| {
+            assert_eq!(title.program_id(), PROGRAM_ID);
+            image[0] = 9;
+            image.resize(0x2004, 0);
+            image[0x2000] = 7;
+            Some(0x2000)
+        }).unwrap();
+        let mut read = [0; 1];
+        system.memory.read_bytes(0x0010_0000, &mut read);
+        assert_eq!(read, [9]);
+        system.memory.read_bytes(0x0010_2000, &mut read);
+        assert_eq!(read, [7]);
+        assert_eq!(std::fs::read(&game).unwrap(), bytes);
+        std::fs::remove_file(game).unwrap();
     }
 
     #[test]

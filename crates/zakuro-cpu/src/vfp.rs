@@ -139,6 +139,16 @@ pub fn data_processing(cpu: &mut Cpu, op: u32) -> Option<Exit> {
     // opc3's low bit selects between the pairs (VADD/VSUB, VMUL/VNMUL, ...).
     let negate = bit(op, 6);
 
+    if opc1 == 0b1011 && !negate && !n_bit && !m_bit {
+        let imm = (vn << 4) | vm;
+        if double {
+            cpu.vfp.set_f64(rd, f64::from_bits(expand_immediate(imm, true)));
+        } else {
+            cpu.vfp.set_f32(rd, f32::from_bits(expand_immediate(imm, false) as u32));
+        }
+        return None;
+    }
+
     let operation = match (opc1, negate) {
         (0b0000, false) => Arithmetic::MultiplyAccumulate,
         (0b0000, true) => Arithmetic::MultiplySubtract,
@@ -179,6 +189,17 @@ pub fn data_processing(cpu: &mut Cpu, op: u32) -> Option<Exit> {
         }
     }
     None
+}
+
+fn expand_immediate(imm: u32, double: bool) -> u64 {
+    let b = (imm >> 6) & 1;
+    if double {
+        ((imm as u64 & 0x80) << 56) | (((b ^ 1) as u64) << 62)
+            | (if b != 0 { 0xff_u64 << 54 } else { 0 }) | ((imm as u64 & 0x3f) << 48)
+    } else {
+        (((imm & 0x80) << 24) | ((b ^ 1) << 30)
+            | (if b != 0 { 0x1f << 25 } else { 0 }) | ((imm & 0x3f) << 19)) as u64
+    }
 }
 
 /// debugging aid, RUST_LOG=zakuro_cpu::vfp::nan=trace reports operations
@@ -639,3 +660,24 @@ fn move_pair(cpu: &mut Cpu, op: u32, double: bool) -> Option<Exit> {
 /// kept so the default-NaN bit is not silently dropped when we add strict
 /// NaN propagation.
 pub const _FPSCR_DN: u32 = FPSCR_DN;
+
+#[cfg(test)]
+mod immediate_tests {
+    use super::expand_immediate;
+
+    #[test]
+    fn decodes_immediate_instructions_in_patched_code() {
+        let mut cpu = super::Cpu::new();
+        assert!(super::data_processing(&mut cpu, 0xEEB63A00).is_none());
+        assert!(super::data_processing(&mut cpu, 0xEEB00A07).is_none());
+        assert_eq!(cpu.vfp.get_f32(6), 0.5);
+        assert_eq!(cpu.vfp.get_f32(0), 2.875);
+    }
+
+    #[test]
+    fn expands_vmov_immediates() {
+        assert_eq!(expand_immediate(0x60, false) as u32, 0.5_f32.to_bits());
+        assert_eq!(expand_immediate(0x07, false) as u32, 2.875_f32.to_bits());
+        assert_eq!(expand_immediate(0xf0, true), (-1.0_f64).to_bits());
+    }
+}

@@ -1,10 +1,56 @@
 use std::time::{Duration, Instant};
 
+/// Back off when prediction costs more than a frame. Avoid repeated stutters
+/// on heavy scenes by spacing unsuccessful retries farther apart.
+#[derive(Default)]
+pub(crate) struct RunAheadBudget {
+    cooldown: u32,
+    retry: u32,
+    samples: u32,
+    work: Duration,
+}
+
+impl RunAheadBudget {
+    pub fn ready(&mut self) -> bool {
+        if self.cooldown == 0 { return true; }
+        self.cooldown -= 1;
+        false
+    }
+
+    pub fn record(&mut self, work: Duration) {
+        self.work += work;
+        self.samples += 1;
+        if self.samples == 6 || work > Duration::from_millis(35) {
+            if self.work > Duration::from_millis(100) || work > Duration::from_millis(35) {
+                self.retry = (self.retry * 2).clamp(180, 1800);
+                self.cooldown = self.retry;
+            } else {
+                self.retry = 0;
+            }
+            self.samples = 0;
+            self.work = Duration::ZERO;
+        }
+    }
+}
+
+#[test]
+fn run_ahead_recovers_after_sustained_overload() {
+    let mut budget = RunAheadBudget::default();
+    for _ in 0..12 { budget.record(Duration::from_millis(10)); }
+    assert!(budget.ready());
+    for _ in 0..6 { budget.record(Duration::from_millis(20)); }
+    for _ in 0..180 { assert!(!budget.ready()); }
+    assert!(budget.ready());
+    budget.record(Duration::from_millis(45));
+    for _ in 0..360 { assert!(!budget.ready()); }
+    assert!(budget.ready());
+}
+
 /// Guest cycles measure game-clock progress even when presentation skips or repeats pictures.
-pub(crate) fn emulation_rates(cycles: u64, elapsed: Duration) -> (f64, f64) {
+pub(crate) fn emulation_rates(cycles: u64, elapsed: Duration, frame_cycles: u64) -> (f64, f64) {
     if elapsed.is_zero() { return (0.0, 0.0); }
     let cycles_per_second = cycles as f64 / elapsed.as_secs_f64();
-    (cycles_per_second / zakuro_core::CYCLES_PER_FRAME as f64, cycles_per_second / 268_111_856.0 * 100.0)
+    (cycles_per_second / frame_cycles as f64, cycles_per_second / 268_111_856.0 * 100.0)
 }
 
 /// Keep alternating heavy/cheap guest ticks on the same timeline, with at most one step of debt.
@@ -49,9 +95,12 @@ mod tests {
 
     #[test]
     fn speed_comes_from_guest_time_not_present_count() {
-        assert_eq!(emulation_rates(0, Duration::ZERO), (0.0, 0.0));
+        assert_eq!(emulation_rates(0, Duration::ZERO, zakuro_core::CYCLES_PER_FRAME), (0.0, 0.0));
+        let (fps, speed) = emulation_rates(268_111_856, Duration::from_secs(1), zakuro_core::CYCLES_PER_FRAME / 2);
+        assert!(fps > 119.0 && fps < 120.0);
+        assert_eq!(speed, 100.0);
         for speed in [1, 3, 4] {
-            let (fps, percent) = emulation_rates(268_111_856 * speed, Duration::from_secs(1));
+            let (fps, percent) = emulation_rates(268_111_856 * speed, Duration::from_secs(1), zakuro_core::CYCLES_PER_FRAME);
             assert!((percent - speed as f64 * 100.0).abs() < 0.0001);
             assert!((fps - 268_111_856.0 / zakuro_core::CYCLES_PER_FRAME as f64 * speed as f64).abs() < 0.0001);
         }

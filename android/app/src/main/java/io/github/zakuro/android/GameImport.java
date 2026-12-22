@@ -20,8 +20,8 @@ final class GameImport {
     /** Held around every read or change of an import pointer, and around deleting anything the pointers could name. */
     static final Object POINTER_LOCK = new Object();
     static final String NO_SPACE = "Ran out of free space while copying. No game files were changed.";
-    static final String NEEDS_NATIVE_CODE = "No native code (title.so) found. This version needs it to add a game. "
-            + "Add the folder that has the game's title.so, or use the nightly build, which can add a game without it. No files were copied.";
+    static final String NEEDS_NATIVE_CODE = "No native code (title.so) found. "
+            + "Add the folder with the game's title.so or enable Build native code. No files were copied.";
     private static Boolean nightly;
     /**
      * Whether this is the nightly build (versionName X.Y.Z-nightly or X.Y.Z-nightly.YYYYMMDD). Features not yet seen working on a
@@ -34,9 +34,11 @@ final class GameImport {
         }
         return nightly;
     }
-    /** Stable builds refuse a game folder without native code before anything is copied (nightly only: ROM-only import). */
-    static void requireNativeCode(ImportPlan plan, boolean nightly) throws IOException {
-        if (plan.files.stream().noneMatch(item -> item.destination.startsWith("code/")) && !nightly) throw new IOException(NEEDS_NATIVE_CODE);
+    /** A supplied library for either engine wins over automatic compilation. */
+    static boolean shouldBuild(ImportPlan plan, boolean nightly, boolean buildIfMissing) throws IOException {
+        if (plan.files.stream().anyMatch(item -> item.destination.startsWith("code/"))) return false;
+        if (!buildIfMissing && !nightly) throw new IOException(NEEDS_NATIVE_CODE);
+        return buildIfMissing;
     }
     /** Free space that must remain after an import or replacement: the larger of 256 MiB and 5% of what is copied. */
     static long margin(long bytes) { return Math.max(256L << 20, bytes / 20); }
@@ -175,15 +177,20 @@ final class GameImport {
         return install(context, tree, true, progress);
     }
     static String install(android.content.Context context, Uri tree, boolean includeTextures, Progress progress) throws Exception {
+        return install(context, tree, includeTextures, progress, null);
+    }
+    static String install(android.content.Context context, Uri tree, boolean includeTextures, Progress progress, java.util.function.Consumer<String> buildProgress) throws Exception {
         DocumentsSource source = new DocumentsSource(context.getContentResolver(), tree);
         ImportPlan plan = ImportPlan.inspect(source, DocumentsContract.getTreeDocumentId(tree), includeTextures);
-        requireNativeCode(plan, nightly(context));
+        boolean build = shouldBuild(plan, nightly(context), buildProgress != null);
         File imports = new File(context.getFilesDir(), "imports");
         File stage = new File(imports, UUID.randomUUID().toString());
         plan.checkDestination(stage);
         long available = new StatFs(context.getFilesDir().getAbsolutePath()).getAvailableBytes();
         if (plan.bytes > Math.max(0, available - margin(plan.bytes)))
             throw new IOException("Not enough free space for this game and its selected files. No files were copied.");
+        if (build && buildSpace(plan.rom.size) > available - plan.bytes)
+            throw new IOException("Not enough space for the game and build. No files were copied.");
         // No staging or save directories are created until all source checks pass.
         mkdir(imports); Files.createDirectory(stage.toPath());
         boolean keepStage = false;
@@ -191,7 +198,12 @@ final class GameImport {
             copy(source, plan, stage, progress);
             File rom = new File(stage, "game/game.3ds"), executable = new File(stage, "code/title.so");
             if (!plan.titleId.equals(title(rom)) || (plan.code != null && !arm64(executable))) throw new IOException("The source changed during import");
-            if (plan.code != null) {
+            if (build) {
+                checkBuildSpace(context, rom);
+                mkdir(executable.getParentFile());
+                DeviceCompiler.build(context, rom, executable, buildProgress);
+            }
+            if (build || plan.code != null) {
                 try (SeekableByteChannel channel = Files.newByteChannel(executable.toPath())) { NativeLibrary.inspect(channel).requireCompatible(); }
                 if (!executable.setReadOnly()) throw new IOException("Cannot secure title.so");
             }
@@ -249,7 +261,34 @@ final class GameImport {
             public List<ImportPlan.Entry> children(String ignored) { return Collections.emptyList(); }
             public SeekableByteChannel open(String ignored) throws IOException { return openDocument(resolver, uri); }
         };
+        return replaceCode(context, id, version, source, progress, false);
+    }
+    static long buildSpace(long romBytes) { return Math.max(2L << 30, romBytes); }
+    private static void checkBuildSpace(android.content.Context context, File rom) throws IOException {
+        if (context.getFilesDir().getUsableSpace() < buildSpace(rom.length()))
+            throw new IOException("Not enough free space to build. Free at least 2 GB or the size of your ROM, whichever is larger.");
+    }
+    static String buildCode(android.content.Context context, String id, java.util.function.Consumer<String> progress) throws Exception {
+        validId(id); File version = active(context, id);
+        File rom = new File(version, "game/game.3ds");
+        if (!id.equals(title(rom))) throw new IOException("The imported ROM is invalid.");
+        File workspace = new File(context.getFilesDir(), "device-build-" + UUID.randomUUID());
+        checkBuildSpace(context, rom);
+        mkdir(workspace);
+        File output = new File(workspace, "title.so");
+        try {
+            DeviceCompiler.build(context, rom, output, progress);
+            ImportPlan.Source source = new ImportPlan.Source() {
+                public List<ImportPlan.Entry> children(String ignored) { return Collections.emptyList(); }
+                public SeekableByteChannel open(String ignored) throws IOException { return Files.newByteChannel(output.toPath()); }
+            };
+            progress.accept("Checking and installing built native code…");
+            return replaceCode(context, id, version, source, null, true);
+        } finally { remove(workspace); }
+    }
+    private static String replaceCode(android.content.Context context, String id, File version, ImportPlan.Source source, Progress progress, boolean built) throws Exception {
         ImportPlan plan = ImportPlan.nativeCode(source, new ImportPlan.Entry("code", "title.so", false, -1), id);
+        if (built && !plan.files.get(0).destination.equals("code/title.so")) throw new IOException("Build did not produce standard native code.");
         String slot = plan.files.get(0).destination; // title.so, or low-performance mode's own
         File stage = componentStage(context, plan, new File(version, slot).length());
         try {

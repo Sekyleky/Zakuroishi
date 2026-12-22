@@ -95,6 +95,7 @@ fn images(system: &System) -> Images {
 impl System {
     /// the console as it is, between frames, as a saved state.
     pub fn save_state(&mut self) -> Result<Vec<u8>, String> {
+        self.discard_prediction()?;
         // what the host's GPU drew comes down first, so that memory holds
         // all of it
         let linear_base = self.kernel.linear_base;
@@ -155,6 +156,7 @@ impl System {
     /// puts the console back as a saved state had it. nothing changes when
     /// the state is not one this game and this Zakuro can take.
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.discard_prediction()?;
         self.idle_interrupted(true);
         self.spin.forget();
         let mut reader = Reader(bytes);

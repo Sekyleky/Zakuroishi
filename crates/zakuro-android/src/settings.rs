@@ -229,6 +229,8 @@ pub struct Advanced {
     pub speed_limit: i32,
     pub fast_forward_speed: i32,
     pub frame_cap: i32,
+    /// Speculate one frame ahead to reduce game input latency.
+    pub run_ahead: bool,
     pub slider_3d: f32,
     pub stereo: StereoMode,
     pub stereo_swap: bool,
@@ -293,6 +295,7 @@ pub struct Advanced {
     pub room_name: String,
     pub room_password: String,
     pub enhancements: Vec<String>,
+    pub game_mods: String,
 }
 impl Default for Advanced {
     fn default() -> Self {
@@ -362,6 +365,7 @@ impl Default for Advanced {
             speed_limit: 100,
             fast_forward_speed: 150,
             frame_cap: 60,
+            run_ahead: false,
             slider_3d: 0.0,
             stereo: StereoMode::Off,
             stereo_swap: false,
@@ -398,6 +402,7 @@ impl Default for Advanced {
             room_name: String::new(),
             room_password: String::new(),
             enhancements: Vec::new(),
+            game_mods: String::new(),
         }
     }
 }
@@ -651,6 +656,8 @@ mod tests {
         assert!(settings.frame_generation_rest && !Advanced::parse(r#"{"frame_generation_rest":false}"#).unwrap().frame_generation_rest);
         assert!(settings.frame_generation_prebuild && !Advanced::parse(r#"{"frame_generation_prebuild":false}"#).unwrap().frame_generation_prebuild);
         assert!(!settings.request_wait_idle);
+        assert!(!settings.run_ahead);
+        assert!(Advanced::parse(r#"{"run_ahead":true}"#).unwrap().run_ahead);
         assert!(Advanced::parse(r#"{"request_wait_idle":true}"#).unwrap().request_wait_idle);
         assert!(!settings.short_vsync_queue);
         assert!(Advanced::parse(r#"{"short_vsync_queue":true}"#).unwrap().short_vsync_queue);

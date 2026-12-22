@@ -81,6 +81,7 @@ final class GameSettings {
         number("Performance", "speed_limit", "Game speed limit (%)", 100, 0, 400, "100% runs at the game's intended speed. Higher values allow faster emulation; 0 removes the limit. Actual speed depends on the device and game."),
         number("Performance", "fast_forward_speed", "Fast-forward speed (hold button, %)", 150, 0, 400, "Hold your mapped Fast-forward button for this speed. Release it to restore the normal speed setting. 0 is unlimited."),
         number("Performance", "frame_cap", "Frame rate cap", 60, 0, 240, "Limits pictures presented per second. Zero is unlimited. This does not speed up the game's clock."),
+        flag("Performance", "run_ahead", "Run-ahead (1 frame)", false, "Experimental. Predicts one frame to reduce input delay at normal speed. Costs CPU and GPU time. Unavailable with 120 FPS mods, frame generation, interpolation or texture dumping. Restart to apply."),
         flag("Advanced", "vsync_pacing", "Pace to display refresh (vsync)", true, "At normal speed and the 60 FPS cap, present on each display refresh for even frame times; fast-forward still presents freely. Turn off to present without waiting, as before. Takes effect immediately."),
         flag("Advanced", "request_wait_idle", "Service requests wait for the reply even when idle", false, "Off: a request to a system service is answered at once when no other game thread could run, so the core no longer waits on the GPU for every request. On brings back the old wait, to compare. Requires restart."),
         flag("Advanced", "short_vsync_queue", "Vsync: show frames sooner", false, "With vsync pacing, keep fewer finished frames queued for the display. On a custom Turnip driver the picture shows about 17 ms sooner; the system driver gains nothing and stutters slightly more. Takes effect immediately."),
@@ -189,6 +190,15 @@ final class GameSettings {
     boolean textures;
     final Map<String, Object> values = new LinkedHashMap<>();
     final Map<String, String> controllerBindings = new LinkedHashMap<>();
+    static final List<String> MOD_IDS = Arrays.asList("fps60", "fps120", "wide169", "widefade", "freecam", "nolod");
+    final Set<String> gameMods = new LinkedHashSet<>();
+    void toggleMod(String mod, boolean on) {
+        if (!MOD_IDS.contains(mod)) return;
+        if (on) {
+            if (mod.startsWith("fps")) gameMods.removeIf(id -> id.startsWith("fps"));
+            gameMods.add(mod);
+        } else gameMods.remove(mod);
+    }
     final Set<String> enhancements = new LinkedHashSet<>();
 
     /**
@@ -227,6 +237,8 @@ final class GameSettings {
             Object own = prefs.get(id + ".advanced." + setting.key);
             settings.values.put(setting.key, own == null ? settings.inherited(setting) : setting.normalize(own));
         }
+        Object mods = prefs.get(id + ".advanced.game_mods");
+        if (!id.equals(DEFAULTS) && mods instanceof String) for (String mod : ((String) mods).split("\\+")) settings.toggleMod(mod, true);
         Object enabled = prefs.get(id + ".advanced.enhancements");
         if (enabled instanceof Set<?>) for (Object value : (Set<?>) enabled)
             if (value instanceof String && !((String) value).isEmpty() && ((String) value).length() <= 120 && settings.enhancements.size() < 32)
@@ -275,7 +287,7 @@ final class GameSettings {
     }
     GameSettings copy() {
         GameSettings result = new GameSettings(id); result.base = base; result.driver = driver; result.name = name; result.resolution = resolution; result.textures = textures;
-        result.controllerBindings.putAll(controllerBindings); result.values.putAll(values); result.enhancements.addAll(enhancements); return result;
+        result.controllerBindings.putAll(controllerBindings); result.values.putAll(values); result.enhancements.addAll(enhancements); result.gameMods.addAll(gameMods); return result;
     }
     boolean flag(String key) { return Boolean.TRUE.equals(values.get(key)); }
     float number(String key) { return ((Number) values.get(key)).floatValue(); }
@@ -297,6 +309,7 @@ final class GameSettings {
         for (Map.Entry<String,String> binding : controllerBindings.entrySet()) bindings.add(binding.getKey() + "=" + binding.getValue());
         if (controllerBindings.equals(inheritedBindings())) edit.remove(id + ".advanced.controller_bindings");
         else edit.putStringSet(id + ".advanced.controller_bindings", bindings);
+        if (!id.equals(DEFAULTS)) edit.putString(id + ".advanced.game_mods", String.join("+", gameMods));
         edit.putStringSet(id + ".advanced.enhancements", new HashSet<>(enhancements));
         // Complete before handing control to the separate game process or restarting its runtime.
         if (!edit.commit()) throw new IllegalStateException("Could not save game settings");
@@ -363,6 +376,7 @@ final class GameSettings {
             if (!nativeCode && setting.key.equals("aot")) value = false;
             if (value instanceof String) quote(out, (String) value); else out.append(value);
         }
+        out.append(",\"game_mods\":"); quote(out, String.join("+", gameMods));
         out.append(",\"controller_bindings\":{"); boolean bindingFirst = true;
         for (Map.Entry<String,String> binding : controllerBindings.entrySet()) {
             if (!bindingFirst) out.append(','); bindingFirst = false;

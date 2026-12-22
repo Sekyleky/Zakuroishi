@@ -140,6 +140,9 @@ try {
         '--pg-conf',"$work/r8.pro",'--pg-map-output',($apk -replace '\.apk$','.map'),'--output',"$work/dex","$work/classes.jar")
     # Windows aapt2 emits backslashes in nested asset names; jar writes portable ZIP paths.
     New-Item -ItemType Directory -Force "$work/assets/licenses" | Out-Null
+    Invoke-Tool 'py.exe' @('-3',"$PSScriptRoot/provision-mods.py",'--output',"$work/assets/mods")
+    $llvm = & "$PSScriptRoot/provision-llvm.ps1" (Join-Path $out 'toolchain-cache')
+    Copy-Item -LiteralPath $llvm -Destination "$work/assets/llvm-18.1.8-android.tar.zst"
     foreach ($license in @('ADRENOTOOLS','LINKERNSBYPASS','LSFG','ZAKURO')) {
         Copy-Item -LiteralPath "$repo/android/app/src/main/assets/licenses/$license.txt" -Destination "$work/assets/licenses/$license.txt"
     }
@@ -202,8 +205,11 @@ try {
         $entries = @($archive.Entries | ForEach-Object FullName)
         if ('lib/arm64-v8a/libzakuro_android.so' -notin $entries) { throw 'Native library missing' }
         $allowedAssets = @('assets/licenses/ADRENOTOOLS.txt','assets/licenses/LINKERNSBYPASS.txt','assets/licenses/LSFG.txt','assets/licenses/ZAKURO.txt',
-            'assets/licenses/POCKETNATIVE.txt','assets/licenses/POCKETNATIVE-CREDITS.txt','assets/licenses/MPLUSROUNDED.txt')
-        if (@($entries | Where-Object { $_ -match '^assets/' -and $_ -notmatch '^assets/titles/(patches\.txt|[0-9A-F]{16}/(profile\.toml|patches\.txt|shaders\.txt))$' -and !$_.EndsWith('/') -and $_ -notin $allowedAssets }).Count) { throw 'Unexpected bundled assets' }
+            'assets/licenses/POCKETNATIVE.txt','assets/licenses/POCKETNATIVE-CREDITS.txt','assets/licenses/MPLUSROUNDED.txt',
+            'assets/llvm-18.1.8-android.tar.zst')
+        if ('assets/mods/ATTRIBUTION.txt' -notin $entries -or 'assets/mods/LICENSE.txt' -notin $entries) { throw 'Mod assets missing' }
+        if ('assets/llvm-18.1.8-android.tar.zst' -notin $entries) { throw 'LLVM archive missing' }
+        if (@($entries | Where-Object { $_ -match '^assets/' -and $_ -notmatch '^assets/mods/((ATTRIBUTION|LICENSE)\.txt|[0-9A-F]{16}/(options\.txt|[a-z0-9]+/(mod\.ini|code(_rev0|_pr)?\.ips)))$' -and $_ -notmatch '^assets/titles/(patches\.txt|[0-9A-F]{16}/(profile\.toml|patches\.txt|shaders\.txt))$' -and !$_.EndsWith('/') -and $_ -notin $allowedAssets }).Count) { throw 'Unexpected bundled assets' }
         if (@($entries | Where-Object { $_ -match '\.(dll|spv|dxbc)$' }).Count) { throw 'Shader or DLL files in the APK' }
         if ('lib/arm64-v8a/libzakuro_lowpower.so' -notin $entries) { throw 'Low-performance engine missing' }
         if ('lib/arm64-v8a/liblsfg_bridge.so' -notin $entries) { throw 'Frame generation bridge missing' }
