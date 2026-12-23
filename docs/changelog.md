@@ -2,66 +2,27 @@
 
 ## 0.9.0 — Low-performance mode, built-in mods and one full build (2026-12-24)
 
-Release notes: [0.9.0](releases/android-0.9.0.md). It installs over 0.8.3 and keeps games, settings
-and saves.
+Release notes: [0.9.0](releases/android-0.9.0.md). Installs over 0.8.3 and keeps games, settings and saves.
+Low-performance mode comes from [Pocket Native](https://github.com/whovian64/pocket-native) (MIT), whose
+authors are credited in `lowpower/CREDITS.md` and in the app.
 
-- **One full build:** online artwork, local wireless rooms, the in-app updater, interpreter mode and Pin
-  to home screen, until now in the nightly build only, are in this release. The app therefore has network
-  permission, and imported native game code runs with that access too. See [SECURITY](../SECURITY.md#network).
-  Not tested on a device: a real update install, local wireless play, live online artwork, Pin to home
-  screen.
-- **Native code for built-in mods:** **Advanced → Compile built-in mods** (default Auto) and **Build mod
-  code…** under the game's native code. On an AYN Thor, Super Mario 3D Land World 1-1 at 1x: CPU time per
-  frame fell from 14.8 to 11.0 ms. Building that mod code took about 2 minutes.
-- **120 FPS mods that can also run at 60** drop to 60 until the next start when the device cannot keep up.
-  On an AYN Thor, Super Mario 3D Land (World 1-1, 1x) drops to 60 and holds full speed instead of running
-  in slow motion; 120 FPS is still not reached.
-- **Pause menu:** the in-game pause menu and its windows follow the Glass or Simple look. Checked in both on an AYN Thor.
-- **Delay second display by one frame** (Display, off by default) reduces waiting for the GPU. On an AYN Thor, Rhythm Paradise Megamix's first drum tutorial at 3x (30 s each): off 59.1 FPS with 321 slow frames, on 59.4 FPS with 80 slow frames; waiting for the display fell from 9.1 to 2.5 ms.
-  Recommended for that game at 3x.
-- **Fewer hangs:** asking for a system applet that cannot start, or cancelling a library applet (Yo-kai
-  Watch 2 does this at start), no longer leaves a game waiting. Not tried with the games.
-
-New from [Pocket Native](https://github.com/whovian64/pocket-native) (MIT), whose authors are credited in
-`lowpower/CREDITS.md` and in the app:
-
-- Low-performance mode: a game with an update or DLC now gets a copy of its save and a question before it starts, and game code built for another game is refused.
-- **Low-performance mode** (per game, off by default): runs a game with Pocket Native's engine, for handhelds too
-  slow for the normal mode or without Vulkan 1.3. OpenGL ES 3.1 tuned for Mali GPUs, or Vulkan with a custom
-  driver, and game code written mostly as ARM64. It needs game code built for it, on the device (below),
-  with `tools/build-low-title.ps1` or by Pocket Native itself. In-game saves are shared with the normal mode (fixed: an
-  older import that keeps its saves in its own folder showed empty files in this mode); save
-  states, updates and DLC are not. A game with an update or DLC gets a copy of its save and a warning
-  before this mode starts it. See [docs/android.md](android.md#low-performance-mode).
-- **Build native code on the device:** **Build on device** and **Add games** make a game's code from your
-  decrypted ROM, no PC needed, for the normal mode or, with the mode on, for low-performance mode. A build
-  carries on when you leave the app, shows its progress in a notification and can be cancelled.
-- **Low-performance setup** is offered on first launch on slower devices. On devices without Vulkan 1.3,
-  the setup explains why normal mode is unavailable and offers the low-performance option.
-  This recommendation has only been checked in a simulated setup.
-- **Look and backgrounds:** **Appearance → Look** switches between Glass and Simple (flat and light, for low-performance devices), and **Appearance →
-  Background** offers Galaxy, Gems, OLED black, white, or your own picture or looping video. The bottom
-  screen gets its own background selector when a second display is connected.
-- **Controller navigation** keeps Settings open when you press A after using touch. The first press
-  brings the focus ring back. Descriptions in Game options and Saves wrap onto multiple lines.
-- **Built-in game mods:** frame-rate, 16:9, free-camera and model-detail patches for 13 games, off by
-  default, in a game's **Settings → Mods**. See [docs/android.md](android.md#built-in-game-mods).
-- **Run-ahead (1 frame)**, off by default: predicts the next picture from the current input, at extra CPU
-  and GPU cost. Settings > Performance.
-- **Updates and builds:** an update is downloaded only after you choose Install, a failed update check is
-  retried, **Cancel build** is in the Menu, and the save export is labelled **Saves**.
-- **True widescreen:** with a 16:9 or 21:9 top screen, 3D scenes show more at the sides instead of being
-  stretched. Menus and text still stretch. On by default for wide shapes, Settings > Display.
-- **Amiibo:** your own dumps from `files/amiibo`, picked in the pause menu. What games write is kept beside
-  them, the dumps never change.
-- **60 FPS and No Outlines for more versions of games,** found by the game's code instead of by its version.
-- **Lighter render passes:** fewer, cheaper render passes for mobile GPUs, with the same picture. Settings >
-  Advanced.
-- **Saves:** a game whose save finds no storage left is told so, and so are you, instead of carrying on as if
-  it saved. Saved files are written through to storage when the game closes them.
-- **Games:** Rhythm Paradise Megamix no longer returns to save selection after you pick a slot, Mario Kart 7
-  finds a Mii, Monster Hunter 3 Ultimate's extra data calls work, games can read other
-  games' saves (Fantasy Life), and homebrew sees a missing SD card file as missing.
+- **One full build:** online artwork, local wireless rooms, the in-app updater, interpreter mode and Pin to home screen are in; the app now has [network permission](../SECURITY.md#network).
+- **Low-performance mode** (per game, off by default) for slower handhelds or those without Vulkan 1.3, offered on first launch on slower devices.
+- **Build native code on the device**, for either mode, no PC needed.
+- **Shared in-game saves** between the two modes, with a save copy and a warning for games with updates or DLC.
+- **Built-in game mods** (frame rate, 16:9, free camera, model detail) for 13 games, with 60 FPS and No Outlines for more game versions.
+- **Native code for mods** (Compile built-in mods, default Auto).
+- **120 FPS mods that can run at 60** drop to 60 when the device cannot keep up.
+- **True widescreen** for 16:9 and 21:9 top screens.
+- **Amiibo** from your own dumps.
+- **Run-ahead** (off by default) and **Delay second display by one frame** (off by default).
+- **Lighter render passes** for mobile GPUs.
+- **Glass or Simple look** and new backgrounds, also in the in-game pause menu.
+- **Ocarina of Time 3D at 120 FPS** holds full speed outdoors.
+- **Rhythm Paradise Megamix** no longer returns to save selection.
+- **Game fixes** for Mario Kart 7 (Mii), Monster Hunter 3 Ultimate, Fantasy Life, homebrew and system applets.
+- **Saves:** you are told when storage is full.
+- **Controls:** Settings stays open when you press A after using touch.
 
 ## 0.8.3 — Games on the bottom screen (2026-12-20)
 

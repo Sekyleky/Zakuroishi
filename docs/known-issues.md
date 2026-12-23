@@ -14,6 +14,18 @@ Entries that name an older version describe the build tested at the time.
   Land World 1-1 at 1x: it holds full speed at 60, but does not reach 120 (CPU 11.0 ms per frame, 8.3
   needed).
 - With very large system text, some descriptions are cut off.
+- The slower-device suggestion at first launch is an estimate.
+- Native code for mods is built from the base game. With a game update installed it may not be used; the
+  mod then runs as before, without the speed-up.
+- Built-in mods were tried in one scene or a short stretch of play, not every game. 16:9 in Super Mario 3D
+  Land slightly stretches the 2D HUD. Mario Kart 7 16:9 was refused on the version tried, and its 120 FPS
+  was not checked.
+- True widescreen was not checked across games; things can pop in at the edges. You can turn it off.
+- Rhythm Paradise Megamix was tried up to the first drum tutorial, which dips below full speed at 3x and
+  held 60 FPS at 1x.
+- Run-ahead has shown no measured gain.
+- Not checked: Cancel build from the Menu (the notification's Cancel is the other way), some Appearance
+  choices, and a real full-storage save failure.
 
 ## Not tested
 
