@@ -164,7 +164,9 @@ fn open_library(system: &System, title: &Title) -> Result<Option<(crate::recompi
     let Some(path) = system.config.recompiled.clone().or_else(|| installed(system, title)) else { return Ok(None) };
     let path = if path.is_dir() { path.join(recomp_abi::library_name(title.program_id())) } else { path };
     let opened = crate::recompiled::Library::open(&path).and_then(|library| {
-        if library.needs_fastmem() && system.memory.fastmem().is_null() {
+        if title.code().is_ok_and(|code| !library.made_for(title.program_id(), &code)) {
+            Err("it was built for another game or another version of this one, build it again".to_owned())
+        } else if library.needs_fastmem() && system.memory.fastmem().is_null() {
             Err("it was built for fastmem, which this host has no view for".to_owned())
         } else {
             Ok(library)
@@ -172,7 +174,7 @@ fn open_library(system: &System, title: &Title) -> Result<Option<(crate::recompi
     });
     match opened {
         Ok(library) => Ok(Some((library, path))),
-        Err(error) if error.contains("of the interface") => {
+        Err(error) if error.contains("of the interface") || error.contains("another version") => {
             Err(LoadError::Library(format!("could not load {}, {error}", path.display())))
         }
         Err(error) => {

@@ -160,11 +160,15 @@ pub struct Unit<'a> {
     pub analysis: &'a Analysis,
 }
 
+/// set by the Android app, which builds in-process and has no environment to set RECOMP_A64 in.
+pub static A64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// the C sources for the units, the executable first, as file names and
 /// contents. the overrides take the place of the functions they replace,
 /// which overrides.h lets them still call.
 pub fn generate(units: &[Unit], overrides: &[Override]) -> Vec<(String, String)> {
-    generate_with(units, overrides, std::env::var_os("RECOMP_A64").is_some_and(|value| value == "1"))
+    let a64 = A64.load(std::sync::atomic::Ordering::Relaxed) || std::env::var_os("RECOMP_A64").is_some_and(|value| value == "1");
+    generate_with(units, overrides, a64)
 }
 
 /// generate, with the executable's ARM functions also written as AArch64

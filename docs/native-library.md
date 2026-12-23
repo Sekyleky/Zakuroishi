@@ -8,11 +8,11 @@ the app's private process and can access the app's files and saves.
 ## Importing without native code
 
 With **Build native code if missing** enabled, the app compiles the decrypted base
-ROM for the standard engine and validates the resulting library before activation.
+ROM, for the standard engine or for low-performance mode as the game's setting asks, and validates the resulting library before activation.
 The bundled LLVM tools come from [Pocket Native 0.7.1](https://github.com/whovian64/pocket-native/releases/tag/v0.7.1).
 Translation uses Zakuroishi's pinned 3dsrecomp and its ABI 8 interface.
 
-In nightly builds, turn that option off to import a ROM alone. The game then runs
+Turn that option off to import a ROM alone. The game then runs
 in the slower interpreter. Measured once on
 the single test device, one scene each, interpreter only (the `aot` switch off on games
 that have native code):
@@ -76,9 +76,10 @@ from 3dsrecomp. From 0.4.0 on, the commit is also pinned in `Cargo.toml`.
 
 An ABI-4 library runs on 0.2.0 and later without svcs in place; rebuild it to get ABI 5.
 Releases before 0.1.4 are not covered here. Pocket Native's own libraries (they export
-`recomp_fastmem`) never run in the normal mode. Up to 0.8.3 they were rejected; from 0.8.4 on
-they are imported as the code for
+`recomp_fastmem`) never run in the normal mode. Up to 0.8.3 they were rejected; later releases
+import them as the code for
 [Low-performance mode](android.md#low-performance-mode), interface 5 to 9, beside the normal code.
+The app can also build that code itself: **Build on device** with the mode on.
 
 ## Build matching code safely
 

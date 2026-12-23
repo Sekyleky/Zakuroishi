@@ -45,13 +45,13 @@ Games run faster with their code recompiled ahead of time by [3dsrecomp](https:/
 
 --recompiled points it at another library, and --interpreter runs everything in the interpreter.
 
-You can use mods too. I kept the same folders Luma3DS and Azahar use, so if a mod works there, it should work here as it is. Each game has its own folder, `mods/<title ID>/`, inside Zakuro's data folder (`~/.local/share/zakuro/mods/` on Linux, `%APPDATA%\zakuro\mods\` on Windows), and the Mods button next to the game in the library opens it for you:
+You can use mods too. I kept the same folders Luma3DS uses, so if a mod works there, it should work here as it is. Each game has its own folder, `mods/<title ID>/`, inside Zakuro's data folder (`~/.local/share/zakuro/mods/` on Linux, `%APPDATA%\zakuro\mods\` on Windows), and the Mods button next to the game in the library opens it for you:
 
 - `romfs/` is for files that replace the game's own, or add new ones.
 - `romfs_ext/` is for .ips and .bps patches to the game's files, and .stub files to remove one.
 - `code.bin`, `code.ips` or `code.bps`, in the folder or in `exefs/`, change the game's code.
 - `exheader.bin`, in the game's folder, replaces the game's exheader, which code mods that make the game's code longer come with.
-- `textures/` is for texture packs made for Citra or Azahar. Put in it what the pack puts in `load/textures/<title ID>/`, its pack.json and its folders of PNGs.
+- `textures/` is for texture packs made for Citra. Put in it what the pack puts in `load/textures/<title ID>/`, its pack.json and its folders of PNGs.
 
 If your mod changes the game's code, recompile the game with the mod already in its folder, and everything keeps running at full speed. Otherwise the parts the mod touches go through the interpreter and run slower, and if you recompiled the game before 0.2.19, the whole game goes through it until you recompile it again.
 
@@ -59,7 +59,7 @@ Texture packs need "Draw the 3D on the GPU", which is on by default. Their pictu
 
 Got updates or DLC for a game? Just drop them in the same folder as your games and Zakuro figures out which game they belong to, and uses them when you play it. They need to be decrypted, same as the games. If you have more than one update for the same game, it picks the newest. And if you recompiled the game before adding its update, recompile it again, or the parts the update changed will run slower.
 
-Cheats work too, the same files Citra and Azahar use, so if you already have them there, just copy them over to the cheats folder in Zakuro's data folder. You can also turn them on and off, or paste a new one, from the Cheats button in the menu while you're playing.
+Cheats work too, the same files Citra uses, so if you already have them there, just copy them over to the cheats folder in Zakuro's data folder. You can also turn them on and off, or paste a new one, from the Cheats button in the menu while you're playing.
 
 For some games, the Cheats window also has a 60 FPS switch. It's a code someone from the community made (their name is right there), and I only list it for the exact version of the game I tested it on, so it might not show up for your copy. One thing to know: most of these games count time in frames, so with 60 FPS on, the whole game runs twice as fast too. Great for grinding in Pokémon, maybe less so for everything else.
 

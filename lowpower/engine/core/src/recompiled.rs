@@ -408,6 +408,11 @@ impl Library {
         self.code.knows_modules()
     }
 
+    /// whether the library was built from this game's code.
+    pub fn made_for(&self, program_id: u64, code: &[u8]) -> bool {
+        self.code.made_for(program_id, code)
+    }
+
     /// the hash of the module called name the library was built from.
     pub fn module_hash(&self, name: &str) -> Option<u64> {
         self.code.module_hash(name)

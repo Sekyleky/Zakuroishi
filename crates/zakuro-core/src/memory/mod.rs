@@ -781,7 +781,7 @@ impl Memory {
     }
 
     #[inline(always)]
-    fn page_read(&self, addr: VAddr) -> Option<&[u8]> {
+    pub(crate) fn page_read(&self, addr: VAddr) -> Option<&[u8]> {
         let ptr = self.read_table[(addr >> PAGE_BITS) as usize];
         if ptr.is_null() {
             return None;

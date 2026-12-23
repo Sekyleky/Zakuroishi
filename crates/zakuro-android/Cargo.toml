@@ -14,6 +14,7 @@ serde_json = "1"
 sha2 = "0.10"
 
 [dev-dependencies]
+recomp3ds = { git = "https://github.com/fearkov/3dsrecomp", rev = "730fbac3b104a904d1a3d2faab8b3c903fad7a09", version = "0.1.0" }
 zakuro-gpu = { path = "../zakuro-gpu", default-features = false }
 zakuro-core = { path = "../zakuro-core" }
 zakuro-fs = { path = "../zakuro-fs", features = ["testing"] }

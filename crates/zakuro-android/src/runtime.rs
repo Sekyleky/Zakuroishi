@@ -3,7 +3,7 @@ use crate::{
     bridge::{self, Command},
     geometry,
     input::Input,
-    pacing::{emulation_rates, held_at_60, next_deadline, outruns_60, PACE_WINDOW},
+    pacing::{may_add_pictures, SlowWatch, emulation_rates, held_at_60, next_deadline, outruns_60, PACE_WINDOW},
     presentation::cpu_pixels,
     platform,
     sensors::Sensors,
@@ -108,6 +108,7 @@ impl Surface {
         self.presenter.set_orientation(geometry::orientation(settings));
         self.presenter.set_top_width(settings.top_width);
         zakuro_gpu::raster::set_wide(if settings.widen_3d { settings.top_width } else { 400.0 });
+        zakuro_gpu::raster::set_late_screens(settings.late_screens);
         self.presenter
             .set_scaling(geometry::filter(settings), settings.integer_scale);
         self.presenter.set_stereo(geometry::stereo(settings));
@@ -452,7 +453,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             }
         }
     }
-    let launch = platform::launch(app)?;
+    let mut launch = platform::launch(app)?;
+    if option_env!("ZAKURO_QA_OFFLINE").is_some() {
+        launch.rooms = false;
+    }
     let _session = bridge::Session::start(app);
     let mut settings = launch.advanced.clone();
     if settings.run_ahead && (settings.interpolate || settings.frame_generation || settings.dump_textures) {
@@ -460,7 +464,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         settings.run_ahead = false;
     }
     if !launch.rooms {
-        settings.room_mode = crate::settings::RoomMode::Off; // stable: no network permission, a room stored by a nightly is ignored
+        settings.room_mode = crate::settings::RoomMode::Off; // the launcher did not allow rooms: a stored room is ignored
     }
     // The stock Qualcomm driver throws a C++ exception from pipeline creation for
     // translated vertex shaders, which Rust cannot unwind: the process aborts.
@@ -532,8 +536,13 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut stats_start = Instant::now();
     let mut stats_frames = 0u32;
     let mut predicted_frames = 0u32;
+    let mut qa_prediction_counts = [0u32; 4];
     let mut run_ahead_budget = crate::pacing::RunAheadBudget::default();
     let mut stats_cycles = 0u64;
+    // a 120 FPS patch that also runs right at 60, and the slow seconds in a row so far
+    let (mut adaptive_120, mut dropped_from_120) = (false, false);
+    let mut slow_watch = SlowWatch::default();
+    let mut window_compiles = (0, 0);
     let mut next_frame = Instant::now();
     let mut retry_audio = Instant::now();
     let mut benchmark_start = Instant::now();
@@ -568,6 +577,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     platform::start_performance_hints(app, hint_target.as_nanos() as i64);
     loop {
         let active = resumed && focused && !paused && surface.is_some();
+        if !active {
+            slow_watch.ignore_until(Instant::now() + Duration::from_secs(5));
+        }
         let timeout = if active {
             // ms-granular wakeup: stop 1 ms short, the tail is spun below.
             next_frame
@@ -766,7 +778,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 Command::LeaveRoom => platform::message(app, "Not in a room."),
                 Command::JoinRoom if room.is_some() => platform::message(app, "Already in a room. Leave it first."),
                 Command::JoinRoom if joining.is_some() => platform::message(app, "Already joining a room."),
-                Command::JoinRoom if !launch.rooms => platform::message(app, "Local wireless rooms are in the nightly build only."),
+                Command::JoinRoom if !launch.rooms => platform::message(app, "Local wireless rooms are not available in this build."),
                 Command::JoinRoom => {
                     // Off at launch still joins Room address, as the desktop's Join room does
                     let mut asked = settings.clone();
@@ -852,6 +864,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         input = Input::default();
                         bridge::clear_input();
                         next_frame = Instant::now();
+                        slow_watch.ignore_until(next_frame + Duration::from_secs(5));
                     } else {
                         platform::message(app, "Game has not started yet");
                     }
@@ -991,9 +1004,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     }
                 }
             }).map_err(|e| e.to_string())?;
+            if settings.aot && settings.native_mods && !active.state_key.is_empty() {
+                loaded.load_native_mods(&launch.code.with_file_name("mods.so"));
+            }
             // Snapshots include guest code and timing. Never restore one into another patch set.
             state_key = active.state_key;
             platform::state_key(app, &state_key);
+            (adaptive_120, dropped_from_120) = (active.high_refresh && active.adaptive_step, false);
+            slow_watch = SlowWatch::default();
             if active.high_refresh {
                 if settings.run_ahead {
                     platform::message(app, "Run-ahead disabled for 120 FPS game mods.");
@@ -1120,6 +1138,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             system = Some(loaded);
             next_frame = Instant::now();
             hold = settings.warm_before_start.then(Instant::now);
+            slow_watch.ignore_until(Instant::now() + Duration::from_secs(15));
         }
         // the first frame waits for the launch warm-up (30 s at most), the window staying alive meanwhile
         if let Some(since) = hold {
@@ -1137,6 +1156,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             platform::stats(app, "");
             hold = None;
             next_frame = Instant::now();
+            slow_watch.ignore_until(next_frame + Duration::from_secs(15));
         }
         if Instant::now() + Duration::from_millis(2) < next_frame {
             continue;
@@ -1154,7 +1174,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             None
         };
         let system = system.as_mut().unwrap();
-        let interpolate = system.guest_refresh_rate() == 60 && settings.interpolate_on_main(second.is_some())
+        let interpolate = may_add_pictures(system.guest_refresh_rate(), dropped_from_120) && settings.interpolate_on_main(second.is_some())
             && s.shared
             && system.gpu.shows_directly();
         if system.gpu.interpolates() != interpolate {
@@ -1171,6 +1191,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let speed = if input.fast_forward(&settings, &virtual_input) { settings.fast_forward_speed } else { settings.speed_limit };
         if speed != effective_speed {
             effective_speed = speed;
+            slow_watch.ignore_until(Instant::now());
             let mut paced = settings.clone();
             paced.speed_limit = speed;
             emulation_interval = paced.emulation_interval(frame_time);
@@ -1195,6 +1216,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         if benchmark_frames == 0 {
             predicted_frames = 0;
+            if option_env!("ZAKURO_QA_TRACE").is_some() { qa_prediction_counts = [0; 4]; }
             benchmark_start = Instant::now();
         }
         let core_start = Instant::now();
@@ -1203,10 +1225,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         let (outcome, cycles) = system.advance_frame(configured)?;
         let sound = system.take_audio();
-        if settings.run_ahead && outcome == FrameOutcome::Completed && speed == 100
-            && joining.is_none() && (display_paced || Instant::now() >= next_present)
-            && run_ahead_budget.ready()
-        {
+        let prediction_eligible = settings.run_ahead && outcome == FrameOutcome::Completed && speed == 100
+            && joining.is_none() && (display_paced || Instant::now() >= next_present);
+        let prediction_ready = prediction_eligible && run_ahead_budget.ready();
+        if option_env!("ZAKURO_QA_TRACE").is_some() && settings.run_ahead {
+            if !prediction_eligible { qa_prediction_counts[2] += 1; }
+            else if !prediction_ready { qa_prediction_counts[0] += 1; }
+        }
+        if prediction_ready {
             // Some games continuously poll a muted microphone. Predict silence
             // without reading host samples or advancing the blow noise source.
             let silent = !blow && settings.microphone != crate::settings::MicrophoneSource::Device;
@@ -1217,8 +1243,13 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             }
             if prediction? {
                 predicted_frames += 1;
+            } else if option_env!("ZAKURO_QA_TRACE").is_some() {
+                qa_prediction_counts[1] += 1;
             }
             run_ahead_budget.record(core_start.elapsed());
+            if option_env!("ZAKURO_QA_TRACE").is_some() && run_ahead_budget.backing_off() {
+                qa_prediction_counts[3] += 1;
+            }
         }
         stats_cycles += cycles;
         benchmark_cycles += cycles;
@@ -1253,7 +1284,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             told_frame_generation_failed = true;
             platform::message(app, "Frame generation could not start on this device or driver. The game goes on without it.");
         }
-        let generating = settings.frame_generation && !failed && display_paced && s.shared && settings.frame_cap == 60;
+        let generating = settings.frame_generation && !dropped_from_120 && !failed && display_paced && s.shared && settings.frame_cap == 60;
         let generation = frame_generation.as_ref().filter(|_| generating);
         s.presenter.set_frame_generation(generation);
         s.set_rate(generation.map_or(system.guest_refresh_rate() as f32, |options| options.per_tick() as f32 * 60.0));
@@ -1262,7 +1293,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let vsync = s.presenter.waits_for_display() && display_paced;
         // A FIFO-only surface can block until the physical display refreshes.
         // The panel can switch to 120 Hz after the frame-rate request.
-        let present_interval = if system.guest_refresh_rate() == 120 && s.presenter.waits_for_display() {
+        let pace = if system.guest_refresh_rate() == 120 && s.presenter.waits_for_display() {
             present_interval.max(Duration::from_secs_f64(1.0 / panel_hz))
         } else {
             present_interval
@@ -1301,7 +1332,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     }
                 }
             }
-            next_present = (next_present + present_interval).max(present_start);
+            next_present = (next_present + pace).max(present_start);
         }
         let present = present_start.elapsed();
         present_time += present;
@@ -1333,7 +1364,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             if system.guest_refresh_rate() == 120 {
                 panel_hz = f64::from(platform::refresh_hz(app));
             }
-            let elapsed = stats_start.elapsed();
+            let (window_start, elapsed) = (stats_start, stats_start.elapsed());
+            let compiled = std::mem::replace(&mut window_compiles, compiles()) != compiles();
             let (fps, speed) = emulation_rates(stats_cycles, elapsed, system.guest_frame_cycles());
             // pictures the game itself drew: Ultra Moon shows 60 refreshes but 30 of these
             let game = zakuro_core::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
@@ -1359,10 +1391,32 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             stats_frames = 0;
             stats_cycles = 0;
             stats_start = Instant::now();
+            // Too slow for 120 means slow motion: show 60 instead until the next start (no flapping).
+            if adaptive_120 && system.guest_refresh_rate() == 120
+                && slow_watch.drops_to_60(window_start, elapsed, effective_speed, compiled, speed)
+            {
+                system.set_guest_refresh_rate(60);
+                dropped_from_120 = true;
+                frame_time = Duration::from_secs_f64(system.guest_frame_cycles() as f64 / 268_111_856.0);
+                let mut paced = settings.clone();
+                paced.speed_limit = effective_speed;
+                emulation_interval = paced.emulation_interval(frame_time);
+                display_paced = effective_speed == 100 && settings.frame_cap == 60;
+                present_interval = settings.presentation_interval();
+                next_frame = Instant::now();
+                let target = if emulation_interval.is_zero() { frame_time / 4 } else { emulation_interval };
+                platform::start_performance_hints(app, target.as_nanos() as i64);
+                platform::message(app, "Running at 60 FPS to keep full speed. 120 FPS returns at the next start.");
+                log::info!("120 FPS dropped to 60 at speed_percent={speed:.1}");
+            }
         }
         if benchmark_frames == 300 {
             if settings.run_ahead {
                 log::info!("Run-ahead predicted {predicted_frames}/300 frames");
+                if option_env!("ZAKURO_QA_TRACE").is_some() {
+                    log::info!("qa run-ahead predicted={predicted_frames} rejected={} backoff_frames={} ineligible={} backoff_trips={} room_connected={} room_joining={}",
+                        qa_prediction_counts[1], qa_prediction_counts[0], qa_prediction_counts[2], qa_prediction_counts[3], room.is_some(), joining.is_some());
+                }
             }
             let waits = zakuro_gpu::take_wait_stats();
             let by = zakuro_gpu::take_caller_stats();

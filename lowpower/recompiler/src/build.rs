@@ -63,6 +63,8 @@ pub fn generate(
     if let Some(update) = update {
         title.with_update(update).map_err(|error| format!("could not take the update {}, {error}", update.display()))?;
     }
+    // the game the library says it is, before any code mod's changes
+    let identity = title.code().map(|code| abi::mods::title_source(title.program_id(), abi::mods::code_hash(&code))).map_err(|error| format!("could not read the code, {error}"))?;
     let patch = match mods {
         Some(folders) => code_mods(&mut title, folders, events)?,
         None => None,
@@ -148,6 +150,8 @@ pub fn generate(
     // engine to place its code only over that one
     write(&dir.join("modules.c"), abi::mods::modules_source(&crate::module_hashes(&title)).as_bytes())?;
     sources.push("modules.c".to_owned());
+    write(&dir.join("title.c"), identity.as_bytes())?;
+    sources.push("title.c".to_owned());
     match &patch {
         Some((stamp, patch)) => {
             write(&dir.join("mods.c"), abi::mods::source(*stamp, patch).as_bytes())?;

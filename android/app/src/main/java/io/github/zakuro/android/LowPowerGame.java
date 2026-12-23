@@ -19,9 +19,6 @@ import java.util.concurrent.TimeUnit;
  * (MIT, lowpower/LICENSE), fitted to this app's imports and saves. GameLaunch puts the files in the intent, android_main reads them.
  */
 public final class LowPowerGame extends NativeActivity {
-    /** held until the process ends, which is how every game of this activity ends */
-    private static SaveArchive.Guard saves;
-
     @Override
     protected void onCreate(Bundle state) {
         String orientation = getIntent().getStringExtra("orientation"), id = getIntent().getStringExtra("game_id");
@@ -33,12 +30,21 @@ public final class LowPowerGame extends NativeActivity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // before super.onCreate, which starts the native side: it opens the save files
         try {
-            if (saves == null) saves = SaveArchive.lock(getFilesDir(), id);
+            SaveArchive.hold(getFilesDir(), id); // until the process ends, which is how every game of this activity ends
             SaveArchive.recover(getFilesDir(), id);
+            SaveArchive.shareSaves(getFilesDir(), id, new java.io.File(getIntent().getStringExtra("root")),
+                    new java.io.File(getIntent().getStringExtra("data")));
+            if (SaveArchive.lowMayAsk(getFilesDir(), id, SaveArchive.addonsUsed(GameImport.addonsDir(this, id)))) {
+                // here without the question (recreated from Recents, or the save changed since): to it, once this process ends
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("zakuro://game/" + id), this, FrontendLaunch.class).putExtra("again", true));
+                getIntent().removeExtra("rom");
+            }
         } catch (Exception e) {
             Toast.makeText(this, "Cannot open saves. " + e.getMessage(), Toast.LENGTH_LONG).show();
             getIntent().removeExtra("rom"); // the native side ends the process without a game
         }
+        if (getIntent().getBooleanExtra("unchecked_code", false))
+            Toast.makeText(this, "This game code is from an older build and cannot be checked against the game. If it misbehaves, use Build on device again.", Toast.LENGTH_LONG).show();
         super.onCreate(state);
         hideBars();
     }
@@ -123,6 +129,8 @@ public final class LowPowerGame extends NativeActivity {
         runOnUiThread(() -> {
             // FrontendLaunch, in the app's own process, waits for this one to let go of the saves
             if (code == 3) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("zakuro://game/" + getIntent().getStringExtra("game_id")), this, FrontendLaunch.class).putExtra("again", true));
+            // the engine found the code is for another version of the game
+            if (code == 4) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("zakuro://game/" + getIntent().getStringExtra("game_id")), this, FrontendLaunch.class).putExtra("stale", true));
             finish();
             done.countDown();
         });

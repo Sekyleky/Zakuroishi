@@ -901,6 +901,7 @@ impl Gpu {
 
     /// makes guest memory right over a range something other than a draw
     /// is about to read or write, the host GPU keeps what it draws until then.
+    #[track_caller]
     pub fn sync_memory<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) {
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
@@ -915,6 +916,7 @@ impl Gpu {
     /// makes guest memory hold what the host GPU drew of the depth buffers
     /// over a range, for the CPU reading there. the CPU reads color buffers
     /// as memory holds them.
+    #[track_caller]
     pub fn sync_depth<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) {
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {

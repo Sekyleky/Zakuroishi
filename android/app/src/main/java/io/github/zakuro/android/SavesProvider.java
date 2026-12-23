@@ -18,7 +18,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 
 /**
- * Lists each game's in-game saves in the system file picker, so save editors can open and
+ * Lists each game's in-game saves (SaveArchive.userDir: the folder the game really uses) in the system file picker, so save editors can open and
  * write them in place. Document ids are "TITLE_ID" or "TITLE_ID/path/below/user". Reads are
  * always allowed; a write takes the game's save lock (refused while the game runs), backs the
  * saves up to a timestamped backup first (the newest 3 are kept, shown read-only under each game's
@@ -29,6 +29,10 @@ public final class SavesProvider extends DocumentsProvider {
     private static final String ROOT = "saves";
     // ':' can't occur in a real save name (SaveArchive.validateName), so this never shadows a save file.
     private static final String BACKUPS = ":backups";
+    /** SaveArchive.olderCopy, read-only. */
+    private static final String OLDER = ":older";
+    /** SaveArchive.lowCopies: ZIPs the ordinary restore takes, read-only. */
+    private static final String BEFORE_LOW = ":before-low";
     private static final String[] ROOT_COLUMNS = {Root.COLUMN_ROOT_ID, Root.COLUMN_FLAGS, Root.COLUMN_TITLE, Root.COLUMN_DOCUMENT_ID, Root.COLUMN_ICON};
     private static final String[] DOCUMENT_COLUMNS = {Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED};
 
@@ -58,7 +62,7 @@ public final class SavesProvider extends DocumentsProvider {
                 try (DirectoryStream<Path> games = Files.newDirectoryStream(saves)) {
                     for (Path game : games) {
                         String title = game.getFileName().toString();
-                        if (title.matches("[0-9A-F]{16}") && Files.isDirectory(game.resolve("user"), LinkOption.NOFOLLOW_LINKS)) add(result, title);
+                        if (title.matches("[0-9A-F]{16}") && hasSaves(title)) add(result, title);
                     }
                 }
             } else {
@@ -66,9 +70,15 @@ public final class SavesProvider extends DocumentsProvider {
                     for (Path backup : SaveArchive.backups(getContext().getFilesDir(), title(parent))) add(result, parent + "/" + backup.getFileName().toString().substring(12));
                     return result;
                 }
+                if (parent.endsWith("/" + BEFORE_LOW)) {
+                    for (Path copy : SaveArchive.lowCopies(getContext().getFilesDir(), title(parent))) add(result, parent + "/" + copy.getFileName());
+                    return result;
+                }
                 Path dir = path(parent);
                 if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) throw new FileNotFoundException("Not a folder");
                 if (parent.indexOf('/') < 0 && !SaveArchive.backups(getContext().getFilesDir(), parent).isEmpty()) add(result, parent + "/" + BACKUPS);
+                if (parent.indexOf('/') < 0 && SaveArchive.olderCopy(getContext().getFilesDir(), parent) != null) add(result, parent + "/" + OLDER);
+                if (parent.indexOf('/') < 0 && !SaveArchive.lowCopies(getContext().getFilesDir(), parent).isEmpty()) add(result, parent + "/" + BEFORE_LOW);
                 try (DirectoryStream<Path> children = Files.newDirectoryStream(dir)) {
                     for (Path child : children) {
                         if (Files.isSymbolicLink(child)) continue;
@@ -82,16 +92,14 @@ public final class SavesProvider extends DocumentsProvider {
 
     @Override public ParcelFileDescriptor openDocument(String id, String mode, CancellationSignal signal) throws FileNotFoundException {
         try {
-            Path file = path(id);
-            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) throw new FileNotFoundException("Not a save file");
             int access = ParcelFileDescriptor.parseMode(mode);
-            if (access == ParcelFileDescriptor.MODE_READ_ONLY) return ParcelFileDescriptor.open(file.toFile(), access);
-            if (isBackup(id)) throw new FileNotFoundException("Backups are read-only");
-            if ((access & ParcelFileDescriptor.MODE_CREATE) != 0 && !Files.exists(file, LinkOption.NOFOLLOW_LINKS)) throw new FileNotFoundException("New files can't be created");
+            if (access == ParcelFileDescriptor.MODE_READ_ONLY) return ParcelFileDescriptor.open(saveFile(id).toFile(), access);
+            if (isBackup(id) || isOlder(id) || isCopy(id)) throw new FileNotFoundException("Backups and older saves are read-only");
             String title = title(id);
             File files = getContext().getFilesDir();
             SaveArchive.Guard guard = SaveArchive.lock(files, title);
             try {
+                Path file = saveFile(id); // under the lock: a re-import cannot move the saves from here on
                 SaveArchive.backup(files, title);
                 return ParcelFileDescriptor.open(file.toFile(), access, new Handler(Looper.getMainLooper()), failure -> {
                     try { guard.close(); } catch (IOException ignored) { /* the lock goes with the process */ }
@@ -100,16 +108,25 @@ public final class SavesProvider extends DocumentsProvider {
         } catch (IOException e) { throw notFound(e); }
     }
 
+    /** An existing file only: nothing can be created here. */
+    private Path saveFile(String id) throws IOException {
+        Path file = path(id);
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) throw new FileNotFoundException("Not a save file");
+        return file;
+    }
+
     private void add(MatrixCursor result, String id) throws FileNotFoundException {
         try {
             Path file = path(id);
             boolean dir = Files.isDirectory(file, LinkOption.NOFOLLOW_LINKS);
             String name = id.contains("/") ? file.getFileName().toString() : gameName(id);
             if (id.endsWith("/" + BACKUPS)) name = "Backups (newest 3, read-only)";
+            else if (id.endsWith("/" + OLDER)) name = "Older low-performance saves (read-only)";
+            else if (id.endsWith("/" + BEFORE_LOW)) name = "Copies made before low-performance mode (read-only)";
             else if (isBackup(id) && !id.substring(id.indexOf(BACKUPS) + BACKUPS.length() + 1).contains("/"))
                 name = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.ROOT).format(new java.util.Date(Long.parseLong(name.substring(12))));
             row(result, id, name, dir ? Document.MIME_TYPE_DIR : "application/octet-stream",
-                dir || isBackup(id) ? 0 : Document.FLAG_SUPPORTS_WRITE, dir ? 0 : Files.size(file), Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toMillis());
+                dir || isBackup(id) || isOlder(id) || isCopy(id) ? 0 : Document.FLAG_SUPPORTS_WRITE, dir ? 0 : Files.size(file), Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toMillis());
         } catch (IOException e) { throw notFound(e); }
     }
 
@@ -126,6 +143,15 @@ public final class SavesProvider extends DocumentsProvider {
     }
 
     private static boolean isBackup(String id) { return id.contains("/" + BACKUPS); }
+    private static boolean isOlder(String id) { return id.contains("/" + OLDER); }
+    private static boolean isCopy(String id) { return id.contains("/" + BEFORE_LOW); }
+    /** One game with an unsafe folder must not empty the whole list. */
+    private boolean hasSaves(String title) {
+        try {
+            return Files.isDirectory(SaveArchive.userDir(getContext().getFilesDir(), title), LinkOption.NOFOLLOW_LINKS)
+                    || SaveArchive.olderCopy(getContext().getFilesDir(), title) != null;
+        } catch (IOException e) { return false; }
+    }
 
     private static String title(String id) { int slash = id.indexOf('/'); return slash < 0 ? id : id.substring(0, slash); }
 
@@ -134,6 +160,10 @@ public final class SavesProvider extends DocumentsProvider {
         int slash = id.indexOf('/');
         String relative = slash < 0 ? "" : id.substring(slash + 1);
         if (relative.equals(BACKUPS)) return SaveArchive.saveFile(getContext().getFilesDir(), title(id), ""); // the listing itself is virtual
+        if (relative.equals(BEFORE_LOW)) return SaveArchive.saveFile(getContext().getFilesDir(), title(id), ""); // virtual too
+        if (relative.startsWith(BEFORE_LOW + "/")) return SaveArchive.lowCopy(getContext().getFilesDir(), title(id), relative.substring(BEFORE_LOW.length() + 1));
+        if (relative.equals(OLDER)) return SaveArchive.olderFile(getContext().getFilesDir(), title(id), "");
+        if (relative.startsWith(OLDER + "/")) return SaveArchive.olderFile(getContext().getFilesDir(), title(id), relative.substring(OLDER.length() + 1));
         if (relative.startsWith(BACKUPS + "/")) return SaveArchive.backupFile(getContext().getFilesDir(), title(id), relative.substring(BACKUPS.length() + 1));
         return SaveArchive.saveFile(getContext().getFilesDir(), title(id), relative);
     }

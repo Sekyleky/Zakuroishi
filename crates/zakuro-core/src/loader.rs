@@ -75,7 +75,12 @@ pub fn load_with_patch(
     mut config: Config,
     patch: impl FnOnce(&Title, &mut Vec<u8>) -> Option<u32>,
 ) -> Result<System, LoadError> {
-    let mut title = Title::load(path)?;
+    let mut title = Title::load(path).map_err(|error| {
+        if option_env!("ZAKURO_QA_TRACE").is_some() {
+            log::info!("qa image rejected: {error}");
+        }
+        error
+    })?;
     log::info!("loaded {}", title.describe());
     let updated = config.update.as_ref().is_some_and(|update| attach_update(&mut title, update));
     crate::mods::lay(&mut title, config.data_dir.as_deref());

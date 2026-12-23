@@ -2,9 +2,13 @@
 
 use crate::kernel::ipc::{CommandBuffer, Header};
 use crate::System;
+use zakuro_common::result::{Level, Module, ResultCode, Summary};
 
 /// what am answers for a title that is not installed.
 const TITLE_NOT_FOUND: u32 = 0xD8A0_83FA;
+/// am's wrong argument errors, for a media type or a title id it does not take.
+const INVALID_MEDIA_TYPE: u32 = ResultCode::new(Level::Usage, Summary::InvalidArgument, Module::Am, 1005).0;
+const INVALID_TITLE_ID: u32 = ResultCode::new(Level::Usage, Summary::InvalidArgument, Module::Am, 31).0;
 
 pub fn handle(
     system: &mut System,
@@ -187,9 +191,23 @@ pub fn handle(
                 }
                 true
             }
-            // GetNumDataTitleTickets and IsDataTitleInUse
-            0x1006 | 0x1009 => {
+            // GetNumDataTitleTickets
+            0x1006 => {
                 buffer.reply_error(&mut system.memory, command, TITLE_NOT_FOUND);
+                true
+            }
+            // IsDataTitleInUse(media type, title id), nothing is ever being
+            // imported. it takes titles on NAND or SD, of two kinds
+            0x1009 => {
+                let media = buffer.get(&mut system.memory, 1) as u8;
+                let high = buffer.get(&mut system.memory, 3);
+                // a refusal still carries the answer, no
+                buffer.reply(&mut system.memory, command, &[0]);
+                if media > 1 {
+                    buffer.set(&mut system.memory, 1, INVALID_MEDIA_TYPE);
+                } else if !matches!(high, 0x0004_008C | 0x0004_000D) {
+                    buffer.set(&mut system.memory, 1, INVALID_TITLE_ID);
+                }
                 true
             }
             _ => false,
@@ -207,8 +225,17 @@ pub fn handle(
                 buffer.reply(&mut system.memory, command, &[0]);
                 true
             }
-            // CloseAsync and friends still have to signal their event.
-            0x0005 | 0x0008 => {
+            // GetConnectResult / GetCloseResult
+            0x0005 | 0x0009 => {
+                buffer.reply(&mut system.memory, command, &[]);
+                true
+            }
+            // CloseAsync(process id, event), nothing to close, done at once
+            0x0008 => {
+                let handle = buffer.get(&mut system.memory, 4);
+                if let Some(event) = system.kernel.resolve(handle) {
+                    system.kernel.signal_event(event);
+                }
                 buffer.reply(&mut system.memory, command, &[]);
                 true
             }
@@ -228,7 +255,18 @@ pub fn handle(
         // -- Accounts, background downloads and http ------------------------
         // setting a session up works offline, only its requests need the
         // network
-        "act:u" | "act:a" | "boss:U" | "boss:P" | "http:C" => match command {
+        "act:u" | "act:a" => match command {
+            // Initialize, and GenerateUuid, which needs no account server.
+            // ponytail: GenerateUuid writes no UUID, its output layout is not
+            // established; fill it once
+            // one is.
+            0x0001 | 0x000D => {
+                buffer.reply(&mut system.memory, command, &[]);
+                true
+            }
+            _ => false,
+        },
+        "boss:U" | "boss:P" | "http:C" => match command {
             0x0001 => {
                 buffer.reply(&mut system.memory, command, &[]);
                 true
@@ -283,5 +321,50 @@ fn write_content_info(system: &mut System, at: u32, content: &zakuro_fs::Content
         (20, 0),
     ] {
         system.memory.write32(at + offset, word);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::kernel::ipc::Header;
+    use crate::kernel::object::KObject;
+    use crate::kernel::sync::ResetType;
+    use crate::services::tests::system_with_thread;
+    use crate::services::{handle_request, Target};
+    use zakuro_common::result::{Level, Module, ResultCode, Summary};
+
+    /// closing a connection ends by signalling the title's event.
+    #[test]
+    fn closing_a_connection_signals_the_event() {
+        let (mut system, buffer) = system_with_thread();
+        let (object, handle) = system.kernel.create_event(ResetType::OneShot, "close");
+        for (i, word) in [Header::new(0x0008, 0, 4).0, 0x20, 0, 0, handle].into_iter().enumerate() {
+            buffer.set(&mut system.memory, i as u32, word);
+        }
+        handle_request(&mut system, Target::service("ac:u".into(), 0));
+        assert_eq!(buffer.get(&mut system.memory, 1), 0);
+        assert!(matches!(system.kernel.objects.get(object), Some(KObject::Event(event)) if event.signaled));
+        buffer.set(&mut system.memory, 0, Header::new(0x0009, 0, 2).0);
+        handle_request(&mut system, Target::service("ac:u".into(), 0));
+        assert_eq!(buffer.get(&mut system.memory, 1), 0, "and its result is success");
+    }
+
+    /// an installed title is not being imported.
+    #[test]
+    fn a_data_title_is_not_in_use() {
+        let (mut system, buffer) = system_with_thread();
+        let mut ask = |media: u32, high: u32| {
+            for (i, word) in [Header::new(0x1009, 3, 0).0, media, 0x00AB_CD00, high].into_iter().enumerate() {
+                buffer.set(&mut system.memory, i as u32, word);
+            }
+            handle_request(&mut system, Target::service("am:app".into(), 0));
+            (buffer.get(&mut system.memory, 1), buffer.get(&mut system.memory, 2))
+        };
+        assert_eq!(ask(1, 0x0004_008C), (0, 0));
+        assert_eq!(ask(1, 0x0004_000D), (0, 0));
+        let wrong = |level, description| ResultCode::new(level, Summary::InvalidArgument, Module::Am, description).0;
+        assert_eq!(ask(2, 0x0004_008C).0, wrong(Level::Usage, 1005));
+        assert_eq!(ask(1, 0x0004_0000).0, wrong(Level::Usage, 31));
+        assert_eq!(buffer.header(&mut system.memory), Header::new(0x1009, 2, 0));
     }
 }

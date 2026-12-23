@@ -51,6 +51,30 @@ enum Caller {
 // counted under sync when it has to write back
 static CALLERS: [(AtomicU32, AtomicU64); 7] = [const { (AtomicU32::new(0), AtomicU64::new(0)) }; 7];
 
+/// a time to measure from in QA builds, none and no clock read otherwise.
+fn qa_clock() -> Option<std::time::Instant> {
+    option_env!("ZAKURO_QA_TRACE").is_some().then(std::time::Instant::now)
+}
+
+/// QA builds only: which readbacks cost what, at most 8 lines a second and
+/// 2000 a run. ponytail: a global limiter, per kind if one crowds out another.
+fn qa_readback(line: std::fmt::Arguments) {
+    if option_env!("ZAKURO_QA_TRACE").is_none() {
+        return;
+    }
+    static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    static TOTAL: AtomicU32 = AtomicU32::new(0);
+    let second = SINCE.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    if SECOND.swap(second, Ordering::Relaxed) != second {
+        LINES.store(0, Ordering::Relaxed);
+    }
+    if LINES.fetch_add(1, Ordering::Relaxed) < 8 && TOTAL.fetch_add(1, Ordering::Relaxed) < 2000 {
+        log::info!(target: "zakuro_gpu::qa", "qa readback {line}");
+    }
+}
+
 fn note_caller(caller: Caller, start: std::time::Instant) {
     note_wait(&CALLERS[caller as usize], start);
 }
@@ -1746,7 +1770,12 @@ fn work(
             // can cover for
             let source = std::panic::catch_unwind(|| glsl::translate(&program, key.1, &key.2))
                 .unwrap_or_else(|_| Err("the translation panicked".to_owned()));
-            let made = source.and_then(|source| Ok((glsl::compile(&source)?, source)));
+            if source.is_err() { qa_shader_failure("translation"); }
+            let made = source.and_then(|source| {
+                let compiled = glsl::compile(&source);
+                if compiled.is_err() { qa_shader_failure("SPIR-V compilation"); }
+                Ok((compiled?, source))
+            });
             match &made {
                 Ok(_) => log::debug!(
                     target: "zakuro_gpu::programs",
@@ -1767,12 +1796,22 @@ fn work(
         Job::Compile(key, module) => {
             let modules = [module, fragment_module(fragments, &key)];
             let made = compile_pipeline(device, cache, layout, modules, &key, vk::PipelineCreateFlags::empty(), dynamic, depth_format);
+            if made.is_err() { qa_shader_failure("Vulkan pipeline creation"); }
             log::debug!(
                 target: "zakuro_gpu::pipelines",
                 "compiled a pipeline while drawing went on, in {:.1} ms",
                 started.elapsed().as_secs_f64() * 1000.0
             );
             Made::Compiled(key, made)
+        }
+    }
+}
+
+fn qa_shader_failure(stage: &str) {
+    if option_env!("ZAKURO_QA_TRACE").is_some() {
+        static FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+            log::info!(target: "zakuro_gpu::qa", "qa shader failure: {stage}");
         }
     }
 }
@@ -5135,6 +5174,7 @@ impl Hardware {
     /// makes guest memory right over a range something other than a draw
     /// is about to read or write, what the GPU drew there comes down, and
     /// the next draw looks at the memory again.
+    #[track_caller]
     pub(crate) fn sync<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) -> Result<(), String> {
         self.sync_where(memory, addr, len, |_| true)
     }
@@ -5142,10 +5182,12 @@ impl Hardware {
     /// the same over the depth buffers alone, for the CPU reading where a
     /// depth buffer was drawn. the color buffers there it reads as memory
     /// holds them, see draw, even over memory a depth buffer had before.
+    #[track_caller]
     pub(crate) fn sync_depth<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) -> Result<(), String> {
         self.sync_where(memory, addr, len, |surface| matches!(surface.kind, Kind::Depth(_)))
     }
 
+    #[track_caller]
     fn sync_where<M: GpuMemory>(
         &mut self,
         memory: &mut M,
@@ -5156,9 +5198,39 @@ impl Hardware {
         let overlapping: Vec<usize> =
             (0..self.surfaces.len()).filter(|&i| kept(&self.surfaces[i]) && self.surfaces[i].overlaps(addr, len)).collect();
         let dirty: Vec<usize> = overlapping.iter().copied().filter(|&i| self.surfaces[i].dirty_overlaps(addr, len)).collect();
+        // the core's line tells a CPU read of depth, a CPU write and a
+        // service apart
+        let from = std::panic::Location::caller();
+        let traced = option_env!("ZAKURO_QA_TRACE").is_some() && !dirty.is_empty();
+        let surfaces: Vec<String> = dirty
+            .iter()
+            .filter(|_| traced)
+            .map(|&i| {
+                let s = &self.surfaces[i];
+                let kind = if matches!(s.kind, Kind::Depth(_)) { "depth" } else { "color" };
+                format!(
+                    "{kind} 0x{:08X} {}x{} rows={:?} captured={} native={}",
+                    s.addr,
+                    s.width,
+                    s.height,
+                    s.dirty,
+                    s.captured().is_some(),
+                    s.native.is_some()
+                )
+            })
+            .collect();
         let t = std::time::Instant::now();
         let done = self.write_back(memory, dirty);
         note_caller(Caller::Sync, t);
+        if traced {
+            qa_readback(format_args!(
+                "from={}:{} addr=0x{addr:08X} len={len} scale={} total_ms={:.2} {surfaces:?}",
+                from.file().rsplit(['/', '\\']).next().unwrap_or(""),
+                from.line(),
+                self.scale2 as f32 / 2.0,
+                t.elapsed().as_secs_f32() * 1000.0
+            ));
+        }
         done?;
         for i in overlapping {
             self.surfaces[i].checked = false;
@@ -5994,9 +6066,13 @@ impl Hardware {
     /// scale it is at, waiting for the GPU to finish it when it has not yet.
     /// none once a later picture took its buffer.
     pub(crate) fn picture(&mut self, screen: ScreenRef) -> Result<Option<Picture>, String> {
-        // a presenter sharing the device has the pictures, the host none
+        // a presenter sharing the device has the pictures, one that can't
+        // gets them late from the native copy, when that is asked for
         if self.direct {
-            return Ok(None);
+            return match crate::raster::late_screens() {
+                true => self.native_picture(screen),
+                false => Ok(None),
+            };
         }
         let (width, height) = screen.size;
         let find = |surfaces: &[Surface]| {
@@ -6028,6 +6104,34 @@ impl Hardware {
         // its batch finished before a screen showed the surface
         self.read_picture(index)?;
         Ok(picture(&self.surfaces, index).and_then(crop))
+    }
+
+    /// a screen's picture at the console's size out of the copy a display
+    /// transfer made for the CPU, when the buffer still holds that transfer's
+    /// drawing and nothing wrote over it since. guest memory is not touched.
+    /// for the picture a screen had a presentation ago the wait is over.
+    fn native_picture(&mut self, screen: ScreenRef) -> Result<Option<Picture>, String> {
+        let found = self.surfaces.iter().position(|s| {
+            s.addr == screen.addr && (s.width, s.height) == screen.size && s.kind == Kind::Color(screen.format) && !s.tiled
+        });
+        let current = |s: &Surface| s.captured().is_some_and(|capture| capture.batch == screen.batch);
+        let Some(index) = found.filter(|&i| current(&self.surfaces[i])) else { return Ok(None) };
+        let t = std::time::Instant::now();
+        let done = self.wait_for(screen.batch);
+        note_caller(Caller::Picture, t);
+        done?;
+        let Some(capture) = self.surfaces[index].captured() else { return Ok(None) };
+        let buffer = &capture.buffer;
+        if buffer.incoherent {
+            let range = [vk::MappedMemoryRange::default().memory(buffer.memory).offset(0).size(vk::WHOLE_SIZE)];
+            // SAFETY: the memory is mapped and the GPU is done with it
+            unsafe { self.device.invalidate_mapped_memory_ranges(&range) }.map_err(vk_error("invalidate memory"))?;
+        }
+        let (row_pixels, rows) = screen.size;
+        // SAFETY: the batch that filled the buffer is done, and nothing
+        // writes it again before this returns
+        let data = unsafe { std::slice::from_raw_parts(buffer.mapped, (row_pixels * rows * 4) as usize) };
+        Ok(Some((crop(Arc::new(upright_native(data, screen.size)), screen, 2), 2)))
     }
 
     /// reads the picture a finished batch left in a surface's screen buffer.
@@ -6398,7 +6502,11 @@ impl Hardware {
             // running the others may have finished it already
             let Some(capture) = self.surfaces[i].captured() else { continue };
             let batch = capture.batch;
+            let age = self.batch.saturating_sub(batch);
+            let waiting = qa_clock();
             self.wait_for(batch)?;
+            let waited = waiting.map(|since| since.elapsed());
+            let storing = qa_clock();
             let Some(capture) = self.surfaces[i].captured() else { continue };
             let buffer = &capture.buffer;
             if buffer.incoherent {
@@ -6410,6 +6518,13 @@ impl Hardware {
             // writes it again before this returns
             let data = unsafe { std::slice::from_raw_parts(buffer.mapped, buffer.size as usize) };
             self.store(memory, i, data);
+            if let (Some(waited), Some(storing)) = (waited, storing) {
+                qa_readback(format_args!(
+                    "captured wait_ms={:.2} store_ms={:.2} batches_old={age}",
+                    waited.as_secs_f32() * 1000.0,
+                    storing.elapsed().as_secs_f32() * 1000.0
+                ));
+            }
         }
         Ok(())
     }
@@ -6491,8 +6606,11 @@ impl Hardware {
         // SAFETY: recording
         unsafe { self.device.cmd_pipeline_barrier2(self.commands, &vk::DependencyInfo::default().memory_barriers(&to_host)) };
 
+        let waiting = qa_clock();
         self.submit()?;
         self.wait()?;
+        let waited = waiting.map(|since| since.elapsed());
+        let storing = qa_clock();
         let Some(readback) = self.readback.as_ref() else { return Ok(()) };
         if readback.incoherent {
             let range = [vk::MappedMemoryRange::default().memory(readback.memory).offset(0).size(vk::WHOLE_SIZE)];
@@ -6512,6 +6630,13 @@ impl Hardware {
                     self.store(memory, i, &data);
                 }
             }
+        }
+        if let (Some(waited), Some(storing)) = (waited, storing) {
+            qa_readback(format_args!(
+                "run wait_ms={:.2} store_ms={:.2} bytes={total}",
+                waited.as_secs_f32() * 1000.0,
+                storing.elapsed().as_secs_f32() * 1000.0
+            ));
         }
         Ok(())
     }
@@ -6736,6 +6861,21 @@ unsafe impl Send for Hardware {}
 /// the part of a buffer's upright picture a screen shows. a row of the
 /// buffer is a column of the picture, and a row's first pixels are the
 /// bottom of the screen, a longer row reaches past its top.
+/// a surface's native copy, its first row of memory last, turned the way the
+/// screen shows it: a row of memory is a column, from the bottom up.
+fn upright_native(data: &[u8], (row_pixels, rows): (u32, u32)) -> Vec<u8> {
+    let (row_pixels, rows) = (row_pixels as usize, rows as usize);
+    let mut out = Vec::with_capacity(row_pixels * rows * 4);
+    for y in 0..row_pixels {
+        for x in 0..rows {
+            let at = ((rows - 1 - x) * row_pixels + (row_pixels - 1 - y)) * 4;
+            out.extend_from_slice(&data[at..at + 3]);
+            out.push(255);
+        }
+    }
+    out
+}
+
 fn crop(image: Arc<Vec<u8>>, screen: ScreenRef, scale2: u32) -> Arc<Vec<u8>> {
     let (row_pixels, rows) = screen.size;
     let (first, count) = screen.rows;

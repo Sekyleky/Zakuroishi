@@ -281,6 +281,11 @@ pub fn handle(
 
 /// replies with nothing but result's code, success or not.
 fn reply_result(system: &mut System, buffer: &CommandBuffer, command: u16, result: Result<(), ResultCode>) {
+    if let Err(code) = &result {
+        if super::qa_trace("fs failed", command) {
+            log::info!("qa fs command {command:04X} failed: {:08X}", code.0);
+        }
+    }
     match result {
         Ok(()) => buffer.reply(&mut system.memory, command, &[]),
         Err(code) => buffer.reply_error(&mut system.memory, command, code.0),
@@ -320,6 +325,21 @@ fn host_archive_for(system: &System, archive_id: u32, path: &[u8]) -> Option<Hos
         }
         _ => None,
     }
+}
+
+/// the 0x14 bytes GetProductInfo answers with, of the only process there is.
+fn product_info(system: &System) -> Option<[u32; 5]> {
+    let base = system.title.as_ref()?;
+    let title = base.update().map_or(base, |update| &update.title);
+    let mut info = [0u8; 0x14];
+    let mut put = |at: usize, length: usize, bytes: &[u8]| {
+        let length = bytes.len().min(length);
+        info[at..at + length].copy_from_slice(&bytes[..length]);
+    };
+    put(0, 0x10, title.ncch.product_code.as_bytes());
+    put(0x10, 2, title.ncch.maker_code.as_bytes());
+    put(0x12, 2, &title.exheader.remaster_version.to_le_bytes());
+    Some(std::array::from_fn(|i| u32::from_le_bytes(info[i * 4..i * 4 + 4].try_into().unwrap())))
 }
 
 /// opens a writable archive, failing the way a console does when it was
@@ -413,8 +433,8 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let open = system.services.fs.archives.get(&archive).cloned();
 
             let result = match open {
-                Some(OpenArchive { host: Some(host), .. }) => {
-                    open_host_file(system, &host, path_type, path_size, path_ptr, flags)
+                Some(OpenArchive { id, host: Some(host), .. }) => {
+                    open_host_file(system, &host, command, id, path_type, path_size, path_ptr, flags)
                 }
                 Some(open) => {
                     open_file(system, open.id, open.ncch_path, path_type, path_size, path_ptr)
@@ -441,7 +461,7 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let archive_path = path_bytes(system, archive_path_size, archive_path_ptr);
             let result = if host_archive_for(system, archive_id, &archive_path).is_some() {
                 open_host_archive(system, archive_id, &archive_path).and_then(|host| {
-                    open_host_file(system, &host, file_path_type, file_path_size, file_path_ptr, flags)
+                    open_host_file(system, &host, command, archive_id, file_path_type, file_path_size, file_path_ptr, flags)
                 })
             } else {
                 let ncch_path = if archive_id == ARCHIVE_NCCH {
@@ -468,6 +488,10 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
                 0x0804 => host.delete_file(&path),
                 _ => host.delete_directory(&path, command == 0x0807),
             });
+            if option_env!("ZAKURO_QA_TRACE").is_some() {
+                let id = system.services.fs.archives.get(&archive).map_or(0, |a| a.id);
+                qa_file_op(command, id, &path, 0, result);
+            }
             log::debug!("fs: delete '{path}' (command 0x{command:04X}) -> {result:?}");
             reply_result(system, buffer, command, result);
             true
@@ -509,6 +533,10 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let path_ptr = buffer.get(&mut system.memory, 10);
             let path = decode_path(system, path_type, path_size, path_ptr);
             let result = archive_of(system, archive).and_then(|host| host.create_file(&path, size));
+            if option_env!("ZAKURO_QA_TRACE").is_some() {
+                let id = system.services.fs.archives.get(&archive).map_or(0, |a| a.id);
+                qa_file_op(command, id, &path, 0, result);
+            }
             log::debug!("fs: create file '{path}' of 0x{size:X} bytes -> {result:?}");
             reply_result(system, buffer, command, result);
             true
@@ -523,6 +551,10 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let path_ptr = buffer.get(&mut system.memory, 8);
             let path = decode_path(system, path_type, path_size, path_ptr);
             let result = archive_of(system, archive).and_then(|host| host.create_directory(&path));
+            if option_env!("ZAKURO_QA_TRACE").is_some() {
+                let id = system.services.fs.archives.get(&archive).map_or(0, |a| a.id);
+                qa_file_op(command, id, &path, 0, result);
+            }
             log::debug!("fs: create directory '{path}' -> {result:?}");
             reply_result(system, buffer, command, result);
             true
@@ -565,6 +597,7 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
                     Ok(host) => Some(host),
                     Err(code) => {
                         log::debug!("fs: archive 0x{archive_id:08X} {path:02X?} -> {code:?}");
+                        qa_archive_failure(command, archive_id, code);
                         buffer.reply_error(&mut system.memory, command, code.0);
                         return true;
                     }
@@ -676,6 +709,26 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
+        // GetProductInfo(process id), the product code, maker code and
+        // remaster version of what runs, the update's when there is one
+        0x082E => {
+            match product_info(system) {
+                Some(words) => buffer.reply(&mut system.memory, command, &words),
+                None => buffer.reply_error(&mut system.memory, command, errors::FS_ARCHIVE_NOT_MOUNTED.0),
+            }
+            true
+        }
+
+        // GetProgramLaunchInfo(process id), the title id and the media it
+        // runs from, SD for an installed CIA and the game card otherwise
+        0x082F => {
+            let installed = system.title.as_ref().is_some_and(|title| zakuro_fs::Cia::detect(title.image().data()));
+            let media = if installed { 1 } else { 2 };
+            let id = system.kernel.program_id;
+            buffer.reply(&mut system.memory, command, &[id as u32, (id >> 32) as u32, media, 0]);
+            true
+        }
+
         // CheckAuthorityToAccessExtSaveData, yes.
         0x083D => {
             buffer.reply(&mut system.memory, command, &[1]);
@@ -703,6 +756,7 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
                 ),
                 None => {
                     log::debug!("fs: format info of archive 0x{archive_id:08X}: not formatted");
+                    qa_archive_failure(command, archive_id, errors::FS_NOT_FORMATTED);
                     buffer.reply_error(&mut system.memory, command, errors::FS_NOT_FORMATTED.0);
                 }
             }
@@ -789,6 +843,8 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
 fn open_host_file(
     system: &mut System,
     host: &HostArchive,
+    command: u16,
+    archive_id: u32,
     path_type: u32,
     path_size: u32,
     path_ptr: u32,
@@ -796,12 +852,52 @@ fn open_host_file(
 ) -> Result<u32, ResultCode> {
     let path = decode_path(system, path_type, path_size, path_ptr);
     let result = host.open_file(&path, flags & OPEN_CREATE != 0);
+    if option_env!("ZAKURO_QA_TRACE").is_some() {
+        qa_file_op(command, archive_id, &path, flags, result.as_ref().map(|_| ()).map_err(|e| *e));
+    }
     log::debug!("fs: open '{path}' (flags {flags:#X}) -> {:?}", result.as_ref().map(|_| ()));
     let host_path = result?;
-    Ok(system.services.fs.add_file(OpenFile {
+    let id = system.services.fs.add_file(OpenFile {
         path,
         backing: FileBacking::Host(host_path),
-    }))
+    });
+    // ties the line above to the session's later reads and writes
+    if super::qa_trace("fs session", command) {
+        log::info!("qa fs session={id}");
+    }
+    Ok(id)
+}
+
+fn qa_archive_failure(command: u16, archive: u32, code: ResultCode) {
+    if super::qa_trace("fs archive", command) {
+        log::info!("qa fs command {command:04X} archive={archive:08X} failed: {:08X}", code.0);
+    }
+}
+
+/// a file session's reads, writes, resizes and closes, for saves and extra
+/// data only, the ROM's reads would drown them, and any that failed.
+fn qa_session(command: u16, file: u32, backing: Option<&FileBacking>, offset: u64, size: u64, result: u32) {
+    let rom = backing.is_some() && !matches!(backing, Some(FileBacking::Host(_)));
+    if (!rom || result != 0) && super::qa_trace("fs session command", command) {
+        log::info!("qa fs session={file} command {command:04X} offset={offset:X} size={size:X} result={result:08X}");
+    }
+}
+
+/// Assign per-process IDs without recording guest filenames or their hashes.
+fn qa_file_op(command: u16, archive: u32, path: &str, flags: u32, result: Result<(), ResultCode>) {
+    if option_env!("ZAKURO_QA_TRACE").is_some() {
+        use std::hash::BuildHasher;
+        use std::sync::{Mutex, OnceLock};
+        static HASH: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
+        static IDS: OnceLock<Mutex<HashMap<u64, u32>>> = OnceLock::new();
+        if !super::qa_trace("fs op", command) { return; }
+        let key = HASH.get_or_init(Default::default).hash_one((archive, path));
+        let mut ids = IDS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        let next = ids.len() as u32 + 1;
+        let id = *ids.entry(key).or_insert(next);
+        log::info!("qa fs op={command:04X} archive={archive:08X} file={id} flags={flags:X} result={:08X}",
+            result.err().map_or(0, |e| e.0));
+    }
 }
 
 fn reply_with_file(
@@ -810,6 +906,11 @@ fn reply_with_file(
     command: u16,
     result: Result<u32, ResultCode>,
 ) {
+    if let Err(code) = &result {
+        if super::qa_trace("fs file failed", command) {
+            log::info!("qa fs file command {command:04X} failed: {:08X}", code.0);
+        }
+    }
     match result {
         Ok(id) => {
             let handle = make_session(system, "FSFile", id);
@@ -847,6 +948,7 @@ fn file_command(
             log::trace!("fs: file {file_id} read offset 0x{offset:X} size 0x{size:X}");
 
             let read = read_file(system, file_id, offset, size, dest);
+            qa_session(command, file_id, backing.as_ref(), offset, read.into(), 0);
             buffer.set(&mut system.memory, 0, Header::new(command, 2, 2).0);
             buffer.set(&mut system.memory, 1, 0);
             buffer.set(&mut system.memory, 2, read);
@@ -871,11 +973,11 @@ fn file_command(
             let size = buffer.get(&mut system.memory, 3);
             let source = buffer.get(&mut system.memory, 6);
 
-            let (result, written) = match backing {
+            let (result, written) = match &backing {
                 Some(FileBacking::Host(path)) => {
                     let mut data = vec![0u8; size as usize];
                     system.memory.read_bytes(source, &mut data);
-                    match host_archive::write_at(&path, offset, &data) {
+                    match host_archive::write_at(path, offset, &data) {
                         Ok(()) => (0, size),
                         Err(code) => (code.0, 0),
                     }
@@ -884,6 +986,7 @@ fn file_command(
                 // generated system archives have nowhere to put writes.
                 _ => (0, 0),
             };
+            qa_session(command, file_id, backing.as_ref(), offset, written.into(), result);
 
             buffer.set(&mut system.memory, 0, Header::new(command, 2, 2).0);
             buffer.set(&mut system.memory, 1, result);
@@ -905,10 +1008,11 @@ fn file_command(
         // SetSize(size u64)
         0x0805 => {
             let size = read_u64(system, buffer, 1);
-            let result = match backing {
-                Some(FileBacking::Host(path)) => host_archive::set_size(&path, size),
+            let result = match &backing {
+                Some(FileBacking::Host(path)) => host_archive::set_size(path, size),
                 _ => Ok(()),
             };
+            qa_session(command, file_id, backing.as_ref(), 0, size, result.err().map_or(0, |code| code.0));
             reply_result(system, buffer, command, result);
             true
         }
@@ -924,6 +1028,7 @@ fn file_command(
                 host_archive::flush(path);
             }
             if command == 0x0808 {
+                qa_session(command, file_id, backing.as_ref(), 0, 0, 0);
                 system.services.fs.files.remove(&file_id);
             }
             buffer.reply(&mut system.memory, command, &[]);
@@ -1300,6 +1405,35 @@ mod tests {
     use super::*;
     use crate::services::tests::system_with_thread;
     use crate::services::{handle_request, Target};
+
+    /// a title asks where it was started from and what it is.
+    #[test]
+    fn a_title_learns_what_it_is() {
+        use zakuro_fs::testing::{ncch, write};
+        const GAME: u64 = 0x0004_0000_00AB_CD00;
+        let mut bytes = ncch(GAME, Some(&[1; 8]), &[]);
+        bytes[0x110..0x112].copy_from_slice(b"01");
+        bytes[0x150..0x15A].copy_from_slice(b"CTR-P-ABCE");
+        bytes[0x20E] = 2;
+        let path = write("launch-info", "game.cxi", &bytes);
+        let (mut system, buffer) = system_with_thread();
+        system.title = Some(zakuro_fs::Title::load(&path).unwrap());
+        system.kernel.program_id = GAME;
+        let mut ask = |command: u16| {
+            buffer.set(&mut system.memory, 0, Header::new(command, 1, 0).0);
+            handle_request(&mut system, Target::service("fs:USER".into(), 0));
+            let header = buffer.header(&mut system.memory);
+            (header, (1..=6).map(|i| buffer.get(&mut system.memory, i)).collect::<Vec<_>>())
+        };
+        let (header, words) = ask(0x082F);
+        assert_eq!(header, Header::new(0x082F, 5, 0));
+        assert_eq!(words[..5], [0, GAME as u32, (GAME >> 32) as u32, 2, 0]);
+        let (header, words) = ask(0x082E);
+        assert_eq!(header, Header::new(0x082E, 6, 0));
+        let le = |b: &[u8; 4]| u32::from_le_bytes(*b);
+        assert_eq!(words, [0, le(b"CTR-"), le(b"P-AB"), le(b"CE\0\0"), 0, le(b"01\x02\0")]);
+        let _ = std::fs::remove_file(path);
+    }
 
     /// MH3U makes its extra data on the SD card with the older calls,
     /// deleting it first, and asks for an SD card when they fail.

@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::path::Path;
 
 use recomp_abi::{Code, Context, Host, EXIT_BUDGET, EXIT_SVC, EXIT_UNWIND, NOTHING_HELD, TRAIL};
+use zakuro_common::memory_map::PAGE_MASK;
 use zakuro_cpu::{Bus, Cpu, Exit};
 
 use crate::kernel::object::ObjectId;
@@ -31,6 +32,7 @@ pub fn outdated(path: &Path) -> bool {
 /// recompiled code, and how much of its work it handed back.
 pub struct Library {
     code: recomp_abi::Library,
+    mods: Option<Box<ModCode>>,
     /// instructions the code handed to the interpreter one at a time.
     fallbacks: Cell<u64>,
     /// svcs the code ran in place and went on after.
@@ -47,6 +49,70 @@ pub struct Library {
     /// picks. a jump through a register looks its target up, which is a
     /// search through every function otherwise.
     found: Box<[Found]>,
+    /// QA builds only, what the interpreter runs despite the library.
+    pub(crate) qa: Option<Box<crate::interp_qa::Counter>>,
+}
+
+struct ModCode {
+    code: recomp_abi::Library,
+    // Only the instructions the sidecar used, split at page boundaries.
+    watched: Vec<(u32, Box<[u8]>)>,
+}
+
+impl ModCode {
+    fn checked(code: recomp_abi::Library, memory: &Memory) -> Option<Self> {
+        let pieces = code.origins(0)?.pieces();
+        if pieces.is_empty() || code.abi() != recomp_abi::ABI || !code.modules().is_empty() {
+            return None;
+        }
+        let watched = Self::snapshot(pieces, memory)?;
+        Some(Self { code, watched })
+    }
+
+    // Reject the whole sidecar on a mismatch. A different mod selection
+    // may have replaced even an unchanged function's direct callees.
+    fn snapshot(pieces: &[recomp_abi::Piece], memory: &Memory) -> Option<Vec<(u32, Box<[u8]>)>> {
+        let mut watched = Vec::new();
+        for piece in pieces {
+            let mut hash = recomp_abi::CodeHash::default();
+            let mut at = piece.start;
+            while at < piece.end {
+                let page = memory.page_read(at)?;
+                let offset = (at & PAGE_MASK) as usize;
+                let count = (page.len() - offset).min((piece.end - at) as usize);
+                let bytes = &page[offset..offset + count];
+                hash.add(bytes);
+                watched.push((at, Box::from(bytes)));
+                at += count as u32;
+            }
+            if hash.value() != piece.hash {
+                return None;
+            }
+        }
+        Some(watched)
+    }
+
+    fn unchanged(&self, memory: &Memory) -> bool {
+        self.watched.iter().all(|(at, expected)| {
+            let offset = (at & PAGE_MASK) as usize;
+            memory.page_read(*at).is_some_and(|page| &page[offset..offset + expected.len()] == expected.as_ref())
+        })
+    }
+}
+
+impl System {
+    /// Optional, built locally beside the title library, after the boot patch.
+    pub fn load_native_mods(&mut self, path: &Path) {
+        let Some(library) = &mut self.recompiled else { return };
+        let Ok(code) = recomp_abi::Library::open(path) else { return };
+        let Some(mods) = ModCode::checked(code, &self.memory) else {
+            log::warn!("native mod code does not match the game, skipping it");
+            return;
+        };
+        log::info!("native mod code: {}", mods.code.describe());
+        library.found = Library::nothing_found();
+        library.mods = Some(Box::new(mods));
+    }
 }
 
 /// a slot of Library::found, an address and the code found for it.
@@ -55,12 +121,11 @@ type Found = Cell<(u32, Option<Code>)>;
 /// slots of Library::found, a power of two.
 const FOUND: usize = 65536;
 
-/// the slot of Library::found an address goes in, the top bits of the
-/// address times the golden ratio. ARM addresses step by four and Thumb ones
+/// Fold high address bits into the slot. ARM addresses step by four and Thumb ones
 /// by two with bit 0 set, and taking low bits would leave half the slots to
 /// one of them.
 fn slot(address: u32) -> usize {
-    (address.wrapping_mul(0x9E37_79B1) >> (32 - FOUND.trailing_zeros())) as usize
+    ((address >> 2) ^ (address >> 18) ^ ((address & 3) << 14)) as usize & (FOUND - 1)
 }
 
 /// why a run of recompiled code ended.
@@ -483,12 +548,14 @@ impl Library {
         }
         Library {
             code,
+            mods: None,
             fallbacks: Cell::new(0),
             in_place: Cell::new(0),
             tick_at: Cell::new(recomp_abi::NO_TICKS),
             wait_at: Cell::new(recomp_abi::NO_TICKS),
             release_at: Cell::new(recomp_abi::NO_TICKS),
             found: Library::nothing_found(),
+            qa: option_env!("ZAKURO_QA_TRACE").map(|_| Box::default()),
         }
     }
 
@@ -531,7 +598,7 @@ impl Library {
         match slot.get() {
             (seen, code) if seen == address => code,
             _ => {
-                let code = self.code.lookup(address);
+                let code = self.mods.as_ref().and_then(|mods| mods.code.lookup(address)).or_else(|| self.code.lookup(address));
                 slot.set((address, code));
                 code
             }
@@ -542,12 +609,26 @@ impl Library {
         self.lookup(address).is_some()
     }
 
+    /// BSS can be written by the game. Compare the small set of code
+    /// spans once a frame without hashing the entire title or allocating.
+    pub(crate) fn guard_mods(&mut self, memory: &Memory) {
+        if self.mods.as_ref().is_some_and(|mods| !mods.unchanged(memory)) {
+            self.found = Library::nothing_found();
+            self.mods = None;
+            log::warn!("mod instructions changed, disabling native mod code");
+        }
+    }
+
     /// marks the executable's functions whose code in memory is not what
     /// they were recompiled from, which a mod or another version of the
     /// game does, so that the interpreter runs them. how many there are.
     pub fn check(&mut self, memory: &mut Memory) -> usize {
         let stale = self.code.check(0, 0, |address, bytes| memory.read_bytes(address, bytes));
         self.found = Library::nothing_found();
+        if let (Some(qa), Some(origins)) = (&mut self.qa, self.code.origins(0)) {
+            let read = |address, bytes: &mut [u8]| memory.read_bytes(address, bytes);
+            qa.set_stale(crate::interp_qa::stale(origins.pieces(), origins.functions(), origins.runs(), read));
+        }
         stale
     }
 
@@ -1234,6 +1315,41 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_mod_code_evicts_cached_entries_even_across_pages() {
+        use crate::memory::{MemoryRegion, MemoryState, Permission};
+        const AT: u32 = 0x0010_0ffc;
+        let mut system = System::new(crate::Config::default());
+        let memory = &mut system.memory;
+        let block = memory.phys.allocate(MemoryRegion::Application, 0x2000).unwrap();
+        memory.map(0x0010_0000, block.addr, 0x2000, Permission::RW, MemoryState::Private);
+        memory.write_bytes(AT, &[1; 8]);
+        let mut hash = recomp_abi::CodeHash::default();
+        hash.add(&[1; 8]);
+        let pieces = [recomp_abi::Piece { start: AT, end: AT + 8, hash: hash.value() }];
+        let watched = ModCode::snapshot(&pieces, memory).unwrap();
+        unsafe extern "C" fn stub(_: *mut Context) -> u32 { 0 }
+        static ENTRIES: [recomp_abi::Entry; 2] = [
+            recomp_abi::Entry { address: AT, code: stub },
+            recomp_abi::Entry { address: AT + 4, code: stub },
+        ];
+        // SAFETY: static, sorted test entries with the current ABI, no modules.
+        let linked = |count| unsafe {
+            Linked::new(0, recomp_abi::ABI, ENTRIES.as_ptr().cast(), count, std::ptr::null(), 0)
+        };
+        let mut library = Library::linked(&linked(1)).unwrap();
+        let code = recomp_abi::Library::linked(&linked(2)).unwrap();
+        library.mods = Some(Box::new(ModCode { code, watched }));
+        memory.write8(AT + 8, 2);
+        library.guard_mods(memory);
+        assert!(library.has_code(AT + 4));
+        memory.write8(AT + 7, 2);
+        assert!(ModCode::snapshot(&pieces, memory).is_none());
+        library.guard_mods(memory);
+        assert!(!library.has_code(AT + 4));
+        assert!(library.has_code(AT));
+    }
 
     /// a library that doesn't open has nothing to run, recompiling is what
     /// mends it.

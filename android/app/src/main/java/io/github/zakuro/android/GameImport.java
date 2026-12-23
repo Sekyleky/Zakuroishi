@@ -22,23 +22,18 @@ final class GameImport {
     static final String NO_SPACE = "Ran out of free space while copying. No game files were changed.";
     static final String NEEDS_NATIVE_CODE = "No native code (title.so) found. "
             + "Add the folder with the game's title.so or enable Build native code. No files were copied.";
-    private static Boolean nightly;
-    /**
-     * Whether this is the nightly build (versionName X.Y.Z-nightly or X.Y.Z-nightly.YYYYMMDD). Features not yet seen working on a
-     * device are on only there. A feature moves to stable once a device check of it is recorded in docs/testing.md.
-     */
-    static boolean nightly(android.content.Context context) {
-        if (nightly == null) {
-            try { nightly = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName.contains("-nightly"); }
-            catch (Exception e) { nightly = false; }
-        }
-        return nightly;
-    }
-    /** A supplied library for either engine wins over automatic compilation. */
+    // Every build has the former nightly-only features since 0.9.0; kept because the public repo's older UI files call it.
+    static boolean nightly(android.content.Context context) { return true; }
     static boolean shouldBuild(ImportPlan plan, boolean nightly, boolean buildIfMissing) throws IOException {
-        if (plan.files.stream().anyMatch(item -> item.destination.startsWith("code/"))) return false;
+        if (!needsBuild(plan)) return false;
         if (!buildIfMissing && !nightly) throw new IOException(NEEDS_NATIVE_CODE);
         return buildIfMissing;
+    }
+    private static boolean needsBuild(ImportPlan plan) { return plan.files.stream().noneMatch(item -> item.destination.startsWith("code/")); }
+    /** Whether adding this folder would have to build native code: asked before the build service is started. Worker thread. */
+    static boolean needsBuild(android.content.Context context, Uri tree) throws Exception {
+        DocumentsSource source = new DocumentsSource(context.getContentResolver(), tree);
+        return needsBuild(ImportPlan.inspect(source, DocumentsContract.getTreeDocumentId(tree), false));
     }
     /** Free space that must remain after an import or replacement: the larger of 256 MiB and 5% of what is copied. */
     static long margin(long bytes) { return Math.max(256L << 20, bytes / 20); }
@@ -183,6 +178,7 @@ final class GameImport {
         DocumentsSource source = new DocumentsSource(context.getContentResolver(), tree);
         ImportPlan plan = ImportPlan.inspect(source, DocumentsContract.getTreeDocumentId(tree), includeTextures);
         boolean build = shouldBuild(plan, nightly(context), buildProgress != null);
+        if (build) DeviceCompiler.clearScratch(context);
         File imports = new File(context.getFilesDir(), "imports");
         File stage = new File(imports, UUID.randomUUID().toString());
         plan.checkDestination(stage);
@@ -195,15 +191,24 @@ final class GameImport {
         mkdir(imports); Files.createDirectory(stage.toPath());
         boolean keepStage = false;
         try {
+            Files.createFile(new File(stage, UNFINISHED).toPath());
             copy(source, plan, stage, progress);
             File rom = new File(stage, "game/game.3ds"), executable = new File(stage, "code/title.so");
             if (!plan.titleId.equals(title(rom)) || (plan.code != null && !arm64(executable))) throw new IOException("The source changed during import");
+            GameSettings settings = build ? GameSettings.load(context, plan.titleId) : null;
+            boolean lowBuild = build && settings.flag("low_power");
             if (build) {
                 checkBuildSpace(context, rom);
                 mkdir(executable.getParentFile());
-                DeviceCompiler.build(context, rom, executable, buildProgress);
+                File built = lowBuild ? new File(stage, NativeLibrary.LOW_POWER) : executable;
+                DeviceCompiler.build(context, rom, built, settings, false, buildProgress);
+                buildProgress.accept("Checking built native code…");
+                if (lowBuild) try (SeekableByteChannel channel = Files.newByteChannel(built.toPath())) {
+                    NativeLibrary.Info info = NativeLibrary.inspect(channel); info.requireUsable();
+                    if (!info.file().equals(NativeLibrary.LOW_POWER)) throw new IOException("Build did not produce low-performance native code.");
+                }
             }
-            if (build || plan.code != null) {
+            if (build && !lowBuild || plan.code != null) {
                 try (SeekableByteChannel channel = Files.newByteChannel(executable.toPath())) { NativeLibrary.inspect(channel).requireCompatible(); }
                 if (!executable.setReadOnly()) throw new IOException("Cannot secure title.so");
             }
@@ -212,6 +217,7 @@ final class GameImport {
             String name = GameMetadata.romTitle(rom);
             if (name.isEmpty()) name = GameMetadata.choose(plan.rom.name, folderName(context.getContentResolver(), tree), plan.titleId);
             GameMetadata.store(stage, name);
+            Files.delete(new File(stage, UNFINISHED).toPath()); // before anything can point at this folder: from here on it is kept
             File data = new File(stage, "data"); mkdir(data);
             File user = new File(context.getFilesDir(), "savedata/" + plan.titleId + "/user"); mkdir(user);
             Os.symlink(user.getAbsolutePath(), new File(data, "user").getAbsolutePath());
@@ -227,6 +233,7 @@ final class GameImport {
                     byte[] expected = stage.getName().getBytes(java.nio.charset.StandardCharsets.UTF_8);
                     stream.write(expected);
                     stream.getFD().sync();
+                    if (build) buildProgress.accept("Activating game…");
                     // Once activation is attempted, retain its target if the outcome is uncertain.
                     keepStage = true;
                     pointer.finishWrite(stream);
@@ -261,44 +268,77 @@ final class GameImport {
             public List<ImportPlan.Entry> children(String ignored) { return Collections.emptyList(); }
             public SeekableByteChannel open(String ignored) throws IOException { return openDocument(resolver, uri); }
         };
-        return replaceCode(context, id, version, source, progress, false);
+        return replaceCode(context, id, version, source, progress, null, null);
     }
     static long buildSpace(long romBytes) { return Math.max(2L << 30, romBytes); }
     private static void checkBuildSpace(android.content.Context context, File rom) throws IOException {
         if (context.getFilesDir().getUsableSpace() < buildSpace(rom.length()))
             throw new IOException("Not enough free space to build. Free at least 2 GB or the size of your ROM, whichever is larger.");
     }
-    static String buildCode(android.content.Context context, String id, java.util.function.Consumer<String> progress) throws Exception {
+    static synchronized String buildCode(android.content.Context context, String id, boolean modsOnly, java.util.function.Consumer<String> progress) throws Exception {
         validId(id); File version = active(context, id);
         File rom = new File(version, "game/game.3ds");
         if (!id.equals(title(rom))) throw new IOException("The imported ROM is invalid.");
-        File workspace = new File(context.getFilesDir(), "device-build-" + UUID.randomUUID());
+        DeviceCompiler.clearScratch(context);
+        GameSettings settings = GameSettings.load(context, id);
+        boolean low = settings.flag("low_power");
+        if (modsOnly && !GameSettings.hasNativeCode(version)) throw new IOException("Build native game code first.");
+        File workspace = new File(context.getFilesDir(), low ? "device-build-low" : "device-build");
+        remove(workspace);
         checkBuildSpace(context, rom);
-        mkdir(workspace);
-        File output = new File(workspace, "title.so");
+        Files.createDirectory(workspace.toPath());
+        Files.createFile(new File(workspace, UNFINISHED).toPath());
+        File output = new File(workspace, low ? "title-low.so" : "title.so"); // as under code/, which replaceCode checks
         try {
-            DeviceCompiler.build(context, rom, output, progress);
+            boolean mods = DeviceCompiler.build(context, rom, output, settings, modsOnly, progress);
             ImportPlan.Source source = new ImportPlan.Source() {
                 public List<ImportPlan.Entry> children(String ignored) { return Collections.emptyList(); }
                 public SeekableByteChannel open(String ignored) throws IOException { return Files.newByteChannel(output.toPath()); }
             };
             progress.accept("Checking and installing built native code…");
-            return replaceCode(context, id, version, source, null, true);
+            synchronized (POINTER_LOCK) {
+                if (!active(context, id).equals(version)) throw new IOException("The game changed while building. Select it again.");
+                if (!modsOnly) replaceCode(context, id, version, source, null, output, progress);
+                // No cancellation point between publishing the game and its optional mod library.
+                if (mods) {
+                    try {
+                        Os.rename(new File(workspace, "mods.so").getAbsolutePath(), new File(version, "code/mods.so").getAbsolutePath());
+                    } catch (android.system.ErrnoException e) {
+                        if (modsOnly) throw e;
+                        return "Game code installed. Could not install mod code.";
+                    }
+                    return modsOnly ? "Mod code installed. Restart the game to use it." : "Game and mod code installed. Restart the game to use them.";
+                }
+                return "Native code built and installed. Restart the game to use it.";
+            }
         } finally { remove(workspace); }
     }
-    private static String replaceCode(android.content.Context context, String id, File version, ImportPlan.Source source, Progress progress, boolean built) throws Exception {
+    static boolean sameLibrary(File target, File code) throws IOException {
+        return target.isFile() && !Files.isSymbolicLink(target.toPath()) && target.length() == code.length()
+            && sha256(target).equals(sha256(code));
+    }
+    private static String replaceCode(android.content.Context context, String id, File version, ImportPlan.Source source, Progress progress, File built,
+                                      java.util.function.Consumer<String> buildProgress) throws Exception {
         ImportPlan plan = ImportPlan.nativeCode(source, new ImportPlan.Entry("code", "title.so", false, -1), id);
-        if (built && !plan.files.get(0).destination.equals("code/title.so")) throw new IOException("Build did not produce standard native code.");
+        if (built != null && !plan.files.get(0).destination.equals("code/" + built.getName()))
+            throw new IOException("Build did not produce the native code asked for.");
         String slot = plan.files.get(0).destination; // title.so, or low-performance mode's own
-        File stage = componentStage(context, plan, new File(version, slot).length());
+        File target = new File(version, slot);
+        // A compiler output is already staged on the same filesystem as the active import.
+        File stage = built == null ? componentStage(context, plan, target.length()) : null;
         try {
-            copy(source, plan, stage, progress);
-            File code = new File(stage, slot);
+            if (stage != null) copy(source, plan, stage, progress);
+            File code = built == null ? new File(stage, slot) : built;
             try (SeekableByteChannel channel = Files.newByteChannel(code.toPath())) { NativeLibrary.inspect(channel).requireUsable(); }
+            if (built != null) {
+                try (FileOutputStream out = new FileOutputStream(code, true)) { out.getFD().sync(); }
+            }
             if (!code.setReadOnly()) throw new IOException("Cannot secure native game code");
-            File target = new File(version, slot);
             synchronized (POINTER_LOCK) {
                 if (!active(context, id).equals(version)) throw new IOException("The game changed while importing. Select it again.");
+                if (built != null && sameLibrary(target, code)) return id;
+                if (built != null && target.length() > context.getFilesDir().getUsableSpace() - margin(plan.bytes))
+                    throw new IOException("Not enough space to back up the previous library. Native code unchanged.");
                 // Android may deny hard links; copy only the old library so target replacement remains atomic.
                 File backup = new File(target.getParentFile(), target.getName() + ".previous-" + UUID.randomUUID());
                 boolean committed = false;
@@ -313,6 +353,7 @@ final class GameImport {
                         }
                         if (!backup.setReadOnly()) throw new IOException("Cannot secure native-code backup");
                     }
+                    if (buildProgress != null) buildProgress.accept("Installing built native code…");
                     Os.rename(code.getAbsolutePath(), target.getAbsolutePath());
                     committed = true;
                 } finally {
@@ -320,7 +361,7 @@ final class GameImport {
                 }
             }
             return id;
-        } finally { remove(stage); }
+        } finally { if (stage != null) remove(stage); }
     }
     static String replaceTextures(android.content.Context context, String id, Uri tree, Progress progress) throws Exception {
         validId(id); File version = active(context, id);
@@ -764,7 +805,7 @@ final class GameImport {
     /** What the user sees after native code is imported: the hash to compare, why it matters, and a rebuild hint if it is old. */
     static String identity(String what, String hash) {
         return "SHA-256 of " + what + ":\n" + hash.substring(0, 32) + "\n" + hash.substring(32)
-                + "\n\nThis identifies the build you imported; compare it with the hash published by whoever made it. "
+                + "\n\nThis hash identifies the build. If you imported the library, compare it with the hash published by its author. "
                 + "Imported native code runs inside Zakuroishi with the same access to its files and saves, so only keep builds you trust.";
     }
     static String codeReport(File code) throws IOException {
@@ -780,6 +821,37 @@ final class GameImport {
         File[] files = new File(filesDir, "imports").listFiles(); SortedSet<String> found = new TreeSet<>();
         if (files != null) for (File file : files) if (file.getName().matches("[0-9A-F]{16}\\.active(\\.bak)?")) found.add(file.getName().substring(0, 16));
         return found;
+    }
+    /** Written into a new import or build folder, and taken out before an import can be activated. The only reason sweep() deletes. */
+    static final String UNFINISHED = ".unfinished";
+    /**
+     * What a killed import or build left behind: a folder still carrying the marker that no pointer names. Anything else is
+     * kept, including what an older version of the app left; Storage lists those for the user to decide.
+     */
+    static List<File> unfinished(File filesDir) throws IOException {
+        File imports = new File(filesDir, "imports");
+        File[] files = imports.listFiles();
+        Set<String> live = new HashSet<>(); List<File> found = new ArrayList<>(), marked = new ArrayList<>();
+        marked.add(new File(filesDir, "device-build")); marked.add(new File(filesDir, "device-build-low"));
+        if (files != null) for (File file : files) {
+            if (file.getName().matches("[0-9a-f-]{36}")) marked.add(file);
+            if (!file.getName().matches("[0-9A-F]{16}\\.active(\\.bak)?")) continue;
+            if (!file.isFile() || file.length() > 128) throw new IOException("Unreadable import pointer");
+            String target = new String(Files.readAllBytes(file.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+            if (!target.matches("[0-9a-f-]{36}")) throw new IOException("Unreadable import pointer");
+            live.add(target);
+        }
+        for (File dir : marked) if (!live.contains(dir.getName()) && !Files.isSymbolicLink(dir.toPath())
+                && Files.isRegularFile(new File(dir, UNFINISHED).toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) found.add(dir);
+        return found;
+    }
+    /** Call only while no import or build runs. Lists at once, so a later import is never touched, and deletes off the main thread. */
+    static void sweep(File filesDir) {
+        try {
+            List<File> left = unfinished(filesDir);
+            // the lock holds back buildCode, whose workspace keeps its name
+            if (!left.isEmpty()) new Thread(() -> { synchronized (GameImport.class) { left.forEach(GameImport::remove); } }, "sweep").start();
+        } catch (IOException unsure) { } // an unreadable pointer: keep everything
     }
     static void remove(File file) {
         if (file.isDirectory() && !Files.isSymbolicLink(file.toPath())) {

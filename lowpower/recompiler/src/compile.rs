@@ -432,7 +432,6 @@ fn far(line: &str, over: &str) -> Option<String> {
 /// assembles assembly into object, each branch the assembler finds out of
 /// reach put over a plain one, until none is.
 fn assemble_far(compiler: &str, assembly: &Path, object: &Path) -> bool {
-    let prefix = format!("{}:", assembly.display());
     for round in 0..8 {
         let Ok(output) = compiler_command(compiler).arg("-c").arg(assembly).arg("-o").arg(object).output() else {
             return false;
@@ -440,28 +439,40 @@ fn assemble_far(compiler: &str, assembly: &Path, object: &Path) -> bool {
         if output.status.success() {
             return true;
         }
-        let errors = String::from_utf8_lossy(&output.stderr);
-        // gas's "x.s:12: Error: ..." and clang's "x.s:12:3: error: ..."
-        let far_lines: std::collections::BTreeSet<usize> = errors
-            .lines()
-            .filter(|line| line.ends_with(OUT_OF_RANGE) || line.ends_with(OUT_OF_RANGE_LLVM))
-            .filter_map(|line| line.strip_prefix(&prefix)?.split(':').next()?.parse().ok())
-            .collect();
-        let Ok(text) = std::fs::read_to_string(assembly) else {
-            return false;
-        };
-        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-        for (i, number) in far_lines.iter().enumerate() {
-            match lines.get(number - 1).and_then(|line| far(line, &format!(".Lpn_far{round}_{i}"))) {
-                Some(replaced) => lines[number - 1] = replaced,
-                None => return false,
-            }
-        }
-        if far_lines.is_empty() || std::fs::write(assembly, lines.join("\n") + "\n").is_err() {
+        if !far_branches(assembly, &assembly.display().to_string(), &String::from_utf8_lossy(&output.stderr), round) {
             return false;
         }
     }
     false
+}
+
+/// a line without the "(1): " an exit status before the output puts on it.
+fn unexited(line: &str) -> &str {
+    line.strip_prefix('(').and_then(|rest| rest.split_once("): ")).map_or(line, |(_, rest)| rest)
+}
+
+/// puts each branch the assembler's errors find out of reach over a plain
+/// one in assembly, named as the assembler was given it, false when there
+/// is none to put or one isn't a branch. round keeps the new labels apart.
+pub fn far_branches(assembly: &Path, named: &str, errors: &str, round: usize) -> bool {
+    let prefix = format!("{named}:");
+    // gas's "x.s:12: Error: ..." and clang's "x.s:12:3: error: ..."
+    let far_lines: std::collections::BTreeSet<usize> = errors
+        .lines()
+        .filter(|line| line.ends_with(OUT_OF_RANGE) || line.ends_with(OUT_OF_RANGE_LLVM))
+        .filter_map(|line| unexited(line).strip_prefix(&prefix)?.split(':').next()?.parse().ok())
+        .collect();
+    let Ok(text) = std::fs::read_to_string(assembly) else {
+        return false;
+    };
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    for (i, number) in far_lines.iter().enumerate() {
+        match lines.get(number - 1).and_then(|line| far(line, &format!(".Lpn_far{round}_{i}"))) {
+            Some(replaced) => lines[number - 1] = replaced,
+            None => return false,
+        }
+    }
+    !far_lines.is_empty() && std::fs::write(assembly, lines.join("\n") + "\n").is_ok()
 }
 
 /// links objects into a shared library. on Windows gcc's runtime goes in
@@ -590,6 +601,21 @@ mod tests {
         assert_eq!(far("\ttbnz\tx3, 31, .L9", ".Lo").unwrap(), "\ttbz\tx3, 31, .Lo\n\tb\t.L9\n.Lo:");
         assert!(far("\tb\t.L5", ".Lo").is_none());
         assert!(far("\tbl\tf", ".Lo").is_none());
+    }
+
+    #[test]
+    fn the_assemblers_errors_name_the_branches_to_move() {
+        let assembly = std::env::temp_dir().join(format!("far-errors-{}.s", std::process::id()));
+        std::fs::write(&assembly, "f:\n\tcbz\tw1, .L1\n\tret\n").unwrap();
+        assert!(!far_branches(&assembly, "0.s", "0.s:2:2: error: unknown directive", 0));
+        assert!(far_branches(&assembly, "0.s", "0.s:2:2: error: fixup value out of range\n  cbz w1, .L1", 0));
+        assert_eq!(std::fs::read_to_string(&assembly).unwrap(), "f:\n\tcbnz\tw1, .Lpn_far0_0\n\tb\t.L1\n.Lpn_far0_0:\n\tret\n");
+        std::fs::remove_file(assembly).unwrap();
+        // what DeviceCompiler hands over for one branch: its exit status before the first line
+        let exited = std::env::temp_dir().join(format!("far-exited-{}.s", std::process::id()));
+        std::fs::write(&exited, "a:\n\tcbz\tw1, .L1\n").unwrap();
+        assert!(far_branches(&exited, "0.s", "(1): 0.s:2:2: error: fixup value out of range\n  cbz w1, .L1", 0));
+        std::fs::remove_file(exited).unwrap();
     }
 
     #[test]

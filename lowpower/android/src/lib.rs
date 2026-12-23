@@ -12,6 +12,7 @@
 
 #![cfg(target_os = "android")]
 
+mod generate;
 mod keys;
 
 use std::collections::HashMap;
@@ -192,6 +193,11 @@ fn set_up(app: &AndroidApp, at: &Places) {
         std::env::set_var(name, place);
     }
     std::env::set_var("ZAKURO_FAST", "1");
+    // the app judged the device too weak (DeviceSpecs): the light defaults,
+    // over the engine's own judgement; saved settings still go over them
+    if let Ok(Some(_)) = extra(app, "weak") {
+        std::env::set_var("ZAKURO_STRONG", "0");
+    }
     // Mesa keeps no cache on Android unless told
     std::env::set_var("MESA_SHADER_CACHE_DISABLE", "false");
     // the Vulkan driver chosen in the game's settings, through libadrenotools

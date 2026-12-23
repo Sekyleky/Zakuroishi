@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 pub struct Applied {
     pub bss: u32,
     pub high_refresh: bool,
+    /// The 120 FPS patch sizes each step by the frame's measured time, so it also runs right at 60 Hz.
+    pub adaptive_step: bool,
     pub wide: bool,
     pub free_camera: bool,
     pub state_key: String,
@@ -70,9 +72,18 @@ pub fn apply(
         let (file, bss) = variant(
             std::str::from_utf8(&ini).map_err(|_| "Invalid mod metadata")?,
             &hash,
-        )?;
+        ).map_err(|error| {
+            #[cfg(target_os = "android")] // log is an Android-only dependency; host tests compile this file
+            log::warn!("built-in mod {name} for {id:016X}: {error}; code SHA256 {hash}");
+            error
+        })?;
         let bytes = read(&format!("{base}/{file}")).ok_or("Missing game patch")?;
         result.bss = result.bss.max(bss);
+        if name == "fps120" {
+            // GetSystemTick, compared with 3 350 000 ticks (between a 120 Hz and a 60 Hz frame)
+            let has = |word: u32| bytes.windows(4).any(|w| w == word.to_le_bytes());
+            result.adaptive_step = has(0xef00_0028) && has(3_350_000);
+        }
         state.update(name);
         state.update(&bytes);
         patched = Some(
@@ -113,6 +124,16 @@ mod tests {
         assert_eq!(applied.bss, 0x1234);
         assert_eq!(code, b"a\x02b");
         assert!(apply(1, &mut code, "fps120", read).is_err());
+        assert!(!applied.adaptive_step);
+        // a patch that reads the tick count and compares it with the frame threshold
+        let timed = |path: &str| {
+            if path.ends_with("mod.ini") {
+                return read(path);
+            }
+            Some([&b"PATCH\0\0\0\0\x08"[..], &0xef00_0028u32.to_le_bytes(), &3_350_000u32.to_le_bytes(), b"EOF"].concat())
+        };
+        assert!(apply(1, &mut original.clone(), "fps120", timed).unwrap().adaptive_step);
+        assert!(!apply(1, &mut original.clone(), "fps60", timed).unwrap().adaptive_step);
         assert_eq!(
             variant("code_variant = abc code_rev0.ips 0x1000", "abc").unwrap(),
             ("code_rev0.ips", 4096)

@@ -922,8 +922,8 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         }
         Field::Aspect => settings.aspect = step(&Aspect::ALL, settings.aspect, by),
         // one saved between them, as 1.5, steps to the whole one that way
-        Field::Resolution if settings.resolution.fract() != 0.0 => settings.resolution = if by > 0 { settings.resolution.ceil() } else { settings.resolution.floor() },
-        Field::Resolution => settings.resolution = step(&RESOLUTIONS, settings.resolution, by),
+        Field::Resolution if settings.resolution.fract() != 0.0 => (settings.resolution, settings.resolution_follows) = (if by > 0 { settings.resolution.ceil() } else { settings.resolution.floor() }, false),
+        Field::Resolution => (settings.resolution, settings.resolution_follows) = (step(&RESOLUTIONS, settings.resolution, by), false),
         Field::Smooth => settings.smooth = !settings.smooth,
         Field::Widescreen => settings.widescreen = step(&[Widescreen::Auto, Widescreen::On, Widescreen::Off], settings.widescreen, by),
         Field::BuiltIn(index) => settings.screens.filter = crate::filters::built_in().nth(index).unwrap_or_default().to_owned(),
@@ -1101,7 +1101,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Wireless => "Local play with devices on the same network.",
         Field::WirelessStatus => "What local wireless is doing now.",
         Field::Port => "Devices that play together use the same port.",
-        Field::Room => "Play through an Azahar room, joined or hosted here.",
+        Field::Room => "Play through a Citra-compatible room, joined or hosted here.",
         Field::RoomAddress => "The room's address, like 192.168.1.20 or host:24872.",
         Field::RoomPassword => "The room's password, if it has one.",
         Field::RoomStatus => "What the room connection is doing now.",
@@ -1161,7 +1161,7 @@ fn help(field: Field, profile: &Profile) -> &str {
         Field::Cheat(index) if crate::cheats::lock().builds_code(index) => CODE_HELP,
         Field::Cheat(_) => "Some cheats only work while a button is held.",
         Field::Import => "Adds new cheats from this file in the cheats folder.",
-        Field::NoCheats => "Put Citra or Azahar cheat files here, named by title ID, then import.",
+        Field::NoCheats => "Put Citra-format cheat files here, named by title ID, then import.",
         Field::Mod(index) if !crate::cheats::lock().live && crate::mods::lock().list.get(index).is_some_and(|found| found.code) => CODE_HELP,
         Field::Mod(_) => "Applies when the game restarts.",
         Field::NoMods => "Put each mod in its own folder here, with its romfs folder inside.",

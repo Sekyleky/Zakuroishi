@@ -17,17 +17,19 @@ mod phone;
 /// 60 pictures a second by default. ZAKURO_STRONG=0 or 1 says instead.
 pub fn strong() -> bool {
     static STRONG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *STRONG.get_or_init(|| match std::env::var("ZAKURO_STRONG").as_deref() {
-        Ok("1") => true,
-        Ok("0") => false,
-        _ => {
-            let read = |path| std::fs::read_to_string(path).unwrap_or_default();
-            let (cpuinfo, meminfo) = (read("/proc/cpuinfo"), read("/proc/meminfo"));
-            let kib = meminfo.lines().find_map(|line| line.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0);
-            let strong = if cpuinfo.contains("vendor_id") { kib >= 6_815_744 } else { phone::judge(&cpuinfo, &meminfo).tier == phone::Tier::Fine };
-            log::info!("{} device, its defaults", if strong { "a strong" } else { "a small" });
-            strong
-        }
+    *STRONG.get_or_init(|| {
+        let strong = match std::env::var("ZAKURO_STRONG").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => {
+                let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+                let (cpuinfo, meminfo) = (read("/proc/cpuinfo"), read("/proc/meminfo"));
+                let kib = meminfo.lines().find_map(|line| line.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0);
+                if cpuinfo.contains("vendor_id") { kib >= 6_815_744 } else { phone::judge(&cpuinfo, &meminfo).tier == phone::Tier::Fine }
+            }
+        };
+        log::info!("{} device, its defaults", if strong { "a strong" } else { "a small" });
+        strong
     })
 }
 
@@ -310,6 +312,10 @@ pub struct Settings {
     /// from the next start.
     #[serde(deserialize_with = "resolution")]
     pub resolution: f32,
+    /// whether resolution was never picked and follows the device's tier.
+    /// false in a file from before this, whose value stays.
+    #[serde(default)]
+    pub resolution_follows: bool,
     /// the top screen's pictures filled in with ones between each two, up
     /// to the frame cap.
     pub interpolation: bool,
@@ -330,6 +336,7 @@ pub struct Settings {
     pub rotation: Rotation,
     /// the frame cap and power a game starts from, before it has its own.
     /// the cap is in pictures a second, UNLIMITED for the display's rate.
+    #[serde(skip_serializing_if = "is_default_frame_cap")]
     pub frame_cap: u32,
     pub power: Power,
     /// how many times as fast the game runs while fast forward is on,
@@ -400,6 +407,20 @@ pub struct Settings {
     pub gpu_driver: Option<String>,
 }
 
+/// the tier's, which an unchanged setting follows: saved, it would outlast a
+/// later verdict.
+fn default_resolution() -> f32 {
+    crate::tier::resolution(0.0, true, strong())
+}
+
+fn default_frame_cap() -> u32 {
+    if strong() { 60 } else { 30 }
+}
+
+fn is_default_frame_cap(cap: &u32) -> bool {
+    *cap == default_frame_cap()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -411,7 +432,8 @@ impl Default for Settings {
             stretched: Stretch::Off,
             aspect: Aspect::Original,
             widescreen: Widescreen::Auto,
-            resolution: if strong() { 2.0 } else { 1.0 },
+            resolution: default_resolution(),
+            resolution_follows: true,
             interpolation: false,
             interpolate_to: 0,
             show_fps: false,
@@ -419,7 +441,7 @@ impl Default for Settings {
             show_building: true,
             show_saving: true,
             rotation: Rotation::Auto,
-            frame_cap: if strong() { 60 } else { 30 },
+            frame_cap: default_frame_cap(),
             power: Power::Performance,
             fast_forward: 2,
             touch_speed: Speed::Normal,
@@ -462,6 +484,7 @@ impl Settings {
     /// the settings as this version keeps them: interpolation up to 30 or
     /// 60 fps is interpolation on with at least that cap.
     pub fn upgrade(&mut self) {
+        self.resolution = crate::tier::resolution(self.resolution, self.resolution_follows, strong());
         if self.interpolate_to > 0 {
             (self.interpolation, self.frame_cap) = (true, self.frame_cap.max(self.interpolate_to));
             self.interpolate_to = 0;
@@ -1080,6 +1103,17 @@ mod tests {
 
     /// the layouts kept before there was a default: a game left in another
     /// than the last one used has it as its own, and both files read back.
+    #[test]
+    fn unchanged_tier_defaults_are_not_saved_and_changed_ones_win() {
+        let saved = toml::to_string(&Settings::default()).unwrap();
+        assert!(saved.contains("resolution_follows = true") && !saved.contains("frame_cap"), "{saved}");
+        let mut old: Settings = toml::from_str("resolution = 2.0\n").unwrap();
+        old.upgrade();
+        assert!(!old.resolution_follows && old.resolution == 2.0);
+        let changed = Settings { resolution: 3.0, resolution_follows: false, frame_cap: 20, ..Settings::default() };
+        assert_eq!(toml::from_str::<Settings>(&toml::to_string(&changed).unwrap()).unwrap(), changed);
+    }
+
     #[test]
     fn a_file_from_the_app_may_not_name_the_region() {
         let path = std::env::temp_dir().join(format!("pocket-native-told-{}.toml", std::process::id()));

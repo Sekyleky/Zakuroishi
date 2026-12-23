@@ -22,7 +22,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Self-update from the GitHub releases (nightly build only): find a newer release, download its APK to the cache, check it
+ * Self-update from the GitHub releases: find a newer release, download its APK to the cache, check it
  * against the release's SHA256SUMS and this app's package name and signing key, then hand it to PackageInstaller.
  * As a receiver it gets the install status. Only the Launcher (main process) calls it.
  */
@@ -34,7 +34,7 @@ public final class Updater extends BroadcastReceiver {
 
     static final class Release {
         final String tag, name, apk, apkUrl, sumsUrl;
-        File file; // the verified download, once check() has it
+        File file; // the verified download, once check() fetched it
         Release(String tag, String name, String apk, String apkUrl, String sumsUrl) {
             this.tag = tag; this.name = name; this.apk = apk; this.apkUrl = apkUrl; this.sumsUrl = sumsUrl;
         }
@@ -87,7 +87,7 @@ public final class Updater extends BroadcastReceiver {
     }
 
     static SharedPreferences preferences(Context context) { return context.getSharedPreferences("updates", Context.MODE_PRIVATE); }
-    /** Nightly build, "Check for updates when the app opens" on, and no check in the last 24 hours. */
+    /** "Check for updates when the app opens" on, and no check in the last 24 hours. */
     static boolean due(Context context) {
         long last = preferences(context).getLong("checked", 0), now = System.currentTimeMillis();
         return GameImport.nightly(context) && preferences(context).getBoolean("auto", true) && (now - last >= DAY || now < last);
@@ -96,12 +96,21 @@ public final class Updater extends BroadcastReceiver {
         try { return context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName; } catch (PackageManager.NameNotFoundException e) { return "?"; }
     }
 
-    /** A newer release, downloaded and verified into the cache, or null when this build is up to date. Worker thread. */
-    static Release check(Context context) throws Exception {
+    /** A newer release, or null when this build is up to date. Nothing of it is downloaded yet. Worker thread. */
+    static Release find(Context context) throws Exception {
         ByteArrayOutputStream json = new ByteArrayOutputStream();
-        fetch(RELEASES + "?per_page=10", 1 << 20, json); // only the nightly build calls this
+        fetch(RELEASES + "?per_page=10", 1 << 20, json);
         Release r = pick(releases(new String(json.toByteArray(), StandardCharsets.UTF_8)));
-        if (r == null || !newer(installed(context), r.version())) return null;
+        return r == null || !newer(installed(context), r.version()) ? null : r;
+    }
+    /** find() and download() in one, as the public library screen calls it. Worker thread. */
+    static Release check(Context context) throws Exception {
+        Release r = find(context);
+        if (r != null) r.file = download(context, r);
+        return r;
+    }
+    /** The release's APK, downloaded and verified into the cache; only after the user chose Install. Worker thread. */
+    static File download(Context context, Release r) throws Exception {
         if (r.sumsUrl == null) throw new IOException("Release " + r.tag + " has no SHA256SUMS file, so it cannot be checked.");
         ByteArrayOutputStream sums = new ByteArrayOutputStream(); fetch(r.sumsUrl, 64 << 10, sums);
         String want = sha256For(new String(sums.toByteArray(), StandardCharsets.UTF_8), r.apk);
@@ -111,7 +120,7 @@ public final class Updater extends BroadcastReceiver {
             String got; try (OutputStream out = new FileOutputStream(file)) { got = fetch(r.apkUrl, MAX_APK, out); }
             if (!got.equals(want)) throw new IOException("The download does not match its SHA-256 checksum. Nothing was installed.");
             verify(context, file, r.version());
-            r.file = file; return r;
+            return file;
         } catch (Exception e) { file.delete(); throw e; }
     }
     private static List<Release> releases(String json) throws Exception {
@@ -172,6 +181,7 @@ public final class Updater extends BroadcastReceiver {
         // ponytail: not hashed again before install; Android itself still enforces the signer lineage and refuses a downgrade
         try {
             if (Application.getProcessName().endsWith(":game")) throw new IOException("Updates install from the library only.");
+            if (BuildService.running()) throw new IOException("Wait for the native code build to finish, then install the update.");
             File[] saves = new File(context.getFilesDir(), "savedata").listFiles();
             if (saves != null) for (File dir : saves) if (dir.getName().matches("[0-9A-F]{16}"))
                 try (SaveArchive.Guard free = SaveArchive.lock(context.getFilesDir(), dir.getName())) { } // a running game holds this lock
@@ -189,12 +199,28 @@ public final class Updater extends BroadcastReceiver {
             }
         } finally { apk.delete(); }
     }
+    private static Intent confirm; // main thread only: Android's confirm step, until it can be shown
+    private static int session;
+    /**
+     * Shows a waiting confirm step while the app is in front: Android silently blocks it from the background, and an
+     * install would kill a running build. Dropped when its session is gone (installed or abandoned).
+     */
+    static void confirmPending(Context context) {
+        if (confirm == null) return;
+        if (context.getPackageManager().getPackageInstaller().getSessionInfo(session) == null) { confirm = null; return; }
+        android.app.ActivityManager.RunningAppProcessInfo me = new android.app.ActivityManager.RunningAppProcessInfo();
+        android.app.ActivityManager.getMyMemoryState(me);
+        if (me.importance != android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND || BuildService.running()) return;
+        context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        confirm = null;
+    }
     /** Install status. On success Android restarts the app, so only the confirm step and failures arrive here. */
     @Override public void onReceive(Context context, Intent intent) {
         int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-            Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
-            if (confirm != null) context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
+            session = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1);
+            confirmPending(context);
         } else if (status != PackageInstaller.STATUS_SUCCESS)
             Toast.makeText(context, status == PackageInstaller.STATUS_FAILURE_ABORTED ? "Update cancelled." : "Update failed: " + intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE), Toast.LENGTH_LONG).show();
     }

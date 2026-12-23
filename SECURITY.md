@@ -35,17 +35,22 @@ and a well-formed library can still do anything the app can do.
 
 The manifest (`android/app/src/main/AndroidManifest.xml`) declares only `RECORD_AUDIO`, which
 Android grants only after you allow it when a game set to Microphone > Handheld microphone
-starts; once allowed, a `title.so` could listen too. The app has no `INTERNET` permission,
-so its own code, including a `title.so`, cannot open network connections. That limits
-sending your files away from the device. It does not stop a bad library from damaging or deleting what the app can reach, such as saves and imported
-games, or from crashing the device's graphics driver. Android's sandbox still applies.
+starts; once allowed, a `title.so` could listen too. The published APK is built with
+`POST_NOTIFICATIONS`, foreground-service and `WAKE_LOCK` permissions for on-device builds, and
+from 0.9.0 with `INTERNET`, `ACCESS_NETWORK_STATE`, `REQUEST_INSTALL_PACKAGES` and
+`UPDATE_PACKAGES_WITHOUT_USER_ACTION`. Stable releases before 0.9.0 had no network permission.
 
-This holds for the stable APK only. The nightly APK (version name containing `-nightly`) adds
-`INTERNET`, `REQUEST_INSTALL_PACKAGES` and `UPDATE_PACKAGES_WITHOUT_USER_ACTION` for its
-in-app updater, and `ACCESS_NETWORK_STATE` for online artwork. Android grants a permission to the whole app, so in the nightly build a
-`title.so` can open network connections too. Use the stable APK if that matters to you.
+Android grants a permission to the whole app. Native game code you import or build (`title.so`)
+and imported drivers run with the app's access, which now includes the network, so a bad library
+could send away anything the app can reach. Only use code you trust. It could also damage or delete what the app can reach, such as saves and imported
+games, or crash the device's graphics driver. Android's sandbox still applies.
 
-Online artwork is nightly only and off until you turn on Interface > Online artwork or choose
+The app's own code uses the network for three things. The updater asks `api.github.com` for new
+releases when the library opens, at most once a day; this check is on by default and can be turned
+off, and nothing is downloaded until you choose Install. Local wireless rooms connect to, or
+listen for, the addresses you set. Online artwork, below, is the third.
+
+Online artwork is off until you turn on Interface > Online artwork or choose
 Menu > Download artwork. It then requests pictures over HTTPS from `art.gametdb.com` (the URL
 holds the game's 4-character code) and `raw.githubusercontent.com` (the game's public name; if
 that fails, `cdn.jsdelivr.net`), plus a public game list from GitHub. A search in a game's Artwork

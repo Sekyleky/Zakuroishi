@@ -52,6 +52,7 @@ final class GameSettings {
         choice("Display", "layout", "Screen layout", "stacked", "stacked|side_by_side|large_top|hybrid|custom|top_only|bottom_only", "How the two 3DS screens share one display."),
         flag("Display", "swap_screens", "Swap top and bottom screens", false, "Exchange their positions in the selected layout."),
         flag("Display", "external_stretch", "Fill second display", false, "Fill the physical second display independently of the main display. Can change the picture proportions."),
+        flag("Display", "late_screens", "Delay second display by one frame", false, "Let the second display use the previous frame to reduce GPU waits. Turn off for the newest picture."),
         choice("Display", "orientation", "Display orientation", "landscape", "auto|landscape|portrait", "Automatic follows device rotation. Landscape and Portrait follow the sensor within the selected orientation."),
         choice("Display", "screen_rotation", "Screen rotation", "normal", "normal|clockwise|counterclockwise|upside_down", "Turns both screens inside the display, to hold the handheld sideways for book-style games. Touch turns with them."),
         choice("Display", "filter", "Picture filter", "smooth", "smooth|sharp|pixels", "How the screens look when scaled."),
@@ -59,7 +60,7 @@ final class GameSettings {
         number("Display", "effect_strength", "Effect strength (%)", 50, 0, 100, "How strongly the picture effect applies."),
         text("Display", "custom_shader", "Custom shader file", "For Custom shader: a .glsl file name in Android/data/io.github.zakuro.android/files/shaders. If it does not compile, the normal picture shows and a message says why."),
         number("Display", "top_width", "Top screen shape", 400f, 320, 800, "Original 5:3, 16:9 or 21:9. Wide shapes show more of a game's 3D to the sides and stretch its menus and 2D."),
-        flag("Display", "widen_3d", "Show more 3D in wide shapes", true, "With a wide top screen shape, draw 3D scenes wider instead of stretching them. Things a game leaves out at the screen's edge can pop in. Turn off when a widescreen code is on."),
+        flag("Display", "widen_3d", "Show more 3D in wide shapes", true, "With a wide top screen shape, draw 3D scenes wider instead of stretching them. Things a game leaves out at the screen's edge can pop in. Built-in 16:9 mods force 16:9 and this on; turn off only for external widescreen codes."),
         number("Display", "screen_gap", "Screen gap", 0, 0, 40, "Space between the two screens, in console pixels, in Stacked and Side by side."),
         number("Display", "small_screen", "Small screen size (%)", 50, 25, 100, "Size of the small screens in Large top and Hybrid, in percent."),
         flag("Display", "stretch", "Fill the available screen area", false, "Changes the picture's proportions to fill its area."),
@@ -85,7 +86,7 @@ final class GameSettings {
         flag("Advanced", "vsync_pacing", "Pace to display refresh (vsync)", true, "At normal speed and the 60 FPS cap, present on each display refresh for even frame times; fast-forward still presents freely. Turn off to present without waiting, as before. Takes effect immediately."),
         flag("Advanced", "request_wait_idle", "Service requests wait for the reply even when idle", false, "Off: a request to a system service is answered at once when no other game thread could run, so the core no longer waits on the GPU for every request. On brings back the old wait, to compare. Requires restart."),
         flag("Advanced", "short_vsync_queue", "Vsync: show frames sooner", false, "With vsync pacing, keep fewer finished frames queued for the display. On a custom Turnip driver the picture shows about 17 ms sooner; the system driver gains nothing and stutters slightly more. Takes effect immediately."),
-        flag("Performance", "low_power", "Low-performance mode", false, "For handhelds too slow for the normal mode, and for GPUs without Vulkan 1.3. Runs the game with Pocket Native's engine: an OpenGL ES 3.1 renderer tuned for Mali GPUs (Vulkan with a custom driver) and game code written as ARM64. It needs a title.so built for it. Saves are shared; save states, updates and DLC are not, and it has its own in-game menu, so most settings here do not apply."),
+        flag("Performance", "low_power", "Low-performance mode", false, "For handhelds too slow for the normal mode, and for GPUs without Vulkan 1.3. Runs the game with Pocket Native's engine: an OpenGL ES 3.1 renderer tuned for Mali GPUs (Vulkan with a custom driver) and game code written as ARM64. It needs its own game code: Build on device while this is on, or import a title.so built for it. Saves are shared; save states, updates and DLC are not, and it has its own in-game menu, so most settings here do not apply."),
         flag("Performance", "interpolate", "Frame interpolation", false, "Draws a picture in between for games that run at 30 fps, so motion looks like 60 at normal game speed. Use a Turnip driver: on the stock driver games can slow down. Adds a little input delay. Needs hardware rendering; off while GPU readback is forced or the top screen is on the second display. May show artifacts. Turning this on turns off Frame generation."),
         flag("Performance", "frame_generation", "Frame generation (Lossless Scaling)", false, "Experimental. Shows pictures made between the game's own, so a 30 fps game looks much smoother. Needs a Turnip driver and your own copy of Lossless Scaling, a paid app that is not included: import its Lossless.dll below. Adds input delay, and text and menus can smear. Top screen only. Turning this on turns off Frame interpolation."),
         number("Performance", "frame_generation_multiplier", "Pictures per game picture", 4, 2, 4, "4× runs the panel at 120 Hz. If Android holds the screen at 60 Hz, 4× switches itself to 2×, which stays at 60 Hz."),
@@ -103,8 +104,9 @@ final class GameSettings {
         number("Controls", "deadzone", "Stick dead zone", 0.15f, 0, 0.9f, "Ignore small stick movement around the center."),
         number("Controls", "cursor_speed", "Touch cursor speed", 1f, 0.1f, 5, "Speed of the right-stick touch cursor."),
         flag("Advanced", "latch_short_presses", "Never miss a quick tap", true, "A button or touch pressed and released within one frame still reaches the game for that frame. Turn off only to compare. Requires restart."),
-        flag("Controls", "touch_controls", "Show touch controls", false,"On-screen buttons and sticks. The unoccupied game surface still accepts bottom-screen touches."),
-        flag("Controls", "touch_auto_hide", "Hide touch controls with a gamepad", true, "Automatically hide on-screen buttons and sticks while an Android gamepad or joystick is connected."),
+        flag("Controls", "touch_controls", "On-screen console", true, "For phones and foldables: draws a handheld around the game with both screens, a Circle Pad, D-pad, C-stick and buttons. It fits itself to the device and how you hold it; Screen layout and Display orientation count only while it is hidden."),
+        choice("Controls", "console_style", "Console style", "zakuroishi", "zakuroishi|classic|new|simple", "Zakuroishi: jewel buttons in your theme colour. Classic: like the first 3DS, without C-stick, ZL and ZR. New: like the New 3DS, with coloured buttons. Simple: only see-through buttons and bigger screens."),
+        flag("Controls", "touch_auto_hide", "Hide it with a gamepad", true, "Hide the on-screen console while a gamepad or joystick is connected or built in."),
         flag("Controls", "show_pause_button", "Show pause button", false, "An on-screen Pause button in the top-right corner. Back or the controller's menu button pauses either way."),
         flag("Motion", "motion_enabled", "Use device motion", true, "Use the handheld's accelerometer and gyroscope when available. Hold still briefly after resuming."),
         number("Motion", "gyro_sensitivity", "Gyroscope sensitivity", 1f, 0, 5, "Scales rotation input; does not change gravity."),
@@ -127,6 +129,7 @@ final class GameSettings {
         flag("System", "new_3ds", "Emulate New Nintendo 3DS", false, "Changes the emulated console model and extra controls. Requires a restart."),
         flag("Advanced", "hardware_renderer", "Hardware 3D renderer", true, "Use GPU rendering. Disable for the upstream software 3D renderer. Vulkan still presents the screens; HD textures, resolution scaling and interpolation require hardware rendering."),
         flag("Advanced", "aot", "Use compiled native game code", true, "Recommended. Turn off to use the interpreter for troubleshooting; it can be considerably slower."),
+        choice("Advanced", "native_mods", "Compile built-in mods", "auto", "auto|on|off", "Auto skips slower devices. Use Game files → Build mod code after changing mods. Off uses the interpreter for changed code. Requires restart."),
         flag("Advanced", "skip_idle_loops", "Skip idle loops", true, "Upstream optimization for loops waiting for an event."),
         choice("Advanced", "shader_mode", "Vertex shader processing", "auto", "auto|gpu|cpu", "Automatic uses the upstream supported path. GPU runs vertex shaders on the GPU; CPU processes vertices on the CPU. Primarily affects the hardware 3D renderer. Requires restart."),
         flag("Advanced", "safe_gpu_shaders", "Guard GPU vertex shaders on the system driver", true, "The stock Qualcomm driver crashes with GPU vertex shaders, so they fall back to Auto unless a custom driver is used. Turn off only to test. Requires restart."),
@@ -148,7 +151,7 @@ final class GameSettings {
         flag("Advanced", "threaded_picture_copy", "HD textures: copy pictures in the background", true, "Copy HD pictures into upload memory on background threads instead of the emulation thread. Turn off only to compare. Requires restart."),
         flag("Advanced", "gpu_readback", "GPU screen readback", false, "Troubleshooting: copy the GPU screens back before presenting instead of sharing GPU images. Can reduce performance."),
         flag("Advanced", "turnip_sysmem", "Turnip: render in system memory", false, "Custom Mesa/Turnip drivers only (TU_DEBUG=sysmem). Testing option for a black block in a screen corner; may cost performance. Requires restart."),
-        // nightly only: SettingsDialog hides these and GameLaunch sends room_mode off in stable builds
+        // local wireless
         choice("Advanced", "room_mode", "Local wireless room", "off", "off|join|host", "Local wireless: join a room on another Zakuroishi or Zakuro, or host one. Both need the same game."),
         text("Advanced", "room_address", "Room address", "Join: the host's address, like 192.168.0.10:24873. Host: a port from 1024 up, or empty for 24873."),
         text("Advanced", "room_nickname", "Nickname", "The name others see. Empty is Player."),
@@ -314,9 +317,23 @@ final class GameSettings {
         // Complete before handing control to the separate game process or restarting its runtime.
         if (!edit.commit()) throw new IllegalStateException("Could not save game settings");
     }
+    /** For an action that reads the stored settings: saves the draft first, so it gets what the dialog shows. A failed save runs nothing. */
+    void saveThen(Context context, Runnable then) { save(context); then.run(); }
     static boolean hasTextures(File version, String id) {
         return version != null && new File(version, "data/mods/" + id + "/textures").isDirectory();
     }
+    boolean nativeMods(boolean weak) {
+        Object mode = values.get("native_mods");
+        return "on".equals(mode) || "auto".equals(mode) && !weak;
+    }
+    String modsToBuild(boolean weak) {
+        return !flag("low_power") && flag("aot") && nativeMods(weak) ? String.join("+", gameMods) : "";
+    }
+    void apply(Context context, Intent intent, File version) {
+        intent.putExtra("weak_device", DeviceSpecs.slow(context));
+        apply(intent, version);
+    }
+    // A restart from either UI copies the launch intent, including its device profile.
     void apply(Intent intent, File version) {
         intent.putExtra("game_id", id); intent.putExtra("game_name", name.isEmpty() && version != null ? GameMetadata.name(version, id) : name);
         intent.putExtra("resolution", resolution); intent.putExtra("texture_packs", textures && hasTextures(version, id));
@@ -329,7 +346,7 @@ final class GameSettings {
                 intent.putExtra("driver_dir",folder.getCanonicalPath()); intent.putExtra("driver_name",library);
             } catch (java.io.IOException | org.json.JSONException e) { throw new IllegalStateException("Custom Vulkan driver unavailable: " + e.getMessage(),e); }
         }
-        intent.putExtra("advanced", json(hasNativeCode(version)));
+        intent.putExtra("advanced", json(hasNativeCode(version), intent.getBooleanExtra("weak_device", true)));
     }
     /** "#RRGGBB" as {r, g, b}; anything else (also a short or signed form) is black, like the native side. */
     static int[] hexRgb(String hex) {
@@ -369,11 +386,16 @@ final class GameSettings {
     }
     String json() { return json(true); }
     String json(boolean nativeCode) {
+        return json(nativeCode, null);
+    }
+    // Keep Auto distinct in the settings draft. The engine gets the resolved switch.
+    String json(boolean nativeCode, Boolean weak) {
         StringBuilder out = new StringBuilder("{");
         for (Setting setting : ALL) {
             if (out.length() > 1) out.append(',');
             quote(out, setting.key); out.append(':'); Object value = setting.normalize(values.get(setting.key));
             if (!nativeCode && setting.key.equals("aot")) value = false;
+            if (weak != null && setting.key.equals("native_mods")) value = nativeCode && nativeMods(weak);
             if (value instanceof String) quote(out, (String) value); else out.append(value);
         }
         out.append(",\"game_mods\":"); quote(out, String.join("+", gameMods));

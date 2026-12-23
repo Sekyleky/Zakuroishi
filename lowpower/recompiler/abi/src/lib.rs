@@ -11,6 +11,9 @@ pub mod found;
 pub mod folders;
 pub mod live;
 pub mod mods;
+#[cfg(test)]
+#[path = "../../../frontend/src/tier.rs"]
+mod tier;
 
 use std::ffi::{c_char, c_void, CStr};
 #[cfg(feature = "load")]
@@ -193,6 +196,9 @@ pub struct Library {
     /// the modules it was translated from, by name, with their hashes, none
     /// in a library from before the list.
     module_hashes: Option<Vec<(String, u64)>>,
+    /// the program id and code hash it was translated from, none in a
+    /// library from before them.
+    identity: Option<(u64, u64)>,
     /// the code its functions came from, see [live], none in a library from
     /// before that, those written by hand, and the way out of translated
     /// ones.
@@ -234,6 +240,9 @@ impl Library {
                 let patch = symbol(b"recomp_mods").map_or(std::ptr::null(), |patch| patch as *const u8);
                 (*(stamp as *const u64), patch, if patch.is_null() { 0 } else { size })
             });
+            if let (Ok(title), Ok(hash)) = (symbol(b"recomp_title_id"), symbol(b"recomp_code_hash")) {
+                code.identity = Some((*(title as *const u64), *(hash as *const u64)));
+            }
             if let Ok(text) = symbol(b"recomp_module_hashes") {
                 let text = std::ffi::CStr::from_ptr(text as *const std::ffi::c_char).to_string_lossy();
                 code.module_hashes = Some(text.lines().filter_map(|line| {
@@ -271,6 +280,11 @@ impl Library {
     pub fn code_mods(&self) -> Option<(u64, &[u8])> {
         // SAFETY: the patch lives as long as the library does
         self.mods.map(|(stamp, patch, size)| (stamp, if size == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(patch, size) } }))
+    }
+
+    /// whether it was made from this game's code, see [mods::made_for].
+    pub fn made_for(&self, program_id: u64, code: &[u8]) -> bool {
+        mods::made_for(self.identity, program_id, code)
     }
 
     /// whether the library lists the modules it was translated from.
@@ -333,6 +347,7 @@ impl Library {
             shared: None,
             mods: None,
             module_hashes: None,
+            identity: None,
             ranges: None,
             replaced: std::ptr::null(),
             taken_out: 0,

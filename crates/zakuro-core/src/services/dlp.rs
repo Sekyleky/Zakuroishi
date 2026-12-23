@@ -104,17 +104,18 @@ const PIECES_A_TICK: usize = 8;
 /// an offer goes out this often.
 const OFFER_NANOS: u64 = 1_000_000_000;
 
-fn result(description: u32, summary: Summary, level: Level) -> u32 {
+pub(super) fn result(description: u32, summary: Summary, level: Level) -> u32 {
     ResultCode::new(level, summary, Module::Dlp, description).0
 }
 
 pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bool {
+    let command = header.command_id();
     // with no room wireless is off, as local wireless has it, unless the
-    // game already started on it in one
-    if system.services.dlp.state == NOT_INITIALIZED && system.room.as_ref().is_none_or(|room| !room.open()) {
+    // game already started on it in one. IsChild queries launch metadata and
+    // works even with wireless off; titles use it during ordinary startup.
+    if command != 0x000E && system.services.dlp.state == NOT_INITIALIZED && system.room.as_ref().is_none_or(|room| !room.open()) {
         return false;
     }
-    let command = header.command_id();
     let word = |system: &mut System, index: u32| buffer.get(&mut system.memory, index);
     match command {
         // Initialize(shared memory size, most guests, process, ...) and
@@ -353,6 +354,9 @@ fn decrypted(system: &mut System) -> Option<Arc<Vec<u8>>> {
 
 /// what a guest sent the host.
 pub(crate) fn take(system: &mut System, from: Mac, message: Wireless) {
+    if super::dlp_client::take(system, from, &message) {
+        return;
+    }
     let dlp = &system.services.dlp;
     if dlp.state == NOT_INITIALIZED {
         return;
@@ -537,3 +541,4 @@ mod tests {
         assert_eq!(code, zakuro_common::result::errors::UDS_WIRELESS_OFF.0);
     }
 }
+

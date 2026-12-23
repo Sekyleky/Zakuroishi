@@ -9,6 +9,7 @@ pub mod cro;
 pub mod download_play;
 pub mod hints;
 pub mod idle;
+mod interp_qa;
 pub mod spin;
 pub mod kernel;
 pub mod loader;
@@ -415,6 +416,9 @@ impl System {
         self.idle_interrupted(false);
         services::hid::update(self, input);
         cheats::run(self);
+        if let Some(library) = &mut self.recompiled {
+            library.guard_mods(&self.memory);
+        }
         // run up to the boundary step() would end the frame at, and end it
         // here, once, instead of again when the next frame's first step
         // finds the boundary passed
@@ -540,8 +544,18 @@ impl System {
                 // past the start of the step when the code ran svcs in place
                 let (pc, thumb) = (self.cpu.regs[15], self.cpu.cpsr.thumb);
                 if let (Some(hints), Some(library)) = (&mut self.hints, &self.recompiled) {
-                    if !library.has_code(pc | thumb as u32) {
+                    // looked up only where code the library lacks could start,
+                    // as a lookup an instruction is a lot
+                    if !hints.interpreting() && !library.has_code(pc | thumb as u32) {
                         hints.interpreted(pc, thumb);
+                    }
+                }
+                if let Some(library) = self.recompiled.as_mut().filter(|_| option_env!("ZAKURO_QA_TRACE").is_some()) {
+                    if library.qa.is_some() {
+                        let has_code = library.has_code(pc | thumb as u32);
+                        if let Some(qa) = &mut library.qa {
+                            qa.record(pc, thumb, has_code);
+                        }
                     }
                 }
                 self.sync_gpu_for_cpu();
@@ -935,8 +949,7 @@ impl System {
 
     /// what a step does after recompiled code ran.
     fn ran_recompiled(&mut self) {
-        // its writes do not go through the log a watch keeps
-        self.idle_interrupted(false);
+        self.idle_outrun();
         if let Some(hints) = &mut self.hints {
             hints.library_ran();
         }
@@ -1059,6 +1072,20 @@ impl System {
     fn end_frame(&mut self) {
         self.idle_interrupted(false);
         self.frames += 1;
+        if self.frames.is_multiple_of(600) {
+            if let Some(library) = &mut self.recompiled {
+                let fallbacks = library.fallbacks();
+                if let Some(qa) = &mut library.qa {
+                    for line in qa.report() {
+                        log::info!("{line}");
+                    }
+                    log::info!(
+                        "qa interp totals interpreted={} native={} fallbacks={fallbacks}",
+                        self.interpreted_instructions, self.recompiled_instructions
+                    );
+                }
+            }
+        }
         if !self.speculating() && self.frames.is_multiple_of(hints::SAVE_EVERY) {
             if let Some(hints) = &mut self.hints {
                 hints.save();
@@ -2780,6 +2807,53 @@ mod tests {
         assert!(steps_to(&mut system, audio, 40_000) < 20_000, "skipped");
         assert_eq!(system.cpu.cycles, audio, "to the audio frame, not past it");
         assert!(system.idle.skipped > 0);
+    }
+
+    /// native code runs past the write log, so a watch it cuts short found
+    /// nothing, and the next one waits instead of logging the writes of every
+    /// stretch the interpreter runs between native ones.
+    #[test]
+    fn native_code_cutting_a_watch_short_delays_the_next_one() {
+        let mut system = System::new(Config::default());
+        one_spinning_thread(&mut system);
+        system.step(None);
+        assert!(system.memory.logging_writes(), "watching");
+        system.ran_recompiled();
+        assert!(!system.memory.logging_writes());
+        assert!(!system.idle.due(system.cpu.cycles), "not again at once");
+    }
+
+    /// however often native code cuts watches short, the waits do not add up,
+    /// a loop the interpreter then spins in is still found.
+    #[test]
+    fn a_spin_is_still_skipped_after_native_code_cut_many_watches() {
+        let mut system = System::new(Config::default());
+        one_spinning_thread(&mut system);
+        for _ in 0..100 {
+            // past any wait, so that a watch starts, then cut short
+            system.cpu.cycles += 1 << 16;
+            system.next_audio_frame = system.cpu.cycles + (1 << 22);
+            system.next_frame_boundary = system.next_audio_frame;
+            system.step(None);
+            assert!(system.memory.logging_writes(), "watching");
+            system.ran_recompiled();
+        }
+        let audio = system.next_audio_frame;
+        assert!(steps_to(&mut system, audio, 100_000) < 80_000, "skipped");
+        assert!(system.idle.skipped > 0);
+    }
+
+    /// what the watches learnt before a state was loaded is of a time line
+    /// that is gone, and must not hold the next one back.
+    #[test]
+    fn loading_a_state_starts_the_idle_watches_over() {
+        let mut system = System::new(Config::default());
+        one_spinning_thread(&mut system);
+        let state = system.save_state().unwrap();
+        system.cpu.cycles += 1 << 40;
+        system.idle_interrupted(true);
+        system.load_state(&state).unwrap();
+        assert!(system.idle.due(system.cpu.cycles));
     }
 
     /// a loop that counts in memory changes something every turn, and runs

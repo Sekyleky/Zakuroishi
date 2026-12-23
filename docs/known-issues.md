@@ -2,6 +2,18 @@
 
 As of 0.6.0 and the 2026-11-15/16 Thor checks ([testing notes](testing.md)). Update this
 page with each release. Nothing here has been measured on more than one device, an AYN Thor.
+Entries that name an older version describe the build tested at the time.
+
+## Not tested in 0.9.0
+
+- A real update downloaded and installed by the in-app updater.
+- Two players in a local wireless game, and live online artwork.
+- Starting a game from a pinned home screen icon.
+- Low-performance mode and its setup on weak hardware; low-performance mode with updates or DLC on a handheld.
+- Automatic drop to 60 and native mod code were tried only in Super Mario 3D
+  Land World 1-1 at 1x: it holds full speed at 60, but does not reach 120 (CPU 11.0 ms per frame, 8.3
+  needed).
+- With very large system text, some descriptions are cut off.
 
 ## Not tested
 
@@ -10,11 +22,10 @@ page with each release. Nothing here has been measured on more than one device, 
 - **Mod stacking** (0.5.0) on a device. Remove mods only appeared on the Game files page.
 - **Release APKs, smoke test only (2026-11-16):** installing over the released 0.5.0, play past
   the first screen, saves, and a game with the second screen on were not run with them.
-- **Nightly build only:** Pin to home screen opens the launcher's pin prompt with the game's
+- **Pin to home screen:** it opens the launcher's pin prompt with the game's
   name and icon on the AYN Thor (cancelled there, so starting a game from the icon was not run).
-  Not run: importing a ROM-only folder and adding native code later. 0.6.0 hides Pin to home
-  screen and refuses a folder without native code.
-- **Updates from inside the app (nightly build only, not run):** the GitHub check, download,
+  Not run: importing a ROM-only folder and adding native code later.
+- **Updates from inside the app (not run):** the GitHub check, download,
   checksum and signer checks, the Install / Later prompt, the system install confirmation, the
   skipped confirmation on Android 12+ after a self-installed update, and the refusal while a game
   is running. Only the version comparison, release choice, checksum-line parsing and allowed hosts
@@ -22,11 +33,11 @@ page with each release. Nothing here has been measured on more than one device, 
 - **0.6.0, not run:** touch on the second-screen buttons, light theme, large font, and saving
   settings while only the HUD changed in a running game. For cheats: keeping the file across a
   re-import of the game, a rejected (invalid) file, and a cheat that really changes game memory.
-- **Local wireless rooms (nightly build only):** checked on the AYN Thor against a PC test client
+- **Local wireless rooms:** checked on the AYN Thor against a PC test client
   (2026-11-18): hosting (LAN address shown), a PC joining and seeing the room name and game,
   joining a PC room, the lost-room message, every "Room not …" message, the pause menu's room
   dialog (status line, Leave, Join, controller), joining in the background with the game at full
-  speed, and the stable build hiding the settings. Not run on device: two consoles playing a
+  speed. Not run on device: two consoles playing a
   game's local wireless together, and two Zakuroishi consoles in one room (each its own console
   number). A game that read the console number before the room was joined may keep the default
   one. A PC hosting a room may need its firewall to let the port in.
@@ -105,8 +116,8 @@ page with each release. Nothing here has been measured on more than one device, 
   may not match a stock device.
 - **Signing:** APKs published up to 0.3.1 use a development certificate; later ones use the release
   certificate with a lineage from the old one. See the [README](../README.md#verify-the-signing-certificate).
-- **Every game needs a PC build:** in 0.6.0 every new game needs a native build made on a PC. The
-  nightly build can import a game without one, which then runs in the interpreter and is slower
+- **Games without native code:** a game can be imported without native code. It then runs in the
+  interpreter and is slower
   (interpreter only, one scene each, one device: New Super Mario Bros. 2 100%, Super Mario 3D Land
   97-98%, Ultra Moon about 74%). Other games and scenes were not run, and the import itself was
   not run on a device.

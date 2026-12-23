@@ -126,6 +126,16 @@ impl System {
         self.idle.next_check = self.cpu.cycles + self.idle.retry;
     }
 
+    /// native code ran, whose writes the log doesn't see. a watch it cuts
+    /// short found nothing: without a wait the next interpreted stretch
+    /// starts another and every store pays for the log.
+    pub(crate) fn idle_outrun(&mut self) {
+        if self.idle.watch.take().is_some() {
+            self.memory.stop_logging_writes();
+            self.idle.next_check = self.cpu.cycles + RETRY;
+        }
+    }
+
     /// something besides the loop happened, a call to the kernel, an event,
     /// code that ran recompiled or another thread getting the core, which a
     /// watched turn must not span. busy when the running thread did it.

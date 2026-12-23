@@ -428,6 +428,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 }
                 Some(_) => {
                     let (from, payload) = bind.queue.pop_front().unwrap();
+                    log::trace!("uds: pulled {} bytes from node {from} on channel {}", payload.len(), bind.channel);
                     reply_static(system, buffer, command, &[payload.len() as u32, from as u32], &payload, room);
                 }
                 None => {
@@ -720,12 +721,15 @@ fn send_to(system: &mut System, to: u16, channel: u8, size: u32, flags: u8, poin
             None => return result(NOT_FOUND, Summary::WrongArgument, Level::Status),
         }
     };
+    let (network_id, from) = (uds.network_id(), uds.status.node_id);
+    let payload = read(system, pointer, size as usize);
+    log::trace!("uds: sending {size} bytes to node {to} on channel {channel}");
     let message = Wireless::Data {
-        network_id: uds.network_id(),
+        network_id,
         channel,
-        from: uds.status.node_id,
+        from,
         to: if broadcast { BROADCAST_NODE } else { to },
-        payload: read(system, pointer, size as usize),
+        payload,
     };
     send(system, mac, &message);
     0
@@ -896,7 +900,9 @@ fn take(system: &mut System, from: Mac, message: Wireless) {
             }
             beacons.push_back(Beacon { mac: from, channel, frame });
         }
-        Wireless::Join { network_id, spectator, passphrase, node } => {
+        Wireless::Join { network_id, spectator, passphrase, mut node } => {
+            // the welcome repeats it, a long one would not fit a room packet
+            node.truncate(NODE_SIZE);
             let uds = &system.services.uds;
             if status != HOST {
                 return;
@@ -995,6 +1001,8 @@ fn take(system: &mut System, from: Mac, message: Wireless) {
             // networks may share an id, the sender has to be one of this one's
             let ours = uds.peers.iter().any(|peer| peer.mac == from) || uds.host == Some(from);
             if !uds.connected() || !ours || network_id != uds.network_id() || (to != BROADCAST_NODE && to != uds.status.node_id) {
+                log::trace!("uds: dropped {} bytes from node {node} on channel {channel} (connected {}, member {ours}, network {}, destination {to})",
+                    payload.len(), uds.connected(), network_id == uds.network_id());
                 return;
             }
             let mut events = Vec::new();
@@ -1009,6 +1017,7 @@ fn take(system: &mut System, from: Mac, message: Wireless) {
             for event in events {
                 system.kernel.signal_event(event);
             }
+            log::trace!("uds: received {} bytes from node {node} on channel {channel}", payload.len());
         }
         // the dlp service's, see tick
         _ => {}
@@ -1045,8 +1054,10 @@ mod tests {
 
     /// lets what was sent arrive, and the consoles take it.
     fn settle(consoles: &mut [&mut System]) {
+        // the pair carries on threads of its own, which a busy machine can
+        // hold up, and a test's cycles never bring the next beacon due
         for _ in 0..20 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::thread::sleep(std::time::Duration::from_millis(25));
             for system in consoles.iter_mut() {
                 tick(system);
             }
@@ -1139,6 +1150,8 @@ mod tests {
         assert_eq!(client.services.uds.status.status, NOT_CONNECTED);
         assert_ne!(client_buffer.get(&mut client.memory, 1), 0);
 
+        // an oversized node is cut by the host
+        client.services.uds.node.resize(1000, 0);
         // and the right one let in, as node 2
         client.memory.write_bytes(0x0800_0200, b"password");
         let connect = [0x001E_0084, 1, 8, Descriptor::static_buffer(0x108, 1), 0x0800_0000, passphrase, 0x0800_0200];
@@ -1149,6 +1162,7 @@ mod tests {
         assert_eq!(client.services.uds.status.node_id, 2);
         assert_eq!(client_buffer.get(&mut client.memory, 1), 0, "ConnectNetwork2 succeeded");
         assert_eq!(host.services.uds.status.total, 2);
+        assert_eq!(host.services.uds.peers[1].node.len(), NODE_SIZE);
         let status = host.services.uds.status.words();
         assert_eq!(status[0], HOST);
         assert_eq!(status[11] >> 16, 0b11, "nodes 1 and 2");

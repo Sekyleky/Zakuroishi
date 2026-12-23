@@ -48,8 +48,8 @@ impl System {
         {
             return Ok(false);
         }
-        let devices =
-            postcard::to_allocvec(&(&self.kernel, &self.services)).map_err(|e| e.to_string())?;
+        let devices = postcard::to_allocvec(&(&self.kernel, &self.services, &self.services.dlp_client))
+            .map_err(|e| e.to_string())?;
         if let Err(error) = self.gpu.checkpoint_memory(&mut GuestMemory {
             memory: &mut self.memory,
             linear_base: self.kernel.linear_base,
@@ -120,8 +120,9 @@ impl System {
         };
         self.prediction_aborted = false;
         self.memory.rollback_speculation();
-        let (kernel, mut services): (Kernel, ServiceState) = postcard::from_bytes(&p.devices)
+        let (kernel, mut services, dlp_client): (Kernel, ServiceState, _) = postcard::from_bytes(&p.devices)
             .map_err(|e| format!("Run-ahead restore failed: {e}"))?;
+        services.dlp_client = dlp_client;
         services.fs.user_dir = std::mem::take(&mut self.services.fs.user_dir);
         services.fs.files = p.files;
         services.hid.input = p.input;
@@ -161,6 +162,31 @@ impl System {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternating_input_and_discards_keep_the_guest_clock_in_step() {
+        let mut s = System::new(Config::default());
+        let input = InputState::default();
+        s.advance_frame(input).unwrap();
+        s.take_audio();
+        let start = s.cpu.cycles;
+        for tick in 1..=600 {
+            assert!(s.predict_frame().unwrap());
+            if tick % 17 == 0 {
+                s.discard_prediction().unwrap();
+            }
+            let next = InputState {
+                touch: (tick % 4 < 2).then_some((30, 70)),
+                ..input
+            };
+            assert_eq!(s.advance_frame(next).unwrap(), (FrameOutcome::Completed, CYCLES_PER_FRAME));
+            assert_eq!(s.frames, tick + 1);
+            assert_eq!(s.cpu.cycles, start + tick * CYCLES_PER_FRAME);
+            assert_eq!(s.services.hid.input, next);
+            s.take_audio();
+        }
+    }
+
     #[test]
     fn commits_once_or_replays_changed_input_and_drops_future_sound() {
         let mut s = System::new(Config::default());

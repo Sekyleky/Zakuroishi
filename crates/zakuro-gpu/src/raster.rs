@@ -1025,6 +1025,20 @@ fn prepare(seen: &Seen, fetched: Fetched) -> Option<Prepared> {
 /// see set_wide.
 static NARROW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
 
+static LATE_SCREENS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// screens a presenter can't take from the renderer's images, a second
+/// display on a device of its own, are shown from the native copy a display
+/// transfer left, one picture late, instead of writing the buffer back and
+/// waiting for the GPU. off, they show the newest picture and wait for it.
+pub fn set_late_screens(on: bool) {
+    LATE_SCREENS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn late_screens() -> bool {
+    LATE_SCREENS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// the top screen shows this wide, 400 being the console's shape, and games'
 /// 3D is drawn as much narrower, so that it comes out in shape and shows more
 /// to the sides. what games leave out at the sides of the console's screen
@@ -4793,6 +4807,60 @@ mod tests {
         let mut out = [0u8; 256];
         memory.read(OUTPUT, &mut out);
         assert!(out.as_chunks::<4>().0.iter().all(|p| ColorFormat::Rgba8.decode(p) == [0, 255, 0, 255]));
+    }
+
+    /// a screen shown late from the native copy of a transfer's output is the
+    /// picture writing the buffer back would have shown, and memory is left
+    /// to be written back when something reads it.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_late_screen_is_the_picture_the_written_back_buffer_shows() {
+        const OUTPUT: u32 = 0x10_0000;
+        let Ok(device) = hardware::own_device() else { return };
+        let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
+        let mut registers = target_registers();
+        sized(&mut registers, 8, 16);
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, RED));
+        // green over part of it, so that a turned or mirrored picture shows
+        registers[REG_VIEWPORT_WIDTH] = float24(2.0);
+        registers[REG_VIEWPORT_HEIGHT] = float24(2.0);
+        rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, GREEN));
+        hardware = resources.hardware.take().unwrap();
+        let transfer = hardware::Transfer {
+            input: COLOR,
+            output: OUTPUT,
+            input_width: 8,
+            output_width: 8,
+            output_height: 16,
+            copy: (8, 16),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: ColorFormat::Rgba8,
+            output_format: ColorFormat::Rgba8,
+        };
+        assert!(hardware.display_transfer(&mut memory, &transfer).unwrap());
+        let mut guest = [0u8; 512];
+        memory.read(OUTPUT, &mut guest);
+        let shown = hardware.screen(OUTPUT, (8, 16), 8, ColorFormat::Rgba8, &guest).expect("the GPU holds it");
+        assert!(hardware.picture(shown).unwrap().is_none(), "off: the CPU writes it back");
+        set_late_screens(true);
+        let picture = hardware.picture(shown);
+        set_late_screens(false);
+        let (pixels, scale2) = picture.unwrap().expect("a late picture");
+        assert_eq!(scale2, 2, "native size");
+        hardware.sync(&mut memory, OUTPUT, 512).unwrap();
+        memory.read(OUTPUT, &mut guest);
+        // a row of the buffer is a column of the screen, from its bottom
+        let expected: Vec<u8> = (0..8)
+            .flat_map(|y| (0..16).map(move |x| (x * 8 + (7 - y)) * 4))
+            .flat_map(|at| ColorFormat::Rgba8.decode(&guest[at..at + 4]))
+            .collect();
+        assert_ne!(&expected[..4], &expected[expected.len() - 4..], "not one color");
+        assert_eq!(*pixels, expected);
     }
 
     /// memory written over rows a fill cleared of a buffer still drawn

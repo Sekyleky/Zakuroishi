@@ -16,9 +16,21 @@ game's code is recompiled on your device or a PC with [3dsrecomp](https://github
 | You want HD texture packs at up to 3x, frame generation, and native recompiled game code | You need broad, tested game compatibility |
 
 An unofficial community fork, not an official release from the Zakuro developers.
+
+## About this project
+
+We use AI to help develop Zakuroishi, and we're open about it. What matters to us is how well your games run, so the release notes say what we tested and what we didn't.
+
+Our aim is to make a great open-source app that people enjoy using. The emulator is open source, so anyone can read it, build it and change it. Only the interface is closed source, because it isn't the aim of the project. The emulator is.
+
+If AI-assisted code isn't for you, that's fine. The source is here, so you can judge it for yourself.
+
+## Overview
+
 Previously named Zakuro Android. Existing installs update in place; the Android
 package, imported games and save locations are unchanged.
-Requires **64-bit ARM Android 11+ and Vulkan 1.3**. Choose **Add games** and select
+Requires **64-bit ARM Android 11+**. The normal mode also needs **Vulkan 1.3**;
+[Low-performance mode](docs/android.md#low-performance-mode) does not. Choose **Add games** and select
 a folder with a decrypted ROM. Leave **Build native code if missing** on for an experimental
 offline ARM64 build, or include matching Android native code. **HD texture packs are optional.**
 
@@ -32,9 +44,11 @@ widescreen, free-camera and model-detail patches for 13 games. Select **Settings
 on a supported title. Matching revisions are required.
 
 **This is a developer preview.** On-device compilation needs time, memory and several GB of
-free storage. It builds the base game for the standard engine. Low-performance mode and
-code-changing updates or mods still need a matching external build. Nightly builds also
-offer [interpreter mode](docs/native-library.md#importing-without-native-code).
+free storage. It builds the base game, for the standard engine or for low-performance mode as the
+game's setting asks. A build carries on when you leave the app, shows its progress in a notification and can
+be cancelled. Code-changing updates or mods still need a matching external build. You can also
+import a ROM without native code and run it in the slower
+[interpreter mode](docs/native-library.md#importing-without-native-code).
 Earlier builds were tested on one device (an AYN Thor), mostly with one game
 (Pokémon Ultra Moon).
 See [known issues](docs/known-issues.md) and the [security notes](SECURITY.md): native
@@ -44,7 +58,12 @@ game code and drivers you import run with the app's access.
 that reports an incompatible native library, use the
 [native-code compatibility and repair guide](docs/native-library.md). An ARM64
 file from Pocket Native runs only in
-[Low-performance mode](docs/android.md#low-performance-mode), which uses Pocket Native's engine.
+[Low-performance mode](docs/android.md#low-performance-mode), which uses Pocket Native's engine. In-game saves are shared between the two modes.
+
+A fresh install on a device that looks too slow is offered the low-performance setup.
+[Appearance](docs/android.md#appearance) has a Glass or Simple look and a choice of backgrounds. The app
+[asks before it downloads an update](docs/android.md#updates-from-inside-the-app). From 0.9.0 it has
+[network permission](SECURITY.md#network).
 
 ## Documentation
 
@@ -66,7 +85,7 @@ file from Pocket Native runs only in
 ## Current scope
 
 The Android app is `io.github.zakuro.android`, with a native Android library UI,
-validate-first game import (without native code only in the nightly build) and the existing Zakuro Vulkan renderer. Per-game
+validate-first game import (with or without native code) and the existing Zakuro Vulkan renderer. Per-game
 settings control HD texture replacement, display layout/stretch/stereo, compiled
 code, supported shader/debug paths, motion, controllers, audio and console mode.
 A pause menu provides save/load, restart, screen swap and gyro recalibration.
@@ -130,7 +149,7 @@ different key than the published ones and does not update over them.
 Zakuro and the upstream Pocket Native work are credited in the source-backed
 [matrix source inventory](docs/feature-parity.md#sources-and-counting). This repository retains the
 [MIT license](LICENSE). **From 0.8.0 the interface in the published APKs is closed source** and not in this
-repository: the source here is the emulator with the last open interface (0.7.0), so an APK built from it
+repository (see [About this project](#about-this-project)): the source here is the emulator with the last open interface (0.7.0), so an APK built from it
 looks different from the published one. Upstream desktop game reports remain in
 [COMPATIBILITY.md](COMPATIBILITY.md); they are not Android device-test results.
 

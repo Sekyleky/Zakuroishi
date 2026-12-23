@@ -11,6 +11,8 @@ pub(crate) struct RunAheadBudget {
 }
 
 impl RunAheadBudget {
+    pub fn backing_off(&self) -> bool { self.cooldown != 0 }
+
     pub fn ready(&mut self) -> bool {
         if self.cooldown == 0 { return true; }
         self.cooldown -= 1;
@@ -53,6 +55,35 @@ pub(crate) fn emulation_rates(cycles: u64, elapsed: Duration, frame_cycles: u64)
     (cycles_per_second / frame_cycles as f64, cycles_per_second / 268_111_856.0 * 100.0)
 }
 
+/// Decides when a 120 Hz guest is too slow and drops to 60: four seconds of real play in a row.
+#[derive(Default)]
+pub(crate) struct SlowWatch {
+    calm: Option<Instant>,
+    slow: u32,
+}
+
+impl SlowWatch {
+    /// Windows starting before `until` do not count (start, resume, state load, speed change).
+    pub(crate) fn ignore_until(&mut self, until: Instant) {
+        self.calm = self.calm.max(Some(until));
+        self.slow = 0;
+    }
+
+    /// Takes one stats window. A long one held a load, shader compiles stall any device, and a
+    /// speed setting other than 100 % is the player's choice: each starts the count over.
+    pub(crate) fn drops_to_60(&mut self, start: Instant, elapsed: Duration, setting: i32, compiled: bool, speed: f64) -> bool {
+        let play = self.calm.is_none_or(|calm| start >= calm)
+            && elapsed < Duration::from_secs(2) && setting == 100 && !compiled;
+        self.slow = if play && speed < 95.0 { self.slow + 1 } else { 0 };
+        self.slow >= 4
+    }
+}
+
+/// Interpolation and frame generation only add to a 60 Hz game, never one that just fell from 120.
+pub(crate) fn may_add_pictures(guest_rate: u32, dropped_from_120: bool) -> bool {
+    guest_rate == 60 && !dropped_from_120
+}
+
 /// Keep alternating heavy/cheap guest ticks on the same timeline, with at most one step of debt.
 pub(crate) fn next_deadline(deadline: Instant, now: Instant, step: Duration) -> Instant {
     (deadline + step).max(now.checked_sub(step).unwrap_or(now))
@@ -76,6 +107,49 @@ pub(crate) fn held_at_60(frames: u32, elapsed: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_four_slow_seconds_of_play_in_a_row_drop_120_to_60() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut watch = SlowWatch::default();
+        let slow = |watch: &mut SlowWatch| watch.drops_to_60(start, second, 100, false, 50.0);
+        // every kind of excluded or fast window starts the count over
+        for (elapsed, setting, compiled, speed) in [
+            (second * 3, 100, false, 50.0),
+            (second, 50, false, 50.0),
+            (second, 0, false, 50.0),
+            (second, 100, true, 50.0),
+            (second, 100, false, 99.0),
+        ] {
+            assert!(!slow(&mut watch) && !slow(&mut watch) && !slow(&mut watch));
+            assert!(!watch.drops_to_60(start, elapsed, setting, compiled, speed));
+        }
+        assert!(!slow(&mut watch) && !slow(&mut watch) && !slow(&mut watch));
+        assert!(slow(&mut watch));
+    }
+
+    #[test]
+    fn windows_inside_a_grace_period_do_not_count() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut watch = SlowWatch::default();
+        watch.ignore_until(start + second * 15);
+        watch.ignore_until(start + second * 5); // a resume never shortens the start grace
+        for at in 0..18 {
+            assert!(!watch.drops_to_60(start + second * at, second, 100, false, 50.0), "{at}");
+        }
+        assert!(watch.drops_to_60(start + second * 18, second, 100, false, 50.0));
+        watch.ignore_until(start + second * 20); // a state load starts over
+        assert!(!watch.drops_to_60(start + second * 21, second, 100, false, 50.0));
+    }
+
+    #[test]
+    fn a_game_dropped_from_120_gets_no_extra_pictures() {
+        assert!(may_add_pictures(60, false));
+        assert!(!may_add_pictures(60, true));
+        assert!(!may_add_pictures(120, false));
+    }
 
     #[test]
     fn two_presents_a_frame_on_a_60_hz_panel_count_as_held() {

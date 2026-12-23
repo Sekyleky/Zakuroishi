@@ -49,6 +49,9 @@ public final class NativeLibraryCheck {
         rejects(() -> inspect(bytes), label);
     }
     public static void main(String[] args) throws Exception {
+        NativeLibrary.requireTitle(0, "000400000012ABCD"); NativeLibrary.requireTitle(0x000400000012ABCDL, "000400000012ABCD");
+        try { NativeLibrary.requireTitle(0x000400000012ABCEL, "000400000012ABCD"); throw new AssertionError("Another game's code must be refused"); }
+        catch (java.io.IOException expected) { }
         NativeLibrary.Info good = inspect(NativeFixture.elf(4, false));
         check(good.abi == 4 && !good.fastMemory, "ABI data was not decoded");
         check(good.describe().contains("ABI 4"), "Missing ABI description");

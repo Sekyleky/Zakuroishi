@@ -378,7 +378,7 @@ impl Menus {
                                         }
                                     }
                                 }
-                                if ui.button("Mods").on_hover_text("Open the game's mods folder. Files put in its romfs folder replace the game's, the way Luma3DS and Citra take mods, and a texture pack made for Citra or Azahar goes in its textures folder.").clicked() {
+                                if ui.button("Mods").on_hover_text("Open the game's mods folder. Files put in its romfs folder replace the game's, the way Luma3DS and Citra take mods, and a Citra-format texture pack goes in its textures folder.").clicked() {
                                     actions.push(Action::Mods(game.program_id));
                                 }
                                 if ui.button("Settings").on_hover_text("What this game has of its own, over the general settings.").clicked() {
@@ -550,7 +550,7 @@ impl Menus {
                 ui.separator();
             }
             if !cheats.iter().any(|cheat| !cheat.3) {
-                ui.label(RichText::new("No cheats yet. Add one below, or put the cheat file Citra or Azahar has for this game in the cheats folder.").weak());
+                ui.label(RichText::new("No cheats yet. Add one below, or put a Citra-format cheat file for this game in the cheats folder.").weak());
             }
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 for (index, (name, enabled, notes, _)) in cheats.iter().enumerate().filter(|(_, cheat)| !cheat.3) {
@@ -1052,7 +1052,7 @@ fn resolution(ui: &mut egui::Ui, value: &mut u32) {
 
 fn texture_packs(ui: &mut egui::Ui, value: &mut bool) {
     ui.checkbox(value, "Texture packs")
-        .on_hover_text("Draw a game's texture pack, made for Citra or Azahar, put in the textures folder of the game's mods folder.");
+        .on_hover_text("Draw a Citra-format texture pack put in the textures folder of the game's mods folder.");
 }
 
 fn interpolation(ui: &mut egui::Ui, value: &mut bool) {

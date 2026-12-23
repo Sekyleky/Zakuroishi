@@ -6,7 +6,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.util.*;
 
-/** Host checks against the real preflight planner; no Android framework or output files. */
+/** Host checks against the real preflight planner without the Android framework. */
 public final class ImportPlanCheck {
     private static final String TITLE = "00040000001B0000";
     private static final long FOUR_GIB = 4L * 1024 * 1024 * 1024;
@@ -186,7 +186,7 @@ public final class ImportPlanCheck {
         Tree bare = new Tree(); bare.file("root", "rom", "game.3ds", romHeader(FOUR_GIB), FOUR_GIB);
         ImportPlan bareRom = ImportPlan.inspect(bare, "root");
         check(bareRom.code == null && bareRom.files.size() == 1 && bareRom.bytes == FOUR_GIB, "Bare ROM plan is wrong");
-        // The stable build refuses a ROM-only plan before copying; the nightly takes it. A plan with code passes in both.
+        // Without the interpreter a ROM-only plan is refused before copying; the app (nightly() is always true) takes it. A plan with code passes in both.
         rejects(() -> GameImport.shouldBuild(bareRom, false, false), "ROM-only plan in the stable build");
         check(!GameImport.shouldBuild(bareRom, true, false), "Nightly interpreter import triggered a build");
         check(GameImport.shouldBuild(bareRom, false, true) && GameImport.shouldBuild(bareRom, true, true), "Missing ROM compilation");
@@ -568,7 +568,26 @@ public final class ImportPlanCheck {
         }, "copy channel shorter than captured 33-byte PNG header");
         check(Arrays.equals(source.prefix, original), "Header check modified source PNG");
     }
+    private static void repeatedBuilds() throws IOException {
+        byte[] diagnostics = new byte[100000];
+        Arrays.fill(diagnostics, (byte) 'x');
+        java.io.ByteArrayInputStream stream = new java.io.ByteArrayInputStream(diagnostics);
+        check(DeviceCompiler.diagnostics(stream).length() == 400 && stream.available() == 0, "Compiler output not bounded and drained");
+        java.nio.file.Path root = java.nio.file.Files.createTempDirectory("native-rebuild");
+        try {
+            File installed = root.resolve("installed.so").toFile(), built = root.resolve("built.so").toFile();
+            byte[] bytes = new byte[131073];
+            java.nio.file.Files.write(built.toPath(), bytes);
+            check(!GameImport.sameLibrary(installed, built), "First build skipped");
+            java.nio.file.Files.write(installed.toPath(), bytes);
+            check(GameImport.sameLibrary(installed, built), "Identical build would create a backup");
+            bytes[bytes.length - 1] = 1;
+            java.nio.file.Files.write(built.toPath(), bytes);
+            check(!GameImport.sameLibrary(installed, built), "Changed final byte ignored");
+        } finally { GameImport.remove(root.toFile()); }
+    }
     public static void main(String[] args) throws Exception {
+        repeatedBuilds();
         validPlan(); romOnly(); badStructure(); badPayloads(); unknownSizes(); directHeaders();
         destinationBounds(); capturedHeaders();
         incompatibleCode(); optionalTextures(); componentPlans();

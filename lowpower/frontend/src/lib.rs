@@ -40,6 +40,7 @@ mod profiler;
 mod readahead;
 mod settings;
 mod sound;
+mod tier;
 mod touch;
 
 use std::collections::HashSet;
@@ -352,6 +353,13 @@ pub fn run(mut args: Vec<String>) {
             Ok(system) => system,
             Err(error) => {
                 eprintln!("failed to load {path}: {error}");
+                log::error!("failed to load {path}: {error}");
+                // code of another version: the app says so and offers a build
+                if error.to_string().contains("another version") {
+                    if let Some(before) = BEFORE_EXIT.get() {
+                        before(STALE_CODE);
+                    }
+                }
                 std::process::exit(1);
             }
         }
@@ -526,6 +534,16 @@ pub fn run(mut args: Vec<String>) {
     let mut held = HashSet::new();
     let fixed_skip: Option<u32> = std::env::var("ZAKURO_FRAMESKIP").ok().and_then(|value| value.parse().ok());
     let mut most_skipped = fixed_skip.unwrap_or(advanced.frame_skip);
+    // once a start, so a device's log proves what it ran with
+    log::info!(
+        "tier {} ({}), scale {}x ({}), cap {} fps ({}), frame skip up to {most_skipped}",
+        if settings::strong() { "strong" } else { "small" },
+        if std::env::var_os("ZAKURO_STRONG").is_some() { "app verdict" } else { "own detection" },
+        system.config.resolution,
+        if settings.resolution_follows { "tier default" } else { "saved" },
+        rate,
+        if game.frame_cap.is_some() { "saved for the game" } else if settings.frame_cap == if settings::strong() { 60 } else { 30 } { "tier default" } else { "saved" },
+    );
     let mut shown_only = advanced.shown_only;
     let mut unlock = advanced.unlock_frame_rate;
     // a probe timing as a player plays leaves out the unshown frames too
@@ -1620,6 +1638,8 @@ fn overlays(overlay: &Option<Arc<Overlay>>, controls: &Option<Arc<Overlay>>) -> 
 
 /// what a program around the frontend does with the exit code as a game
 /// ends, before the process does: an Android activity finishes with it.
+const STALE_CODE: i32 = 4;
+
 pub static BEFORE_EXIT: std::sync::OnceLock<fn(i32)> = std::sync::OnceLock::new();
 
 /// the folder of the Vulkan driver the next game may draw with, as the

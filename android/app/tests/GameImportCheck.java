@@ -314,6 +314,34 @@ public final class GameImportCheck {
         require(report.contains(hex.substring(0, 32)) && report.contains(hex.substring(32)) && report.contains("zakuro-build-title") && report.contains("identifies the build") && report.contains("runs inside"));
         require(!GameImport.codeReport(current).contains("older generator"));
     }
+    /** What a killed build leaves behind, and the source wiring that only a device could otherwise exercise. */
+    static void checkRecovery(File dir, String repo) throws Exception {
+        File files = new File(dir, "recovery"), imports = new File(files, "imports");
+        String id = "00040000001B5100", live = "11111111-1111-1111-1111-111111111111", half = "22222222-2222-2222-2222-222222222222", old = "33333333-3333-3333-3333-333333333333",
+                unmarked = "44444444-4444-4444-4444-444444444444";
+        for (String name : new String[]{live, half, old, unmarked}) require(new File(imports, name + "/game").mkdirs());
+        require(new File(imports, live + "/data").mkdirs() && new File(imports, old + "/data").mkdirs());
+        require(new File(files, "device-build").mkdirs() && new File(files, "device-build-low").mkdirs());
+        // only what an import or build marked as its own unfinished work goes; a referenced folder stays even with a marker
+        for (String marked : new String[]{"imports/" + half, "imports/" + live, "device-build"}) require(new File(files, marked + "/.unfinished").createNewFile());
+        require(GameImport.unfinished(files).size() == 3); // no index yet: live has no pointer, its marker alone decides
+        Files.write(new File(imports, id + ".active").toPath(), live.getBytes("UTF-8"));
+        java.util.Set<String> found = new java.util.HashSet<>();
+        for (File file : GameImport.unfinished(files)) found.add(file.getName());
+        require(found.equals(new java.util.HashSet<>(java.util.Arrays.asList(half, "device-build"))));
+        Files.write(new File(imports, id + ".active").toPath(), "damaged".getBytes("UTF-8"));
+        rejects(() -> GameImport.unfinished(files)); // when unsure, nothing is swept
+        if (repo == null) return; // an older runner passes no repository: nothing to read
+        String source = repo + "/android/app/src/main/java/io/github/zakuro/android/";
+        String launcher = new String(Files.readAllBytes(new File(source + "Launcher.java").toPath()), "UTF-8");
+        String updater = new String(Files.readAllBytes(new File(source + "Updater.java").toPath()), "UTF-8");
+        require(updater.contains("BuildService.running()"));
+        if (!new File(source + "Backdrop.java").exists()) return; // the checks below are about the release library screen
+        require(launcher.contains("static boolean busy")); // survives a swipe from Recents
+        require(launcher.contains("GameImport.needsBuild(")); // no service when nothing needs building
+        require(launcher.contains("\"Copying game files")); // Cancel works while copying
+        require(launcher.contains("Updater.confirmPending(this)"));
+    }
     public static void main(String[] args) throws Exception {
         File dir = Files.createTempDirectory("zakuro-import-check").toFile();
         try {
@@ -382,7 +410,7 @@ public final class GameImportCheck {
             // A normal directory named user must not prevent staging cleanup.
             new File(stage, "user").mkdir();
             GameImport.remove(stage); require(!stage.exists()); require(new File(saves, "keep").exists());
-            checkSwap(dir); checkAddMods(dir); checkStorage(dir); checkSettings(); checkCheats(dir); checkSmallThings(dir);
+            checkSwap(dir); checkAddMods(dir); checkStorage(dir); checkSettings(); checkCheats(dir); checkSmallThings(dir); checkRecovery(dir, args.length == 0 ? null : args[0]);
             System.out.println("Import boundary checks passed (swap rollback, storage selection, settings round trip, margin, hashes)");
         } finally { GameImport.remove(dir); }
     }

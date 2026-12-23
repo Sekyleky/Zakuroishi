@@ -1,6 +1,6 @@
 use android_activity::AndroidApp;
 use jni::{
-    objects::{JObject, JString, JValue},
+    objects::{JClass, JObject, JString, JValue},
     JNIEnv, JavaVM,
 };
 use std::path::PathBuf;
@@ -77,7 +77,7 @@ pub struct Launch {
     pub camera: Option<PathBuf>,
     /// this install's console number (GameLaunch.consoleId), used only in a local wireless room.
     pub console_id: Option<u64>,
-    /// local wireless rooms are allowed: the nightly build, which has the network permission.
+    /// local wireless rooms are allowed: the build has the network permission.
     pub rooms: bool,
 }
 
@@ -89,6 +89,25 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
             Ok(Some(message))
         }
     })?;
+    if let Some(error) = save_error { return Err(error); }
+    // the save lock is held: link the saves and record the launch before the game opens them
+    let save_error = with_activity(app, |env, activity| {
+        // a native thread only finds the app's classes through the activity's loader
+        let loader = env.call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
+        let name = env.new_string("io.github.zakuro.android.SaveSafety")?;
+        let class = env.call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?.l()?;
+        let value = env
+            .call_static_method(JClass::from(class), "beforeNormalGame", "(Landroid/app/Activity;)Ljava/lang/String;", &[JValue::Object(activity)])?
+            .l()?;
+        if value.is_null() { Ok(None) } else {
+            let message: String = env.get_string(&JString::from(value))?.into();
+            Ok(Some(message))
+        }
+    })
+    .unwrap_or_else(|error| {
+        log::error!("save protection: {error}");
+        Some("Couldn't protect this save, so the game wasn't started.".into())
+    });
     if let Some(error) = save_error { return Err(error); }
     let (
         game,

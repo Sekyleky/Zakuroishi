@@ -64,6 +64,12 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0"
       # JAVA_HOME of the runner is used when the Windows default JDK path does not exist
       - run: pwsh -NoProfile -File android/app/settingshosttests/run.ps1
+      - shell: bash
+        run: |
+          jar="$ANDROID_HOME/platforms/android-37.0/android.jar"
+          mkdir -p build/devicecompiler
+          javac --release 11 -classpath "$jar" -sourcepath android/app/src/main/java -d build/devicecompiler android/app/settingshosttests/DeviceCompilerCheck.java
+          java -cp "build/devicecompiler:$jar" io.github.zakuro.android.DeviceCompilerCheck
       - run: pwsh -NoProfile -File android/app/tests/run-save-archive-tests.ps1
 
   # The documented container build (build.ps1 -> Containerfile -> inside.sh -> make_apk.sh) with a throwaway key.

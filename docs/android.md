@@ -5,7 +5,7 @@ the existing Zakuro Android installation in place; do not uninstall to rename it
 The package, game imports and save paths are unchanged.
 
 Zakuro Android is an ARM64 frontend merged with upstream Zakuro v0.2.32
-(`c856685`). It is a developer preview. It can build native game code offline. It requires Android 11 or newer and a Vulkan 1.3 driver with the
+(`c856685`). It is a developer preview. It can build native game code offline. It requires Android 11 or newer. The normal mode needs a Vulkan 1.3 driver with the
 renderer features described in [Development](development.md). The app includes
 no ROMs, native game code, firmware, keys, or texture packs.
 
@@ -28,11 +28,13 @@ signed differently and will not update over them); do not uninstall to repair a 
 as uninstalling can delete saves. This app has its own package
 `io.github.zakuro.android` and does not replace Pocket Native.
 
-### Updates from inside the app (nightly build only)
+<a id="updates-from-inside-the-app-nightly-build-only"></a>
 
-Not run on a device yet. In the nightly build, **Menu → Check for updates…** looks at this
-project's GitHub releases. A nightly build is offered the newest release (nightly or stable)
-when it is newer; a stable release is offered only when its version number is higher. Nightly
+### Updates from inside the app
+
+A real update installed this way has not been tested on a device yet. **Menu → Check for updates…** looks at this
+project's GitHub releases. A release build is offered only a higher version number. A nightly build is offered the newest release (nightly or stable)
+when it is newer. Nightly
 builds are compared by the date in their version name (`0.6.0-nightly.20261116`, the date of
 the `nightly-20261116` tag), then by build number; `0.6.0-nightly` without a date counts as
 older than any dated nightly. Nothing older is ever offered. Nightly tags are
@@ -41,26 +43,25 @@ one is offered. To publish a nightly, build it with `-VersionName X.Y.Z-nightly.
 `.YYYYMMDD.N`) matching its tag; the updater refuses an APK whose version name differs from its
 tag. Builds from before `.N` existed see only the next day's nightly.
 
-The APK is downloaded to the app's cache over HTTPS from GitHub only (at most 64 MiB), checked
-against the release's `SHA256SUMS` file, and checked to be Zakuroishi signed with the same key as
-the installed app. Only then does **Install** hand it to Android's installer; **Later** deletes
-it. It installs over the app like any update, so games, saves and settings stay. Exit a running
+The app asks first: the APK is downloaded only after you choose **Install**. It goes to the app's
+cache over HTTPS from GitHub only (at most 64 MiB), is checked against the release's `SHA256SUMS`
+file, and is checked to be Zakuroishi signed with the same key as the installed app. Only then is
+it handed to Android's installer; **Later** downloads nothing. It installs over the app like any update, so games, saves and settings stay. Exit a running
 game to the library first: the install is refused while a game holds its saves open. Android asks
 once to allow installs from Zakuroishi and shows its own confirmation; on Android 12 and later
 that confirmation may be skipped after the first update the app installed itself.
 
-The same dialog has **Check for updates when the app opens**, on by default. Then the nightly
-build contacts `api.github.com` at most once a day when the library opens, says nothing on
-failure, and when there is a newer version downloads and checks it in the background and shows
-the same Install / Later prompt. Untick it to stop the automatic check; the app then contacts
+The same dialog has **Check for updates when the app opens**, on by default. Then the app
+contacts `api.github.com` at most once a day when the library opens, says nothing on
+failure, and when there is a newer version shows the same Install / Later prompt. A check that
+fails is tried again the next time the app opens. Untick it to stop the automatic check; the app then contacts
 GitHub only when you choose **Check now**. Requests carry a generic user agent and no device,
-game or account details. The nightly APK declares `INTERNET`, `REQUEST_INSTALL_PACKAGES` and
-`UPDATE_PACKAGES_WITHOUT_USER_ACTION` for this; the stable APK declares none of them and makes no
-network request (see [SECURITY](../SECURITY.md#network)).
+game or account details. The APK declares `INTERNET`, `REQUEST_INSTALL_PACKAGES` and
+`UPDATE_PACKAGES_WITHOUT_USER_ACTION` for this (see [SECURITY](../SECURITY.md#network)).
 
-**Online artwork (nightly build only):** Menu > Appearance > Online artwork (Off by default, Wi-Fi only, Always) shows a game's cover, logo and background; Menu > Download artwork fetches them for the whole library once. It sends the game's code to [GameTDB](https://www.gametdb.com/) and its name to libretro on GitHub (see [SECURITY](../SECURITY.md#network)). It asks which kinds to fetch; that choice also applies to Online artwork.
+**Online artwork:** Menu > Appearance > Online artwork (Off by default, Wi-Fi only, Always) shows a game's cover, logo and background; Menu > Download artwork fetches them for the whole library once. It sends the game's code to [GameTDB](https://www.gametdb.com/) and its name to libretro on GitHub (see [SECURITY](../SECURITY.md#network)). It asks which kinds to fetch; that choice also applies to Online artwork.
 
-**Choosing artwork:** a game's options > Artwork (or its Settings > Files > Artwork) picks the icon, cover, logo and background. Every build can use a picture from the device; the nightly build also searches GameTDB and libretro, and SteamGridDB or TheGamesDB if you add your own free key under Menu > Appearance. With a key, Online artwork and Download artwork also use those sites for backgrounds and missing logos, instead of a gameplay screenshot. Menu > Appearance > Tile pictures switches the library between game icons and covers; an icon you chose always wins.
+**Choosing artwork:** a game's options > Artwork (or its Settings > Files > Artwork) picks the icon, cover, logo and background. You can use a picture from the device, or search GameTDB and libretro, and SteamGridDB or TheGamesDB if you add your own free key under Menu > Appearance. With a key, Online artwork and Download artwork also use those sites for backgrounds and missing logos, instead of a gameplay screenshot. Menu > Appearance > Tile pictures switches the library between game icons and covers; an icon you chose always wins.
 
 With authorized USB debugging:
 
@@ -74,17 +75,19 @@ adb -s DEVICE_SERIAL shell am start -n io.github.zakuro.android/.Launcher
 1. Prepare one folder containing your original decrypted `.3ds`, `.cci` or `.cxi`
    ROM. You can include a matching Android ARM64 **ABI 8** `title.so` (ABI 4 to 7 also work).
 2. Choose **Add games**. Leave **Build native code if missing** on to compile the base
-   game offline with the standard engine. A supplied library for either engine skips
+   game offline, for the standard engine or, with Low-performance mode on for all games, for that mode's
+   engine. A supplied library for either engine skips
    compilation. Select the folder and leave **Include texture pack** off
    for the original graphics. Textures are optional and can be attached later.
 3. The app inspects the ROM, native interface, selected asset headers and sizes,
    checks available space, then copies only the validated selection. Invalid
    inputs are rejected before staging. Copy progress shows actual bytes/files.
-4. For a build, keep the app open. After copying, allow at least 2 GiB free or the ROM
+4. A build carries on when you leave the app: a notification shows its progress, has **Cancel**, and says
+   when it is done. **Menu → Cancel build** does the same. After copying, allow at least 2 GiB free or the ROM
    size, whichever is larger. Large games may require more space or memory. A failed
    build leaves the previous import active. To rebuild an existing game, use
-   **Settings → Game files → Native code → Build on device**. This replaces standard
-   code with a base-ROM build, excluding code changes from mods and updates.
+   **Settings → Game files → Native code → Build on device**. It builds from the base ROM, without code
+   changes from mods and updates, and replaces the code of the game's current mode. The other mode's code stays.
 5. Choose **Play**. Settings are saved per game; resolution starts at 1x.
 
 The importer accepts a nested build folder but rejects multiple games or multiple
@@ -97,16 +100,18 @@ Optional `textures/` PNGs and `pack.json` are imported only when selected;
 `sysdata/shared_font.bin` and `sysdata/CFL_Res.dat` are recognized when supplied.
 Other build outputs, source files and unrelated files are not copied.
 
-## Without native code (nightly build only)
+## Without native code
 
-In nightly builds, turn off **Build native code if missing** and select a folder
+Turn off **Build native code if missing** and select a folder
 with only the decrypted ROM to run in the slower interpreter. Measured once on one device (an AYN Thor), one scene each, interpreter only: New Super
 Mario Bros. 2 100%, Super Mario 3D Land 97-98%, Pokémon Ultra Moon about 74%. Other games and
 scenes will differ. To add native code later, open the game's **Settings → Game files** and choose
 **Build on device** or **Replace native game code** with a `title.so` built for that game (see
 [native library](native-library.md#importing-without-native-code)).
 
-## Local wireless (nightly build only)
+<a id="local-wireless-nightly-build-only"></a>
+
+## Local wireless
 
 Two consoles play a game's local wireless mode together through a room: one hosts it, the other
 joins it over the network. The other side can be another Zakuroishi or the Zakuro PC build. Both
@@ -134,8 +139,6 @@ address that does not answer); a message says when the room is joined. While in 
 console uses this install's own console number, made once, so two Zakuroishi consoles in one
 room are told apart, as on the PC build. Outside a room the game keeps the shared default number
 it always had. Other members see the game's name.
-Stable builds have
-no network permission and do not show these settings.
 
 ## Mods
 
@@ -147,7 +150,8 @@ on the standard engine. The original ROM and native library stay untouched.
 The loader checks the effective decompressed executable, including any update,
 against the patch's SHA-256. A different build or conflicting code mod skips
 the entire selection with a message. The region list identifies candidate
-games. Individual revisions still have to match.
+games. Individual revisions still have to match. An active 16:9 mod forces
+the 16:9 top shape and widening.
 
 | Game | Options | Regions |
 | --- | --- | --- |
@@ -260,7 +264,7 @@ keeps a backup of the previous library, and preserves the ROM, pack and saves.
 Restart the game afterward.
 
 A Pocket Native library is numbered like upstream 3dsrecomp's but needs a
-fast-memory context the normal mode does not provide. Since 0.8.4 it is imported
+fast-memory context the normal mode does not provide. From the release after 0.8.3 it is imported
 as the game code of [Low-performance mode](#low-performance-mode) instead; for the
 normal mode, rebuild with the pinned
 [build-title tool and compatibility guide](native-library.md).
@@ -275,15 +279,44 @@ For handhelds too slow for the normal mode, and for GPUs without Vulkan 1.3. Wit
 renderer tuned for Mali GPUs, a Vulkan one when a custom driver is chosen, and game code
 written mostly as ARM64 instead of C. It is off by default and set per game.
 
-1. Build the game's code for this mode on a PC, from your own decrypted ROM:
-   `pwsh tools/build-low-title.ps1 <rom> <new-folder>`. A `title.so` that Pocket Native
-   built (its interface 5 to 9) works too.
-2. In the game's settings choose **Add or replace native game code** and pick that
-   `title.so`. It is kept beside the normal game code; neither replaces the other.
-3. Turn on **Low-performance mode** and start the game.
+1. Turn on **Low-performance mode** for the game (or for all games) and save the settings.
+2. In the game's settings choose **Build on device**. With the mode on it builds this mode's code
+   from your decrypted ROM; it can take a long time and needs at least 2 GB free. It needs no
+   Vulkan 1.3. A game added with **Build native code if missing** is built this way too when the
+   mode is on for all games.
+3. Start the game.
 
-In-game saves are shared with the normal mode. Save states, updates, DLC, rooms and most
+The code can also be built on a PC with `pwsh tools/build-low-title.ps1 <rom> <new-folder>` (a
+`title.so` that Pocket Native built, interface 5 to 9, works too) and added with **Add or replace
+native game code**. Either way it is kept beside the normal game code; neither replaces the other.
+
+On a fresh install, a device that looks too slow for the normal mode (no Vulkan 1.3, little memory
+or a slow processor, by estimate) is offered this mode as the default for all games, with the
+look set to Simple. Both can be changed later: **Menu → Settings** and **Menu → Appearance → Look**
+(see [Appearance](#appearance)).
+On such devices in-app builds use fewer threads and less memory.
+
+**Games with an update or DLC.** Low-performance mode runs the base game without them, on the same saves,
+so playing may damage or reset a save. Before it starts such a game (one that has, or has had, an update or
+DLC; Download Play children do not count), it copies the save and asks: **Cancel** or **Play anyway**. It
+asks again after the normal mode has changed the save. If the copy cannot be made, the game does not start.
+The copies are read-only under **Zakuroishi saves → the game → Copies made before low-performance mode**;
+they are ordinary save ZIPs that **Restore ZIP** accepts.
+
+In-game saves are shared with the normal mode: both read and write the same folder, and Export, the
+backups and **Zakuroishi saves** in the Files app use that folder too. A few older or hand-placed imports
+keep saves inside their own imported files: Restore refuses there (export, add the game again, then
+restore). If an earlier build of this mode wrote separate saves for such a game, they are kept and can be
+copied out of **Zakuroishi saves → the game → Older low-performance saves**. Save states, updates, DLC, rooms and most
 of the settings here are not: this mode has its own in-game menu.
+
+This mode runs the base game without its update or DLC, on the same save. For a game that has them,
+or has been played with them since this check exists, the app first copies the save aside and asks.
+The copies are ZIPs under **Zakuroishi saves → the game → Copies made before low-performance mode**;
+restore one with **Manage saves → Restore**. Nothing deletes or overwrites them. A game that keeps its
+saves inside its imported files has to be added again before a restore. The question comes back only
+after the normal mode, a restore or a save editor changed the save. An update or DLC removed before
+this check existed is only noticed where its empty import folder is still there.
 
 ## HD textures and game enhancements
 
@@ -308,8 +341,8 @@ They are off until you turn them on, and not tested with every game they fit.
 With **Display → Top screen shape** at 16:9 or 21:9, 3D scenes are drawn wider instead of
 stretched, so you see more at the sides. Menus, text and other 2D still stretch, and things a
 game leaves out at the edge of the normal screen can pop in. **Show more 3D in wide shapes**
-turns it off, for a game that looks wrong or one with a widescreen code of its own. At 5:3 it
-does nothing.
+turns it off, for a game that looks wrong or one with an external widescreen code. Built-in 16:9
+mods force 16:9 and widening while active. At 5:3 it does nothing.
 
 ### Amiibo
 
@@ -329,11 +362,25 @@ card and its saves, **Select** searches, **Start** opens the Menu, **L2/R2** cha
 On two-screen devices **L3** swaps the screens: the games go to the bottom screen, like on a 3DS, and
 the selected game's scene to the top one. Press it again to swap back.
 
-The **Menu** holds Sort, Settings (the defaults for all games), Appearance (theme, colour scheme, tiles, sounds, motion and
-hints), Add games, Setup help, Frontends, Storage and the diagnostics and settings files; the nightly
-build adds **Check for updates…** (see [Install or update](#updates-from-inside-the-app-nightly-build-only))
+The **Menu** holds Sort, Settings (the defaults for all games), Appearance (theme, colour scheme, look, background, tiles,
+sounds, motion and hints), Add games, Setup help, Frontends, Storage, the diagnostics and settings files,
+**Check for updates…** (see [Install or update](#updates-from-inside-the-app))
 and **Download artwork**. Where the home screen supports it, a game's options also offer **Pin to home
-screen** in the nightly build.
+screen**.
+
+While native code is building, the Menu also has **Cancel build**. On a device that looks too slow for the
+normal mode it has **Device recommendation**, which offers the low-performance setup again.
+
+## Appearance
+
+**Menu → Appearance → Look** chooses **Glass**, with scenery, soft light and blur, or **Simple**, which is flat
+and light (a plain grey background), for low-performance devices.
+
+**Menu → Appearance → Background** offers **Galaxy** (the default), **Gems** (cut gems on a field of
+triangles), OLED black, white, or your own picture or looping video (chosen in the library). Simple has no
+scenery, so there Galaxy and Gems are one flat **Default**. On two screens **Bottom background** is Paired with
+the top one unless you set it separately. A video plays muted. **Video background** sets Auto, Play
+or Still; Auto plays it with the Glass look, but not on a weak device or with Low-performance mode.
 
 ## Settings and controls
 
@@ -363,6 +410,22 @@ multiplayer, camera and microphone use, and frames that would write to storage.
 When prediction is too slow, it pauses for 3 to 30 seconds before trying again.
 Lowering rendering resolution can help.
 
+**Advanced → Compile built-in mods** (Auto, On or Off; default Auto) turns the code changed by
+built-in mods into native code. Auto skips slower devices; Off runs the changed code in the
+interpreter. After changing mods, use **Settings → Game files → Native code → Build mod code…**.
+Not used in Low-performance mode. In Super Mario 3D Land (World 1-1, 1x, AYN Thor)
+it lowered CPU time per frame from 14.8 to 11.0 ms.
+This code is built from the base game. With a game update installed it may not be used; the mod then
+runs as before, without the speed-up (safe, just slower).
+
+Some 120 FPS mods can also run at 60. With such a mod, if the game stays below 95% speed for four
+seconds at the 100% speed setting, it goes on at 60 FPS and says so; 120 FPS returns at the next
+start. Tried on an AYN Thor with Super Mario 3D Land.
+
+**Display → Delay second display by one frame** (off by default) lets the second display show the
+previous frame, to wait less for the GPU. It helped in Rhythm Paradise Megamix at 3x
+on an AYN Thor and is recommended for that game at 3x.
+
 A game without native code runs in the interpreter whatever its compiled-code switch says.
 The [feature matrix](feature-parity.md) identifies supported backend behavior
 and settings still requiring a port.
@@ -375,7 +438,7 @@ and settings still requiring a port.
 - **Custom** (Display → Screen layout): each screen where the six Custom settings put it, in percent of the display: left and top edge (0-100) and width (10-100) of the top and of the bottom screen; heights follow each screen's shape, a screen too big for the display shrinks to fit and is moved back inside, and the bottom screen is drawn over the top one where they overlap. Defaults are centred, top over bottom. Touch uses the bottom screen; Screen rotation turns the arrangement with the screens. Host-checked, not run on device.
 - **Screen rotation** (Display, default Normal): Upright (90° clockwise), Upright (counter-clockwise) or Upside down turns both screens inside the display, to hold the handheld sideways for book-style games; touch and the touch cursor turn with them, device motion does not. Host-checked, not run on device.
 - **Picture effect** (Display, default None) and **Effect strength** (0-100%, default 50): Sharpen, Vivid colours, Scanlines or Smooth edges over the final picture, in the present shader's single pass; None leaves the picture as before. Host-checked, not run on device.
-- **Background colour** (Display, default Black): the colour around the screens, Black, Dark grey, Grey, White or Custom; Custom reads **Custom background colour** as exactly `#RRGGBB` and anything else shows black. Host-checked, not run on device.
+- **Background colour** (Display, default Black): the colour around the screens, Black, Dark grey, Grey, White or Custom; Custom reads **Custom background colour** as exactly `#RRGGBB` and anything else shows black. This is not the library background under [Appearance](#appearance). Host-checked, not run on device.
 - **D-pad mode** (Controls, default D-pad): Circle Pad makes the physical D-pad push the Circle Pad at full tilt (diagonals evened out) instead of pressing the 3DS D-pad, for games that only read the stick; a held D-pad direction wins over the real stick. Host-checked, not run on device.
 - **Custom picture shaders** (Picture effect → Custom shader, plus **Custom shader file**): draws the screens with your own GLSL picture shader. Put a `.glsl` file in `Android/data/io.github.zakuro.android/files/shaders/` (reachable over USB) and type its file name (letters, digits, spaces, `.`, `-`, `_`, up to 64 characters, no folders) in Custom shader file. The file (up to 64 KiB) holds one function, with no `#version` line and no `main`:
 
@@ -568,7 +631,7 @@ requires testing on the handheld. No driver pack is included with the APK.
 
 ## Saves and recovery
 
-Press **X** on a game and choose **Save states**, or use **Settings → Manage saves**. You do not need root access or an app-data file manager.
+Press **X** on a game and choose **Saves**, or use **Settings → Manage saves**. You do not need root access or an app-data file manager.
 
 - **Export ZIP…**: first save inside the game and exit to the library. Choose a
   destination in Android's file picker: Downloads, SD card, or an installed cloud

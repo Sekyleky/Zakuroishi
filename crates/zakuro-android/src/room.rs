@@ -106,7 +106,7 @@ pub fn host_port(settings: &Advanced) -> Result<u16, String> {
 pub fn host_error(port: u16, error: &std::io::Error) -> String {
     match error.kind() {
         std::io::ErrorKind::AddrInUse => format!("Room not opened: port {port} is in use by another app. Set another port in Room address."),
-        std::io::ErrorKind::PermissionDenied => format!("Room not opened: port {port} is not allowed. Is the network permission there (nightly build)?"),
+        std::io::ErrorKind::PermissionDenied => format!("Room not opened: port {port} is not allowed. Is the network permission there?"),
         _ => format!("Room not opened on port {port}: {error}."),
     }
 }

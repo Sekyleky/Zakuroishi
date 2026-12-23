@@ -95,6 +95,13 @@ public final class SettingsBridgeCheck {
             throw new AssertionError("The install's console number does not reach the core in a room");
         if(!launch.contains("intent.putExtra(\"camera\",GameImport.cameraFile(context,id)") || !platform.contains("extra(\"camera\")") || !runtime.contains("loaded.camera = Some(Box::new(picture));"))
             throw new AssertionError("The camera picture does not reach the core");
+        // low-performance mode: a device judged weak (or forced in QA) gets the engine's light profile, its saved settings still over it
+        String lowAndroid=Files.readString(root.resolve("lowpower/android/src/lib.rs")), lowSettings=Files.readString(root.resolve("lowpower/frontend/src/settings.rs"));
+        if(!launch.contains("if (DeviceSpecs.slow(context)) intent.putExtra(\"weak\", \"1\");")
+                || !lowAndroid.contains("extra(app, \"weak\")") || !lowAndroid.contains("set_var(\"ZAKURO_STRONG\", \"0\")"))
+            throw new AssertionError("The weak-device verdict does not reach the low-performance engine");
+        if(!lowSettings.contains("tier::resolution(self.resolution, self.resolution_follows, strong())") || !lowSettings.contains("skip_serializing_if = \"is_default_frame_cap\""))
+            throw new AssertionError("The low-performance engine saves unchanged tier defaults, which would outlast the verdict");
         String[][] shaderFields={{"shader_mode","gpu_shaders"},{"shader_execution","translate_shaders"},
             {"cpu_shader_jit","cpu_shader_jit"},{"shader_compilation","wait_for_shaders"},
             {"generic_shaders","generic_shaders"},{"depth_blits","depth_blits"},
@@ -138,6 +145,80 @@ public final class SettingsBridgeCheck {
                 throw new AssertionError("Missing JNI export: "+method);
         if(!java.contains("native String nativeRoomStatus(") || !rust.contains("Game_nativeRoomStatus("))
             throw new AssertionError("Missing JNI export: nativeRoomStatus");
+        // saves: wiring that only runs on a device, so held here by the source
+        Path app=root.resolve("android/app/src/main/java/io/github/zakuro/android");
+        String provider=Files.readString(app.resolve("SavesProvider.java")), low=Files.readString(app.resolve("LowPowerGame.java"));
+        String open=provider.substring(provider.indexOf("ParcelFileDescriptor openDocument("),provider.indexOf("private void add("));
+        int refuse=open.indexOf("if (isBackup(id) || isOlder(id) || isCopy(id)) throw"), lock=open.indexOf("SaveArchive.lock("), write=open.indexOf("SaveArchive.backup(");
+        if(refuse<0 || refuse>lock || !provider.contains("dir || isBackup(id) || isOlder(id) || isCopy(id) ? 0 : Document.FLAG_SUPPORTS_WRITE"))
+            throw new AssertionError("Backups and older saves must stay read-only in the Files provider");
+        if(lock<0 || open.indexOf("saveFile(id)",lock)<0 || open.indexOf("saveFile(id)",lock)>write || open.substring(refuse,lock).contains("saveFile(id)"))
+            throw new AssertionError("A write must resolve the save file after taking the lock, or a re-import can redirect it");
+        if(!low.contains("SaveArchive.hold(") || low.indexOf("SaveArchive.shareSaves(")<low.indexOf("SaveArchive.hold("))
+            throw new AssertionError("LowPowerGame must hold the game's save lock, then share its saves");
+        // low-performance mode drops the game's update and DLC: no start without a copy of the save and the player's yes
+        String gate=low.substring(low.indexOf("protected void onCreate("),low.indexOf("super.onCreate(state);"));
+        if(gate.indexOf("SaveArchive.lowMayAsk(")<gate.indexOf("SaveArchive.shareSaves(") || !gate.contains("removeExtra(\"rom\")"))
+            throw new AssertionError("LowPowerGame must check the save copy and the consent before its native side starts");
+        String frontend=Files.readString(app.resolve("FrontendLaunch.java"));
+        if(!frontend.contains("This game has an update or DLC that low-performance mode doesn't use. Playing may damage or reset your save. A backup was made.")
+                || !frontend.contains("SaveArchive.confirmLowMode(") || !frontend.contains("BUTTON_NEGATIVE).requestFocus()")
+                || !frontend.contains("SaveArchive.lowModeCheck(") || frontend.indexOf("SaveArchive.lowModeCheck(")>frontend.indexOf("SaveArchive.confirmLowMode("))
+            throw new AssertionError("The question before low-performance mode is not wired");
+        // every launch path: GameLaunch alone names the two game activities, looks before it names the low one and never copies
+        String gameLaunch=Files.readString(app.resolve("GameLaunch.java"));
+        int look=gameLaunch.indexOf("SaveArchive.lowMayAsk(");
+        if(look<0 || look>gameLaunch.indexOf("LowPowerGame.class") || gameLaunch.contains("lowModeCheck("))
+            throw new AssertionError("GameLaunch must ask before low-performance mode, without copying on the UI thread");
+        String game=Files.readString(app.resolve("Game.java"));
+        String prepare=game.substring(game.indexOf("String prepareSaves()"),game.indexOf("public void onCreate("));
+        // the public and the private Game only take the lock; the native side records the launch right after, so neither Game can drop it
+        String runtimeSide=Files.readString(root.resolve("crates/zakuro-android/src/platform.rs"));
+        String safety=Files.exists(app.resolve("SaveSafety.java")) ? Files.readString(app.resolve("SaveSafety.java")) : "";
+        if(!prepare.contains("SaveArchive.lock(") || safety.indexOf("SaveArchive.linkSaves(")<0 || safety.indexOf("SaveArchive.normalModeStarts(")<safety.indexOf("SaveArchive.linkSaves(")
+                || runtimeSide.indexOf("\"beforeNormalGame\"")<runtimeSide.indexOf("\"prepareSaves\"") || !runtimeSide.contains("io.github.zakuro.android.SaveSafety"))
+            throw new AssertionError("The normal mode must link the saves and record the launch, under its lock, before the game opens the save");
+        if(!Files.readString(app.resolve("Launcher.java")).contains("GameLaunch.intent(") || !frontend.contains("GameLaunch.intent("))
+            throw new AssertionError("The launcher and the frontend link must go through GameLaunch");
+        try(java.util.stream.Stream<Path> files=Files.list(app)) {
+            for(Path file:(Iterable<Path>)files::iterator) {
+                String name=file.getFileName().toString(), text=Files.readString(file);
+                if(!name.equals("GameLaunch.java") && (text.contains("LowPowerGame.class") || text.contains(",Game.class") || text.contains(", Game.class")))
+                    throw new AssertionError("A game is started past GameLaunch: "+name);
+            }
+        }
+        // code for another version of the game: stop and offer a build, before launch or from the engine, never the interpreter
+        boolean closed=Files.exists(app.resolve("Sheet.java")); // the public library cannot build: its dialog points at Replace native game code
+        String stale=closed ? "This build is for another version of the game. Build it again." : "Replace native game code";
+        if(!frontend.contains(stale) || !frontend.contains("getBooleanExtra(\"stale\"") || (closed && (!frontend.contains("\"Build\"") || !frontend.contains("putExtra(\"build\"")))
+                || !low.contains("code == 4") || !gameLaunch.contains("putExtra(\"stale\"") || (closed && !Files.readString(app.resolve("Launcher.java")).contains("getStringExtra(\"build\""))
+                || !Files.readString(root.resolve("lowpower/engine/core/src/loader.rs")).contains("error.contains(\"another version\")")
+                || !Files.readString(root.resolve("lowpower/frontend/src/lib.rs")).contains("before(STALE_CODE)"))
+            throw new AssertionError("Code for another version must stop with a message that offers a build");
+        if(!runtimeSide.contains("Couldn't protect this save, so the game wasn't started.") || !safety.contains("catch (Throwable"))
+            throw new AssertionError("A failed save protection must say why");
+        if(!frontend.contains("Backing up save") || !frontend.contains("COPIES.execute("))
+            throw new AssertionError("The copy must run off the UI thread, saying so");
+        String archive=Files.readString(app.resolve("SaveArchive.java"));
+        String restore=archive.substring(archive.indexOf("static void restoreZip("),archive.indexOf("static Path saveFile("));
+        if(restore.indexOf("forgetLowConsent(")<0 || restore.indexOf("forgetLowConsent(")>restore.indexOf("Files.move(user, previous)"))
+            throw new AssertionError("A restore must drop the consent before it swaps the save");
+        // updates and builds: wiring that only runs on a device
+        if(closed) { // the closed library UI only: the public one has none of these features
+        String launcher=Files.readString(app.resolve("Launcher.java")), updater=Files.readString(app.resolve("Updater.java"));
+        String dialog=Files.readString(app.resolve("SettingsDialog.java"));
+        if(!dialog.substring(dialog.indexOf("private void retheme(")).split("private Runnable look")[0].contains(".relook()"))
+            throw new AssertionError("a look change must reach both screens at once");
+        String checking=launcher.substring(launcher.indexOf("void checkUpdate("),launcher.indexOf("void install(Context context"));
+        int asked=checking.indexOf("Updater.find("), marked=checking.indexOf("putLong(\"checked\"");
+        if(asked<0 || marked<asked || !checking.substring(asked,marked).contains("if (problem == null)") && !checking.substring(asked,marked).contains("if (failure == null)"))
+            throw new AssertionError("The update check counts as done only after it succeeded, so a failed one is retried");
+        if(checking.contains("Updater.download(") || updater.substring(updater.indexOf("static Release find("),updater.indexOf("private static List<Release> releases(")).split("static File download\\(")[0].contains("apkUrl")
+                || !launcher.substring(launcher.indexOf("void install(Context context")).contains("Updater.download("))
+            throw new AssertionError("The update APK is downloaded only after the user taps Install");
+        if(!Files.readString(app.resolve("BuildService.java")).contains("cancelListener") || !launcher.contains("DeviceCompiler.pill("))
+            throw new AssertionError("Cancel must show on the build's progress pill at once");
+        }
         System.out.println("Java/native contracts passed: thirteen command IDs, JNI exports, platform callbacks, advanced keys, eight shader consumer mappings, binding targets, hotkeys and room settings.");
     }
 }

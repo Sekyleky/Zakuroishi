@@ -62,6 +62,18 @@ public final class GameSettingsCheck {
         require(original.gameMods.equals(Set.of("freecam", "fps120")));
         require(original.json().contains("\"game_mods\":\"freecam+fps120\""));
         require(original.copy().gameMods.equals(original.gameMods));
+        GameSettings modBuild = original.copy();
+        require(!modBuild.flag("late_screens") && modBuild.modsToBuild(false).equals("freecam+fps120"));
+        require(modBuild.modsToBuild(true).isEmpty() && modBuild.json(true, true).contains("\"native_mods\":false"));
+        modBuild.values.put("native_mods", "on");
+        modBuild.values.put("late_screens", true);
+        require(modBuild.modsToBuild(true).equals("freecam+fps120") && modBuild.json(true, true).contains("\"native_mods\":true"));
+        require(modBuild.json(true, true).contains("\"late_screens\":true") && modBuild.json(false, false).contains("\"native_mods\":false"));
+        modBuild.values.put("low_power", true);
+        require(modBuild.modsToBuild(false).isEmpty());
+        modBuild.values.put("low_power", false);
+        modBuild.values.put("native_mods", "off");
+        require(modBuild.modsToBuild(false).isEmpty() && modBuild.json(true, false).contains("\"native_mods\":false"));
         prefs.put(id + ".advanced.game_mods", "fps60+unknown+fps120+freecam");
         require(GameSettings.from(prefs, id).gameMods.equals(original.gameMods));
         require(GameSettings.from(prefs, GameSettings.DEFAULTS).gameMods.isEmpty());
@@ -168,6 +180,17 @@ public final class GameSettingsCheck {
         require(GameSettings.load(context,other).values.get("layout").equals("top_only")); // defaults still reach the game
         game.useDefaults(); require(game.values.get("frame_cap").equals(30) && !game.changed(cap)); game.save(context);
         require(!persisted.containsKey(other+".advanced.frame_cap"));
+        // Build on device reads the stored settings: an unsaved Low-performance switch is stored before the build starts
+        for (boolean on : new boolean[]{true, false}) {
+            GameSettings draft=GameSettings.load(context,other); draft.values.put("low_power",on);
+            boolean[] built={false};
+            draft.saveThen(context,() -> { built[0]=true; require(GameSettings.load(context,other).flag("low_power")==on); });
+            require(built[0]);
+        }
+        commitOK=false;
+        try { GameSettings.load(context,other).saveThen(context,() -> { throw new AssertionError("Built without saving"); }); throw new AssertionError("Failed commit accepted"); }
+        catch(IllegalStateException expected) {}
+        commitOK=true;
         // presets: one-shot edits of the draft, matched back by value
         require(GameSettings.SIMPLE.size()==12 && keysOf().containsAll(GameSettings.SIMPLE));
         GameSettings tuned=game.copy();

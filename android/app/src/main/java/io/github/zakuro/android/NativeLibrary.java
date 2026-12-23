@@ -18,10 +18,12 @@ final class NativeLibrary {
     static final int GENERATION = 6;
     /** size_of::<Entry>() and size_of::<Module>() on AArch64 (abi/src/lib.rs at 730fbac, repr(C)). */
     static final int ENTRY_SIZE = 16, MODULE_SIZE = 32;
-    private static final Set<String> DATA_EXPORTS = new HashSet<>(Arrays.asList("recomp_abi", "recomp_entry_count", "recomp_module_count", "recomp_generation"));
+    private static final Set<String> DATA_EXPORTS = new HashSet<>(Arrays.asList("recomp_abi", "recomp_entry_count", "recomp_module_count", "recomp_generation", "recomp_title_id"));
     static final class Info {
         final int abi, generation;
         final boolean fastMemory;
+        /** The game low-performance code says it was made from; 0 in normal code and in builds from before. */
+        long title;
         Info(int abi, boolean fastMemory, int generation) { this.abi = abi; this.fastMemory = fastMemory; this.generation = generation; }
         String describe() { return "ABI " + abi + (fastMemory ? " with Pocket Native fast memory" : ""); }
         /** Libraries made before they said which generator built them report 0. */
@@ -32,7 +34,7 @@ final class NativeLibrary {
         void requireUsable() throws IOException {
             if (!fastMemory) requireCompatible();
             else if (abi < LOW_OLDEST_ABI || abi > LOW_ABI) throw new IOException("This low-performance title.so uses " + describe()
-                    + ". Low-performance mode runs ABI " + LOW_OLDEST_ABI + " to " + LOW_ABI + ". Rebuild it with tools/build-low-title.ps1.");
+                    + ". Low-performance mode runs ABI " + LOW_OLDEST_ABI + " to " + LOW_ABI + ". Build it again with Build on device while Low-performance mode is on.");
         }
         void requireCompatible() throws IOException {
             if (fastMemory) throw new IOException("This title.so was built for low-performance mode (it exports recomp_fastmem), which the normal mode cannot run. "
@@ -103,6 +105,20 @@ final class NativeLibrary {
         tableFits(file, exported.get("recomp_entry_count"), ENTRY_SIZE);
         tableFits(file, exported.get("recomp_module_count"), MODULE_SIZE);
         Long generation = exported.get("recomp_generation");
-        return new Info(bytes(file, abi, 4).getInt(), names.contains("recomp_fastmem"), generation == null ? 0 : bytes(file, generation, 4).getInt());
+        Info info = new Info(bytes(file, abi, 4).getInt(), names.contains("recomp_fastmem"), generation == null ? 0 : bytes(file, generation, 4).getInt());
+        Long title = exported.get("recomp_title_id");
+        if (title != null) info.title = bytes(file, title, 8).getLong();
+        return info;
+    }
+    /** Low-performance code from before builds said which game they are: it runs, building again is recommended. */
+    static boolean unidentified(java.io.File version) {
+        java.io.File code = new java.io.File(version, LOW_POWER);
+        if (!code.isFile()) return false;
+        try (java.io.FileInputStream in = new java.io.FileInputStream(code)) { return inspect(in.getChannel()).title == 0; }
+        catch (IOException unreadable) { return false; }
+    }
+    static void requireTitle(long title, String id) throws IOException {
+        if (title != 0 && title != Long.parseUnsignedLong(id, 16)) throw new IOException("This low-performance game code was built for another game. "
+                + "Choose Build on device in this game's settings while Low-performance mode is on.");
     }
 }

@@ -138,7 +138,9 @@ impl System {
             map: self.memory.save_map(),
             console,
         };
-        let state = postcard::to_allocvec(&saved).map_err(|error| format!("the state could not be written, {error}"))?;
+        let mut state = postcard::to_allocvec(&saved).map_err(|error| format!("the state could not be written, {error}"))?;
+        // Download Play's client last, which a state from before it lacks
+        state.extend(postcard::to_allocvec(&self.services.dlp_client).map_err(|error| format!("the state could not be written, {error}"))?);
 
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
@@ -157,7 +159,9 @@ impl System {
     /// the state is not one this game and this Zakuro can take.
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
         self.discard_prediction()?;
-        self.idle_interrupted(true);
+        self.idle_interrupted(false);
+        // its waits count in cycles of the run being left
+        self.idle = crate::idle::IdleLoops::new(self.config.skip_idle_loops);
         self.spin.forget();
         let mut reader = Reader(bytes);
         if reader.take(MAGIC.len())? != MAGIC {
@@ -172,7 +176,15 @@ impl System {
             return Err("it was saved from another game".into());
         }
         let state = reader.section()?;
-        let saved: Saved = postcard::from_bytes(&state).map_err(|error| format!("the state could not be read, {error}"))?;
+        let unreadable = |error| format!("the state could not be read, {error}");
+        let (mut saved, rest): (Saved, _) = postcard::take_from_bytes(&state).map_err(unreadable)?;
+        if !rest.is_empty() {
+            let (client, left) = postcard::take_from_bytes(rest).map_err(unreadable)?;
+            if !left.is_empty() {
+                return Err("the state could not be read, it has bytes left over".into());
+            }
+            saved.services.dlp_client = client;
+        }
         let memories = [reader.section()?, reader.section()?, reader.section()?, reader.section()?];
         let phys = &self.memory.phys;
         let sizes = [phys.fcram.len(), phys.vram.len(), phys.dsp_ram.len(), phys.axi_wram.len()];
@@ -354,6 +366,41 @@ mod tests {
         assert!(system.load_state(&state).is_err());
         assert!(system.load_state(b"nothing").is_err());
         assert_eq!(system.cpu.regs[0], 5);
+    }
+
+    /// a state as 0.8.3 wrote it ends where the console's own ends, with no
+    /// Download Play client after it, and loads with a fresh one.
+    #[test]
+    fn a_state_from_before_download_play_loads() {
+        let (mut system, _) = system_with_thread();
+        system.cpu.regs[0] = 7;
+        let state = system.save_state().unwrap();
+        let at = super::MAGIC.len() + 4 + super::VERSION.len() + 8;
+        let mut reader = super::Reader(&state[at..]);
+        let section = reader.section().unwrap();
+        let client = postcard::to_allocvec(&crate::services::ServiceState::default().dlp_client).unwrap();
+        assert!(section.ends_with(&client));
+        let mut old = state[..at].to_vec();
+        super::section(&mut old, &section[..section.len() - client.len()]);
+        old.extend_from_slice(reader.0);
+        system.cpu.regs[0] = 0;
+        system.load_state(&old).unwrap();
+        assert_eq!(system.cpu.regs[0], 7);
+    }
+
+    /// bytes past the last part are a damaged state, not one to take.
+    #[test]
+    fn a_state_with_bytes_left_over_is_turned_down() {
+        let (mut system, _) = system_with_thread();
+        let state = system.save_state().unwrap();
+        let at = super::MAGIC.len() + 4 + super::VERSION.len() + 8;
+        let mut reader = super::Reader(&state[at..]);
+        let mut section = reader.section().unwrap();
+        section.push(0);
+        let mut long = state[..at].to_vec();
+        super::section(&mut long, &section);
+        long.extend_from_slice(reader.0);
+        assert!(system.load_state(&long).is_err());
     }
 
     /// a state of the same crate version from before the microphone is

@@ -186,6 +186,7 @@ pub struct Advanced {
     pub custom_driver: bool,
     pub hardware_renderer: bool,
     pub gpu_readback: bool,
+    pub late_screens: bool,
     pub shader_mode: ShaderMode,
     pub shader_execution: ShaderExecution,
     pub cpu_shader_jit: bool,
@@ -226,6 +227,7 @@ pub struct Advanced {
     /// low-performance mode: the launcher starts lowpower/ instead, this engine never sees it on
     pub low_power: bool,
     pub aot: bool,
+    pub native_mods: bool,
     pub speed_limit: i32,
     pub fast_forward_speed: i32,
     pub frame_cap: i32,
@@ -286,7 +288,7 @@ pub struct Advanced {
     /// what the game's microphone hears: off is silence, device the handheld's microphone while
     /// the game samples. The Blow binding blows over either.
     pub microphone: MicrophoneSource,
-    /// local wireless through a room (nightly only, the stable launcher sends off): join
+    /// local wireless through a room (off unless the launcher allows rooms): join
     /// room_address (host:port), or host one on room_address's port, else room::DEFAULT_PORT.
     pub room_mode: RoomMode,
     pub room_address: String,
@@ -327,6 +329,7 @@ impl Default for Advanced {
             custom_driver: false,
             hardware_renderer: true,
             gpu_readback: false,
+            late_screens: false,
             shader_mode: ShaderMode::Auto,
             shader_execution: ShaderExecution::Compiled,
             cpu_shader_jit: true,
@@ -362,6 +365,7 @@ impl Default for Advanced {
             skip_idle_loops: true,
             low_power: false,
             aot: true,
+            native_mods: false,
             speed_limit: 100,
             fast_forward_speed: 150,
             frame_cap: 60,
@@ -644,6 +648,9 @@ mod tests {
     #[test]
     fn testing_toggles_default_to_the_measured_choices() {
         let settings = Advanced::parse("{}").unwrap();
+        assert!(!settings.late_screens && !settings.native_mods);
+        let enabled = Advanced::parse(r#"{"late_screens":true,"native_mods":true}"#).unwrap();
+        assert!(enabled.late_screens && enabled.native_mods);
         assert!(settings.vsync_pacing && settings.safe_gpu_shaders && !settings.turnip_sysmem);
         let off = Advanced::parse(r#"{"vsync_pacing":false,"safe_gpu_shaders":false,"turnip_sysmem":true}"#).unwrap();
         assert!(!off.vsync_pacing && !off.safe_gpu_shaders && off.turnip_sysmem);

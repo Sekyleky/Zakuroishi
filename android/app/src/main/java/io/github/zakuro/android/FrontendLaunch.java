@@ -16,8 +16,80 @@ public final class FrontendLaunch extends Activity {
         if(isFinishing()) return;
         try(SaveArchive.Guard free=SaveArchive.lock(getFilesDir(),id)) { tries=0; } catch(IOException busy) { }
         if(tries>0) { getWindow().getDecorView().postDelayed(retry(id,tries-1),100); return; }
-        try { startActivity(GameLaunch.intent(this,id)); } catch(Exception e) { startActivity(new Intent(this,Launcher.class)); }
-        finish();
+        try { start(id); } catch(Exception e) { fail(e); }
+    }
+    /** GameLaunch answers with this activity when low-performance mode must ask first. */
+    private void start(String id) throws Exception {
+        Intent game=GameLaunch.intent(this,id);
+        if(game.getBooleanExtra("stale",false)) { stale(id); return; }
+        if(game.getComponent()!=null && FrontendLaunch.class.getName().equals(game.getComponent().getClassName())) ask(id);
+        else { startActivity(game); finish(); }
+    }
+    /** The copy and the save's digest take a while for a large save, so they run here, one at a time, and finish even if left. */
+    private static final java.util.concurrent.ExecutorService COPIES = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private static final java.util.Set<String> COPYING = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private AlertDialog busy;
+    private interface Work<T> { T run() throws Exception; }
+    private interface Then<T> { void accept(T result) throws Exception; }
+    private <T> void backingUp(String id, Work<T> work, Then<T> then) {
+        if(!COPYING.add(id)) {
+            android.widget.Toast.makeText(this,"Still backing up this game's save. Try again in a moment.",android.widget.Toast.LENGTH_LONG).show();
+            finish(); return;
+        }
+        busy=new AlertDialog.Builder(this).setMessage("Backing up save\u2026").setNegativeButton("Cancel",(d,w)->finish()).setOnCancelListener(d->finish()).create();
+        busy.setCanceledOnTouchOutside(false); busy.show();
+        COPIES.execute(()->{
+            T result=null; Exception failed=null;
+            try { result=work.run(); } catch(Exception e) { failed=e; } finally { COPYING.remove(id); }
+            T done=result; Exception error=failed;
+            runOnUiThread(()->{
+                if(isFinishing() || isDestroyed()) return; // left: nothing starts
+                busy.dismiss();
+                try { if(error!=null) fail(new IOException("Not started, because the save could not be backed up first. "+error.getMessage(),error)); else then.accept(done); }
+                catch(Exception e) { fail(e); }
+            });
+        });
+    }
+    @Override protected void onDestroy() {
+        if(busy!=null) busy.dismiss();
+        super.onDestroy();
+    }
+    private void ask(String id) {
+        boolean[] handPlaced=new boolean[1];
+        java.io.File files=getFilesDir(), addons=GameImport.addonsDir(this,id);
+        backingUp(id,()->{
+            try(SaveArchive.Guard guard=SaveArchive.lock(files,id)) {
+                handPlaced[0]=!SaveArchive.userDir(files,id).equals(files.toPath().toRealPath().resolve("savedata/"+id+"/user"));
+                return SaveArchive.lowModeCheck(files,id,SaveArchive.addonsUsed(addons));
+            }
+        },save->{
+            if(save==null) start(id); else question(id,save,handPlaced[0]);
+        });
+    }
+    private void question(String id, String save, boolean handPlaced) {
+        java.io.File files=getFilesDir();
+        AlertDialog question=new AlertDialog.Builder(this)
+            .setMessage("This game has an update or DLC that low-performance mode doesn't use. Playing may damage or reset your save. A backup was made."
+                + " Find it in the Files app: Zakuroishi saves > this game > Copies made before low-performance mode."
+                + (handPlaced ? "\n\nThis game keeps its saves inside its imported files: to restore the backup, add the game again first." : ""))
+            .setNegativeButton("Cancel",(d,w)->finish()).setOnCancelListener(d->finish())
+            .setPositiveButton("Play anyway",(d,w)->backingUp(id,()->{
+                try(SaveArchive.Guard guard=SaveArchive.lock(files,id)) { return SaveArchive.confirmLowMode(files,id,save); }
+            },confirmed->start(id))).create(); // start asks again if the save changed meanwhile
+        question.show();
+        question.getButton(AlertDialog.BUTTON_NEGATIVE).setFocusableInTouchMode(true);
+        question.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();
+    }
+    private void stale(String id) {
+        new AlertDialog.Builder(this).setMessage("This code is for another version of the game. In the library, open the game's Settings and choose Replace native game code.")
+            .setPositiveButton("OK",(d,w)->{ startActivity(new Intent(this,Launcher.class)); finish(); })
+            .setOnCancelListener(d->finish()).show();
+    }
+    private void fail(Exception e) {
+        new AlertDialog.Builder(this).setTitle("Couldn't launch this game")
+            .setMessage("Import this game into Zakuroishi first. Frontend references use the installed game's settings and saves.\n\n"+e.getMessage())
+            .setPositiveButton("Open library",(d,w)->{ startActivity(new Intent(this,Launcher.class)); finish(); })
+            .setNegativeButton("Close",(d,w)->finish()).setOnCancelListener(d->finish()).show();
     }
     private Runnable retry(String id, int tries) { return ()->again(id,tries); }
     @Override public void onCreate(Bundle state) {
@@ -38,12 +110,8 @@ public final class FrontendLaunch extends Activity {
                     try(FileInputStream in=new ParcelFileDescriptor.AutoCloseInputStream(descriptor)) { id=FrontendReference.read(in.getChannel()); }
                 }
             } else throw new IOException("Use a content URI or Zakuroishi game link");
-            if(request.getBooleanExtra("again",false)) again(id,30); else { startActivity(GameLaunch.intent(this,id)); finish(); }
-        } catch(Exception e) {
-            new AlertDialog.Builder(this).setTitle("Couldn't launch this game")
-                .setMessage("Import this game into Zakuroishi first. Frontend references use the installed game's settings and saves.\n\n"+e.getMessage())
-                .setPositiveButton("Open library",(d,w)->{ startActivity(new Intent(this,Launcher.class)); finish(); })
-                .setNegativeButton("Close",(d,w)->finish()).setOnCancelListener(d->finish()).show();
-        }
+            if(request.getBooleanExtra("stale",false)) stale(id);
+            else if(request.getBooleanExtra("again",false)) again(id,30); else start(id);
+        } catch(Exception e) { fail(e); }
     }
 }

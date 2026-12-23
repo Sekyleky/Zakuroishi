@@ -272,6 +272,24 @@ pub fn modules_source(modules: &[(String, u64)]) -> String {
     format!("#include \"recomp.h\"\n\nRECOMP_EXPORT const char recomp_module_hashes[] = \"{listed}\";\n")
 }
 
+/// the hash of the game's .code a library was translated from, the zeros a
+/// mod's exheader makes room with left off.
+pub fn code_hash(code: &[u8]) -> u64 {
+    let end = code.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1);
+    code[..end].iter().fold(0xCBF2_9CE4_8422_2325u64, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01B3))
+}
+
+/// the source of the library's own word for which game it was made from.
+pub fn title_source(program_id: u64, code_hash: u64) -> String {
+    format!("#include \"recomp.h\"\n\nRECOMP_EXPORT const uint64_t recomp_title_id = 0x{program_id:016X}ull;\nRECOMP_EXPORT const uint64_t recomp_code_hash = 0x{code_hash:016X}ull;\n")
+}
+
+/// whether a library saying identity was made from this game's code. one
+/// from before libraries said can't be told apart, and is taken.
+pub fn made_for(identity: Option<(u64, u64)>, program_id: u64, code: &[u8]) -> bool {
+    identity.is_none_or(|(title, hash)| title == program_id && hash == code_hash(code))
+}
+
 /// text for inside a C string literal: a name from a mod's files or a
 /// module's header, which could otherwise close the string and go on as code.
 pub fn c_string(text: &str) -> String {
@@ -458,6 +476,17 @@ pub fn writes(cheat: &Cheat, text: &Range<u32>) -> Vec<(u32, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_is_only_the_code_it_was_translated_from() {
+        let code = [1u8, 2, 3, 0, 4];
+        let identity = Some((0x0004_0000_0012_ABCD, code_hash(&code)));
+        assert!(made_for(identity, 0x0004_0000_0012_ABCD, &[1, 2, 3, 0, 4, 0, 0])); // a mod's room past the end
+        assert!(!made_for(identity, 0x0004_0000_0012_ABCE, &code));
+        assert!(!made_for(identity, 0x0004_0000_0012_ABCD, &[1, 2, 3, 0, 5]));
+        assert!(made_for(None, 1, &code)); // made before libraries said which game
+        assert!(title_source(0x0004_0000_0012_ABCD, 7).contains("recomp_title_id = 0x000400000012ABCDull;"));
+    }
 
     const TEXT: Range<u32> = 0x0010_0000..0x0010_2000;
 

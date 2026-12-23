@@ -18,7 +18,7 @@ pub enum Command {
     Recalibrate,
     Swap,
     Exit,
-    /// local wireless from the pause menu (nightly): leave the room, or join or host it again.
+    /// local wireless from the pause menu: leave the room, or join or host it again.
     LeaveRoom,
     JoinRoom,
     /// the cheat file changed from the in-game settings: read it again, as the desktop's Reload cheats.
@@ -356,7 +356,7 @@ mod tests {
         assert!(matches!(decode(2), Some(Command::Load(0))));
         assert!(matches!(decode(1 | 3 << 4), Some(Command::Save(3))));
         assert!(matches!(decode(2 | 9 << 4), Some(Command::Load(9))));
-        assert!(decode(1 | 10 << 4).is_none() && decode(12).is_none() && decode(-1).is_none());
+        assert!(decode(1 | 10 << 4).is_none() && decode(13).is_none() && decode(-1).is_none());
         assert!(matches!(decode(11), Some(Command::CycleLayout)));
         assert!(matches!(decode(12), Some(Command::Screenshot)));
         assert!(matches!(decode(8), Some(Command::LeaveRoom)) && matches!(decode(9), Some(Command::JoinRoom)));

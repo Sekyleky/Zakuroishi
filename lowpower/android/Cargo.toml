@@ -14,6 +14,7 @@ crate-type = ["cdylib"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 pocket-native = { path = "../frontend" }
+recomp3ds = { path = "../recompiler" }
 zakuro-gpu = { workspace = true, features = ["vulkan"] }
 log.workspace = true
 android-activity = { version = "0.6.1", features = ["native-activity"] }

@@ -16,6 +16,9 @@ public final class UpdaterCheck {
         check(Updater.newer("0.6.0", "0.6.1") && Updater.newer("0.6.0", "0.10.0") && Updater.newer("0.9.9", "1.0.0"), "stable missed a newer stable");
         check(!Updater.newer("0.6.0", "0.6.0") && !Updater.newer("0.6.1", "0.6.0") && !Updater.newer("0.10.0", "0.9.0"), "stable offered a downgrade");
         check(!Updater.newer("0.6.0", "0.7.0-nightly.20261201") && !Updater.newer("0.6.0", "0.7.0-nightly"), "stable offered a nightly");
+        // 0.9.0 is the first full release with the nightly features: an installed nightly moves to it, a stable 0.8.3 too.
+        check(Updater.newer("0.8.3-nightly.20261222.2", "0.9.0") && Updater.newer("0.8.3", "0.9.0")
+            && "0.9.0".equals(release("android-v0.9.0", "Zakuroishi-0.9.0.apk").version()), "0.9.0 not offered");
         // Nightly builds: a dateless nightly is older than any dated one; later date wins; higher stable is offered, same stable is not.
         check(Updater.newer("0.6.0-nightly", "0.6.0-nightly.20261117") && Updater.newer("0.6.0-nightly.20261117", "0.6.0-nightly.20261118"), "nightly missed a newer nightly");
         check(!Updater.newer("0.6.0-nightly.20261118", "0.6.0-nightly.20261117") && !Updater.newer("0.6.0-nightly.20261117", "0.6.0-nightly.20261117")

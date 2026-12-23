@@ -7,7 +7,7 @@ param(
     [string]$BuildTools = '36.0.0',
     [string]$Platform = 'android-37.0',
     # Overrides the manifest's versionName, e.g. 0.6.0-nightly.20261116 or .20261116.2 (the date and build of its nightly-YYYYMMDD[.N]
-    # tag, which the updater compares); a name containing -nightly turns on unconfirmed features and adds the updater's permissions.
+    # tag, which the updater compares).
     [string]$VersionName = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -106,13 +106,11 @@ try {
         "$env:CARGO_TARGET_DIR/aarch64-linux-android/release/libzakuro_lowpower.so")
     $env:CARGO_TARGET_DIR = $targetDir
     $manifest = Join-Path $repo 'android/app/src/main/AndroidManifest.xml'
-    $nightly = $VersionName -match '-nightly'
-    # Nightly only: the updater's and the online artwork's permissions (ACCESS_NETWORK_STATE: is this network unmetered?). Stable keeps no INTERNET, so a title.so there cannot open network connections (SECURITY.md).
-    if ($nightly) {
-        $permissions = (@('INTERNET','ACCESS_NETWORK_STATE','REQUEST_INSTALL_PACKAGES','UPDATE_PACKAGES_WITHOUT_USER_ACTION') | ForEach-Object { "<uses-permission android:name=`"android.permission.$_`" />" }) -join ''
-        $text = (Get-Content -Raw -LiteralPath $manifest) -replace '(<uses-sdk [^>]*/>)', "`$1$permissions"
-        $manifest = Join-Path $work 'AndroidManifest.xml'; Set-Content -LiteralPath $manifest -Value $text -NoNewline -Encoding utf8NoBOM
-    }
+    # The updater's and the online artwork's permissions (ACCESS_NETWORK_STATE: is this network unmetered?).
+    $network = @('INTERNET','ACCESS_NETWORK_STATE','REQUEST_INSTALL_PACKAGES','UPDATE_PACKAGES_WITHOUT_USER_ACTION')
+    $permissions = ($network | ForEach-Object { "<uses-permission android:name=`"android.permission.$_`" />" }) -join ''
+    $text = (Get-Content -Raw -LiteralPath $manifest) -replace '(<uses-sdk [^>]*/>)', "`$1$permissions"
+    $manifest = Join-Path $work 'AndroidManifest.xml'; Set-Content -LiteralPath $manifest -Value $text -NoNewline -Encoding utf8NoBOM
     $sources = @(Get-ChildItem "$repo/android/app/src/main/java" -Filter '*.java' -Recurse | Sort-Object FullName | ForEach-Object FullName)
     if (!$sources.Count) { throw 'No Java sources' }
     Invoke-Tool "$tools/aapt2.exe" @('compile','--dir',"$repo/android/app/src/main/res",'-o',"$work/resources.zip")
@@ -121,23 +119,10 @@ try {
     Invoke-Tool "$JavaHome/bin/javac.exe" (@('-nowarn','--release','11','-classpath',$androidJar,'-d',"$work/classes") + $sources)
     # One jar instead of every class path: d8.bat goes through cmd.exe, whose command line is limited to 8191 characters.
     Invoke-Tool "$JavaHome/bin/jar.exe" @('cf',"$work/classes.jar",'-C',"$work/classes",'.')
-    # R8 (inside d8.jar) renames and strips the Java code; only names used from outside stay: manifest classes, native methods, and every Game
-    # method whose name is a string in the Rust bridge. The .map beside the log turns a crash trace back into real names: keep it, never publish it.
-    $native = Get-ChildItem "$repo/crates/zakuro-android/src" -Filter '*.rs' -Recurse | ForEach-Object { [regex]::Matches((Get-Content -Raw -LiteralPath $_.FullName), '"([a-z]\w+)"') } |
-        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
-    $java = Get-Content -Raw -LiteralPath "$repo/android/app/src/main/java/io/github/zakuro/android/Game.java"
-    $called = @($native | Where-Object { $java -match "\b$_\s*\(" })
-    if ($called -notcontains 'prepareSaves') { throw 'No native-called Game methods found for the R8 rules' }
-    $components = @([regex]::Matches((Get-Content -Raw -LiteralPath $manifest), '<(?:activity|service|receiver|provider)\s[^>]*?android:name="\.(\w+)"') | ForEach-Object { $_.Groups[1].Value })
-    $rules = @($components | ForEach-Object { "-keep class io.github.zakuro.android.$_ { <init>(); }" }) +
-        '-keepclasseswithmembers,includedescriptorclasses class * { native <methods>; }' +
-        "-keepclassmembers class io.github.zakuro.android.Game { $(($called | ForEach-Object { "*** $_(...);" }) -join ' ') }" +
-        '-keepclassmembers class io.github.zakuro.android.LowPowerGame { *** finishWith(...); *** refreshAt(...); }' +
-        '-keepclassmembers class io.github.zakuro.android.LowPowerScreen { *** show(...); }' +
-        '-keepattributes LineNumberTable' + '-renamesourcefileattribute' + "-repackageclasses ''" + '-allowaccessmodification'
-    Set-Content -LiteralPath "$work/r8.pro" -Value $rules -Encoding utf8NoBOM
-    Invoke-Tool "$JavaHome/bin/java.exe" @('-cp',"$tools/lib/d8.jar",'com.android.tools.r8.R8','--release','--min-api','30','--lib',$androidJar,
-        '--pg-conf',"$work/r8.pro",'--pg-map-output',($apk -replace '\.apk$','.map'),'--output',"$work/dex","$work/classes.jar")
+    # R8 (inside d8.jar) renames and strips the Java code; shrink.ps1 holds the keep rules and fails the build when a name native code
+    # looks up is gone. The .map beside the log turns a crash trace back into real names: keep it, never publish it.
+    Invoke-Tool (Get-Process -Id $PID).Path @('-NoProfile','-File',"$PSScriptRoot/shrink.ps1",'-Manifest',$manifest,'-ClassesJar',"$work/classes.jar",'-AndroidJar',$androidJar,
+        '-BuildTools',$tools,'-JavaHome',$JavaHome,'-Output',"$work/dex",'-Map',($apk -replace '\.apk$','.map'))
     # Windows aapt2 emits backslashes in nested asset names; jar writes portable ZIP paths.
     New-Item -ItemType Directory -Force "$work/assets/licenses" | Out-Null
     Invoke-Tool 'py.exe' @('-3',"$PSScriptRoot/provision-mods.py",'--output',"$work/assets/mods")
@@ -198,7 +183,7 @@ try {
     $badging | Add-Content $log
     if (!($badging -match "package: name='io.github.zakuro.android'") -or
         !($badging -match "launchable-activity: name='io.github.zakuro.android.Launcher'")) { throw 'APK identity mismatch' }
-    if ([bool]($badging -match "uses-permission: name='android.permission.INTERNET'") -ne $nightly) { throw 'INTERNET must be in the nightly build only' }
+    foreach ($name in $network) { if (!($badging -match "uses-permission: name='android.permission.$name'")) { throw "Permission missing: $name" } }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead($apk)
     try {

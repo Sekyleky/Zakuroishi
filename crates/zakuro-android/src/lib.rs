@@ -11,6 +11,8 @@ mod bridge;
 #[cfg(target_os = "android")]
 mod compiler;
 #[cfg(any(target_os = "android", test))]
+mod mod_code;
+#[cfg(any(target_os = "android", test))]
 mod game_mods;
 #[cfg(any(target_os = "android", test))]
 mod driver;

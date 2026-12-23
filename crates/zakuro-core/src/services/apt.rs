@@ -4,6 +4,19 @@ use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, ObjectId, SharedMemory};
 use crate::kernel::sync::ResetType;
 use crate::System;
+use zakuro_common::result::{Level, Module, ResultCode, Summary};
+
+const fn applet_error(level: Level, summary: Summary, description: u32) -> u32 {
+    ResultCode::new(level, summary, Module::Applet, description).0
+}
+
+/// a parameter the title has yet to receive is in the way.
+const PARAMETER_PRESENT: u32 = applet_error(Level::Status, Summary::InvalidState, 2);
+/// there is no applet in the slot asked about.
+const NO_APPLET: u32 = applet_error(Level::Status, Summary::InvalidState, 4);
+const APPLET_NOT_FOUND: u32 = applet_error(Level::Status, Summary::NotFound, 1018);
+/// the system applet asked for cannot be launched.
+const APPLET_NOT_SUPPORTED: u32 = applet_error(Level::Permanent, Summary::NotSupported, 1018);
 
 /// signals a parameter can carry. Wakeup is the one that starts a title.
 pub const SIGNAL_NONE: u32 = 0;
@@ -142,6 +155,9 @@ fn shared_font(system: &mut System) -> Option<(u32, u32)> {
 
 pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bool {
     let command = header.command_id();
+    if super::qa_trace("apt", command) {
+        log::info!("qa apt command {command:04X}");
+    }
     match command {
         // GetLockHandle(flags) -> result, applet attributes, power state, lock
         0x0001 => {
@@ -219,6 +235,10 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         // GetAppletInfo -> title id (u64), media type, registered, loaded,
         // attributes.
         0x0006 => {
+            if !is_there(&system.services.apt, buffer.get(&mut system.memory, 1)) {
+                buffer.reply_error(&mut system.memory, command, APPLET_NOT_FOUND);
+                return true;
+            }
             let title = system.kernel.program_id;
             buffer.reply(
                 &mut system.memory,
@@ -227,14 +247,13 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             );
             true
         }
-        // IsRegistered(app id) -> true, so a title believes the applet it
-        // asked about exists. any library applet is there only while the
-        // title prepares or runs one, a title told one is there cancels it
-        // and waits for it to close, Yo-kai Watch 2 as it starts
+        // IsRegistered(app id)
         0x0009 => {
             let applet = buffer.get(&mut system.memory, 1);
-            let apt = &system.services.apt;
-            let registered = applet != ANY_LIBRARY_APPLET || apt.library_applet.is_some() || apt.keyboard.is_some();
+            let registered = is_there(&system.services.apt, applet);
+            if super::qa_trace("apt args", command) {
+                log::info!("qa apt 0009 applet={applet:03X} registered={}", registered as u32);
+            }
             buffer.reply(&mut system.memory, 0x0009, &[registered as u32]);
             true
         }
@@ -249,6 +268,10 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let signal = buffer.get(&mut system.memory, 3);
             let size = buffer.get(&mut system.memory, 4);
             let data = read_static(system, buffer, 7, size);
+            if super::qa_trace("apt args", command) {
+                let sender = buffer.get(&mut system.memory, 1);
+                log::info!("qa apt 000C {sender:03X} -> {destination:03X} signal={signal:X} size={size:X}");
+            }
             if system.services.apt.library_applet == Some(destination) && signal == SIGNAL_REQUEST {
                 // the applet answers with a block to capture the screens into,
                 // as big as the capture info that came with the request says.
@@ -279,6 +302,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
 
             match parameter {
                 Some(parameter) => {
+                    qa_parameter("receive", &parameter);
                     let (ptr, capacity) = {
                         let tls = system.kernel.current().map_or(0, |t| t.tls);
                         buffer.static_buffer(&mut system.memory, tls, 0)
@@ -317,7 +341,11 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         // PreloadLibraryApplet / PrepareToStartLibraryApplet(applet id), the
         // applet counts as there from now on.
         0x0016 | 0x0018 => {
-            system.services.apt.library_applet = Some(buffer.get(&mut system.memory, 1));
+            let applet = buffer.get(&mut system.memory, 1);
+            if super::qa_trace("apt args", command) {
+                log::info!("qa apt {command:04X} applet={applet:03X}");
+            }
+            system.services.apt.library_applet = Some(applet);
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
@@ -330,6 +358,9 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let applet = buffer.get(&mut system.memory, 1);
             let size = buffer.get(&mut system.memory, 2);
             let data = read_static(system, buffer, 5, size);
+            if super::qa_trace("apt args", command) {
+                log::info!("qa apt 001E applet={applet:03X} size={size:X}");
+            }
             if applet == super::keyboard::APPLET_ID {
                 let handle = buffer.get(&mut system.memory, 4);
                 let memory = system.kernel.resolve(handle);
@@ -364,7 +395,46 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         }
         // PrepareToStartApplication / StartApplication and the rest of the
         // launching machinery, nothing to do while only one title runs.
-        0x0015 | 0x0017 | 0x0019 | 0x001B | 0x001F => {
+        0x0015 | 0x0017 | 0x0019 | 0x001B => {
+            buffer.reply(&mut system.memory, command, &[]);
+            true
+        }
+        // StartSystemApplet. there are none to launch, and a title told one
+        // started waits for good for it to hand control back
+        0x001F => {
+            buffer.reply_error(&mut system.memory, command, APPLET_NOT_SUPPORTED);
+            true
+        }
+        // CancelLibraryApplet(app exiting), the applet closes at once and
+        // says so the way one that finished does
+        0x003B => {
+            let apt = &mut system.services.apt;
+            if apt.parameter.is_some() {
+                buffer.reply_error(&mut system.memory, command, PARAMETER_PRESENT);
+                return true;
+            }
+            let applet = apt.library_applet.take().or_else(|| apt.keyboard.take().map(|_| super::keyboard::APPLET_ID));
+            let Some(applet) = applet else {
+                buffer.reply_error(&mut system.memory, command, NO_APPLET);
+                return true;
+            };
+            // the applet's result struct goes back with it, blank for one
+            // that never started
+            let size = match applet {
+                super::keyboard::APPLET_ID => 0x400,
+                _ if super::mii_selector::APPLET_IDS.contains(&applet) => 0x84,
+                _ => 0,
+            };
+            send_parameter(
+                system,
+                Parameter {
+                    sender: applet,
+                    destination: APPLICATION,
+                    signal: SIGNAL_WAKEUP_BY_EXIT,
+                    buffer: vec![0; size],
+                    object: None,
+                },
+            );
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
@@ -491,12 +561,38 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     }
 }
 
+/// whether an applet is running. system applets a title names count as
+/// there, so a title believes what it asked about exists. a library applet
+/// is there only while the title prepares or runs it: a title told any one
+/// is there cancels it and waits for it to close, Yo-kai Watch 2 as it
+/// starts, and one told its Mii selector is there never prepares it and
+/// waits for good for an answer to its request, Rhythm Paradise Megamix
+fn is_there(apt: &AptState, applet: u32) -> bool {
+    match applet {
+        ANY_LIBRARY_APPLET => apt.library_applet.is_some() || apt.keyboard.is_some(),
+        // the library applets' own ids, 0x2xx and 0x4xx
+        _ if matches!(applet & 0xF00, 0x200 | 0x400) && applet & 0xFF != 0 => {
+            apt.library_applet == Some(applet) || (applet == super::keyboard::APPLET_ID && apt.keyboard.is_some())
+        }
+        _ => true,
+    }
+}
+
 /// queues a parameter for the title and signals the event it waits on.
 pub(crate) fn send_parameter(system: &mut System, parameter: Parameter) {
+    qa_parameter("send", &parameter);
     system.services.apt.parameter = Some(parameter);
     let event = system.services.apt.parameter_event.and_then(|handle| system.kernel.resolve(handle));
     if let Some(event) = event {
         system.kernel.signal_event(event);
+    }
+}
+
+/// QA builds record only APT routing metadata, never parameter contents.
+fn qa_parameter(direction: &str, parameter: &Parameter) {
+    if super::qa_trace(direction, 0) {
+        log::info!("qa apt {direction}: {:08X} -> {:08X}, signal {:08X}, size {}",
+            parameter.sender, parameter.destination, parameter.signal, parameter.buffer.len());
     }
 }
 
@@ -535,4 +631,66 @@ fn capture_block(system: &mut System, size: u32) -> Option<ObjectId> {
     system.kernel.objects.add_ref(object);
     system.services.apt.capture_block = Some((object, size));
     Some(object)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::kernel::ipc::{CommandBuffer, Header};
+    use crate::services::tests::system_with_thread;
+    use crate::services::{handle_request, Target};
+    use crate::System;
+    use zakuro_common::result::{Level, Module, ResultCode, Summary};
+
+    fn call(system: &mut System, buffer: &CommandBuffer, command: u16, words: &[u32]) -> u32 {
+        buffer.set(&mut system.memory, 0, Header::new(command, words.len() as u32, 0).0);
+        for (i, &word) in words.iter().enumerate() {
+            buffer.set(&mut system.memory, 1 + i as u32, word);
+        }
+        handle_request(system, Target::service("APT:A".into(), 0));
+        buffer.get(&mut system.memory, 1)
+    }
+
+    /// no system applet can be launched here, a title told one started
+    /// waits for good for it to hand control back.
+    #[test]
+    fn a_system_applet_does_not_start() {
+        let (mut system, buffer) = system_with_thread();
+        let not_there = ResultCode::new(Level::Permanent, Summary::NotSupported, Module::Applet, 1018);
+        assert_eq!(call(&mut system, &buffer, 0x001F, &[0x114, 0]), not_there.0);
+    }
+
+    /// a title cancelling the library applet it prepared waits for it to
+    /// close, and it is gone afterwards.
+    #[test]
+    fn a_cancelled_library_applet_closes() {
+        let (mut system, buffer) = system_with_thread();
+        let state = |description| ResultCode::new(Level::Status, Summary::InvalidState, Module::Applet, description).0;
+        assert_eq!(call(&mut system, &buffer, 0x003B, &[0]), state(4), "none to cancel");
+        call(&mut system, &buffer, 0x0016, &[0x406]);
+        assert_eq!(call(&mut system, &buffer, 0x003B, &[0]), 0);
+        let closed = system.services.apt.parameter.as_ref().expect("it says it closed");
+        assert_eq!((closed.sender, closed.destination, closed.signal), (0x406, 0x300, super::SIGNAL_WAKEUP_BY_EXIT));
+        assert_eq!(call(&mut system, &buffer, 0x0009, &[0x400]), 0);
+        assert_eq!(buffer.get(&mut system.memory, 2), 0, "no longer there");
+        call(&mut system, &buffer, 0x0018, &[0x406]);
+        assert_eq!(call(&mut system, &buffer, 0x003B, &[0]), state(2), "a parameter still waits");
+        system.services.apt.parameter = None;
+        call(&mut system, &buffer, 0x0018, &[0x402]);
+        assert_eq!(call(&mut system, &buffer, 0x003B, &[0]), 0);
+        let result = &system.services.apt.parameter.as_ref().unwrap().buffer;
+        assert_eq!(result.len(), 0x84, "a whole result comes back");
+    }
+
+    /// there is nothing to tell about an applet that is not there.
+    #[test]
+    fn applet_info_is_only_for_applets_that_are_there() {
+        let (mut system, buffer) = system_with_thread();
+        let not_found = ResultCode::new(Level::Status, Summary::NotFound, Module::Applet, 1018);
+        assert_eq!(call(&mut system, &buffer, 0x0006, &[0x402]), not_found.0);
+        assert_eq!(call(&mut system, &buffer, 0x0006, &[0x400]), not_found.0);
+        assert_eq!(call(&mut system, &buffer, 0x0006, &[0x300]), 0);
+        call(&mut system, &buffer, 0x0018, &[0x402]);
+        assert_eq!(call(&mut system, &buffer, 0x0006, &[0x402]), 0);
+        assert_eq!(buffer.header(&mut system.memory), Header::new(0x0006, 7, 0));
+    }
 }

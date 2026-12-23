@@ -36,6 +36,12 @@ impl Hints {
         Hints { path, text, seen, saved, interpreting: false }
     }
 
+    /// whether the instruction before was interpreted too, which leaves
+    /// interpreted nothing to note.
+    pub fn interpreting(&self) -> bool {
+        self.interpreting
+    }
+
     /// the library ran some code.
     pub fn library_ran(&mut self) {
         self.interpreting = false;

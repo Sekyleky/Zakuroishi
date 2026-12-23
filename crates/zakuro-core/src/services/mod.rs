@@ -7,6 +7,7 @@ pub mod cecd;
 pub mod err;
 pub mod cfg;
 pub mod dlp;
+mod dlp_client;
 pub mod dsp;
 pub mod dsp_aac;
 pub mod dsp_mixer;
@@ -81,6 +82,10 @@ pub struct ServiceState {
     pub mic: mic::MicState,
     pub uds: uds::UdsState,
     pub dlp: dlp::DlpState,
+    /// kept after everything else in a saved state, see save_state, so
+    /// states written before Download Play's client still load.
+    #[serde(skip)]
+    pub dlp_client: dlp_client::Client,
     /// commands we logged as unimplemented, so the log stays readable and the
     /// diagnostics overlay can show what a title is actually asking for.
     pub unimplemented: BTreeMap<(String, u16), u32>,
@@ -130,6 +135,7 @@ pub fn handle_request(system: &mut System, target: Target) {
         "mic:u" => mic::handle(system, &buffer, header),
         "nwm::UDS" => uds::handle(system, &buffer, header),
         "dlp:SRVR" => dlp::handle(system, &buffer, header),
+        "dlp:FKCL" => dlp_client::handle(system, &buffer, header),
         _ => misc::handle(system, &buffer, header, &name),
     };
 
@@ -163,6 +169,7 @@ fn is_network_service(name: &str) -> bool {
         "frd:u" | "frd:a"
             | "nwm::UDS"
             | "dlp:SRVR"
+            | "dlp:FKCL"
             | "http:C"
             | "ssl:C"
             | "nim:aoc" | "nim:s" | "nim:u"
@@ -170,6 +177,25 @@ fn is_network_service(name: &str) -> bool {
             | "olv:u"
             | "act:u" | "act:a"
     )
+}
+
+/// whether a QA build records this event. each category and command has its
+/// own allowance, renewed every second, so boot cannot use up what is traced
+/// later.
+pub(crate) fn qa_trace(category: &str, command: u16) -> bool {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static WINDOWS: Mutex<BTreeMap<(String, u16), (Instant, u32)>> = Mutex::new(BTreeMap::new());
+    if option_env!("ZAKURO_QA_TRACE").is_none() {
+        return false;
+    }
+    let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let window = windows.entry((category.to_owned(), command)).or_insert((Instant::now(), 0));
+    if window.0.elapsed() >= Duration::from_secs(1) {
+        *window = (Instant::now(), 0);
+    }
+    window.1 += 1;
+    window.1 <= 16
 }
 
 /// reply used for a network service we have not implemented, an explicit "not
@@ -184,6 +210,9 @@ fn offline(system: &mut System, buffer: &CommandBuffer, header: Header, service:
         "nwm::UDS" | "dlp:SRVR" => ("WIRELESS_OFF", errors::UDS_WIRELESS_OFF),
         _ => ("NOT_CONNECTED", errors::NOT_CONNECTED),
     };
+    if qa_trace(service, command) {
+        log::info!("qa offline {service} command {command:04X} result={:08X}", code.0);
+    }
     let count = system
         .services
         .unimplemented
@@ -245,9 +274,43 @@ pub(crate) mod tests {
         (system, buffer)
     }
 
+    /// a title told the Mii selector is there before preparing it sends its
+    /// request to nobody and waits for good, Rhythm Paradise Megamix picking
+    /// a save slot.
+    #[test]
+    fn a_title_prepares_the_mii_selector_and_gets_its_mii() {
+        use crate::services::apt::{SIGNAL_RESPONSE, SIGNAL_WAKEUP_BY_EXIT};
+        const MII_SELECTOR: u32 = 0x402;
+        let (mut system, buffer) = system_with_thread();
+        let call = |system: &mut System, command: u16, words: &[u32]| {
+            buffer.set(&mut system.memory, 0, Header::new(command, words.len() as u32, 0).0);
+            for (i, &word) in words.iter().enumerate() {
+                buffer.set(&mut system.memory, 1 + i as u32, word);
+            }
+            handle_request(system, Target::service("APT:A".into(), 0));
+            assert_eq!(buffer.get(&mut system.memory, 1), 0);
+            buffer.get(&mut system.memory, 2)
+        };
+
+        assert_eq!(call(&mut system, 0x0009, &[MII_SELECTOR]), 0);
+        call(&mut system, 0x0018, &[MII_SELECTOR]);
+        assert_eq!(call(&mut system, 0x0009, &[MII_SELECTOR]), 1);
+        // SendParameter(application, selector, request, size, handle, buffer)
+        call(&mut system, 0x000C, &[0x300, MII_SELECTOR, 2, 0, 0, 0, 2, 0]);
+        let response = system.services.apt.parameter.take().expect("an answer");
+        assert_eq!((response.sender, response.signal), (MII_SELECTOR, SIGNAL_RESPONSE));
+
+        // StartLibraryApplet(selector, size, handle, buffer)
+        call(&mut system, 0x001E, &[MII_SELECTOR, 0, 0, 0, 2, 0]);
+        let result = system.services.apt.parameter.take().expect("a result");
+        assert_eq!((result.sender, result.signal), (MII_SELECTOR, SIGNAL_WAKEUP_BY_EXIT));
+        assert_eq!(result.buffer.len(), 0x84);
+        assert_eq!(call(&mut system, 0x0009, &[MII_SELECTOR]), 0);
+    }
+
     /// no library applet is there until the title prepares one, a title
     /// told one is there cancels it and waits for it to close, Yo-kai Watch
-    /// 2 as it started. the applets a title names are there.
+    /// 2 as it started. the system applets a title names are there.
     #[test]
     fn a_library_applet_is_there_only_once_prepared() {
         let (mut system, buffer) = system_with_thread();
@@ -280,6 +343,30 @@ pub(crate) mod tests {
 
         assert_eq!(buffer.header(&mut system.memory), Header::new(0x001B, 1, 0));
         assert_eq!(buffer.get(&mut system.memory, 1), 0xC941_1002);
+    }
+
+    #[test]
+    fn download_play_child_query_works_with_wireless_off() {
+        let (mut system, buffer) = system_with_thread();
+        buffer.set(&mut system.memory, 0, Header::new(0x000E, 1, 0).0);
+        buffer.set(&mut system.memory, 1, 0);
+        handle_request(&mut system, Target::service("dlp:SRVR".into(), 0));
+        assert_eq!(buffer.header(&mut system.memory), Header::new(0x000E, 2, 0));
+        assert_eq!(buffer.get(&mut system.memory, 1), 0);
+        assert_eq!(buffer.get(&mut system.memory, 2), 0);
+    }
+
+    /// making a UUID is local, no account server is involved.
+    #[test]
+    fn account_uuid_generation_works_offline() {
+        for service in ["act:u", "act:a"] {
+            let (mut system, buffer) = system_with_thread();
+            buffer.set(&mut system.memory, 0, Header::new(0x000D, 1, 0).0);
+            buffer.set(&mut system.memory, 1, 0);
+            handle_request(&mut system, Target::service(service.into(), 0));
+            assert_eq!(buffer.header(&mut system.memory), Header::new(0x000D, 1, 0));
+            assert_eq!(buffer.get(&mut system.memory, 1), 0);
+        }
     }
 
     /// what needs the servers keeps its explicit "not connected".
