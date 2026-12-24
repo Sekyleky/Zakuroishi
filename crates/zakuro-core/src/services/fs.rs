@@ -2,7 +2,7 @@
 //! hands out.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use zakuro_common::result::{errors, ResultCode};
 
@@ -239,6 +239,20 @@ impl Default for FsState {
 }
 
 impl FsState {
+    /// has the archives and files open in the save data under from be the
+    /// same ones under to, false when one is anywhere else.
+    pub(crate) fn move_saves(&mut self, files: &mut HashMap<u32, OpenFile>, from: &Path, to: &Path) -> bool {
+        let moved = |path: &Path| {
+            let inside = path.strip_prefix(from).ok().filter(|inside| inside.components().next().is_some())?;
+            inside.components().all(|part| matches!(part, Component::Normal(_))).then(|| to.join(inside))
+        };
+        self.archives.values_mut().filter_map(|archive| archive.host.as_mut()).all(|host| host.move_to(moved))
+            && files.values_mut().all(|file| match &mut file.backing {
+                FileBacking::Host(path) => moved(path).map(|to| *path = to).is_some(),
+                _ => true,
+            })
+    }
+
     fn add_archive(&mut self, archive: OpenArchive) -> u64 {
         self.next_archive += 1;
         let handle = self.next_archive;
@@ -328,7 +342,7 @@ fn host_archive_for(system: &System, archive_id: u32, path: &[u8]) -> Option<Hos
 }
 
 /// the 0x14 bytes GetProductInfo answers with, of the only process there is.
-fn product_info(system: &System) -> Option<[u32; 5]> {
+pub(crate) fn product_info(system: &System) -> Option<[u32; 5]> {
     let base = system.title.as_ref()?;
     let title = base.update().map_or(base, |update| &update.title);
     let mut info = [0u8; 0x14];

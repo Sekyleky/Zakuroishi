@@ -8,6 +8,8 @@ mod audio;
 mod audio_queue;
 #[cfg(target_os = "android")]
 mod bridge;
+#[cfg(any(target_os = "android", test))]
+mod clips;
 #[cfg(target_os = "android")]
 mod compiler;
 #[cfg(any(target_os = "android", test))]
@@ -38,6 +40,8 @@ mod runtime;
 mod shot;
 #[cfg(target_os = "android")]
 mod sensors;
+#[cfg(any(target_os = "android", test))]
+mod video;
 pub mod settings;
 #[cfg(any(target_os = "android", test))]
 mod storage;
@@ -48,6 +52,9 @@ mod transform;
 pub fn android_main(app: android_activity::AndroidApp) {
     platform::init_log();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime::run(&app)));
+    // however the game was left, a playback's error or panic too: the buttons it hid come back
+    platform::clip_state(&app, 0);
+    platform::video_state(&app, 0, 0, "");
     match result {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {

@@ -70,6 +70,15 @@ impl PhysicalMemory {
         self.speculation = Some(Default::default());
     }
 
+    /// what was noted down so far, noting down starting over.
+    pub(super) fn next_speculation(&mut self) -> std::collections::HashMap<u32, Box<[u8]>> {
+        self.speculation.replace(Default::default()).unwrap_or_default()
+    }
+
+    pub(super) fn noted(&self) -> Option<&std::collections::HashMap<u32, Box<[u8]>>> {
+        self.speculation.as_ref()
+    }
+
     pub(super) fn end_speculation(&mut self, rollback: bool) {
         let Some(pages) = self.speculation.take() else { return };
         if rollback {

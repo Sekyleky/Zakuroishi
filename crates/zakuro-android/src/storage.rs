@@ -12,6 +12,71 @@ pub fn state_path(data: &Path, program_id: u64, slot: u8, key: &str) -> PathBuf 
         .join(format!("{slot}.state"))
 }
 
+/// Where the game was left, beside its numbered states.
+pub fn resume_path(data: &Path, program_id: u64, key: &str) -> PathBuf {
+    state_path(data, program_id, 0, key).with_file_name("resume.state")
+}
+
+/// The one thread writing resume.state, so the loop does not wait for the disk. Dropping it, on
+/// every way out of the game, waits for an open write.
+#[derive(Default)]
+pub struct Writer {
+    thread: Option<std::thread::JoinHandle<Result<(), String>>>,
+    failed: Option<String>,
+}
+impl Writer {
+    /// Waits for the open write, if any.
+    pub fn wait(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            if let Err(error) = thread.join().unwrap_or_else(|_| Err("the state writer stopped".into())) {
+                self.failed = Some(error);
+            }
+        }
+    }
+    /// A write that failed since the last call; does not wait.
+    pub fn error(&mut self) -> Option<String> {
+        if self.thread.as_ref().is_some_and(|thread| thread.is_finished()) {
+            self.wait();
+        }
+        self.failed.take()
+    }
+    /// Saves after the write before it is done: the newest wins, and the temporary file has one writer.
+    fn start(&mut self, path: PathBuf, bytes: Vec<u8>) {
+        self.wait();
+        self.thread = Some(std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let result = save(&path, &bytes);
+            log::info!("resume state: {} bytes written in {} ms", bytes.len(), started.elapsed().as_millis());
+            result
+        }));
+    }
+}
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.wait();
+        if let Some(error) = self.failed.take() {
+            log::error!("where you left off not saved: {error}");
+        }
+    }
+}
+
+/// Writes where the game is left. A clip playing, a room or a game that has drawn nothing yet
+/// gives nothing to come back to: the old file goes instead, and `state` is not asked for.
+pub fn save_resume(writer: &mut Writer, path: &Path, clip_playing: bool, in_room: bool, drawn: bool, state: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<(), String> {
+    if clip_playing || in_room || !drawn {
+        writer.wait();
+        return match fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("Could not remove the old state: {e}")),
+            _ => Ok(()),
+        };
+    }
+    let started = std::time::Instant::now();
+    let bytes = state()?;
+    log::info!("resume state: built in {} ms", started.elapsed().as_millis());
+    writer.start(path.to_owned(), bytes);
+    Ok(())
+}
+
 /// A failed save leaves the previous slot untouched.
 pub fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or("state path has no parent")?;
@@ -58,6 +123,46 @@ mod tests {
         );
         assert_eq!(state_path(data, id, 7, "patched"), data.join("states/00040000001B5100/patched/7.state"));
         assert_eq!(state_path(data, id, 7, "").file_name().unwrap(), "7.state");
+    }
+    #[test]
+    fn resume_state_lies_beside_the_slots_and_is_written_whole_or_not_at_all() {
+        let data = std::env::temp_dir().join(format!("zakuro-resume-{}", std::process::id()));
+        let path = resume_path(&data, 0x00040000001B5100, "patched");
+        assert_eq!(path, state_path(&data, 0x00040000001B5100, 1, "patched").with_file_name("resume.state"));
+        let mut writer = Writer::default();
+        let mut run = |clip, room, drawn, state: Result<Vec<u8>, String>| {
+            let result = save_resume(&mut writer, &path, clip, room, drawn, || state);
+            writer.wait();
+            result.err().or_else(|| writer.error())
+        };
+        assert_eq!(run(false, false, true, Ok(b"old".to_vec())), None);
+        // a state that cannot be made or written keeps the file as it was and leaves no half one
+        assert!(run(false, false, true, Err("no".into())).is_some());
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+        assert!(run(false, false, true, Ok(b"new".to_vec())).is_some());
+        fs::remove_dir(path.with_extension("tmp")).unwrap();
+        assert_eq!(load(&path).unwrap(), b"old");
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        for (clip, room, drawn) in [(true, false, true), (false, true, true), (false, false, false)] {
+            assert_eq!(run(false, false, true, Ok(b"old".to_vec())), None);
+            assert_eq!(run(clip, room, drawn, Err("no state is asked for".into())), None);
+            assert!(!path.exists());
+            assert_eq!(run(clip, room, drawn, Err("no state is asked for".into())), None);
+        }
+        // two quick saves: the newest wins, and dropping the writer waits for it
+        let (first, second) = (vec![1; 8 << 20], vec![2; 1 << 20]);
+        save_resume(&mut writer, &path, false, false, true, || Ok(first)).unwrap();
+        save_resume(&mut writer, &path, false, false, true, || Ok(second.clone())).unwrap();
+        drop(writer);
+        assert_eq!(load(&path).unwrap(), second);
+        assert!(!path.with_extension("tmp").exists());
+        // removing waits for the open write, which would bring the file back
+        let mut writer = Writer::default();
+        save_resume(&mut writer, &path, false, false, true, || Ok(vec![3; 8 << 20])).unwrap();
+        save_resume(&mut writer, &path, false, true, true, || panic!()).unwrap();
+        drop(writer);
+        assert!(!path.exists());
+        fs::remove_dir_all(data).unwrap();
     }
     #[test]
     fn replaces_a_slot_and_preserves_it_when_parent_is_unwritable() {

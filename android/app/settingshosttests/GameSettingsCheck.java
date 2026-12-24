@@ -124,6 +124,44 @@ public final class GameSettingsCheck {
         // Allocate without android.jar's intentionally throwing framework constructor.
         java.lang.reflect.Field field=sun.misc.Unsafe.class.getDeclaredField("theUnsafe"); field.setAccessible(true);
         HostContext context=(HostContext)((sun.misc.Unsafe)field.get(null)).allocateInstance(HostContext.class);
+        // new features: everything off, rows that only matter when on hide, touch buttons round-trip
+        Map<String,Object> kept = persisted; GameSettings fresh = GameSettings.from(new HashMap<>(), "0004000000123400");
+        require(!fresh.flag("rewind") && "off".equals(fresh.values.get("texture_upscale")) && "off".equals(fresh.values.get("ambient_occlusion")) && fresh.number("anisotropy") == 1 && fresh.number("field_of_view") == 100 && fresh.touchBindings.isEmpty());
+        for (String key : new String[]{"inset_corner", "inset_size", "inset_opacity", "occlusion_strength", "rewind_seconds"}) require(!GameSettings.visible(key, fresh.values));
+        Map<String,Object> onValues = new HashMap<>(); onValues.put("layout", "inset"); onValues.put("ambient_occlusion", "low"); onValues.put("rewind", true);
+        for (String key : new String[]{"inset_corner", "inset_size", "inset_opacity", "occlusion_strength", "rewind_seconds"}) require(GameSettings.visible(key, onValues));
+        persisted = new HashMap<>(); fresh.touchBindings.put("96", Arrays.asList(319, 0)); fresh.save(context);
+        persisted.put("0004000000123400.advanced.touch_bindings", new HashSet<>(Arrays.asList("96=319,0", "97=320,0", "x=1,1")));
+        GameSettings touched = GameSettings.from(persisted, "0004000000123400");
+        require(touched.touchBindings.equals(Collections.singletonMap("96", Arrays.asList(319, 0))) && touched.json().contains("\"touch_bindings\":{\"96\":[319,0]}"));
+        require(SettingsTransfer.parse(SettingsTransfer.toMap(Collections.singletonList(touched)), key -> GameSettings.from(new HashMap<>(), key)).get("0004000000123400").touchBindings.equals(touched.touchBindings));
+        // resume: offered only when the state is newer than everything in the game's saves; hidden in low-performance mode
+        File root = Files.createTempDirectory("resume").toFile(), saves = new File(root, "user"), save = new File(saves, "savedata/main"), state = new File(root, "resume.state");
+        save.getParentFile().mkdirs(); Files.write(save.toPath(), new byte[1]);
+        require(!GameLaunch.newer(state, saves.toPath()));
+        Files.write(state.toPath(), new byte[1]); state.setLastModified(2_000_000_000_000L);
+        for (File f : new File[]{save, save.getParentFile(), saves}) f.setLastModified(1_900_000_000_000L);
+        require(GameLaunch.newer(state, saves.toPath()) && GameLaunch.newer(state, new File(root, "none").toPath()));
+        save.setLastModified(2_000_000_000_000L); require(!GameLaunch.newer(state, saves.toPath()));
+        save.setLastModified(2_100_000_000_000L); require(!GameLaunch.newer(state, saves.toPath()));
+        save.delete(); save.getParentFile().delete(); saves.delete(); state.delete(); root.delete();
+        require(!fresh.flag("resume_state") && GameSettings.visible("resume_state", fresh.values) && !GameSettings.visible("resume_state", Collections.singletonMap("low_power", true)));
+        require(GameSettings.visible("ambient_occlusion", fresh.values) && GameSettings.visible("field_of_view", fresh.values));
+        for (String off : new String[]{"low_power", "hardware_renderer"}) { Map<String,Object> other = new HashMap<>(onValues); other.put(off, off.equals("low_power"));
+            require(!GameSettings.visible("ambient_occlusion", other) && !GameSettings.visible("occlusion_strength", other) && GameSettings.visible("field_of_view", other) == off.equals("hardware_renderer")); }
+        persisted = kept;
+        // clips: only files with the 20-byte first line are listed; length, rename and delete take the picture along
+        File clips = Files.createTempDirectory("clips").toFile();
+        Files.write(new File(clips, "one.clip").toPath(), "ZKCLIP 1 0000002520\nstate".getBytes("US-ASCII"));
+        Files.write(new File(clips, "cut.clip").toPath(), "ZKCLIP 1 0000000000\n".getBytes("US-ASCII"));
+        Files.write(new File(clips, "bad.clip").toPath(), "ZKCLIP 1 00".getBytes("US-ASCII"));
+        Files.write(new File(clips, "one.png").toPath(), new byte[1]);
+        require(Clips.list(clips).size() == 2 && Clips.length(2520).equals("0:42") && Clips.length(3900).equals("1:05") && Clips.length(0).isEmpty());
+        Clips.Clip one = Clips.list(clips).stream().filter(c -> c.name().equals("one")).findFirst().get();
+        require(one.ticks == 2520 && !Clips.rename(one, "../x") && !Clips.rename(one, "cut") && !Clips.rename(one, " ") && !Clips.rename(one, ".x"));
+        require(Clips.rename(one, " Boss fight ") && new File(clips, "Boss fight.png").isFile() && !new File(clips, "one.clip").exists());
+        for (Clips.Clip c : Clips.list(clips)) Clips.delete(c);
+        require(clips.list().length == 1); new File(clips, "bad.clip").delete(); clips.delete();
         persisted=new HashMap<>(prefs);
         Map<String,Object> shaderValues=new LinkedHashMap<>();
         shaderValues.put("shader_mode","cpu"); shaderValues.put("shader_execution","interpreted");

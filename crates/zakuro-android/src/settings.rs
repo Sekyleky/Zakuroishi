@@ -1,5 +1,30 @@
 use serde::{Deserialize, Serialize};
 
+/// Android key code -> the spot on the bottom screen, 320x240, its button touches.
+pub type TouchBindings = std::collections::BTreeMap<i32, [u16; 2]>;
+
+/// The spots in a JSON object {"96": [x, y], ...}: a bad key or spot is left out, at most 64 are kept.
+fn spots(value: serde_json::Value) -> TouchBindings {
+    value.as_object().into_iter().flatten().filter_map(|(key, spot)| {
+        let code = key.parse::<i32>().ok().filter(|code| (0..=1024).contains(code))?;
+        let [x, y] = spot.as_array()?.as_slice() else { return None };
+        Some((code, [x.as_f64()?.clamp(0.0, 319.0) as u16, y.as_f64()?.clamp(0.0, 239.0) as u16]))
+    }).take(64).collect()
+}
+
+/// Game.nativeTouchBindings' JSON, None when it is too long or not an object.
+pub fn parse_touch_bindings(json: &str) -> Option<TouchBindings> {
+    if json.len() > 8 * 1024 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    value.is_object().then(|| spots(value))
+}
+
+fn touch_spots<'de, D: serde::Deserializer<'de>>(from: D) -> Result<TouchBindings, D::Error> {
+    serde_json::Value::deserialize(from).map(spots)
+}
+
 macro_rules! choice {
     ($name:ident, $default:ident, $($variant:ident),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -8,15 +33,18 @@ macro_rules! choice {
         impl Default for $name { fn default() -> Self { Self::$default } }
     };
 }
-choice!(Layout, Stacked, Stacked, SideBySide, TopOnly, BottomOnly, LargeTop, Hybrid, Custom);
+choice!(Layout, Stacked, Stacked, SideBySide, TopOnly, BottomOnly, LargeTop, Hybrid, Custom, Inset);
+choice!(InsetCorner, TopRight, TopRight, TopLeft, BottomRight, BottomLeft);
 choice!(Filter, Smooth, Smooth, Sharp, Pixels);
 choice!(ScreenRotation, Normal, Normal, Clockwise, Counterclockwise, UpsideDown);
-choice!(PictureEffect, None, None, Sharpen, VividColours, Scanlines, SmoothEdges, Custom);
+choice!(PictureEffect, None, None, Sharpen, VividColours, Scanlines, SmoothEdges, Upscale, Custom);
+choice!(TextureUpscale, Off, Off, Smooth, Crisp);
+choice!(AmbientOcclusion, Off, Off, Low, High);
 choice!(Background, Black, Black, DarkGrey, Grey, White, Custom);
 choice!(ButtonMapping, Nintendo, Nintendo, Xbox);
 choice!(LeftStick, CirclePad, CirclePad, Dpad);
 choice!(DpadMode, Dpad, Dpad, CirclePad);
-choice!(RightStick, CStick, CStick, Cursor);
+choice!(RightStick, CStick, CStick, Cursor, StylusDrag);
 choice!(ShaderMode, Auto, Auto, Gpu, Cpu);
 choice!(ShaderExecution, Compiled, Compiled, Interpreted);
 choice!(ShaderCompilation, Async, Async, Wait);
@@ -31,7 +59,8 @@ impl Layout {
             Self::Stacked => Self::SideBySide,
             Self::SideBySide => Self::LargeTop,
             Self::LargeTop => Self::Hybrid,
-            Self::Hybrid => Self::Custom,
+            Self::Hybrid => Self::Inset,
+            Self::Inset => Self::Custom,
             Self::Custom => Self::TopOnly,
             Self::TopOnly => Self::BottomOnly,
             Self::BottomOnly => Self::Stacked,
@@ -44,6 +73,7 @@ impl Layout {
             Self::SideBySide => "Side by side",
             Self::LargeTop => "Large top, small bottom",
             Self::Hybrid => "Hybrid",
+            Self::Inset => "Inset",
             Self::Custom => "Custom",
             Self::TopOnly => "Top screen only",
             Self::BottomOnly => "Bottom screen only",
@@ -85,7 +115,8 @@ choice!(
 choice!(
     Binding, None, None, A, B, X, Y, L, R, Zl, Zr, Start, Select, Up, Down, Left, Right, MotionGate, FastForward,
     QuickSave, QuickLoad, SwapScreens, Screenshot, PauseMenu, CycleLayout, CircleUp, CircleDown, CircleLeft, CircleRight, CUp, CDown,
-    CLeft, CRight, Turbo, Blow, FastForwardToggle
+    CLeft, CRight, Turbo, Blow, FastForwardToggle, EnlargeScreen, HoldStylus, SlowMotion,
+    Rewind, RecordClip, SaveMoment
 );
 
 impl Binding {
@@ -131,6 +162,9 @@ impl Binding {
             Self::Screenshot => Some("screenshot"),
             Self::PauseMenu => Some("pause_menu"),
             Self::CycleLayout => Some("cycle_layout"),
+            Self::Rewind => Some("rewind"),
+            Self::RecordClip => Some("record_clip"),
+            Self::SaveMoment => Some("save_moment"),
             _ => Option::None,
         }
     }
@@ -157,6 +191,12 @@ pub struct Advanced {
     pub top_width: f32,
     /// 3D drawn wider for a wide top screen rather than stretched.
     pub widen_3d: bool,
+    /// how much of the scene the top screen's 3D shows, percent of the game's own view.
+    pub field_of_view: i32,
+    /// corners and contacts of the top screen's 3D darkened, and how much in percent. from the
+    /// start of a game on, with the hardware renderer.
+    pub ambient_occlusion: AmbientOcclusion,
+    pub occlusion_strength: i32,
     /// console pixels between the screens, stacked or side by side.
     pub screen_gap: i32,
     /// the bottom screen's size in large top, percent of the console's.
@@ -169,6 +209,11 @@ pub struct Advanced {
     pub bottom_x: i32,
     pub bottom_y: i32,
     pub bottom_size: i32,
+    /// the Inset layout's small screen: its corner, width in percent of the
+    /// window's, and opacity in percent.
+    pub inset_corner: InsetCorner,
+    pub inset_size: i32,
+    pub inset_opacity: i32,
     /// the picture effect over the screens, and its strength in percent.
     pub picture_effect: PictureEffect,
     pub effect_strength: i32,
@@ -209,6 +254,9 @@ pub struct Advanced {
     pub button_mapping: ButtonMapping,
     /// Android keycode -> guest button; explicit bindings override the face preset.
     pub controller_bindings: std::collections::BTreeMap<i32, Binding>,
+    /// keys that touch a spot of the bottom screen while held, instead of anything else they do.
+    #[serde(deserialize_with = "touch_spots")]
+    pub touch_bindings: TouchBindings,
     pub left_stick: LeftStick,
     /// what the physical D-pad drives: the 3DS D-pad, or the Circle Pad at full tilt.
     pub dpad_mode: DpadMode,
@@ -231,8 +279,15 @@ pub struct Advanced {
     pub speed_limit: i32,
     pub fast_forward_speed: i32,
     pub frame_cap: i32,
+    /// the speed while the SlowMotion key is held, percent.
+    pub slow_motion_speed: i32,
+    /// Java keeps where the game was left and offers to continue there; command 15 writes it.
+    pub resume_state: bool,
     /// Speculate one frame ahead to reduce game input latency.
     pub run_ahead: bool,
+    /// Keeps points to go back to, as far back as rewind_seconds.
+    pub rewind: bool,
+    pub rewind_seconds: i32,
     pub slider_3d: f32,
     pub stereo: StereoMode,
     pub stereo_swap: bool,
@@ -270,6 +325,10 @@ pub struct Advanced {
     pub kept_arrays: bool,
     /// Fewer, lighter render passes, see zakuro-gpu's RendererOptions.
     pub tile_passes: bool,
+    /// the most samples anisotropic filtering takes: 1 (off), 2, 4, 8 or 16.
+    pub anisotropy: i32,
+    /// textures without an HD picture drawn from one of twice their size.
+    pub texture_upscale: TextureUpscale,
     /// save each new texture as a PNG in the data folder's dump/textures/<title id>, for packs.
     pub dump_textures: bool,
     /// the desktop queue (~125 ms target, drift trim, time stretch, fades); off is 0.2.0's.
@@ -308,6 +367,9 @@ impl Default for Advanced {
             integer_scale: false,
             top_width: 400.0,
             widen_3d: true,
+            field_of_view: 100,
+            ambient_occlusion: AmbientOcclusion::Off,
+            occlusion_strength: 50,
             screen_gap: 0,
             small_screen: 50,
             top_x: 27,
@@ -316,6 +378,9 @@ impl Default for Advanced {
             bottom_x: 32,
             bottom_y: 50,
             bottom_size: 36,
+            inset_corner: InsetCorner::TopRight,
+            inset_size: 28,
+            inset_opacity: 100,
             picture_effect: PictureEffect::None,
             effect_strength: 50,
             custom_shader: String::new(),
@@ -351,6 +416,7 @@ impl Default for Advanced {
             reverse_tilt_y: false,
             button_mapping: ButtonMapping::Nintendo,
             controller_bindings: std::collections::BTreeMap::new(),
+            touch_bindings: TouchBindings::new(),
             left_stick: LeftStick::CirclePad,
             dpad_mode: DpadMode::Dpad,
             right_stick: RightStick::CStick,
@@ -369,7 +435,11 @@ impl Default for Advanced {
             speed_limit: 100,
             fast_forward_speed: 150,
             frame_cap: 60,
+            slow_motion_speed: 50,
+            resume_state: false,
             run_ahead: false,
+            rewind: false,
+            rewind_seconds: 30,
             slider_3d: 0.0,
             stereo: StereoMode::Off,
             stereo_swap: false,
@@ -393,6 +463,8 @@ impl Default for Advanced {
             shade_ahead: true,
             kept_arrays: true,
             tile_passes: true,
+            anisotropy: 1,
+            texture_upscale: TextureUpscale::Off,
             dump_textures: false,
             audio_queue_managed: true,
             low_latency_audio: false,
@@ -437,7 +509,21 @@ impl Advanced {
             shade_ahead: self.shade_ahead,
             kept_arrays: self.kept_arrays,
             tile_passes: self.tile_passes,
+            anisotropy: self.anisotropy as u8,
+            texture_upscale: match self.texture_upscale {
+                TextureUpscale::Off => zakuro_gpu::TextureUpscale::Off,
+                TextureUpscale::Smooth => zakuro_gpu::TextureUpscale::Smooth,
+                TextureUpscale::Crisp => zakuro_gpu::TextureUpscale::Crisp,
+            },
             frame_generation: self.frame_generation,
+        }
+    }
+    /// samples a pixel of ambient occlusion, 0 for none.
+    pub fn occlusion_samples(&self) -> u32 {
+        match self.ambient_occlusion {
+            AmbientOcclusion::Off => 0,
+            AmbientOcclusion::Low => 6,
+            AmbientOcclusion::High => 12,
         }
     }
     pub fn interpolate_on_main(&self, split: bool) -> bool {
@@ -482,6 +568,8 @@ impl Advanced {
             }
         }
         self.top_width = bounded(self.top_width, 320.0, 800.0, 400.0);
+        self.field_of_view = self.field_of_view.clamp(80, 130);
+        self.occlusion_strength = self.occlusion_strength.clamp(10, 100);
         self.screen_gap = self.screen_gap.clamp(0, 40);
         self.small_screen = self.small_screen.clamp(25, 100);
         for place in [&mut self.top_x, &mut self.top_y, &mut self.bottom_x, &mut self.bottom_y] {
@@ -490,6 +578,10 @@ impl Advanced {
         self.top_size = self.top_size.clamp(10, 100);
         self.bottom_size = self.bottom_size.clamp(10, 100);
         self.effect_strength = self.effect_strength.clamp(0, 100);
+        self.inset_size = self.inset_size.clamp(15, 50);
+        self.inset_opacity = self.inset_opacity.clamp(30, 100);
+        // down to the power of two below
+        self.anisotropy = 1 << self.anisotropy.clamp(1, 16).ilog2();
         // a file name in the shaders folder, as picture_shader::valid_name allows: no path
         let name = &self.custom_shader;
         if name.len() > 64 || name.starts_with('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_')) {
@@ -506,6 +598,8 @@ impl Advanced {
         self.speed_limit = self.speed_limit.clamp(0, 400);
         self.fast_forward_speed = self.fast_forward_speed.clamp(0, 400);
         self.frame_cap = self.frame_cap.clamp(0, 240);
+        self.slow_motion_speed = self.slow_motion_speed.clamp(25, 90);
+        self.rewind_seconds = self.rewind_seconds.clamp(10, 60);
         self.enhancements.truncate(64);
         self.enhancements
             .retain(|s| !s.is_empty() && s.len() <= 128);
@@ -513,6 +607,9 @@ impl Advanced {
             .retain(|code, _| (0..=1024).contains(code));
     }
     pub fn binding(&self, code: i32) -> Option<Binding> {
+        if self.touch_bindings.contains_key(&code) {
+            return Option::None;
+        }
         if let Some(binding) = self.controller_bindings.get(&code) {
             return Some(*binding);
         }
@@ -580,17 +677,49 @@ impl Advanced {
 mod tests {
     use super::*;
     #[test]
-    fn cycle_layout_visits_all_seven_and_wraps() {
+    fn cycle_layout_visits_all_eight_and_wraps() {
         let mut seen = vec![Layout::Stacked];
-        for _ in 0..7 {
+        for _ in 0..8 {
             seen.push(seen.last().unwrap().next());
         }
         use Layout::*;
-        assert_eq!(seen, [Stacked, SideBySide, LargeTop, Hybrid, Custom, TopOnly, BottomOnly, Stacked]);
+        assert_eq!(seen, [Stacked, SideBySide, LargeTop, Hybrid, Inset, Custom, TopOnly, BottomOnly, Stacked]);
         assert_eq!(Advanced::parse(r#"{"layout":"hybrid"}"#).unwrap().layout, Hybrid);
         assert_eq!(Hybrid.label(), "Hybrid");
         assert_eq!(Advanced::parse(r#"{"layout":"custom"}"#).unwrap().layout, Custom);
         assert_eq!(Custom.label(), "Custom");
+    }
+    #[test]
+    fn inset_defaults_parses_and_clamps() {
+        let of = |json: &str| {
+            let s = Advanced::parse(json).unwrap();
+            (s.layout, s.inset_corner, s.inset_size, s.inset_opacity)
+        };
+        assert_eq!(of("{}"), (Layout::Stacked, InsetCorner::TopRight, 28, 100));
+        assert_eq!(of(r#"{"layout":"inset","inset_corner":"bottom_left","inset_size":1,"inset_opacity":0}"#), (Layout::Inset, InsetCorner::BottomLeft, 15, 30));
+        assert_eq!(of(r#"{"inset_size":99,"inset_opacity":200}"#), (Layout::Stacked, InsetCorner::TopRight, 50, 100));
+    }
+    #[test]
+    fn touch_bindings_default_empty_clamp_and_skip_bad_entries() {
+        assert!(Advanced::parse("{}").unwrap().touch_bindings.is_empty());
+        let json = r#"{"96":[10,20],"97":[-5,999],"x":[1,1],"-1":[1,1],"2000":[1,1],"98":[1],"99":"a","100":[1,"b"],"101":[1,2,3]}"#;
+        let expected = TouchBindings::from([(96, [10, 20]), (97, [0, 239])]);
+        assert_eq!(Advanced::parse(&format!(r#"{{"touch_bindings":{json}}}"#)).unwrap().touch_bindings, expected);
+        assert_eq!(parse_touch_bindings(json), Some(expected));
+        for bad in ["", "[1]", "3", "{", &format!("{{{}}}", " ".repeat(9000)), &"[".repeat(5000)] {
+            assert_eq!(parse_touch_bindings(bad), None);
+        }
+        assert_eq!(Advanced::parse(r#"{"touch_bindings":[1]}"#).unwrap().touch_bindings, TouchBindings::new());
+        let many = (0..200).map(|code| format!("\"{code}\":[1,1]")).collect::<Vec<_>>().join(",");
+        assert_eq!(parse_touch_bindings(&format!("{{{many}}}")).unwrap().len(), 64);
+        // a key that touches does nothing else
+        assert_eq!(Advanced::parse(r#"{"touch_bindings":{"96":[1,1]}}"#).unwrap().binding(96), None);
+    }
+    #[test]
+    fn slow_motion_speed_defaults_and_clamps() {
+        let of = |json: &str| Advanced::parse(json).unwrap().slow_motion_speed;
+        assert!(!Advanced::parse("{}").unwrap().resume_state && Advanced::parse(r#"{"resume_state":true}"#).unwrap().resume_state);
+        assert_eq!((of("{}"), of(r#"{"slow_motion_speed":1}"#), of(r#"{"slow_motion_speed":100}"#)), (50, 25, 90));
     }
     #[test]
     fn custom_layout_places_default_and_clamp() {
@@ -731,6 +860,24 @@ mod tests {
         assert!(Advanced::parse(r#"{"volume":"loud"}"#).is_err());
     }
     #[test]
+    fn field_of_view_defaults_and_clamps() {
+        for (json, percent) in [("{}", 100), (r#"{"field_of_view":115}"#, 115), (r#"{"field_of_view":10}"#, 80), (r#"{"field_of_view":999}"#, 130)] {
+            assert_eq!(Advanced::parse(json).unwrap().field_of_view, percent, "{json}");
+        }
+    }
+    #[test]
+    fn ambient_occlusion_defaults_parses_and_clamps() {
+        let of = |json: &str| {
+            let settings = Advanced::parse(json).unwrap();
+            (settings.occlusion_samples(), settings.occlusion_strength)
+        };
+        assert_eq!(of("{}"), (0, 50));
+        assert_eq!(of(r#"{"ambient_occlusion":"low","occlusion_strength":80}"#), (6, 80));
+        assert_eq!(of(r#"{"ambient_occlusion":"high","occlusion_strength":400}"#), (12, 100));
+        assert_eq!(of(r#"{"ambient_occlusion":"off","occlusion_strength":0}"#), (0, 10));
+        assert!(Advanced::parse(r#"{"ambient_occlusion":"on"}"#).is_err());
+    }
+    #[test]
     fn screen_gap_and_small_screen_default_and_clamp() {
         let settings = Advanced::parse("{}").unwrap();
         assert_eq!((settings.screen_gap, settings.small_screen), (0, 50));
@@ -761,12 +908,29 @@ mod tests {
         assert_eq!((settings.picture_effect, settings.effect_strength), (PictureEffect::None, 50));
         let settings = Advanced::parse(r#"{"picture_effect":"vivid_colours","effect_strength":80}"#).unwrap();
         assert_eq!((settings.picture_effect, settings.effect_strength), (PictureEffect::VividColours, 80));
-        for (name, effect) in [("sharpen", PictureEffect::Sharpen), ("scanlines", PictureEffect::Scanlines), ("smooth_edges", PictureEffect::SmoothEdges)] {
+        for (name, effect) in [("sharpen", PictureEffect::Sharpen), ("scanlines", PictureEffect::Scanlines), ("smooth_edges", PictureEffect::SmoothEdges), ("upscale", PictureEffect::Upscale)] {
             assert_eq!(Advanced::parse(&format!(r#"{{"picture_effect":"{name}"}}"#)).unwrap().picture_effect, effect);
         }
         assert_eq!(Advanced::parse(r#"{"effect_strength":150}"#).unwrap().effect_strength, 100);
         assert_eq!(Advanced::parse(r#"{"effect_strength":-5}"#).unwrap().effect_strength, 0);
         assert!(Advanced::parse(r#"{"picture_effect":"blur"}"#).is_err());
+    }
+    #[test]
+    fn anisotropy_defaults_to_none_and_clamps_to_a_power_of_two() {
+        assert_eq!(Advanced::parse("{}").unwrap().anisotropy, 1);
+        for (given, taken) in [(-4, 1), (0, 1), (1, 1), (2, 2), (3, 2), (4, 4), (8, 8), (15, 8), (16, 16), (999, 16)] {
+            let settings = Advanced::parse(&format!(r#"{{"anisotropy":{given}}}"#)).unwrap();
+            assert_eq!((settings.anisotropy, settings.renderer_options().anisotropy), (taken, taken as u8), "{given}");
+        }
+    }
+    #[test]
+    fn texture_upscale_defaults_to_off_and_parses() {
+        use zakuro_gpu::TextureUpscale as Upscale;
+        assert_eq!(Advanced::parse("{}").unwrap().renderer_options().texture_upscale, Upscale::Off);
+        for (name, upscale) in [("off", Upscale::Off), ("smooth", Upscale::Smooth), ("crisp", Upscale::Crisp)] {
+            assert_eq!(Advanced::parse(&format!(r#"{{"texture_upscale":"{name}"}}"#)).unwrap().renderer_options().texture_upscale, upscale);
+        }
+        assert!(Advanced::parse(r#"{"texture_upscale":"xbrz"}"#).is_err());
     }
     #[test]
     fn background_parses_and_custom_hex_is_strict() {
@@ -840,8 +1004,8 @@ mod tests {
         assert_eq!(settings.binding(96), Some(Binding::MotionGate));
         assert_eq!(settings.presentation_interval(), std::time::Duration::ZERO);
         assert!(Advanced::parse(r#"{"controller_bindings":{"96":"fake"}}"#).is_err());
-        let hotkeys = Advanced::parse(r#"{"controller_bindings":{"1":"quick_save","2":"quick_load","3":"swap_screens","4":"screenshot","5":"pause_menu","6":"cycle_layout"}}"#).unwrap();
-        for (code, name) in [(1, "quick_save"), (2, "quick_load"), (3, "swap_screens"), (4, "screenshot"), (5, "pause_menu"), (6, "cycle_layout")] {
+        let hotkeys = Advanced::parse(r#"{"controller_bindings":{"1":"quick_save","2":"quick_load","3":"swap_screens","4":"screenshot","5":"pause_menu","6":"cycle_layout","7":"rewind","8":"record_clip","9":"save_moment"}}"#).unwrap();
+        for (code, name) in [(1, "quick_save"), (2, "quick_load"), (3, "swap_screens"), (4, "screenshot"), (5, "pause_menu"), (6, "cycle_layout"), (7, "rewind"), (8, "record_clip"), (9, "save_moment")] {
             let binding = hotkeys.binding(code).unwrap();
             assert_eq!((binding.hotkey(), binding.bits()), (Some(name), 0));
             assert_eq!(serde_json::to_string(&binding).unwrap(), format!("\"{name}\""));
@@ -875,5 +1039,14 @@ mod tests {
         settings.gpu_readback = false;
         settings.hardware_renderer = false;
         assert!(!settings.interpolate_on_main(false));
+    }
+    #[test]
+    fn rewind_is_off_and_its_length_clamps() {
+        let settings = Advanced::parse("{}").unwrap();
+        assert_eq!((settings.rewind, settings.rewind_seconds), (false, 30));
+        for (asked, kept) in [(5, 10), (10, 10), (45, 45), (61, 60)] {
+            let settings = Advanced::parse(&format!(r#"{{"rewind":true,"rewind_seconds":{asked}}}"#)).unwrap();
+            assert_eq!((settings.rewind, settings.rewind_seconds), (true, kept));
+        }
     }
 }

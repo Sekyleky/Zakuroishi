@@ -5,6 +5,7 @@
 
 pub(crate) mod arrays;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -19,11 +20,18 @@ use crate::services::fs::SavedFile;
 use crate::services::ServiceState;
 use crate::{GuestMemory, Pacing, System, HISTORY_LENGTH};
 
+/// the open files, by handle.
+type Files = std::collections::HashMap<u32, crate::services::fs::OpenFile>;
+
 const MAGIC: &[u8; 8] = b"ZAKUROST";
 /// what a state holds changes from one version to the next.
 /// +mic1: the microphone service joined the services, so states of the
 /// same crate version from before it are refused rather than misread.
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+mic1");
+pub(crate) const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+mic1");
+
+/// the most bytes a part takes: a New 3DS's memory, and far more than
+/// everything else of any title.
+const MOST_STATE: usize = 256 << 20;
 
 /// everything but memory, as it is written.
 #[derive(Serialize)]
@@ -76,9 +84,9 @@ struct Console {
 
 /// the ROM images and the RomFS layers the title's files read, in the
 /// order a state names them by.
-type Images = (Vec<Arc<zakuro_fs::RomImage>>, Vec<Arc<zakuro_fs::layered::Layered>>);
+pub(crate) type Images = (Vec<Arc<zakuro_fs::RomImage>>, Vec<Arc<zakuro_fs::layered::Layered>>);
 
-fn images(system: &System) -> Images {
+pub(crate) fn images(system: &System) -> Images {
     let (mut images, mut layers) = (Vec::new(), Vec::new());
     if let Some(title) = &system.title {
         images.push(title.shared_image());
@@ -95,7 +103,22 @@ fn images(system: &System) -> Images {
 impl System {
     /// the console as it is, between frames, as a saved state.
     pub fn save_state(&mut self) -> Result<Vec<u8>, String> {
+        if self.plays_clip() {
+            // it would hold the clip's console and its copy of the save data
+            return Err("a clip is playing".into());
+        }
+        self.write_state()
+    }
+
+    pub(crate) fn write_state(&mut self) -> Result<Vec<u8>, String> {
         self.discard_prediction()?;
+        let console = self.write_console()?;
+        let phys = &self.memory.phys;
+        Ok(state_file(self.kernel.program_id, &console, [&phys.fcram, &phys.vram, &phys.dsp_ram, &phys.axi_wram]))
+    }
+
+    /// everything but memory, which holds what the host's GPU drew after.
+    pub(crate) fn write_console(&mut self) -> Result<Vec<u8>, String> {
         // what the host's GPU drew comes down first, so that memory holds
         // all of it
         let linear_base = self.kernel.linear_base;
@@ -141,28 +164,23 @@ impl System {
         let mut state = postcard::to_allocvec(&saved).map_err(|error| format!("the state could not be written, {error}"))?;
         // Download Play's client last, which a state from before it lacks
         state.extend(postcard::to_allocvec(&self.services.dlp_client).map_err(|error| format!("the state could not be written, {error}"))?);
-
-        let mut out = Vec::new();
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&(VERSION.len() as u32).to_le_bytes());
-        out.extend_from_slice(VERSION.as_bytes());
-        out.extend_from_slice(&self.kernel.program_id.to_le_bytes());
-        section(&mut out, &state);
-        let phys = &self.memory.phys;
-        for memory in [&phys.fcram, &phys.vram, &phys.dsp_ram, &phys.axi_wram] {
-            section(&mut out, memory);
-        }
-        Ok(out)
+        Ok(state)
     }
 
     /// puts the console back as a saved state had it. nothing changes when
     /// the state is not one this game and this Zakuro can take.
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.clip.is_some() {
+            return Err("a clip is being recorded or played".into());
+        }
+        self.read_state(bytes, None)
+    }
+
+    /// load_state, for a clip with the save data the state has open moved
+    /// from the folder it was in to another, see crate::clip.
+    pub(crate) fn read_state(&mut self, bytes: &[u8], moved: Option<(&Path, &Path)>) -> Result<(), String> {
         self.discard_prediction()?;
-        self.idle_interrupted(false);
-        // its waits count in cycles of the run being left
-        self.idle = crate::idle::IdleLoops::new(self.config.skip_idle_loops);
-        self.spin.forget();
+        self.forget_loops();
         let mut reader = Reader(bytes);
         if reader.take(MAGIC.len())? != MAGIC {
             return Err("it is not a saved state".into());
@@ -175,9 +193,50 @@ impl System {
         if reader.u64()? != self.kernel.program_id {
             return Err("it was saved from another game".into());
         }
-        let state = reader.section()?;
+        let state = reader.section(MOST_STATE)?;
+        let phys = &self.memory.phys;
+        let sizes = [phys.fcram.len(), phys.vram.len(), phys.dsp_ram.len(), phys.axi_wram.len()];
+        let mut memories = Vec::with_capacity(sizes.len());
+        for _ in sizes {
+            memories.push(reader.section(MOST_STATE)?);
+        }
+        if memories.iter().zip(sizes).any(|(memory, size)| memory.len() != size) {
+            return Err("the console's memory is not the size the state has".into());
+        }
+        let (mut saved, mut files) = self.read_console(&state)?;
+        if let Some((from, to)) = moved {
+            if !saved.services.fs.move_saves(&mut files, from, to) {
+                return Err("the state has a file open outside the save data".into());
+            }
+        }
+
+        // all of it read, the console takes it
+        self.forget_points();
+        let phys = &mut self.memory.phys;
+        for (memory, store) in memories.iter().zip([&mut phys.fcram, &mut phys.vram, &mut phys.dsp_ram, &mut phys.axi_wram]) {
+            store.copy_from_slice(memory);
+        }
+        self.take_console(saved, files)
+    }
+
+    /// what write_console gave, with memory already as it was then.
+    pub(crate) fn put_console(&mut self, state: &[u8]) -> Result<(), String> {
+        self.forget_loops();
+        let (saved, files) = self.read_console(state)?;
+        self.take_console(saved, files)
+    }
+
+    /// the loops watched start over, their waits count in cycles of the run
+    /// so far.
+    pub(crate) fn forget_loops(&mut self) {
+        self.idle_interrupted(false);
+        self.idle = crate::idle::IdleLoops::new(self.config.skip_idle_loops);
+        self.spin.forget();
+    }
+
+    fn read_console(&self, state: &[u8]) -> Result<(Saved, Files), String> {
         let unreadable = |error| format!("the state could not be read, {error}");
-        let (mut saved, rest): (Saved, _) = postcard::take_from_bytes(&state).map_err(unreadable)?;
+        let (mut saved, rest): (Saved, _) = postcard::take_from_bytes(state).map_err(unreadable)?;
         if !rest.is_empty() {
             let (client, left) = postcard::take_from_bytes(rest).map_err(unreadable)?;
             if !left.is_empty() {
@@ -185,24 +244,16 @@ impl System {
             }
             saved.services.dlp_client = client;
         }
-        let memories = [reader.section()?, reader.section()?, reader.section()?, reader.section()?];
-        let phys = &self.memory.phys;
-        let sizes = [phys.fcram.len(), phys.vram.len(), phys.dsp_ram.len(), phys.axi_wram.len()];
-        if memories.iter().zip(sizes).any(|(memory, size)| memory.len() != size) {
-            return Err("the console's memory is not the size the state has".into());
-        }
         let (images, layers) = images(self);
-        let mut files = std::collections::HashMap::new();
-        for (handle, file) in saved.files {
+        let mut files = Files::new();
+        for (handle, file) in std::mem::take(&mut saved.files) {
             let file = file.open((&images, &layers)).ok_or("an open file of the state reads from no image of the game's")?;
             files.insert(handle, file);
         }
+        Ok((saved, files))
+    }
 
-        // all of it read, the console takes it
-        let phys = &mut self.memory.phys;
-        for (memory, store) in memories.iter().zip([&mut phys.fcram, &mut phys.vram, &mut phys.dsp_ram, &mut phys.axi_wram]) {
-            store.copy_from_slice(memory);
-        }
+    fn take_console(&mut self, saved: Saved, files: Files) -> Result<(), String> {
         self.memory.load_map(saved.map)?;
         self.cpu = saved.cpu;
         self.kernel = saved.kernel;
@@ -258,6 +309,20 @@ impl System {
     }
 }
 
+/// a saved state's file, of what write_console gave and the memories.
+pub(crate) fn state_file(program_id: u64, console: &[u8], memories: [&[u8]; 4]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&(VERSION.len() as u32).to_le_bytes());
+    out.extend_from_slice(VERSION.as_bytes());
+    out.extend_from_slice(&program_id.to_le_bytes());
+    section(&mut out, console);
+    for memory in memories {
+        section(&mut out, memory);
+    }
+    out
+}
+
 /// a part of the file, how long it is in LZ4 and its bytes in LZ4.
 fn section(out: &mut Vec<u8>, bytes: &[u8]) {
     let compressed = lz4_flex::compress_prepend_size(bytes);
@@ -286,9 +351,14 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
 
-    fn section(&mut self) -> Result<Vec<u8>, String> {
+    /// a part, of most bytes at most.
+    fn section(&mut self, most: usize) -> Result<Vec<u8>, String> {
         let length = self.u64()?;
         let compressed = self.take(usize::try_from(length).map_err(|_| "a part of the state is too long")?)?;
+        // the size it says it has is made room for before a byte is read
+        if compressed.first_chunk().is_none_or(|size| u32::from_le_bytes(*size) as usize > most) {
+            return Err("a part of the state is not the size it can have".into());
+        }
         lz4_flex::decompress_size_prepended(compressed).map_err(|error| format!("a part of the state is damaged, {error}"))
     }
 }
@@ -377,7 +447,7 @@ mod tests {
         let state = system.save_state().unwrap();
         let at = super::MAGIC.len() + 4 + super::VERSION.len() + 8;
         let mut reader = super::Reader(&state[at..]);
-        let section = reader.section().unwrap();
+        let section = reader.section(super::MOST_STATE).unwrap();
         let client = postcard::to_allocvec(&crate::services::ServiceState::default().dlp_client).unwrap();
         assert!(section.ends_with(&client));
         let mut old = state[..at].to_vec();
@@ -395,7 +465,7 @@ mod tests {
         let state = system.save_state().unwrap();
         let at = super::MAGIC.len() + 4 + super::VERSION.len() + 8;
         let mut reader = super::Reader(&state[at..]);
-        let mut section = reader.section().unwrap();
+        let mut section = reader.section(super::MOST_STATE).unwrap();
         section.push(0);
         let mut long = state[..at].to_vec();
         super::section(&mut long, &section);

@@ -23,7 +23,7 @@ public final class FrontendLaunch extends Activity {
         Intent game=GameLaunch.intent(this,id);
         if(game.getBooleanExtra("stale",false)) { stale(id); return; }
         if(game.getComponent()!=null && FrontendLaunch.class.getName().equals(game.getComponent().getClassName())) ask(id);
-        else { startActivity(game); finish(); }
+        else GameLaunch.askResume(this,id,resume -> { startActivity(game.putExtra("resume",(boolean)resume)); finish(); });
     }
     /** The copy and the save's digest take a while for a large save, so they run here, one at a time, and finish even if left. */
     private static final java.util.concurrent.ExecutorService COPIES = java.util.concurrent.Executors.newSingleThreadExecutor();

@@ -301,6 +301,18 @@ impl LastLighting {
     }
 }
 
+/// whether lighting takes a texture unit's texture as its shadow.
+pub(crate) fn shadow_unit(registers: &[u32], unit: usize) -> bool {
+    let config = registers[REG_CONFIG0];
+    registers[REG_ENABLE] & 1 != 0 && registers[REG_DISABLE] & 1 == 0 && config & 1 != 0 && (config >> 24) & 3 == unit as u32
+}
+
+/// whether lighting bends the surface by a texture unit's texture.
+pub(crate) fn bump_unit(registers: &[u32], unit: usize) -> bool {
+    let config = registers[REG_CONFIG0];
+    registers[REG_ENABLE] & 1 != 0 && registers[REG_DISABLE] & 1 == 0 && (config >> 28) & 3 != 0 && (config >> 22) & 3 == unit as u32
+}
+
 /// the lighting of a draw, decoded from the registers once.
 #[derive(Debug, Clone)]
 pub struct Lighting {

@@ -119,6 +119,17 @@ pub struct NfcState {
     app_open: bool,
 }
 
+impl NfcState {
+    pub(crate) fn has_amiibo(&self) -> bool {
+        self.amiibo.is_some()
+    }
+
+    /// takes over the amiibo of another state, which a saved one leaves out.
+    pub(crate) fn keep_amiibo(&mut self, other: &mut NfcState) {
+        (self.amiibo, self.app_open) = (other.amiibo.take(), other.app_open);
+    }
+}
+
 /// puts an amiibo on the reader, or with None takes the one there off. one
 /// taken off while the reader saw it leaves it out of range until the title
 /// scans again, the next one too, as on a console.

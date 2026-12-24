@@ -1,5 +1,7 @@
 //! presentation backends.
 
+use crate::upscale::TextureUpscale;
+
 /// Startup overrides for the upstream renderer's environment switches. None
 /// installed keeps the desktop environment behavior; Android supplies a snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +37,10 @@ pub struct RendererOptions {
     pub kept_arrays: bool,
     /// Clear as a pass loads, group draws by what they draw into and wait for less before a pass.
     pub tile_passes: bool,
+    /// The most samples anisotropic filtering takes, a power of two up to 16, 1 for none.
+    pub anisotropy: u8,
+    /// Draw textures without an HD picture from one of twice their size.
+    pub texture_upscale: TextureUpscale,
 }
 impl RendererOptions {
     fn encode(self) -> u32 {
@@ -48,7 +54,8 @@ impl RendererOptions {
             | ((self.async_pack_lookup as u32) << 13) | ((self.warm_vertex_programs as u32) << 14)
             | ((self.warm_pipelines as u32) << 15) | ((self.shade_ahead as u32) << 16)
             | ((self.frame_generation as u32) << 17) | ((self.kept_arrays as u32) << 18)
-            | ((self.tile_passes as u32) << 19)
+            | ((self.tile_passes as u32) << 19) | (self.anisotropy.clamp(1, 16).ilog2() << 20)
+            | ((self.texture_upscale as u32) << 23)
     }
     fn decode(bits: u32) -> Option<Self> {
         if bits & (1 << 31) == 0 { return None; }
@@ -63,7 +70,8 @@ impl RendererOptions {
             async_pack_lookup: bits & (1 << 13) != 0, warm_vertex_programs: bits & (1 << 14) != 0,
             warm_pipelines: bits & (1 << 15) != 0, shade_ahead: bits & (1 << 16) != 0,
             frame_generation: bits & (1 << 17) != 0, kept_arrays: bits & (1 << 18) != 0,
-            tile_passes: bits & (1 << 19) != 0,
+            tile_passes: bits & (1 << 19) != 0, anisotropy: 1 << (bits >> 20 & 7),
+            texture_upscale: match bits >> 23 & 3 { 1 => TextureUpscale::Smooth, 2 => TextureUpscale::Crisp, _ => TextureUpscale::Off },
         })
     }
 }
@@ -194,6 +202,9 @@ pub enum ScreenLayout {
     Hybrid,
     /// each screen where the player put it, ScreenSpacing::custom.
     Custom,
+    /// one screen filling the window at its shape, the other small over a
+    /// corner of it, ScreenSpacing::inset.
+    Inset,
 }
 
 /// the Orientation of both screens. north is up
@@ -260,6 +271,9 @@ pub enum PictureEffect {
     Scanlines,
     /// light edge smoothing.
     Smooth,
+    /// a screen shown bigger than it is drawn upscaled along its edges, in
+    /// place of the screen filter.
+    Upscale,
     /// the user's picture shader, set apart from this, or the picture as it
     /// is without one and in 3D.
     Custom,
@@ -274,6 +288,7 @@ impl PictureEffect {
             PictureEffect::Vivid => 2,
             PictureEffect::Scanlines => 3,
             PictureEffect::Smooth => 4,
+            PictureEffect::Upscale => 5,
         }
     }
 }
@@ -291,7 +306,7 @@ impl ScreenLayout {
             // the custom places are shares of the window: as big as stacked
             ScreenLayout::Stacked | ScreenLayout::Custom => (top_width.max(320.0), 480.0 + spacing.gap),
             ScreenLayout::SideBySide => (top_width + 320.0 + spacing.gap, 240.0),
-            ScreenLayout::TopOnly => (top_width, 240.0),
+            ScreenLayout::TopOnly | ScreenLayout::Inset => (top_width, 240.0),
             ScreenLayout::BottomOnly => (320.0, 240.0),
             ScreenLayout::LargeTop => (top_width + 320.0 * spacing.small, 240.0),
             ScreenLayout::Hybrid => (top_width + top_width.max(320.0) * spacing.small, 240f32.max(480.0 * spacing.small)),
@@ -314,12 +329,35 @@ pub struct ScreenSpacing {
     /// the Custom layout's top and bottom screen: left, top and width as
     /// shares of the window; the height follows the screen's shape.
     pub custom: [[f32; 3]; 2],
+    pub inset: Inset,
+}
+
+/// the Inset layout's small screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Inset {
+    /// the corner it lies in, of the screens as turned.
+    pub left: bool,
+    pub lower: bool,
+    /// its width, a share of the window's.
+    pub size: f32,
+    /// how much it covers what is under it, 0 to 1.
+    pub opacity: f32,
+    /// the bottom screen fills the window and the top one is small, and the
+    /// big one is stretched over the window: place_configured sets both.
+    pub main_bottom: bool,
+    pub stretch: bool,
+}
+
+impl Default for Inset {
+    fn default() -> Self {
+        Self { left: false, lower: false, size: 0.28, opacity: 1.0, main_bottom: false, stretch: false }
+    }
 }
 
 impl Default for ScreenSpacing {
     fn default() -> Self {
         // centred, the top screen over the bottom one
-        Self { gap: 0.0, small: 0.5, custom: [[0.27, 0.0, 0.46], [0.32, 0.5, 0.36]] }
+        Self { gap: 0.0, small: 0.5, custom: [[0.27, 0.0, 0.46], [0.32, 0.5, 0.36]], inset: Inset::default() }
     }
 }
 
@@ -339,10 +377,10 @@ fn layout_spaced(window_width: u32, window_height: u32, arrangement: ScreenLayou
 
 /// layout_spaced, and the place of the small copy of the top screen Hybrid shows.
 fn layout_copied(window_width: u32, window_height: u32, arrangement: ScreenLayout, orientation: ScreenOrientation, top_w: f32, integer: bool, spacing: ScreenSpacing) -> (Option<Viewport>, Option<Viewport>, Option<Viewport>) {
-    // custom places fill the window, turned as the screens are, at scale 1
+    // custom and inset places fill the window, turned as the screens are, at scale 1
     let (layout_width, layout_height) = match arrangement {
-        ScreenLayout::Custom if orientation.is_portrait() => (window_height as f32, window_width as f32),
-        ScreenLayout::Custom => (window_width as f32, window_height as f32),
+        ScreenLayout::Custom | ScreenLayout::Inset if orientation.is_portrait() => (window_height as f32, window_width as f32),
+        ScreenLayout::Custom | ScreenLayout::Inset => (window_width as f32, window_height as f32),
         _ => arrangement.size_f(top_w, spacing),
     };
     let (total_width, total_height) = if matches!(orientation, ScreenOrientation::East | ScreenOrientation::West) {
@@ -370,7 +408,31 @@ fn layout_copied(window_width: u32, window_height: u32, arrangement: ScreenLayou
         }
         Viewport { x, y, width, height }
     };
-    let top = (arrangement != ScreenLayout::BottomOnly).then_some(if arrangement == ScreenLayout::Custom { custom(spacing.custom[0], top_w) } else { Viewport {
+    // the inset layout's first place is the big screen, the second the small one
+    // drawn over it, whichever screen each is: place_configured names them
+    let inset = |main: bool| {
+        let Inset { left, lower, size, main_bottom, stretch, .. } = spacing.inset;
+        let source_width = if main == main_bottom { 320.0 } else { top_w };
+        let mut scale = (if main { 1.0 } else { size } * layout_width / source_width).min(layout_height / 240.0);
+        if integer && scale >= 1.0 {
+            scale = scale.floor();
+        }
+        let (width, height) = (source_width * scale, 240.0 * scale);
+        let (spare_x, spare_y) = (layout_width - width, layout_height - height);
+        let (mut x, mut y) = if main {
+            (spare_x / 2.0, spare_y / 2.0)
+        } else {
+            (if left { 0.0 } else { spare_x }, if lower { spare_y } else { 0.0 })
+        };
+        if integer {
+            (x, y) = (x.floor(), y.floor());
+        }
+        if main && stretch {
+            return Viewport { x: 0.0, y: 0.0, width: layout_width, height: layout_height };
+        }
+        Viewport { x, y, width, height }
+    };
+    let top = (arrangement != ScreenLayout::BottomOnly).then_some(if arrangement == ScreenLayout::Inset { inset(true) } else if arrangement == ScreenLayout::Custom { custom(spacing.custom[0], top_w) } else { Viewport {
         x: 0.0,
         // centred beside a hybrid column taller than it
         y: if arrangement == ScreenLayout::Hybrid { (layout_height - 240.0) / 2.0 * scale } else { 0.0 },
@@ -414,6 +476,7 @@ fn layout_copied(window_width: u32, window_height: u32, arrangement: ScreenLayou
         }
         ScreenLayout::Hybrid => Some(column(320.0, 240.0)),
         ScreenLayout::Custom => Some(custom(spacing.custom[1], 320.0)),
+        ScreenLayout::Inset => Some(inset(false)),
         ScreenLayout::TopOnly => None,
         ScreenLayout::BottomOnly => Some(Viewport {
             x: 0.0,
@@ -536,6 +599,7 @@ fn place_spaced(window_width: u32, window_height: u32, arrangement: ScreenLayout
 /// Presentation geometry shared by Vulkan drawing and frontend touch hit tests.
 /// Stretch fills the display with the arrangement's bounding rectangle.
 pub fn place_configured(window_width: u32, window_height: u32, arrangement: ScreenLayout, orientation: ScreenOrientation, top_width: f32, integer: bool, stereo: Stereo, right: bool, stretch: bool, swap: bool, spacing: ScreenSpacing) -> Vec<(Viewport, Shown)> {
+    let spacing = ScreenSpacing { inset: Inset { main_bottom: swap, stretch, ..spacing.inset }, ..spacing };
     let mut places = place_spaced(window_width, window_height, arrangement, orientation, top_width, integer && !stretch, stereo, right, spacing);
     if swap {
         for (viewport, shown) in &mut places {
@@ -651,7 +715,8 @@ mod tests {
                     async_pack_lookup: flags & 2048 != 0, warm_vertex_programs: flags & 4096 != 0,
                     warm_pipelines: flags & 8192 != 0, shade_ahead: flags & 16384 != 0,
                     frame_generation: flags & 32768 != 0, kept_arrays: flags & 65536 != 0,
-                    tile_passes: flags & 131072 != 0,
+                    tile_passes: flags & 131072 != 0, anisotropy: 1 << (flags % 5),
+                    texture_upscale: [TextureUpscale::Off, TextureUpscale::Smooth, TextureUpscale::Crisp][flags as usize % 3],
                 };
                 assert_eq!(RendererOptions::decode(options.encode()), Some(options));
             }

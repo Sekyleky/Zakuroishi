@@ -33,9 +33,9 @@ public final class SettingsBridgeCheck {
         if(!runtime.contains("geometry::spacing(settings)") || !settings.contains("self.screen_gap.clamp(0, 40)") || !settings.contains("self.small_screen.clamp(25, 100)"))
             throw new AssertionError("screen_gap/small_screen are not clamped like the Java ranges or not given to the presenter");
         // screen layout: the Java choices are the Rust Layout, each with a label
-        for(GameSettings.Setting setting:GameSettings.ALL) if(setting.key.equals("layout") && !String.join("|",setting.choices).equals("stacked|side_by_side|large_top|hybrid|custom|top_only|bottom_only"))
+        for(GameSettings.Setting setting:GameSettings.ALL) if(setting.key.equals("layout") && !String.join("|",setting.choices).equals("stacked|side_by_side|large_top|hybrid|inset|custom|top_only|bottom_only"))
             throw new AssertionError("layout choices differ from Rust Layout");
-        if(!settings.contains("choice!(Layout, Stacked, Stacked, SideBySide, TopOnly, BottomOnly, LargeTop, Hybrid, Custom);") || !settings.contains("Self::Hybrid => \"Hybrid\",") || !settings.contains("Self::Custom => \"Custom\","))
+        if(!settings.contains("choice!(Layout, Stacked, Stacked, SideBySide, TopOnly, BottomOnly, LargeTop, Hybrid, Custom, Inset);") || !settings.contains("Self::Hybrid => \"Hybrid\",") || !settings.contains("Self::Custom => \"Custom\","))
             throw new AssertionError("Layout is not the Java layout choices or Hybrid/Custom has no label");
         // the Custom layout's places: clamped like the Java ranges and given to the presenter with the spacing
         if(!settings.contains("*place = (*place).clamp(0, 100);") || !settings.contains("self.top_size = self.top_size.clamp(10, 100);") || !settings.contains("self.bottom_size = self.bottom_size.clamp(10, 100);")
@@ -48,9 +48,9 @@ public final class SettingsBridgeCheck {
                 || !runtime.contains("geometry::point(&self.settings, v, cursor)"))
             throw new AssertionError("screen_rotation is not ScreenRotation or not given to the presenter and the cursor");
         // picture effect: the Java choices are the Rust PictureEffect, strength clamped like the Java range and given to the presenter
-        for(GameSettings.Setting setting:GameSettings.ALL) if(setting.key.equals("picture_effect") && !String.join("|",setting.choices).equals("none|sharpen|vivid_colours|scanlines|smooth_edges|custom"))
+        for(GameSettings.Setting setting:GameSettings.ALL) if(setting.key.equals("picture_effect") && !String.join("|",setting.choices).equals("none|sharpen|vivid_colours|scanlines|smooth_edges|upscale|custom"))
             throw new AssertionError("picture_effect choices differ from Rust PictureEffect");
-        if(!settings.contains("choice!(PictureEffect, None, None, Sharpen, VividColours, Scanlines, SmoothEdges, Custom);") || !settings.contains("self.effect_strength.clamp(0, 100)")
+        if(!settings.contains("choice!(PictureEffect, None, None, Sharpen, VividColours, Scanlines, SmoothEdges, Upscale, Custom);") || !settings.contains("self.effect_strength.clamp(0, 100)")
                 || !runtime.contains("set_picture_effect(effect, strength)"))
             throw new AssertionError("Picture effect settings are not wired: PictureEffect, strength clamp or the presenter");
         // custom picture shader: a file name only, read from the shaders folder and given to the presenter
@@ -69,6 +69,14 @@ public final class SettingsBridgeCheck {
             throw new AssertionError("dpad_mode choices differ from Rust DpadMode");
         if(!settings.contains("choice!(DpadMode, Dpad, Dpad, CirclePad);") || !Files.readString(root.resolve("crates/zakuro-android/src/input.rs")).contains("settings.dpad_mode == DpadMode::CirclePad"))
             throw new AssertionError("dpad_mode is not DpadMode or not applied by the input mapping");
+        // the newer choices, each the Rust enum of the same values
+        String[][] choices={{"inset_corner","top_right|top_left|bottom_right|bottom_left","InsetCorner, TopRight, TopRight, TopLeft, BottomRight, BottomLeft"},
+            {"right_stick","c_stick|cursor|stylus_drag","RightStick, CStick, CStick, Cursor, StylusDrag"},
+            {"texture_upscale","off|smooth|crisp","TextureUpscale, Off, Off, Smooth, Crisp"},
+            {"ambient_occlusion","off|low|high","AmbientOcclusion, Off, Off, Low, High"}};
+        for(String[] choice:choices)
+            if(Arrays.stream(GameSettings.ALL).noneMatch(setting->setting.key.equals(choice[0]) && String.join("|",setting.choices).equals(choice[1])) || !settings.contains("choice!("+choice[2]+");"))
+                throw new AssertionError(choice[0]+" choices differ from Rust");
         // rendering resolution: the Intent extra is clamped to the Java range
         if(!settings.contains("pub const MAX_RESOLUTION: u32 = "+GameSettings.MAX_RESOLUTION+";") || !platform.contains("crate::settings::resolution(resolution)"))
             throw new AssertionError("The resolution extra is not clamped to GameSettings.MAX_RESOLUTION");
@@ -111,15 +119,20 @@ public final class SettingsBridgeCheck {
                     || !(hardware+jit).contains("options."+pair[1]))
                 throw new AssertionError("Missing native shader consumer: "+pair[0]);
         }
-        String[] commands={"Pause","Save","Load","Restart","Recalibrate","Swap","Resume","Exit","LeaveRoom","JoinRoom","ReloadCheats","CycleLayout","Screenshot"};
-        for(int i=0;i<commands.length;i++) {
-            if(!Pattern.compile("\\b"+commands[i].toUpperCase(Locale.ROOT)+"\\s*=\\s*"+i+"\\b").matcher(java).find()
-                    || !Pattern.compile("\\b"+i+"\\s*=>\\s*Command::"+commands[i]+"\\b").matcher(rust).find())
+        String[] commands={"Pause","Save","Load","Restart","Recalibrate","Swap","Resume","Exit","LeaveRoom","JoinRoom","ReloadCheats","CycleLayout","Screenshot","Clip","Rewind","SaveResume"};
+        String[] constants={"PAUSE","SAVE","LOAD","RESTART","RECALIBRATE","SWAP","RESUME","EXIT","LEAVEROOM","JOINROOM","RELOADCHEATS","CYCLELAYOUT","SCREENSHOT","CLIP","REWIND","KEEP_RESUME"};
+        boolean closed=Files.exists(root.resolve("android/app/src/main/java/io/github/zakuro/android/Sheet.java")); // the public UI ends at command 12: no clips, rewind or resume
+        for(int i=0;i<(closed?commands.length:13);i++) {
+            if(!Pattern.compile("\\b"+constants[i]+"\\s*=\\s*"+i+"\\b").matcher(java).find()
+                    || !Pattern.compile("\\b"+i+"(?:\\s+if\\s+slot\\s*(?:<=|==)\\s*[0-9](?:\\s*\\|\\|\\s*slot\\s*==\\s*[0-9])?)?\\s*=>\\s*Command::"+commands[i]+"\\b").matcher(rust).find())
                 throw new AssertionError("Java/Rust command mismatch: "+commands[i]);
         }
         for(String callback:new String[]{"updateNativeStats","showNativeMessage","showNativeError","showPauseMenu","closeSecondDisplay","showKeyboard","runHotkey"})
             if(!java.contains("void "+callback+"(") || !platform.contains("\""+callback+"\""))
                 throw new AssertionError("Missing callback: "+callback);
+        for(String[] callback:new String[][]{{"clipState","(I)V","int state"},{"gameDrawn","()V",""},{"videoState","(IILjava/lang/String;)V","int state, int percent, String path"}})
+            if(closed && (!java.contains("void "+callback[0]+"("+callback[2]+")") || !platform.contains("\""+callback[0]+"\", \""+callback[1]+"\"")))
+                throw new AssertionError("Missing callback: "+callback[0]);
         if (!java.contains("String prepareSaves()") || !platform.contains("\"prepareSaves\", \"()Ljava/lang/String;\""))
             throw new AssertionError("Missing save-access startup callback");
         if (!java.contains("void startPerformanceHints(int[] tids, long targetNanos)")
@@ -138,10 +151,10 @@ public final class SettingsBridgeCheck {
         if(!variants.equals(new TreeSet<>(Arrays.asList(GameSettings.BINDING_TARGETS))))
             throw new AssertionError("Binding targets differ: Java "+new TreeSet<>(Arrays.asList(GameSettings.BINDING_TARGETS))+" Rust "+variants);
         Matcher hotkey=Pattern.compile("=> Some\\(\"([a-z_]+)\"\\)").matcher(settings); int hotkeys=0;
-        while(hotkey.find()) { hotkeys++; if(!java.contains("case \""+hotkey.group(1)+"\":")) throw new AssertionError("Game.runHotkey does not handle "+hotkey.group(1)); }
-        if(hotkeys!=6) throw new AssertionError("Expected six hotkeys, found "+hotkeys);
-        for(String method:new String[]{"nativeCommand","nativeTouch","nativeStick","nativeButton","nativeSecondSurface","nativeSecondTouch","nativeKeyboard"})
-            if(!java.contains("void "+method+"(") || !rust.contains("Game_"+method+"("))
+        while(hotkey.find()) { hotkeys++; if((closed || !Arrays.asList("rewind","record_clip","save_moment").contains(hotkey.group(1))) && !java.contains("case \""+hotkey.group(1)+"\":")) throw new AssertionError("Game.runHotkey does not handle "+hotkey.group(1)); }
+        if(hotkeys!=9) throw new AssertionError("Expected nine hotkeys, found "+hotkeys);
+        for(String method:new String[]{"nativeCommand","nativeTouch","nativeStick","nativeButton","nativeSecondSurface","nativeSecondTouch","nativeKeyboard","nativeClip","nativeTouchBindings","nativeExport"})
+            if((closed || !Arrays.asList("nativeClip","nativeTouchBindings","nativeExport").contains(method)) && (!java.contains("void "+method+"(") || !rust.contains("Game_"+method+"(")))
                 throw new AssertionError("Missing JNI export: "+method);
         if(!java.contains("native String nativeRoomStatus(") || !rust.contains("Game_nativeRoomStatus("))
             throw new AssertionError("Missing JNI export: nativeRoomStatus");
@@ -188,8 +201,7 @@ public final class SettingsBridgeCheck {
             }
         }
         // code for another version of the game: stop and offer a build, before launch or from the engine, never the interpreter
-        boolean closed=Files.exists(app.resolve("Sheet.java")); // the public library cannot build: its dialog points at Replace native game code
-        String stale=closed ? "This build is for another version of the game. Build it again." : "Replace native game code";
+        String stale=closed ? "This build is for another version of the game. Build it again." : "Replace native game code"; // the public library cannot build
         if(!frontend.contains(stale) || !frontend.contains("getBooleanExtra(\"stale\"") || (closed && (!frontend.contains("\"Build\"") || !frontend.contains("putExtra(\"build\"")))
                 || !low.contains("code == 4") || !gameLaunch.contains("putExtra(\"stale\"") || (closed && !Files.readString(app.resolve("Launcher.java")).contains("getStringExtra(\"build\""))
                 || !Files.readString(root.resolve("lowpower/engine/core/src/loader.rs")).contains("error.contains(\"another version\")")
@@ -204,7 +216,7 @@ public final class SettingsBridgeCheck {
         if(restore.indexOf("forgetLowConsent(")<0 || restore.indexOf("forgetLowConsent(")>restore.indexOf("Files.move(user, previous)"))
             throw new AssertionError("A restore must drop the consent before it swaps the save");
         // updates and builds: wiring that only runs on a device
-        if(closed) { // the closed library UI only: the public one has none of these features
+        if(closed) { // the closed library UI only: the public one has none of these
         String launcher=Files.readString(app.resolve("Launcher.java")), updater=Files.readString(app.resolve("Updater.java"));
         String dialog=Files.readString(app.resolve("SettingsDialog.java"));
         if(!dialog.substring(dialog.indexOf("private void retheme(")).split("private Runnable look")[0].contains(".relook()"))
@@ -219,6 +231,6 @@ public final class SettingsBridgeCheck {
         if(!Files.readString(app.resolve("BuildService.java")).contains("cancelListener") || !launcher.contains("DeviceCompiler.pill("))
             throw new AssertionError("Cancel must show on the build's progress pill at once");
         }
-        System.out.println("Java/native contracts passed: thirteen command IDs, JNI exports, platform callbacks, advanced keys, eight shader consumer mappings, binding targets, hotkeys and room settings.");
+        System.out.println("Java/native contracts passed: "+(closed?"sixteen":"thirteen")+" command IDs, JNI exports, platform callbacks, advanced keys, eight shader consumer mappings, binding targets, hotkeys and room settings.");
     }
 }

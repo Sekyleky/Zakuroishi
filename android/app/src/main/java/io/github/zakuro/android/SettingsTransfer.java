@@ -28,7 +28,7 @@ final class SettingsTransfer {
             for (GameSettings.Setting setting : GameSettings.ALL) if (!setting.key.equals("custom_driver")) advanced.put(setting.key, s.values.get(setting.key));
             Map<String, Object> game = new LinkedHashMap<>();
             game.put("resolution", s.resolution); game.put("textures", s.textures); game.put("advanced", advanced);
-            game.put("controller_bindings", new LinkedHashMap<>(s.controllerBindings)); game.put("enhancements", new ArrayList<>(s.enhancements));
+            game.put("controller_bindings", new LinkedHashMap<>(s.controllerBindings)); game.put("touch_bindings", new LinkedHashMap<>(s.touchBindings)); game.put("enhancements", new ArrayList<>(s.enhancements));
             all.put(s.id, game);
         }
         Map<String, Object> root = new LinkedHashMap<>();
@@ -48,7 +48,7 @@ final class SettingsTransfer {
             String id = entry.getKey();
             if (!id.matches("[0-9A-F]{16}") || id.equals(GameSettings.DEFAULTS)) throw new IllegalArgumentException("Invalid game ID " + id);
             Map<String, Object> game = object(entry.getValue(), id);
-            only(game, id, "resolution", "textures", "advanced", "controller_bindings", "enhancements");
+            only(game, id, "resolution", "textures", "advanced", "controller_bindings", "touch_bindings", "enhancements");
             GameSettings s = current.apply(id).copy();
             Map<String, Object> changes = new LinkedHashMap<>();
             for (String key : new String[]{"resolution", "textures"}) if (game.containsKey(key)) changes.put(key, game.get(key));
@@ -69,6 +69,19 @@ final class SettingsTransfer {
                     staged.put(code, (String) binding.getValue());
                 }
                 s.controllerBindings.clear(); s.controllerBindings.putAll(staged);
+            }
+            if (game.containsKey("touch_bindings")) {
+                Map<String, List<Integer>> staged = new LinkedHashMap<>();
+                for (Map.Entry<String, Object> spot : object(game.get("touch_bindings"), "touch_bindings").entrySet()) {
+                    Object at = spot.getValue();
+                    if (!GameSettings.validCode(spot.getKey()) || !(at instanceof List<?>) || ((List<?>) at).size() != 2
+                            || !(((List<?>) at).get(0) instanceof Number) || !(((List<?>) at).get(1) instanceof Number))
+                        throw new IllegalArgumentException("Invalid touch button " + spot.getKey());
+                    int x = ((Number) ((List<?>) at).get(0)).intValue(), y = ((Number) ((List<?>) at).get(1)).intValue();
+                    if (!GameSettings.validSpot(x, y)) throw new IllegalArgumentException("Invalid touch button " + spot.getKey());
+                    staged.put(spot.getKey(), Arrays.asList(x, y));
+                }
+                s.touchBindings.clear(); s.touchBindings.putAll(staged);
             }
             if (game.containsKey("enhancements")) {
                 if (!(game.get("enhancements") instanceof List<?>) || ((List<?>) game.get("enhancements")).size() > 32) throw new IllegalArgumentException("Invalid enhancements list");

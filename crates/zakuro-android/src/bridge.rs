@@ -27,8 +27,16 @@ pub enum Command {
     CycleLayout,
     /// the Screenshot button: both screens as one picture, handed to Game to store.
     Screenshot,
+    /// write resume.state now, see storage::save_resume.
+    SaveResume,
+    /// Clips: 0 starts or stops recording, 1 saves the last moments, 2 stops playback, 3 is its next speed,
+    /// 4 starts or stops recording a video, 5 stops saving a clip as one.
+    Clip(u8),
+    /// one step back.
+    Rewind,
 }
 use crate::input::VirtualInput;
+use crate::settings::TouchBindings;
 struct State {
     commands: VecDeque<Command>,
     input: VirtualInput,
@@ -43,6 +51,12 @@ struct State {
     keyboard: Option<(String, usize)>,
     /// the amiibo dump picked in the pause menu, empty to take the one there off.
     amiibo: Option<String>,
+    /// touch_bindings edited in the pause menu, for the running game.
+    touch_bindings: Option<TouchBindings>,
+    /// the clip picked to play.
+    clip: Option<String>,
+    /// the clip picked to save as a video.
+    export: Option<String>,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     commands: VecDeque::new(),
@@ -51,6 +65,7 @@ static STATE: Mutex<State> = Mutex::new(State {
         touch: None,
         screen: None,
         sticks: [None; 2],
+        over: None,
         keys: std::collections::BTreeSet::new(),
     },
     waker: None,
@@ -61,6 +76,9 @@ static STATE: Mutex<State> = Mutex::new(State {
     console_changed: false,
     keyboard: None,
     amiibo: None,
+    touch_bindings: None,
+    clip: None,
+    export: None,
 });
 
 pub struct Session;
@@ -71,6 +89,9 @@ impl Session {
         state.input = VirtualInput::default();
         state.waker = Some(app.create_waker());
         state.keyboard = None;
+        state.touch_bindings = None;
+        state.clip = None;
+        state.export = None;
         Self
     }
 }
@@ -195,6 +216,42 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeAmiibo(mut env: 
     STATE.lock().unwrap_or_else(|e| e.into_inner()).amiibo = Some(path);
 }
 
+pub fn touch_bindings() -> Option<TouchBindings> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).touch_bindings.take()
+}
+/// {"96":[x,y],...} as the touch_bindings setting, replacing it at once; anything else is ignored.
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativeTouchBindings(mut env: JNIEnv<'_>, _: JObject<'_>, json: JString<'_>) {
+    let json: String = env.get_string(&json).map(Into::into).unwrap_or_default();
+    if let Some(bindings) = crate::settings::parse_touch_bindings(&json) {
+        STATE.lock().unwrap_or_else(|e| e.into_inner()).touch_bindings = Some(bindings);
+    }
+}
+pub fn clip_picked() -> Option<String> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).clip.take()
+}
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativeClip(mut env: JNIEnv<'_>, _: JObject<'_>, path: JString<'_>) {
+    let path: String = env.get_string(&path).map(Into::into).unwrap_or_default();
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.clip = Some(path);
+    if let Some(waker) = &state.waker {
+        waker.wake();
+    }
+}
+pub fn export_picked() -> Option<String> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).export.take()
+}
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativeExport(mut env: JNIEnv<'_>, _: JObject<'_>, path: JString<'_>) {
+    let path: String = env.get_string(&path).map(Into::into).unwrap_or_default();
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.export = Some(path);
+    if let Some(waker) = &state.waker {
+        waker.wake();
+    }
+}
+
 /// Low 4 bits are the command id, the rest is the save-state slot (0 for plain SAVE/LOAD).
 fn decode(command: i32) -> Option<Command> {
     let slot = u8::try_from(command >> 4).ok().filter(|slot| *slot <= 9)?;
@@ -212,6 +269,9 @@ fn decode(command: i32) -> Option<Command> {
         10 => Command::ReloadCheats,
         11 => Command::CycleLayout,
         12 => Command::Screenshot,
+        13 if slot <= 5 => Command::Clip(slot),
+        14 => Command::Rewind,
+        15 if slot == 0 => Command::SaveResume,
         _ => return None,
     })
 }
@@ -356,7 +416,9 @@ mod tests {
         assert!(matches!(decode(2), Some(Command::Load(0))));
         assert!(matches!(decode(1 | 3 << 4), Some(Command::Save(3))));
         assert!(matches!(decode(2 | 9 << 4), Some(Command::Load(9))));
-        assert!(decode(1 | 10 << 4).is_none() && decode(13).is_none() && decode(-1).is_none());
+        assert!(decode(1 | 10 << 4).is_none() && decode(15 | 1 << 4).is_none() && matches!(decode(15), Some(Command::SaveResume)) && decode(-1).is_none());
+        assert!(matches!(decode(13), Some(Command::Clip(0))) && matches!(decode(13 | 3 << 4), Some(Command::Clip(3))));
+        assert!(matches!(decode(13 | 4 << 4), Some(Command::Clip(4))) && matches!(decode(13 | 5 << 4), Some(Command::Clip(5))) && decode(13 | 6 << 4).is_none() && matches!(decode(14), Some(Command::Rewind)));
         assert!(matches!(decode(11), Some(Command::CycleLayout)));
         assert!(matches!(decode(12), Some(Command::Screenshot)));
         assert!(matches!(decode(8), Some(Command::LeaveRoom)) && matches!(decode(9), Some(Command::JoinRoom)));

@@ -2,6 +2,8 @@
 //! the loop that drives them.
 
 pub mod camera;
+pub mod clip;
+pub mod rewind;
 pub mod cheats;
 pub mod enhancements;
 mod found;
@@ -236,6 +238,10 @@ pub struct System {
     /// cycle count at which the next end-of-frame work is due.
     next_frame_boundary: u64,
     guest_refresh_rate: u32,
+    /// the clip being recorded or played.
+    clip: Option<Box<clip::Session>>,
+    /// the points to go back to, see rewind.
+    rewind: Option<Box<rewind::Rewind>>,
     prediction: Option<Box<run_ahead::Prediction>>,
     prediction_aborted: bool,
     /// cycle count at which the DSP next finishes an audio frame.
@@ -344,6 +350,8 @@ impl System {
             boot_clock,
             next_frame_boundary: CYCLES_PER_FRAME,
             guest_refresh_rate: 60,
+            clip: None,
+            rewind: None,
             prediction: None,
             prediction_aborted: false,
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
@@ -1216,6 +1224,9 @@ impl System {
     /// closes the software keyboard with the text typed and the button
     /// pressed, zero being the leftmost and the last one confirming.
     pub fn answer_keyboard(&mut self, text: &str, button: usize) {
+        if !self.clip_takes_answer(text, button) {
+            return;
+        }
         services::keyboard::answer(self, text, button);
     }
 
@@ -1450,6 +1461,17 @@ impl System {
         let now = self.screen_ref(screen, false)?;
         let (image, scale2) = self.gpu.upright_picture(now, between)?;
         Some((image, screen.width() * scale2 / 2, screen.height() * scale2 / 2))
+    }
+
+    /// both screens for a video, at most twice the console's size when the
+    /// GPU drew them, without waiting for it: what it gives was taken a few
+    /// calls before, with the time that call gave. film_end is due after it.
+    pub fn film(&mut self, at: u64) -> Option<(u64, [Screen; 2])> {
+        let screens = [zakuro_common::Screen::Top, zakuro_common::Screen::Bottom].map(|screen| {
+            let image = self.screen_ref(screen, false).and_then(|now| self.gpu.screen_image(now));
+            image.ok_or_else(|| (std::sync::Arc::new(self.read_screen(screen)), screen.width(), screen.height()))
+        });
+        self.gpu.film(at, screens)
     }
 
     /// the picture the host's GPU drew scaled for a screen, when it is still
@@ -1862,7 +1884,7 @@ mod tests {
 
     /// one thread running code at 0x00100000, current, with its stack and
     /// r0 in the same page, the stack at 0x00100F00 and r0 at 0x00100800.
-    fn one_thread_running(system: &mut System, code: &[u32]) -> ThreadId {
+    pub(crate) fn one_thread_running(system: &mut System, code: &[u32]) -> ThreadId {
         use memory::{MemoryState, Permission};
         let block = system.memory.phys.allocate(memory::MemoryRegion::Application, 0x1000).unwrap();
         system.memory.map(0x0010_0000, block.addr, 0x1000, Permission::RW | Permission::EXECUTE, MemoryState::Code);

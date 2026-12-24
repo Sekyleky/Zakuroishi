@@ -142,6 +142,9 @@ pub struct VulkanPresenter {
     stereo_layout: vk::DescriptorSetLayout,
     stereo_pipeline_layout: vk::PipelineLayout,
     stereo_pipeline: vk::Pipeline,
+    /// pipeline blended by the blend constant's alpha, for a see-through inset.
+    faded_pipeline_layout: vk::PipelineLayout,
+    faded_pipeline: vk::Pipeline,
     stereo_sets: Vec<vk::DescriptorSet>,
     sampler: vk::Sampler,
     /// a set per frame in flight and screen, pointed at the renderer's
@@ -223,7 +226,7 @@ impl VulkanPresenter {
         let custom = match spirv {
             Some(words) => {
                 let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-                Some(create_pipeline(&self.device, self.render_pass, self.descriptor_layout, &bytes, CONSTANTS)?)
+                Some(create_pipeline(&self.device, self.render_pass, self.descriptor_layout, &bytes, CONSTANTS, false)?)
             }
             None => None,
         };
@@ -337,10 +340,12 @@ impl VulkanPresenter {
 
         let descriptor_layout = create_descriptor_layout(&device, 1)?;
         let (pipeline_layout, pipeline) =
-            create_pipeline(&device, render_pass, descriptor_layout, FRAGMENT_SPIRV, CONSTANTS)?;
+            create_pipeline(&device, render_pass, descriptor_layout, FRAGMENT_SPIRV, CONSTANTS, false)?;
+        let (faded_pipeline_layout, faded_pipeline) =
+            create_pipeline(&device, render_pass, descriptor_layout, FRAGMENT_SPIRV, CONSTANTS, true)?;
         let stereo_layout = create_descriptor_layout(&device, 2)?;
         let (stereo_pipeline_layout, stereo_pipeline) =
-            create_pipeline(&device, render_pass, stereo_layout, STEREO_FRAGMENT_SPIRV, STEREO_CONSTANTS)?;
+            create_pipeline(&device, render_pass, stereo_layout, STEREO_FRAGMENT_SPIRV, STEREO_CONSTANTS, false)?;
         let srgb = matches!(surface_format.format, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB);
         let overlay = OverlayPainter::new(&device, render_pass, FRAMES_IN_FLIGHT, srgb)?;
 
@@ -504,6 +509,8 @@ impl VulkanPresenter {
             stereo_layout,
             stereo_pipeline_layout,
             stereo_pipeline,
+            faded_pipeline_layout,
+            faded_pipeline,
             stereo_sets,
             sampler,
             gpu_sets,
@@ -1059,7 +1066,7 @@ impl VulkanPresenter {
                 }
             };
             let places = place_configured(self.extent.width, self.extent.height, self.arrangement, self.orientation, self.top_width, self.integer, self.stereo, right, self.stretch, self.swap_screens, self.spacing);
-            for (viewport, shown) in places {
+            for (place, (viewport, shown)) in places.into_iter().enumerate() {
                 let index = match shown {
                     Shown::Top | Shown::Both => 0,
                     Shown::Bottom => 1,
@@ -1083,6 +1090,11 @@ impl VulkanPresenter {
                 } else {
                     (self.pipeline, self.pipeline_layout, descriptor)
                 };
+                // the inset is every second place; with mixed eyes or a user's
+                // picture shader it stays solid
+                let opacity = self.spacing.inset.opacity;
+                let faded = self.arrangement == ScreenLayout::Inset && place % 2 == 1 && opacity < 1.0 && pipeline == self.pipeline;
+                let (pipeline, layout) = if faded { (self.faded_pipeline, self.faded_pipeline_layout) } else { (pipeline, layout) };
                 constants.extend_from_slice(&self.effect.mode().to_le_bytes());
                 constants.extend_from_slice(&self.effect_strength.to_le_bytes());
                 debug_assert_eq!(constants.len() as u32, if shown == Shown::Both { STEREO_CONSTANTS } else { CONSTANTS });
@@ -1091,6 +1103,9 @@ impl VulkanPresenter {
                 device.cmd_bind_descriptor_sets(command_buffer, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
                 device.cmd_push_constants(command_buffer, layout, vk::ShaderStageFlags::VERTEX, VERT_CONSTANTS_OFFSET, &self.orientation.clockwise_angle().to_le_bytes());
                 device.cmd_push_constants(command_buffer, layout, vk::ShaderStageFlags::FRAGMENT, FRAG_CONSTANTS_OFFSET, &constants);
+                if faded {
+                    device.cmd_set_blend_constants(command_buffer, &[0.0, 0.0, 0.0, opacity]);
+                }
                 device.cmd_draw(command_buffer, 3, 1, 0, 0);
             }
 
@@ -1330,6 +1345,8 @@ impl Drop for VulkanPresenter {
                 self.device.destroy_pipeline(pipeline, None);
                 self.device.destroy_pipeline_layout(layout, None);
             }
+            self.device.destroy_pipeline(self.faded_pipeline, None);
+            self.device.destroy_pipeline_layout(self.faded_pipeline_layout, None);
             self.device.destroy_pipeline(self.stereo_pipeline, None);
             self.device.destroy_pipeline_layout(self.stereo_pipeline_layout, None);
             self.device.destroy_descriptor_set_layout(self.stereo_layout, None);
@@ -1493,6 +1510,7 @@ fn create_pipeline(
     descriptor_layout: vk::DescriptorSetLayout,
     fragment_spirv: &[u8],
     constants_size: u32,
+    faded: bool,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline), PresentError> {
     let vertex = create_shader_module(device, VERTEX_SPIRV)?;
     let fragment = create_shader_module(device, fragment_spirv)?;
@@ -1543,12 +1561,16 @@ fn create_pipeline(
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
-        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        .color_write_mask(vk::ColorComponentFlags::RGBA)
+        .blend_enable(faded)
+        .src_color_blend_factor(vk::BlendFactor::CONSTANT_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)];
     let blend =
         vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
-    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-    let dynamic =
-        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::BLEND_CONSTANTS];
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default()
+        .dynamic_states(&dynamic_states[..if faded { 3 } else { 2 }]);
 
     let info = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
@@ -1887,5 +1909,175 @@ impl Screen {
             device.free_memory(self.staging_memory, None);
         }
         let _ = self.staging_size;
+    }
+}
+
+#[cfg(test)]
+mod present_shader_tests {
+    use super::*;
+
+    /// a picture of width by height drawn over all of a target by a present
+    /// shader without a window, with an effect of the number and strength
+    /// given. none without a GPU.
+    fn shown(spirv: &[u8], pixels: &[[u8; 4]], (width, height): (u32, u32), target: (u32, u32), effect: i32, strength: f32) -> Option<Vec<[u8; 4]>> {
+        const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+        let shared = crate::raster::hardware::own_device().ok()?;
+        let device = &shared.device;
+        let whole = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        // SAFETY: a device of the test's own, each object made once, used
+        // while it lives and gone before the device is
+        unsafe {
+            let types = shared.instance.get_physical_device_memory_properties(shared.physical);
+            let allocate = |needs: vk::MemoryRequirements, flags| {
+                let index = find_memory_type(&types, needs.memory_type_bits, flags).unwrap();
+                device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(index), None).unwrap()
+            };
+            let image = |(width, height): (u32, u32), usage| {
+                let info = vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(FORMAT)
+                    .extent(vk::Extent3D { width, height, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .usage(usage);
+                let image = device.create_image(&info, None).unwrap();
+                let memory = allocate(device.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL);
+                device.bind_image_memory(image, memory, 0).unwrap();
+                let info = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(FORMAT).subresource_range(whole);
+                (image, memory, device.create_image_view(&info, None).unwrap())
+            };
+            let (picture, picture_memory, picture_view) = image((width, height), vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
+            let (out, out_memory, out_view) = image(target, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC);
+            // the picture going in and the target coming out
+            let size = pixels.len().max((target.0 * target.1) as usize) * 4;
+            let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+            let buffer = device.create_buffer(&vk::BufferCreateInfo::default().size(size as u64).usage(usage), None).unwrap();
+            let buffer_memory =
+                allocate(device.get_buffer_memory_requirements(buffer), vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT);
+            device.bind_buffer_memory(buffer, buffer_memory, 0).unwrap();
+            let mapped = device.map_memory(buffer_memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).unwrap() as *mut [u8; 4];
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), mapped, pixels.len());
+
+            let attachments = [vk::AttachmentDescription::default()
+                .format(FORMAT)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .final_layout(vk::ImageLayout::GENERAL)];
+            let color = [vk::AttachmentReference::default().layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+            let passes = [vk::SubpassDescription::default().color_attachments(&color)];
+            let render_pass = device.create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&passes), None).unwrap();
+            let views = [out_view];
+            let framebuffer = vk::FramebufferCreateInfo::default().render_pass(render_pass).attachments(&views).width(target.0).height(target.1).layers(1);
+            let framebuffer = device.create_framebuffer(&framebuffer, None).unwrap();
+            let set_layout = create_descriptor_layout(device, 1).unwrap();
+            let (layout, pipeline) = create_pipeline(device, render_pass, set_layout, spirv, CONSTANTS, false).unwrap();
+            let clamp = vk::SamplerAddressMode::CLAMP_TO_EDGE;
+            let sampler = vk::SamplerCreateInfo::default().mag_filter(vk::Filter::LINEAR).min_filter(vk::Filter::LINEAR).address_mode_u(clamp).address_mode_v(clamp);
+            let sampler = device.create_sampler(&sampler, None).unwrap();
+            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 1 }];
+            let sets = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).unwrap();
+            let layouts = [set_layout];
+            let set = device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(sets).set_layouts(&layouts)).unwrap()[0];
+            let sampled = [vk::DescriptorImageInfo { sampler, image_view: picture_view, image_layout: vk::ImageLayout::GENERAL }];
+            let write = vk::WriteDescriptorSet::default().dst_set(set).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&sampled);
+            device.update_descriptor_sets(&[write], &[]);
+
+            let pool = device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(shared.family), None).unwrap();
+            let commands = device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
+            device.begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default()).unwrap();
+            let everything = vk::PipelineStageFlags::ALL_COMMANDS;
+            let access = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
+            let barrier = |image, from| {
+                let barrier = vk::ImageMemoryBarrier::default()
+                    .src_access_mask(access)
+                    .dst_access_mask(access)
+                    .old_layout(from)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .image(image)
+                    .subresource_range(whole);
+                device.cmd_pipeline_barrier(commands, everything, everything, vk::DependencyFlags::empty(), &[], &[], &[barrier]);
+            };
+            let region = |(width, height): (u32, u32)| vk::BufferImageCopy::default().image_subresource(layers).image_extent(vk::Extent3D { width, height, depth: 1 });
+            barrier(picture, vk::ImageLayout::UNDEFINED);
+            device.cmd_copy_buffer_to_image(commands, buffer, picture, vk::ImageLayout::GENERAL, &[region((width, height))]);
+            barrier(picture, vk::ImageLayout::GENERAL);
+            let extent = vk::Extent2D { width: target.0, height: target.1 };
+            let clear = [vk::ClearValue::default()];
+            let begin = vk::RenderPassBeginInfo::default().render_pass(render_pass).framebuffer(framebuffer).render_area(extent.into()).clear_values(&clear);
+            device.cmd_begin_render_pass(commands, &begin, vk::SubpassContents::INLINE);
+            set_viewport(device, commands, Viewport { x: 0.0, y: 0.0, width: target.0 as f32, height: target.1 as f32 }, extent);
+            device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            device.cmd_bind_descriptor_sets(commands, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
+            let mut constants: Vec<u8> = WHOLE.iter().flat_map(|c| c.to_le_bytes()).collect();
+            constants.extend([0i32.to_le_bytes(), effect.to_le_bytes(), strength.to_le_bytes()].concat());
+            device.cmd_push_constants(commands, layout, vk::ShaderStageFlags::VERTEX, VERT_CONSTANTS_OFFSET, &0u32.to_le_bytes());
+            device.cmd_push_constants(commands, layout, vk::ShaderStageFlags::FRAGMENT, FRAG_CONSTANTS_OFFSET, &constants);
+            device.cmd_draw(commands, 3, 1, 0, 0);
+            device.cmd_end_render_pass(commands);
+            barrier(out, vk::ImageLayout::GENERAL);
+            device.cmd_copy_image_to_buffer(commands, out, vk::ImageLayout::GENERAL, buffer, &[region(target)]);
+            device.end_command_buffer(commands).unwrap();
+            let recorded = [commands];
+            device.queue_submit(shared.queue, &[vk::SubmitInfo::default().command_buffers(&recorded)], vk::Fence::null()).unwrap();
+            device.queue_wait_idle(shared.queue).unwrap();
+            let drawn = std::slice::from_raw_parts(mapped, (target.0 * target.1) as usize).to_vec();
+
+            device.destroy_command_pool(pool, None);
+            device.destroy_descriptor_pool(sets, None);
+            device.destroy_sampler(sampler, None);
+            device.destroy_pipeline(pipeline, None);
+            device.destroy_pipeline_layout(layout, None);
+            device.destroy_descriptor_set_layout(set_layout, None);
+            device.destroy_framebuffer(framebuffer, None);
+            device.destroy_render_pass(render_pass, None);
+            for (image, memory, view) in [(picture, picture_memory, picture_view), (out, out_memory, out_view)] {
+                device.destroy_image_view(view, None);
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+            }
+            device.destroy_buffer(buffer, None);
+            device.free_memory(buffer_memory, None);
+            Some(drawn)
+        }
+    }
+
+    /// the upscaler draws a slanted edge nearer to what it stands for than
+    /// the plain filter, stays between the two colors, keeps one color as
+    /// it is, and is no effect on a screen that is not drawn bigger.
+    #[test]
+    fn the_upscaler_keeps_edges_and_leaves_a_screen_at_its_size_alone() {
+        const SIZE: (u32, u32) = (40, 24);
+        // dark right of a line leaning over, how much of each square it covers
+        let edge = |scale: u32| -> Vec<[u8; 4]> {
+            let (width, height) = (SIZE.0 * scale, SIZE.1 * scale);
+            let covered = |x: u32, y: u32| {
+                let inside = (0..64).filter(|i| {
+                    let (x, y) = (x as f32 + (i % 8) as f32 / 8.0 + 0.0625, y as f32 + (i / 8) as f32 / 8.0 + 0.0625);
+                    x / scale as f32 > 8.3 + y / scale as f32 * 0.7
+                });
+                220 - (inside.count() * 180 / 64) as u8
+            };
+            (0..width * height).map(|i| covered(i % width, i / width)).map(|light| [light, light, light, 255]).collect()
+        };
+        let small = edge(1);
+        let effect = |pixels: &[[u8; 4]], scale: u32, effect: PictureEffect, strength| {
+            shown(FRAGMENT_SPIRV, pixels, SIZE, (SIZE.0 * scale, SIZE.1 * scale), effect.mode(), strength)
+        };
+        let Some(plain) = effect(&small, 3, PictureEffect::None, 0.5) else { return };
+        let wanted = edge(3);
+        let error = |pixels: &[[u8; 4]]| pixels.iter().zip(&wanted).map(|(a, b)| (a[0].abs_diff(b[0]) as u32).pow(2)).sum::<u32>();
+        for strength in [0.0, 0.5, 1.0] {
+            let drawn = effect(&small, 3, PictureEffect::Upscale, strength).unwrap();
+            assert!(error(&drawn) < error(&plain) * 4 / 5, "strength {strength}: {} against {}", error(&drawn), error(&plain));
+            assert!(drawn.iter().all(|pixel| (40..=220).contains(&pixel[0])));
+            let flat = [[17, 130, 201, 255]; (SIZE.0 * SIZE.1) as usize];
+            assert!(effect(&flat, 3, PictureEffect::Upscale, strength).unwrap().iter().all(|pixel| *pixel == flat[0]));
+            assert!(effect(&small, 1, PictureEffect::Upscale, strength) == effect(&small, 1, PictureEffect::None, strength));
+        }
+        // smaller than it is drawn
+        let half = |effect: PictureEffect| shown(FRAGMENT_SPIRV, &small, SIZE, (SIZE.0 / 2, SIZE.1 / 2), effect.mode(), 0.5);
+        assert!(half(PictureEffect::Upscale) == half(PictureEffect::None));
     }
 }

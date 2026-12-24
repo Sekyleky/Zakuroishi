@@ -11,6 +11,14 @@ pub trait Microphone: Send {
     /// what was heard since the last call, out.len() samples at rate a
     /// second, from -1 to 1, silence where nothing was.
     fn read(&mut self, rate: f64, out: &mut [f32]);
+    /// whether it hears the room, which a clip cannot repeat.
+    fn hears_room(&self) -> bool {
+        true
+    }
+    /// whether the player blows into it, by a button.
+    fn blowing(&self) -> bool {
+        false
+    }
 }
 
 /// a sound played over and over while a title samples, from its start each
@@ -98,7 +106,7 @@ impl Microphone for Recording {
 pub struct Noise {
     /// how loud, from 0 to 1.
     pub level: f32,
-    seed: u32,
+    pub(crate) seed: u32,
 }
 
 impl Noise {

@@ -1,0 +1,168 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// ambient occlusion, corners and contacts of a finished 3D scene darkened,
+// from its depth buffer. the first pass finds how much of the space around
+// each point is taken, a few samples around each pixel, the second smooths
+// that along surfaces and multiplies the colors by it.
+//
+// the projection a title draws with is not known, but whatever its near and
+// far ends, what a z-buffer holds is a step and a factor from one over the
+// distance. nearness, 1 near and 0 far, taken for one over the distance
+// moves and stretches the scene along the view alone, and every plane is
+// still a plane, so a flat surface never takes anything from itself.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D depths;
+// how open each point is in red, its nearness in the others
+layout(set = 0, binding = 1, rgba8) uniform image2D open;
+layout(set = 0, binding = 2, rgba8) uniform image2D colors;
+
+layout(push_constant) uniform Occlusion {
+    // the pixels the scene is drawn in, the first, then how many
+    ivec4 area;
+    // nearness is the depth times x, plus y
+    vec2 nearness;
+    float strength;
+    int samples;
+    // the fog's color, and whether there is any
+    vec4 fog;
+    // pixels of the scene to one of open, across and down
+    int step;
+    int smoothing;
+} scene;
+
+// half of how much is seen across the screen's short side, at a distance of
+// 1, about what titles draw with
+const float SIDE = 0.42;
+// how far around a point is looked at, in halves of the short side
+const float REACH = 0.07;
+// the sine of the angle under which nothing counts, the corners between the
+// few triangles of a round model stay out
+const float LEAST = 0.15;
+
+float nearness(ivec2 at) {
+    float depth = texelFetch(depths, scene.area.xy + at, 0).r;
+    return depth * scene.nearness.x + scene.nearness.y;
+}
+
+bool inside(ivec2 at) {
+    return all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, scene.area.zw));
+}
+
+vec3 place(ivec2 at, float near) {
+    vec2 middle = (vec2(at) + 0.5) * 2.0 - vec2(scene.area.zw);
+    return vec3(middle / float(min(scene.area.z, scene.area.w)) * SIDE, 1.0) / near;
+}
+
+// from the point at at to the one beside it, on the side that goes on the
+// way the surface does
+vec3 along(ivec2 at, float near, ivec2 beside) {
+    bool after = inside(at + beside);
+    bool before = inside(at - beside);
+    float a = after ? nearness(at + beside) : -1.0;
+    float b = before ? nearness(at - beside) : -1.0;
+    vec3 here = place(at, near);
+    if (a > 0.0 && (b <= 0.0 || abs(a - near) <= abs(b - near))) {
+        return place(at + beside, a) - here;
+    }
+    return b > 0.0 ? here - place(at - beside, b) : vec3(0.0);
+}
+
+float openness(ivec2 at, float near) {
+    // too far for the depth's 24 bits to tell a surface's slope, and where
+    // nothing was drawn
+    float told = clamp(near * 1000.0 - 0.5, 0.0, 1.0);
+    if (told <= 0.0) {
+        return 1.0;
+    }
+    vec3 here = place(at, near);
+    vec3 normal = cross(along(at, near, ivec2(scene.step, 0)), along(at, near, ivec2(0, scene.step)));
+    if (dot(normal, normal) <= 0.0) {
+        return 1.0;
+    }
+    normal = normalize(normal);
+    if (dot(normal, here) > 0.0) {
+        normal = -normal;
+    }
+    float reach = float(min(scene.area.z, scene.area.w)) * 0.5 * REACH;
+    float size = REACH * SIDE / near;
+    // turned differently at each of 4 by 4 points, which the smoothing puts
+    // together again
+    ivec2 cell = (at / scene.step) & 3;
+    float turn = float((cell.x * 4 + cell.y * 7 + (cell.x ^ cell.y) * 2) & 15) / 16.0;
+    float taken = 0.0;
+    for (int i = 0; i < scene.samples; i++) {
+        float part = (float(i) + 0.5 + turn * 0.5) / float(scene.samples);
+        float angle = (float(i) * 0.381966 + turn) * 6.2831853;
+        ivec2 other = at + ivec2(round(vec2(cos(angle), sin(angle)) * max(reach * part, float(scene.step))));
+        if (!inside(other)) {
+            continue;
+        }
+        float there = nearness(other);
+        if (there <= 0.0) {
+            continue;
+        }
+        vec3 way = place(other, there) - here;
+        float far = length(way);
+        // something well in front is not against this surface
+        float fades = clamp(2.0 - far / size, 0.0, 1.0);
+        taken += max(dot(way, normal) / max(far, 1e-9) - LEAST, 0.0) * fades;
+    }
+    return clamp(1.0 - scene.strength * told * taken * 2.0 / float(scene.samples), 0.0, 1.0);
+}
+
+vec3 packed(float near) {
+    uint bits = uint(clamp(near, 0.0, 1.0) * 16777215.0);
+    return vec3(bits >> 16, (bits >> 8) & 255u, bits & 255u) / 255.0;
+}
+
+float unpacked(vec3 parts) {
+    uvec3 bits = uvec3(round(parts * 255.0));
+    return float(bits.x << 16 | bits.y << 8 | bits.z) / 16777215.0;
+}
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (scene.smoothing == 0) {
+        at *= scene.step;
+        if (inside(at)) {
+            float near = nearness(at);
+            imageStore(open, at / scene.step, vec4(near > 0.0 ? openness(at, near) : 1.0, packed(near)));
+        }
+        return;
+    }
+    if (!inside(at)) {
+        return;
+    }
+    float near = nearness(at);
+    if (near <= 0.0) {
+        return;
+    }
+    ivec2 last = (scene.area.zw - 1) / scene.step;
+    float sum = 0.0;
+    float weights = 0.0;
+    for (int y = -2; y < 2; y++) {
+        for (int x = -2; x < 2; x++) {
+            ivec2 from = at / scene.step + ivec2(x, y);
+            if (any(lessThan(from, ivec2(0))) || any(greaterThan(from, last))) {
+                continue;
+            }
+            vec4 found = imageLoad(open, from);
+            float weight = max(1.0 - abs(unpacked(found.gba) - near) / (near * 0.05), 0.0);
+            sum += found.r * weight;
+            weights += weight;
+        }
+    }
+    float open_here = weights > 0.0 ? sum / weights : 1.0;
+    if (open_here > 0.998) {
+        return;
+    }
+    vec4 color = imageLoad(colors, scene.area.xy + at);
+    if (scene.fog.a > 0.0) {
+        // what the fog hides has nothing to darken
+        vec3 apart = abs(color.rgb - scene.fog.rgb);
+        open_here = mix(1.0, open_here, clamp(max(apart.r, max(apart.g, apart.b)) * 4.0, 0.0, 1.0));
+    }
+    imageStore(colors, scene.area.xy + at, vec4(color.rgb * open_here, color.a));
+}

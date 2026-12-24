@@ -11,6 +11,7 @@ use crate::lighting::{Lighting, Tables};
 #[cfg(feature = "vulkan")]
 pub(crate) mod hardware;
 use crate::texture::TextureFormat;
+use crate::upscale::TextureUpscale;
 use crate::shader::{self, ShaderUnit, Vec4};
 use crate::{format::ColorFormat, GpuMemory};
 
@@ -71,7 +72,7 @@ fn component_size(ty: u32) -> u32 {
 
 /// one component of an attribute, from its bytes, the way LoaderPlan::place
 /// reads them.
-#[cfg(test)]
+#[cfg(any(test, feature = "vulkan"))]
 fn component(bytes: &[u8], ty: u32) -> f32 {
     match ty {
         0 => bytes[0] as i8 as f32,
@@ -1025,6 +1026,10 @@ fn prepare(seen: &Seen, fetched: Fetched) -> Option<Prepared> {
 /// see set_wide.
 static NARROW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
 
+/// how much smaller than itself the top screen's 3D is drawn both ways, as
+/// f32 bits, see set_field_of_view.
+static ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
 static LATE_SCREENS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// screens a presenter can't take from the renderer's images, a second
@@ -1048,25 +1053,45 @@ pub fn set_wide(top_width: f32) {
     NARROW.store(narrow.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// the top screen's 3D shows this much of the scene each way, in percent of
+/// the game's own view, 100 leaving it alone. games choose what to draw by
+/// their own view, so above 100 objects can be missing at the edges, a sky
+/// or a ground can end, and what a game draws over a place in its scene in
+/// 2D or as a texture of the screen stays where the game's view had it.
+pub fn set_field_of_view(percent: i32) {
+    ZOOM.store((100.0 / percent.clamp(80, 130) as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// darkens corners and contacts of the top screen's 3D with that many samples
+/// a pixel, 0 for off, and a strength in percent, on the renderers made
+/// after, see hardware::occlusion.
+pub fn set_ambient_occlusion(samples: u32, strength: u32) {
+    #[cfg(feature = "vulkan")]
+    hardware::occlusion::set_ambient_occlusion(samples, strength);
+    #[cfg(not(feature = "vulkan"))]
+    let _ = (samples, strength);
+}
+
 /// what clip x and y of a draw's vertices in perspective, w not 1, are
 /// multiplied by: in a viewport the top screen's shape, at its size or twice
 /// it one way, as games drawing for smoother edges have it, and testing
 /// depth, the scenery, where fades and bars over it don't and keep to the
 /// screen's edges.
 fn narrows(registers: &[u32], viewport: (f32, f32, f32, f32)) -> Option<(f32, f32)> {
-    narrows_by(f32::from_bits(NARROW.load(std::sync::atomic::Ordering::Relaxed)), registers, viewport)
+    let read = |factor: &std::sync::atomic::AtomicU32| f32::from_bits(factor.load(std::sync::atomic::Ordering::Relaxed));
+    narrows_by(read(&NARROW), read(&ZOOM), registers, viewport)
 }
 
-fn narrows_by(narrow: f32, registers: &[u32], (_, _, width, height): (f32, f32, f32, f32)) -> Option<(f32, f32)> {
+fn narrows_by(narrow: f32, zoom: f32, registers: &[u32], (_, _, width, height): (f32, f32, f32, f32)) -> Option<(f32, f32)> {
     let depth = registers[REG_DEPTH_COLOR_MASK];
-    if narrow == 1.0 || depth & 1 == 0 || depth >> 4 & 7 == 1 {
+    if (narrow, zoom) == (1.0, 1.0) || depth & 1 == 0 || depth >> 4 & 7 == 1 {
         return None;
     }
     let shaped = |long: f32, short: f32| [(1.0, 1.0), (2.0, 1.0), (1.0, 2.0)].iter().any(|(l, s)| (long / l * 3.0 - short / s * 5.0).abs() < 1.0);
     // the screen is held on its side
     match (shaped(height, width), shaped(width, height)) {
-        (true, _) => Some((1.0, narrow)),
-        (_, true) => Some((narrow, 1.0)),
+        (true, _) => Some((zoom, narrow * zoom)),
+        (_, true) => Some((narrow * zoom, zoom)),
         _ => None,
     }
 }
@@ -1535,6 +1560,8 @@ struct BoundTexture {
     /// how many sizes the texels hold, each half the last.
     levels: u32,
     lod: Lod,
+    /// a shadow or depth map, or a cube's, rather than a picture.
+    lookup: bool,
 }
 
 /// how a unit goes between a texture's sizes, from GPUREG_TEXUNITi_LOD and
@@ -1779,6 +1806,8 @@ pub struct TextureCache {
     fast: Option<bool>,
     /// async_pack_lookup, read on the first decode.
     threaded_lookup: Option<bool>,
+    /// how textures without a pack's picture are upscaled.
+    upscale: TextureUpscale,
 }
 
 /// address, format, width, height and how many sizes.
@@ -1800,6 +1829,12 @@ struct Decoded {
     /// what memory gave when the bytes were last read, which tells while
     /// nothing wrote them since, see GpuMemory::watch.
     watch: Option<u64>,
+    /// how often its bytes changed, and the list they last did in.
+    changes: u32,
+    changed: u64,
+    /// the texture upscaled, for each way it was drawn past its edges and
+    /// blended.
+    upscaled: Vec<(([Wrap; 2], bool), Arc<crate::pack::Material>)>,
 }
 
 /// the pack's picture for a texture, set once its lookup has run.
@@ -1817,6 +1852,40 @@ impl TextureCache {
         self.pack = pack;
         self.entries.clear();
         self.texels = 0;
+    }
+
+    /// upscales textures the pack has no picture for from now on, or none.
+    pub fn set_upscale(&mut self, upscale: TextureUpscale) {
+        self.upscale = upscale;
+        self.forget();
+    }
+
+    /// the texture upscaled, unless the pack has a picture for it or may yet
+    /// find one, it can't be a picture itself, or its bytes changed a short
+    /// while ago, as a video's or a screen's drawn by the CPU do: half a
+    /// second or so the first time, and twice that each time after, up to
+    /// half a minute.
+    fn upscaled(&mut self, key: TextureKey, wraps: [Wrap; 2], straight: bool) -> Option<Arc<crate::pack::Material>> {
+        let (_, format, width, height, levels) = key;
+        if !crate::upscale::worth(format, width, height) {
+            return None;
+        }
+        let decoded = self.entries.get_mut(&key)?;
+        let settled = decoded.changes == 0 || self.list - decoded.changed >= 30 << decoded.changes.min(6);
+        if !settled || !matches!(decoded.replacement.get(), Some(None)) {
+            return None;
+        }
+        // past a border the texture's own edge goes on, see Hardware::sampler
+        let wraps = wraps.map(|wrap| if wrap == Wrap::ClampToBorder { Wrap::ClampToEdge } else { wrap });
+        if let Some((_, material)) = decoded.upscaled.iter().find(|(made, _)| *made == (wraps, straight)) {
+            return Some(material.clone());
+        }
+        let game = crate::upscale::Job { texels: decoded.texels.clone(), width, height, levels, wraps, straight, filter: self.upscale };
+        let mut hash = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&(decoded.hash, format, width, height, levels, wraps, straight, self.upscale), &mut hash);
+        let material = crate::pack::Material::upscaled(std::hash::Hasher::finish(&hash), game);
+        decoded.upscaled.push(((wraps, straight), material.clone()));
+        Some(material)
     }
 
     /// lets go of every texture, memory having been put back as a saved
@@ -1916,6 +1985,9 @@ impl TextureCache {
                 decoded.bytes.copy_from_slice(data);
                 decoded.texels = copy;
                 decoded.hash = hash;
+                decoded.changes = decoded.changes.saturating_add(1);
+                decoded.changed = self.list;
+                decoded.upscaled.clear();
                 decoded.replacement = lookup(&self.pack, threaded, &mut self.rows, data, &decoded.texels, key);
             }
             if decoded.hash == hash {
@@ -1953,7 +2025,17 @@ impl TextureCache {
             self.texels = 0;
         }
         let replacement = lookup(&self.pack, threaded, &mut self.rows, data, &texels, key);
-        let decoded = Decoded { hash, bytes: data.to_vec(), texels: texels.clone(), checked, replacement: replacement.clone(), watch: None };
+        let decoded = Decoded {
+            hash,
+            bytes: data.to_vec(),
+            texels: texels.clone(),
+            checked,
+            replacement: replacement.clone(),
+            watch: None,
+            changes: 0,
+            changed: 0,
+            upscaled: Vec::new(),
+        };
         let replacement = found(&replacement);
         if let Some(old) = self.entries.insert(key, decoded) {
             self.texels -= old.texels.len();
@@ -2018,7 +2100,7 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 
 /// how a texture coordinate outside 0..1 is brought back inside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Wrap {
+pub(crate) enum Wrap {
     ClampToEdge,
     /// outside the texture, the unit's border color.
     ClampToBorder,
@@ -2039,7 +2121,7 @@ impl Wrap {
     }
 
     /// maps an integer texel coordinate into 0..size.
-    fn apply(self, coordinate: i32, size: u32) -> u32 {
+    pub(crate) fn apply(self, coordinate: i32, size: u32) -> u32 {
         let size = size as i32;
         let wrapped = match self {
             Wrap::ClampToEdge | Wrap::ClampToBorder => coordinate.clamp(0, size - 1),
@@ -2153,6 +2235,7 @@ fn empty_texture() -> BoundTexture {
         replacement: None,
         levels: 1,
         lod: Lod::default(),
+        lookup: false,
     }
 }
 
@@ -2217,21 +2300,42 @@ fn bind_texture<M: GpuMemory>(
     // filter mode in bit 1 (magnification) and 2 (minification), the wrap
     // modes for T and S in bits 8-10 and 12-14.
     let config = registers[base + 2];
+    let linear = config & 0x2 != 0;
+    let (wrap_t, wrap_s) = (Wrap::from_raw(config >> 8), Wrap::from_raw(config >> 12));
+    // unit 0's type, in 2D, 0, or projected, 3
+    let lookup = (unit == 0 && !matches!(config >> 28 & 7, 0 | 3)) || crate::lighting::shadow_unit(registers, unit);
+    // a buffer drawn into is the GPU's, not a pack's picture
+    let mut replacement = replacement.filter(|_| drawn.is_none());
+    if cache.upscale != TextureUpscale::Off && replacement.is_none() && drawn.is_none() && linear && !lookup && !reads_normals(registers, unit) {
+        // blended as they are over what is there, not by their alpha
+        let added = registers[REG_COLOR_OPERATION] & 0x100 != 0 && registers[REG_BLEND_FUNC] >> 16 & 0xF == 1 && registers[REG_BLEND_FUNC] >> 20 & 0xF != 0;
+        replacement = cache.upscaled(key, [wrap_s, wrap_t], !added);
+    }
     Some(BoundTexture {
         texels,
         drawn,
-        linear: config & 0x2 != 0,
-        wrap_t: Wrap::from_raw(config >> 8),
-        wrap_s: Wrap::from_raw(config >> 12),
+        linear,
+        wrap_t,
+        wrap_s,
         width,
         height,
         // the border color register comes first in each unit's block, RGBA8
         border: registers[base].to_le_bytes().map(|c| c as f32 / 255.0),
-        // a buffer drawn into is the GPU's, not a pack's picture
-        replacement: replacement.filter(|_| drawn.is_none()),
+        replacement,
         levels,
         lod: Lod::read(registers, base, levels),
+        lookup,
     })
+}
+
+/// whether a unit's texture is directions rather than colors: lighting
+/// bends the surface by it, or a combiner stage takes a dot product of it.
+fn reads_normals(registers: &[u32], unit: usize) -> bool {
+    crate::lighting::bump_unit(registers, unit)
+        || [0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8].into_iter().any(|stage| {
+            let source = |input: u32| registers[stage] >> (input * 4) & 0xF;
+            matches!(registers[stage + 2] & 0xF, 6 | 7) && (0..2).any(|input| source(input) == 3 + unit as u32)
+        })
 }
 
 /// a texture unit's texture as rows of a color buffer, when it is on and in
@@ -4124,6 +4228,7 @@ mod tests {
             replacement: None,
             levels: 1,
             lod: Lod::default(),
+            lookup: false,
         };
         let white = [1.0; 4];
         assert_eq!(texture(Wrap::ClampToBorder).texel(0, -1, 3), RED);
@@ -4193,6 +4298,227 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// draws a 64x64 RGBA8 texture, its smaller sizes averaged after it,
+    /// over a 64x64 target, so many times across and down, and gives the red
+    /// of each pixel, by rows of memory.
+    #[cfg(feature = "vulkan")]
+    fn drawn_times(resources: &mut Resources, [across, down]: [f32; 2], parameters: u32, levels: u32, texel: impl Fn(u32, u32) -> u8) -> Vec<u8> {
+        const TEXTURE: u32 = 0x10_0000;
+        const TARGET: u32 = 0x20_0000;
+        let mut memory = ConsoleMemory::default();
+        let mut size = 64;
+        let mut texels: Vec<u8> = (0..size * size).map(|i| texel(i % size, i / size)).collect();
+        let mut at = TEXTURE;
+        for _ in 0..levels {
+            for (i, &red) in texels.iter().enumerate() {
+                let i = i as u32;
+                memory.write(at + crate::format::morton_offset(i % size, i / size, size, 4), &[0xFF, 0, 0, red]);
+            }
+            at += size * size * 4;
+            size /= 2;
+            let wide = |x: u32, y: u32| texels[(y * size * 2 + x) as usize] as u32;
+            texels = (0..size * size)
+                .map(|i| (i % size * 2, i / size * 2))
+                .map(|(x, y)| ((wide(x, y) + wide(x + 1, y) + wide(x, y + 1) + wide(x + 1, y + 1)) / 4) as u8)
+                .collect();
+        }
+        let mut registers = target_registers();
+        registers[REG_VIEWPORT_WIDTH] = float24(32.0);
+        registers[REG_VIEWPORT_HEIGHT] = float24(32.0);
+        registers[REG_COLOR_BUFFER_ADDRESS] = TARGET >> 3;
+        registers[REG_FRAMEBUFFER_DIMENSIONS] = 64 | (63 << 12) | 1 << 24;
+        registers[REG_TEXTURE_CONFIG] = 1;
+        registers[REG_TEXTURE0_DIMENSIONS] = 64 | (64 << 16);
+        registers[REG_TEXTURE0_ADDRESS] = TEXTURE >> 3;
+        // repeating both ways
+        registers[REG_TEXTURE0_PARAMETERS] = parameters | 2 << 8 | 2 << 12;
+        registers[REG_TEXTURE0_LOD] = (levels - 1) << 16;
+        registers[0x0C0] = 0x3 | (0x3 << 16);
+        for stage in [0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8] {
+            registers[stage] = 0xF | (0xF << 16);
+        }
+        let quad: Vec<Vertex> = [[-1.0, -1.0, 0.0, 0.0], [3.0, -1.0, 2.0 * across, 0.0], [-1.0, 3.0, 0.0, 2.0 * down]]
+            .into_iter()
+            .map(|[x, y, u, v]| Vertex {
+                clip: [x, y, -0.5, 1.0],
+                color: [1.0; 4],
+                texcoords: [[u, v], [0.0; 2], [0.0; 2]],
+                quaternion: [0.0, 0.0, 0.0, 1.0],
+                view: [0.0; 3],
+                texcoord0_w: 1.0,
+            })
+            .collect();
+        rasterize_shaded(&registers, &mut memory, resources, &quad);
+        let hardware = resources.hardware.as_mut().unwrap();
+        hardware.flush(&mut memory).unwrap();
+        // each a frame with its own time to upload in
+        hardware.refresh_done();
+        (0..64 * 64)
+            .map(|i| {
+                let mut raw = [0; 4];
+                memory.read(TARGET + crate::format::morton_offset(i % 64, i / 64, 64, 4), &mut raw);
+                ColorFormat::Rgba8.decode(&raw)[0]
+            })
+            .collect()
+    }
+
+    /// how far apart the darkest and the brightest are.
+    #[cfg(feature = "vulkan")]
+    fn contrast(pixels: &[u8]) -> u8 {
+        pixels.iter().max().unwrap() - pixels.iter().min().unwrap()
+    }
+
+    /// anisotropic filtering keeps the stripes of a texture squeezed along
+    /// them, which its smaller sizes blur away, evens out the rows of one
+    /// without smaller sizes, and leaves a point sampled texture alone.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn anisotropic_filtering_keeps_what_is_not_squeezed() {
+        let drawn = |samples: f32, parameters: u32, levels: u32, texel: fn(u32, u32) -> u8| {
+            let mut hardware = hardware::Hardware::new().ok()?;
+            if hardware.device_anisotropy() < samples {
+                return None;
+            }
+            hardware.anisotropy = samples;
+            let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+            Some(drawn_times(&mut resources, [1.0, 8.0], parameters, levels, texel))
+        };
+        const LINEAR: u32 = 0x2 | 0x4 | 1 << 24;
+        let stripes = |x: u32, _: u32| if x & 2 == 0 { 0 } else { 255 };
+        let Some(sharp) = drawn(16.0, LINEAR, 4, stripes) else { return };
+        let blurred = drawn(1.0, LINEAR, 4, stripes).unwrap();
+        assert!(contrast(&blurred) < 8 && contrast(&sharp) > 200, "{} and {}", contrast(&blurred), contrast(&sharp));
+        // one size only, noise from row to row
+        let rows = |_: u32, y: u32| (y.wrapping_mul(0x9E37_79B1) >> 24) as u8;
+        let (plain, even) = (drawn(1.0, LINEAR, 1, rows).unwrap(), drawn(16.0, LINEAR, 1, rows).unwrap());
+        assert!(contrast(&even) <= contrast(&plain), "{} without, {} with", contrast(&plain), contrast(&even));
+        assert_eq!(drawn(1.0, 0, 4, stripes), drawn(16.0, 0, 4, stripes));
+    }
+
+    /// a texture upscaled takes its place once it is ready, looks as it did
+    /// from a distance, and never comes without room for it.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn an_upscaled_texture_takes_its_place_when_ready() {
+        const LINEAR: u32 = 0x2 | 0x4 | 1 << 24;
+        // a slanted edge, which upscaled has no steps
+        let slanted = |x: u32, y: u32| if x * 2 > y + 17 { 230 } else { 20 };
+        let (near, far) = ([0.25; 2], [3.0; 2]);
+        let start = |upscale: TextureUpscale, budget: Option<u64>| {
+            let mut hardware = hardware::Hardware::new().ok()?;
+            hardware.upscaled_budget = budget.unwrap_or(hardware.upscaled_budget);
+            let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+            resources.textures.set_upscale(upscale);
+            Some(resources)
+        };
+        for levels in [1, 4] {
+            let Some(mut off) = start(TextureUpscale::Off, None) else { return };
+            let plain = [near, far].map(|times| drawn_times(&mut off, times, LINEAR, levels, slanted));
+            for upscale in [TextureUpscale::Smooth, TextureUpscale::Crisp] {
+                let mut resources = start(upscale, None).unwrap();
+                assert!(drawn_times(&mut resources, near, LINEAR, levels, slanted) == plain[0], "the texture itself draws at once");
+                let began = std::time::Instant::now();
+                let upscaled = loop {
+                    let drawn = drawn_times(&mut resources, near, LINEAR, levels, slanted);
+                    if drawn != plain[0] {
+                        break drawn;
+                    }
+                    assert!(began.elapsed().as_secs() < 10, "{upscale:?} never came");
+                };
+                // crisp has fewer pixels in between the edge's two sides
+                let between = |pixels: &[u8]| pixels.iter().filter(|red| (30..220).contains(*red)).count();
+                let narrower = |pixels: &[u8]| upscale == TextureUpscale::Smooth || between(pixels) < between(&plain[0]) * 3 / 4;
+                assert!(narrower(&upscaled), "{} against {}", between(&upscaled), between(&plain[0]));
+                let distant = drawn_times(&mut resources, far, LINEAR, levels, slanted);
+                if levels > 1 {
+                    assert!(distant.iter().zip(&plain[1]).all(|(a, b)| a.abs_diff(*b) <= 2), "{upscale:?} from a distance");
+                }
+                // nor where the game samples points
+                assert!(drawn_times(&mut resources, near, 0, levels, slanted) == drawn_times(&mut off, near, 0, levels, slanted));
+                // with anisotropic filtering on top
+                let hardware = resources.hardware.as_mut().unwrap();
+                hardware.anisotropy = hardware.device_anisotropy();
+                assert!(narrower(&drawn_times(&mut resources, near, LINEAR, levels, slanted)));
+
+                let mut without_room = start(upscale, Some(1 << 10)).unwrap();
+                for _ in 0..30 {
+                    assert!(drawn_times(&mut without_room, near, LINEAR, levels, slanted) == plain[0]);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        }
+    }
+
+    /// textures upscaled keep to their room, and one drawn no longer makes
+    /// way for another.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn upscaled_textures_keep_to_their_room() {
+        let Ok(mut hardware) = hardware::Hardware::new() else { return };
+        // room for two at twice 64x64 and their own size
+        const BUDGET: u64 = 170_000;
+        hardware.upscaled_budget = BUDGET;
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        resources.textures.set_upscale(TextureUpscale::Crisp);
+        for step in 0..5u32 {
+            // another texture in the place of the last
+            resources.textures.forget();
+            let slanted = |x: u32, y: u32| if x * 2 > y + 17 + step * 4 { 230 } else { 20 };
+            let plain = drawn_times(&mut resources, [0.25; 2], 0x2, 1, slanted);
+            let began = std::time::Instant::now();
+            while drawn_times(&mut resources, [0.25; 2], 0x2, 1, slanted) == plain {
+                assert!(began.elapsed().as_secs() < 10, "texture {step} never came");
+            }
+            assert!(resources.hardware.as_ref().unwrap().upscaled_bytes <= BUDGET);
+        }
+    }
+
+    /// the pack's picture comes first, and a texture that keeps changing is
+    /// left alone until it has stayed the same for a while, longer each time.
+    #[test]
+    fn changing_textures_and_those_in_the_pack_are_not_upscaled() {
+        let key = (0x1000, TextureFormat::Rgba8, 16, 16, 1);
+        let wraps = [Wrap::Repeat; 2];
+        let bytes = |seed: u32| (0..1024).map(|i| (i * seed >> 3) as u8).collect::<Vec<u8>>();
+        let mut cache = TextureCache { threaded_lookup: Some(false), ..Default::default() };
+        cache.set_upscale(TextureUpscale::Crisp);
+        cache.begin_list();
+        cache.decoded(key, &bytes(3));
+        let first = cache.upscaled(key, wraps, true).expect("a texture never changed");
+        assert!(Arc::ptr_eq(&first, &cache.upscaled(key, wraps, true).unwrap()), "made once");
+        let clamped = cache.upscaled(key, [Wrap::ClampToEdge; 2], true).unwrap();
+        assert_ne!(first.hash(), clamped.hash());
+        assert_ne!(first.hash(), cache.upscaled(key, wraps, false).unwrap().hash());
+        assert_eq!(clamped.hash(), cache.upscaled(key, [Wrap::ClampToBorder; 2], true).unwrap().hash());
+        for (change, wait) in [(1, 60), (2, 120), (3, 240)] {
+            cache.decoded(key, &bytes(3 + change));
+            for list in 0..wait {
+                assert!(cache.upscaled(key, wraps, true).is_none(), "change {change}, list {list}");
+                cache.begin_list();
+            }
+            assert!(cache.upscaled(key, wraps, true).is_some(), "change {change}");
+        }
+        cache.set_pack(Some(crate::pack::pack_for(&bytes(3), TextureFormat::Rgba8, 16, 16)));
+        assert!(cache.decoded(key, &bytes(3)).1.is_some() && cache.upscaled(key, wraps, true).is_none(), "the pack has it");
+        cache.set_upscale(TextureUpscale::Off);
+        assert!(cache.decoded(key, &bytes(9)).1.is_none());
+    }
+
+    #[test]
+    fn units_read_for_normals_and_shadows_are_told_from_pictures() {
+        let mut registers = target_registers();
+        assert!((0..3).all(|unit| !reads_normals(&registers, unit) && !crate::lighting::shadow_unit(&registers, unit)));
+        // the second stage, the dot product of texture 1 and the primary color
+        (registers[0x0C8], registers[0x0CA]) = (0x4, 0x6);
+        assert_eq!([0, 1, 2].map(|unit| reads_normals(&registers, unit)), [false, true, false]);
+        // lit, normals from texture 2, a shadow from texture 0
+        registers[0x0CA] = 1;
+        registers[crate::lighting::REG_ENABLE] = 1;
+        registers[0x1C3] = 1 << 28 | 2 << 22 | 1;
+        assert_eq!([0, 1, 2].map(|unit| reads_normals(&registers, unit)), [false, false, true]);
+        assert_eq!([0, 1, 2].map(|unit| crate::lighting::shadow_unit(&registers, unit)), [true, false, false]);
     }
 
     /// within a command list memory changes only where draws write, so a
@@ -4522,11 +4848,84 @@ mod tests {
         let top = (0.0, 0.0, 240.0, 400.0);
         let mut registers = target_registers();
         registers[REG_DEPTH_COLOR_MASK] = 1 | 4 << 4;
-        let wide = [top, (0.0, 0.0, 480.0, 400.0), (0.0, 0.0, 400.0, 240.0), (0.0, 0.0, 240.0, 320.0)].map(|viewport| narrows_by(0.8, &registers, viewport));
+        let wide = [top, (0.0, 0.0, 480.0, 400.0), (0.0, 0.0, 400.0, 240.0), (0.0, 0.0, 240.0, 320.0)].map(|viewport| narrows_by(0.8, 1.0, &registers, viewport));
         assert_eq!(wide, [Some((1.0, 0.8)), Some((1.0, 0.8)), Some((0.8, 1.0)), None]);
-        assert_eq!(narrows_by(1.0, &registers, top), None, "the console's shape");
+        assert_eq!(narrows_by(1.0, 1.0, &registers, top), None, "the console's shape");
+        let zoomed = |zoom| [top, (0.0, 0.0, 400.0, 240.0), (0.0, 0.0, 240.0, 320.0)].map(|viewport| narrows_by(0.75, zoom, &registers, viewport));
+        assert_eq!(zoomed(0.5), [Some((0.5, 0.375)), Some((0.375, 0.5)), None], "zoomed out, both ways");
+        assert_eq!(zoomed(1.25), [Some((1.25, 0.9375)), Some((0.9375, 1.25)), None], "zoomed in");
+        assert_eq!(narrows_by(1.0, 1.25, &registers, (0.0, 0.0, 240.0, 320.0)), None, "the bottom screen");
         registers[REG_DEPTH_COLOR_MASK] = 1 | 1 << 4;
-        assert_eq!(narrows_by(0.8, &registers, top), None, "a fade over it");
+        assert_eq!(narrows_by(0.8, 0.8, &registers, top), None, "a fade over it");
+    }
+
+    /// the field of view moves the top screen's vertices in perspective both
+    /// ways, with the widescreen's factor, shaded on the CPU and on the GPU,
+    /// and at 100 percent, in 2D and on the bottom screen nothing.
+    #[test]
+    fn the_field_of_view_scales_the_scenery_both_ways() {
+        let mut unit = ShaderUnit::new();
+        unit.descriptors[0] = 0xF | 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
+        let mov = |destination: u32, source: u32| 0x13 << 26 | destination << 21 | source << 12;
+        unit.program[..3].copy_from_slice(&[mov(0, 0), mov(1, 1), 0x22 << 26]);
+        unit.prepare();
+        // the same quad, its x and y times what the view should do to them
+        let quad = |w: f32, (x, y): (f32, f32)| -> Vec<[Vec4; shader::INPUT_REGISTERS]> {
+            [(-0.5, -0.5), (0.75, -0.5), (0.75, 0.625), (-0.5, -0.5), (0.75, 0.625), (-0.5, 0.625)]
+                .map(|(px, py)| {
+                    let mut input = [shader::ZERO; shader::INPUT_REGISTERS];
+                    input[0] = [px * x * w, py * y * w, -0.5 * w, w];
+                    input[1] = [1.0, px, py, 1.0];
+                    input
+                })
+                .to_vec()
+        };
+        let draw = |gpu: bool, rows: u32, inputs: &[[Vec4; shader::INPUT_REGISTERS]]| {
+            #[allow(unused_mut)]
+            let mut resources = Resources::default();
+            #[cfg(feature = "vulkan")]
+            if gpu {
+                resources.hardware = hardware::Hardware::new().ok();
+            }
+            #[cfg(not(feature = "vulkan"))]
+            let _ = gpu;
+            let mut registers = target_registers();
+            registers[REG_VIEWPORT_WIDTH] = float24(120.0);
+            registers[REG_VIEWPORT_HEIGHT] = float24(rows as f32 / 2.0);
+            registers[REG_COLOR_BUFFER_ADDRESS] = 0x10_0000 >> 3;
+            registers[REG_DEPTH_BUFFER_ADDRESS] = 0x20_0000 >> 3;
+            registers[REG_FRAMEBUFFER_DIMENSIONS] = 240 | ((rows - 1) << 12) | 1 << 24;
+            registers[REG_DEPTH_COLOR_MASK] = 0xF << 8 | 1 | 7 << 4 | 1 << 12;
+            registers[REG_SHADER_OUTPUT_TOTAL] = 2;
+            registers[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+            registers[REG_SHADER_OUTPUT_MAP + 1] = 0x0B0A_0908;
+            registers[REG_VS_OUTPUT_MASK] = 0b11;
+            let mut memory = ConsoleMemory::default();
+            let vertices = Vertices::Unshaded { vertex_shader: &unit, geometry_shader: &ShaderUnit::new(), inputs, order: None };
+            rasterize(&registers, &mut memory, &mut resources, vertices);
+            #[cfg(feature = "vulkan")]
+            if let Some(hardware) = resources.hardware.as_mut() {
+                hardware.flush(&mut memory).unwrap();
+            }
+            let mut bytes = vec![0u8; 240 * rows as usize * 4];
+            memory.read(0x10_0000, &mut bytes);
+            assert!(bytes.iter().any(|&byte| byte != 0), "something drawn");
+            bytes
+        };
+        for gpu in [false, true] {
+            let own = draw(gpu, 400, &quad(2.0, (1.0, 1.0)));
+            for (percent, top_width, factors) in [(100, 400.0, (1.0, 1.0)), (125, 400.0, (0.8, 0.8)), (80, 400.0, (1.25, 1.25)), (125, 500.0, (0.8, 0.8 * 0.8))] {
+                let expected = draw(gpu, 400, &quad(2.0, factors));
+                assert_eq!(expected == own, percent == 100);
+                let (flat, bottom) = (draw(gpu, 400, &quad(1.0, (1.0, 1.0))), draw(gpu, 320, &quad(2.0, (1.0, 1.0))));
+                set_field_of_view(percent);
+                set_wide(top_width);
+                let seen = [draw(gpu, 400, &quad(2.0, (1.0, 1.0))), draw(gpu, 400, &quad(1.0, (1.0, 1.0))), draw(gpu, 320, &quad(2.0, (1.0, 1.0)))];
+                set_field_of_view(100);
+                set_wide(400.0);
+                assert!(seen == [expected, flat, bottom], "{percent} percent at {top_width}, on the GPU {gpu}");
+            }
+        }
     }
 
     /// draws going back and forth between two buffers, with clears between
@@ -7355,5 +7754,291 @@ mod tests {
         assert!(own == plain, "the title's own picture");
         assert!(between == halfway, "the picture in between");
         assert!(own != between);
+    }
+
+    /// frames of the top screen's 3D with ambient occlusion, a floor going
+    /// away from the camera and a box that may stand on it.
+    #[cfg(feature = "vulkan")]
+    struct Occluded {
+        resources: Resources,
+        memory: ConsoleMemory,
+        registers: Vec<u32>,
+        scale: u32,
+    }
+
+    #[cfg(feature = "vulkan")]
+    impl Occluded {
+        const COLOR: u32 = 0x10_0000;
+        const DEPTH: u32 = 0x20_0000;
+        const OUTPUT: u32 = 0x30_0000;
+        const FLOOR: Vec4 = [0.8, 0.8, 0.4, 1.0];
+        const FRONT: Vec4 = [0.4, 0.8, 0.8, 1.0];
+
+        fn new(samples: u32, scale: u32) -> Option<Occluded> {
+            let device = hardware::own_device().ok()?;
+            let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).ok()?;
+            hardware.set_scale(scale);
+            hardware.set_occlusion(samples, 100);
+            let mut registers = target_registers();
+            registers[REG_VIEWPORT_WIDTH] = float24(120.0);
+            registers[REG_VIEWPORT_HEIGHT] = float24(200.0);
+            registers[REG_COLOR_BUFFER_ADDRESS] = Self::COLOR >> 3;
+            registers[REG_DEPTH_BUFFER_ADDRESS] = Self::DEPTH >> 3;
+            registers[REG_FRAMEBUFFER_DIMENSIONS] = 240 | (399 << 12) | 1 << 24;
+            registers[REG_VIEWPORT_DEPTH_RANGE] = float24(-1.0);
+            registers[REG_DEPTHMAP_ENABLE] = 1;
+            registers[REG_DEPTH_COLOR_MASK] = 0xF << 8 | 1 | 6 << 4 | 1 << 12;
+            let resources = Resources { hardware: Some(hardware), ..Default::default() };
+            Some(Occluded { resources, memory: ConsoleMemory::default(), registers, scale: scale.max(1) })
+        }
+
+        fn hardware(&mut self) -> &mut hardware::Hardware {
+            self.resources.hardware.as_mut().unwrap()
+        }
+
+        fn fill(&mut self, addr: u32) {
+            let zeros = vec![0; 240 * 400 * 4];
+            self.memory.write(addr, &zeros);
+            self.hardware().filled(addr, &zeros).unwrap();
+        }
+
+        /// two triangles over four points of the scene, right, up and away,
+        /// through a projection with a near end at 1 and a far one at 100.
+        fn quad(points: [[f32; 3]; 4], color: Vec4) -> Vec<Vertex> {
+            [0, 1, 2, 0, 2, 3]
+                .map(|i| {
+                    let [x, y, away] = points[i];
+                    // held on its side, the screen's up runs along x
+                    let clip = [y / 0.42, x / 0.7, (away - 100.0) / 99.0, away];
+                    Vertex { clip, color, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 3], texcoord0_w: 1.0 }
+                })
+                .to_vec()
+        }
+
+        fn draw(&mut self, vertices: &[Vertex]) {
+            rasterize_shaded(&self.registers, &mut self.memory, &mut self.resources, vertices);
+        }
+
+        fn scene(&mut self, boxed: bool) {
+            self.draw(&Self::quad([[-9.0, -1.0, 1.5], [9.0, -1.0, 1.5], [90.0, -1.0, 90.0], [-90.0, -1.0, 90.0]], Self::FLOOR));
+            if boxed {
+                self.draw(&Self::quad([[-1.0, -1.0, 4.0], [1.0, -1.0, 4.0], [1.0, 0.5, 4.0], [-1.0, 0.5, 4.0]], Self::FRONT));
+            }
+        }
+
+        /// a 2D square over part of the box and the floor.
+        fn flat(&mut self) {
+            let mut registers = self.registers.clone();
+            registers[REG_DEPTH_COLOR_MASK] = 0xF << 8;
+            let vertices: Vec<Vertex> = cover(-0.5, BLUE).into_iter().map(|v| Vertex { clip: [v.clip[0] * 0.25 - 0.4, v.clip[1] * 0.25, -0.5, 1.0], ..v }).collect();
+            rasterize_shaded(&registers, &mut self.memory, &mut self.resources, &vertices);
+        }
+
+        /// the picture a transfer makes of it, and how often it was darkened.
+        fn show(&mut self) -> (Vec<[u8; 4]>, u32) {
+            use crate::format::ColorFormat::Rgba8;
+            let transfer = hardware::Transfer {
+                input: Self::COLOR,
+                output: Self::OUTPUT,
+                input_width: 240,
+                output_width: 240,
+                output_height: 400,
+                copy: (240, 400),
+                scale: (1, 1),
+                flip: false,
+                input_linear: false,
+                output_tiled: false,
+                input_format: Rgba8,
+                output_format: Rgba8,
+            };
+            assert!(self.resources.hardware.as_mut().unwrap().display_transfer(&mut self.memory, &transfer).unwrap());
+            let screen = self.hardware().screen(Self::OUTPUT, (240, 400), 240, Rgba8, &[]).expect("drawn on the GPU");
+            let (pixels, width) = self.hardware().upright_pixels(screen, false).unwrap();
+            assert_eq!(width, 400 * self.scale);
+            (pixels.as_chunks::<4>().0.to_vec(), self.hardware().occluded())
+        }
+
+        fn frame(&mut self, boxed: bool, flat: bool) -> (Vec<[u8; 4]>, u32) {
+            self.fill(Self::COLOR);
+            self.fill(Self::DEPTH);
+            self.scene(boxed);
+            if flat {
+                self.flat();
+            }
+            self.show()
+        }
+    }
+
+    /// screens for a video come a few calls later, as the screen shows them,
+    /// in order and with their own times, large ones made smaller.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn filmed_screens_come_later_in_order() {
+        use crate::format::ColorFormat::Rgba8;
+        for scale in [1, 2, 4] {
+            let Some(mut scene) = Occluded::new(0, scale) else { return };
+            let cpu = (std::sync::Arc::new(vec![9u8; 16]), 2, 2);
+            let (mut shown, mut filmed) = (Vec::new(), Vec::new());
+            for at in 0..12u64 {
+                if at < 8 {
+                    // the picture changes each time
+                    shown.push(scene.frame(at % 2 == 0, at % 3 == 0).0);
+                }
+                let screen = scene.hardware().screen(Occluded::OUTPUT, (240, 400), 240, Rgba8, &[]).unwrap();
+                let image = scene.hardware().screen_image(screen).unwrap().unwrap();
+                filmed.extend(scene.hardware().film(at, [Ok(image), Err(cpu.clone())]).unwrap());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(filmed.len() >= 9, "{} at {scale}x", filmed.len());
+            for (expected, (at, [top, bottom])) in filmed.into_iter().enumerate() {
+                assert_eq!((at, &bottom), (expected as u64, &cpu));
+                assert_eq!((top.1, top.2), if scale == 1 { (400, 240) } else { (800, 480) });
+                let whole = &shown[(at as usize).min(7)];
+                if scale < 4 {
+                    assert!(*top.0 == *whole.as_flattened(), "picture {at} at {scale}x");
+                } else {
+                    for (n, pixel) in top.0.as_chunks::<4>().0.iter().enumerate() {
+                        let (x, y) = (n % 800 * 2, n / 800 * 2);
+                        for c in 0..3 {
+                            let sum: u32 = [0, 1, 1600, 1601].iter().map(|by| u32::from(whole[y * 1600 + x + by][c])).sum();
+                            assert!((sum / 4).abs_diff(u32::from(pixel[c])) <= 1, "picture {at} at {x} {y}");
+                        }
+                    }
+                }
+            }
+            scene.hardware().film_end().unwrap();
+            assert_eq!(scene.hardware().film(0, [Err(cpu.clone()), Err(cpu)]).unwrap().map(|filmed| filmed.0), None);
+        }
+    }
+
+    /// a box on a floor darkens where they meet and nowhere else, a floor
+    /// alone nowhere, and what is drawn flat over the scene keeps its colors.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn occlusion_darkens_contacts_alone() {
+        for scale in [1, 3] {
+            for samples in [6, 12] {
+                let (Some(mut off), Some(mut on)) = (Occluded::new(0, scale), Occluded::new(samples, scale)) else { return };
+                let (plain, ran) = off.frame(false, false);
+                assert_eq!(ran, 0);
+                assert!(on.frame(false, false) == (plain, 1), "a flat floor, {samples} samples at {scale}x");
+
+                let (plain, _) = off.frame(true, false);
+                let (seen, ran) = on.frame(true, false);
+                assert_eq!(ran, 2);
+                if let Some(path) = std::env::var_os("ZAKURO_OCCLUSION_PICTURE") {
+                    let file = std::fs::File::create(std::path::Path::new(&path).join(format!("{samples}-{scale}x.png"))).unwrap();
+                    let mut encoder = png::Encoder::new(file, 400 * scale, 240 * scale);
+                    encoder.set_color(png::ColorType::Rgba);
+                    encoder.write_header().unwrap().write_image_data(seen.as_flattened()).unwrap();
+                }
+                let (width, height, n) = (400 * scale as usize, 240 * scale as usize, scale as usize);
+                let front = |x: usize, y: usize| plain[y * width + x][0] == 102;
+                let mut darker = 0;
+                for y in 0..height {
+                    for x in 0..width {
+                        let (before, after) = (plain[y * width + x], seen[y * width + x]);
+                        assert!(after[..3].iter().zip(&before).all(|(a, b)| a <= b) && after[3] == before[3], "nothing gets lighter");
+                        darker += (before[1] - after[1] > 25) as u32;
+                        if before != after {
+                            // both the floor and the box are near
+                            let near = 13 * n;
+                            let around = |other: bool| (0..=near).any(|d| [(d, 0), (0, d), (d, d)].iter().flat_map(|&(dx, dy)| [(x + dx, y + dy), (x.wrapping_sub(dx), y.wrapping_sub(dy)), (x + dx, y.wrapping_sub(dy)), (x.wrapping_sub(dx), y + dy)]).any(|(x, y)| x < width && y < height && front(x, y) == other));
+                            assert!(around(true) && around(false), "{x} {y} away from the contact, {before:?} to {after:?}");
+                        }
+                    }
+                }
+                assert!(darker as usize > 200 * n * n, "{darker} pixels darker, {samples} samples at {scale}x");
+
+                let (plain, _) = off.frame(true, true);
+                let (over, ran) = on.frame(true, true);
+                assert_eq!(ran, 3);
+                let blue = |pixel: &[u8; 4]| *pixel == [0, 0, 255, 255];
+                assert!(plain.iter().filter(|pixel| blue(pixel)).count() > 1000 * n * n);
+                for ((plain, seen), over) in plain.iter().zip(&seen).zip(&over) {
+                    assert_eq!(over, if blue(plain) { plain } else { seen });
+                }
+            }
+        }
+    }
+
+    /// a frame whose scene is not sure to be a new one, or to have ended
+    /// where it seems to, stays as it was drawn.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn occlusion_leaves_doubtful_frames_alone() {
+        let Some(mut on) = Occluded::new(6, 1) else { return };
+        let (first, ran) = on.frame(true, true);
+        assert_eq!(ran, 1);
+        // the same picture shown again, and drawn over without clearing its
+        // depth, darkens no further
+        assert!(on.show() == (first.clone(), 1));
+        on.scene(true);
+        assert_eq!(on.show().1, 1);
+        // a 3D interface over the flat one is part of no scene
+        on.fill(Occluded::DEPTH);
+        on.scene(true);
+        on.flat();
+        on.fill(Occluded::DEPTH);
+        on.scene(true);
+        assert_eq!(on.show().1, 2);
+        // one drawn flat, though it tests depth
+        let own = on.registers.clone();
+        on.fill(Occluded::DEPTH);
+        for (z, color) in [(-0.2, RED), (-0.6, GREEN)] {
+            on.draw(&cover(z, color));
+        }
+        assert_eq!(on.show().1, 2);
+        // and a w-buffer, or a second depth map within the scene
+        for (register, value) in [(REG_DEPTHMAP_ENABLE, 0), (REG_VIEWPORT_DEPTH_RANGE, float24(-1.5))] {
+            on.fill(Occluded::DEPTH);
+            if register == REG_VIEWPORT_DEPTH_RANGE {
+                on.scene(false);
+            }
+            on.registers[register] = value;
+            on.scene(true);
+            assert_eq!(on.show().1, 2);
+            on.registers = own.clone();
+        }
+        assert!(on.frame(true, true) == (first, 3), "and the next frame has it again");
+    }
+
+    /// the picture in between gets the same as the title's own.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn occlusion_darkens_the_picture_in_between() {
+        let Some(mut on) = Occluded::new(12, 1) else { return };
+        on.hardware().set_twins(true);
+        on.fill(Occluded::COLOR);
+        on.fill(Occluded::DEPTH);
+        for pass in [Pass::Twinned, Pass::Twin] {
+            on.hardware().pass = pass;
+            on.draw(&Occluded::quad([[-9.0, -1.0, 1.5], [9.0, -1.0, 1.5], [90.0, -1.0, 90.0], [-90.0, -1.0, 90.0]], Occluded::FLOOR));
+        }
+        on.hardware().pass = Pass::Real;
+        on.draw(&Occluded::quad([[-1.0, -1.0, 4.0], [1.0, -1.0, 4.0], [1.0, 0.5, 4.0], [-1.0, 0.5, 4.0]], Occluded::FRONT));
+        on.flat();
+        let (own, ran) = on.show();
+        let screen = on.hardware().screen(Occluded::OUTPUT, (240, 400), 240, crate::format::ColorFormat::Rgba8, &[]).unwrap();
+        let (between, _) = on.hardware().upright_pixels(screen, true).unwrap();
+        assert_eq!(ran, 1);
+        assert!(own.as_flattened() == between);
+        let mut plain = Occluded::new(0, 1).unwrap();
+        assert!(own != plain.frame(true, true).0);
+    }
+
+    /// how long the GPU takes for it, run with --ignored --nocapture.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "a measurement"]
+    fn occlusion_speed() {
+        for scale in [1, 3] {
+            for samples in [0, 6, 12] {
+                let Some(mut on) = Occluded::new(samples, scale) else { return };
+                on.frame(true, true);
+                let time = on.hardware().occlusion_time(200);
+                eprintln!("{} at {scale}x, {samples} samples: {:.3} ms", on.hardware().name(), time.as_secs_f64() * 1000.0 / 200.0);
+            }
+        }
     }
 }

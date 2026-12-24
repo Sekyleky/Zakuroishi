@@ -28,7 +28,7 @@ layout(push_constant) uniform Crop {
     vec4 right_bounds;
 #endif
     // the picture effect, 0 none, 1 sharpen, 2 vivid colours, 3 scanlines,
-    // 4 smooth edges, and how strongly it applies, 0 to 1
+    // 4 smooth edges, 5 upscaled, and how strongly it applies, 0 to 1
     int fx;
     float fx_strength;
 } crop;
@@ -78,11 +78,71 @@ vec3 tap(sampler2D image, vec4 bounds, vec2 at) {
     return textureLod(image, clamp(at, bounds.xy, bounds.zw), 0.0).rgb;
 }
 
+// a screen drawn bigger than its pixels with its edges kept: how the light
+// changes across the four texels around says which way an edge runs, and the
+// twelve texels nearest are weighed by a kernel drawn out along it and
+// narrow across it, whose dips below zero sharpen. kept between the four
+// texels, so that nothing glows around an edge.
+vec3 upscaled(sampler2D image, vec4 bounds, vec2 at) {
+    vec2 size = vec2(textureSize(image, 0));
+    vec2 centred = at * size - 0.5;
+    vec2 first = floor(centred);
+    vec2 f = centred - first;
+    vec3 texels[16];
+    float light[16];
+    for (int i = 0; i < 16; i++) {
+        // all but the corners of four by four
+        if ((0x9009 >> i & 1) == 0) {
+            texels[i] = tap(image, bounds, (first + vec2(i & 3, i >> 2) - 0.5) / size);
+            light[i] = luma(texels[i]);
+        }
+    }
+    vec3 slopes = vec3(0.0);
+    for (int y = 0; y < 2; y++) {
+        for (int x = 0; x < 2; x++) {
+            int i = y * 4 + x + 5;
+            vec2 slope = vec2(light[i + 1] - light[i - 1], light[i + 4] - light[i - 4]);
+            slopes += (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y) * vec3(slope.x * slope.x, slope.y * slope.y, slope.x * slope.y);
+        }
+    }
+    // the way across the edge, and how much of an edge it is, 0 to 1
+    float apart = slopes.x - slopes.y;
+    float root = length(vec2(apart, 2.0 * slopes.z));
+    vec2 across = apart >= 0.0 ? vec2(apart + root, 2.0 * slopes.z) : vec2(2.0 * slopes.z, root - apart);
+    float far = length(across);
+    across = far > 1e-9 ? across / far : vec2(1.0, 0.0);
+    float edge = root / (slopes.x + slopes.y + 0.002);
+    vec2 shape = vec2(1.0 + 0.2 * edge, 1.0 / (1.0 + 0.6 * edge));
+    vec3 sum = vec3(0.0);
+    float total = 0.0;
+    for (int i = 0; i < 16; i++) {
+        if ((0x9009 >> i & 1) == 0) {
+            vec2 away = vec2(i & 3, i >> 2) - 1.0 - f;
+            away = vec2(dot(away, across), dot(away, vec2(-across.y, across.x))) * shape;
+            float square = dot(away, away);
+            float window = max(1.0 - 0.25 * square, 0.0);
+            float weight = (1.0 - square) * window * window * window;
+            weight *= weight < 0.0 ? 0.5 + crop.fx_strength : 1.0;
+            sum += weight * texels[i];
+            total += weight;
+        }
+    }
+    vec3 low = min(min(texels[5], texels[6]), min(texels[9], texels[10]));
+    vec3 high = max(max(texels[5], texels[6]), max(texels[9], texels[10]));
+    return clamp(sum / total, low, high);
+}
+
 // the screen as shown, then the picture effect over it. none returns it
 // untouched and samples nothing more. neighbours are a window pixel away, or
 // a texel when the screen is drawn bigger than its pixels, so the effects
 // still find the picture's edges then.
 vec3 picture(sampler2D image, vec4 area, vec4 bounds) {
+    if (crop.fx == 5) {
+        // only one drawn bigger, any other is as with no effect
+        vec2 at = area.xy + uv * area.zw;
+        vec2 covered = fwidth(at) * vec2(textureSize(image, 0));
+        return max(covered.x, covered.y) < 0.99 ? upscaled(image, bounds, at) : shown(image, area, bounds);
+    }
     vec3 c = shown(image, area, bounds);
     float s = crop.fx_strength;
     if (crop.fx == 0 || s <= 0.0) {

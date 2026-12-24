@@ -61,6 +61,8 @@ struct Surface {
     shared: bool,
     settings: Advanced,
     cursor_texture: bool,
+    /// EnlargeScreen is on: configure shows the screens the other way round.
+    enlarged: bool,
     cpu_images: [Option<zakuro_core::Screen>; 3],
 }
 impl Surface {
@@ -81,6 +83,7 @@ impl Surface {
             shared: false,
             settings: settings.clone(),
             cursor_texture: false,
+            enlarged: false,
             cpu_images: [None, None, None],
         };
         surface.configure(settings);
@@ -103,11 +106,13 @@ impl Surface {
         }
     }
     fn configure(&mut self, settings: &Advanced) {
+        let settings = &geometry::enlarged(settings, self.enlarged);
         self.settings = settings.clone();
         self.presenter.set_layout(geometry::layout(settings));
         self.presenter.set_orientation(geometry::orientation(settings));
         self.presenter.set_top_width(settings.top_width);
         zakuro_gpu::raster::set_wide(if settings.widen_3d { settings.top_width } else { 400.0 });
+        zakuro_gpu::raster::set_field_of_view(settings.field_of_view);
         zakuro_gpu::raster::set_late_screens(settings.late_screens);
         self.presenter
             .set_scaling(geometry::filter(settings), settings.integer_scale);
@@ -320,9 +325,7 @@ impl Input {
                         menu |= key.action() == KeyAction::Up;
                         return InputStatus::Handled;
                     }
-                    if settings.binding(code).is_none()
-                        && settings.tilt_button.keycode() != Some(code)
-                    {
+                    if !crate::input::accepts(settings, code) {
                         return InputStatus::Unhandled;
                     }
                     match key.action() {
@@ -331,9 +334,11 @@ impl Input {
                         KeyAction::Down => {
                             self.keys.insert(code);
                             self.latched.insert(code);
+                            self.timed(code, true, key.event_time());
                         }
                         KeyAction::Up => {
                             self.keys.remove(&code);
+                            self.timed(code, false, key.event_time());
                         }
                         _ => return InputStatus::Unhandled,
                     }
@@ -349,7 +354,7 @@ impl Input {
                         self.state.circle_y = -p.axis_value(Axis::Y);
                         self.state.c_stick_x = p.axis_value(Axis::Z);
                         self.state.c_stick_y = -p.axis_value(Axis::Rz);
-                        self.axes.clear();
+                        let before = std::mem::take(&mut self.axes);
                         for (pressed, bit) in [
                             (p.axis_value(Axis::HatX) < -0.5, 21),
                             (p.axis_value(Axis::HatX) > 0.5, 22),
@@ -367,6 +372,12 @@ impl Input {
                             if pressed {
                                 self.axes.insert(bit);
                                 self.latched.insert(bit);
+                                self.timed(bit, true, motion.event_time());
+                            }
+                        }
+                        for &bit in &before {
+                            if !self.axes.contains(&bit) {
+                                self.timed(bit, false, motion.event_time());
                             }
                         }
                     } else if source & u32::from(Source::Touchscreen)
@@ -438,6 +449,63 @@ fn link_room(system: &mut System, room: &zakuro_core::room::Connection, settings
     room.playing(&launch.name);
 }
 
+/// ends the clip being recorded or played and says so; an error when the game did not come back from a playback.
+fn stop_clip(app: &AndroidApp, system: &mut System, why: Option<&str>) -> Result<(), String> {
+    let playing = system.plays_clip();
+    match system.stop_clip() {
+        Ok(Some(path)) => {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let why = why.map(|why| format!(" It ends here: {why}.")).unwrap_or_default();
+            platform::message(app, &format!("{name} saved.{why}"));
+        }
+        Ok(None) if playing => platform::message(app, &format!("{} Back to your game.", why.unwrap_or("Clip stopped."))),
+        Ok(None) => {}
+        Err(error) if playing => return Err(format!("The game could not go on after the clip: {error}. Your save was not changed.")),
+        Err(error) => platform::message(app, &format!("Clip not saved: {error}.")),
+    }
+    Ok(())
+}
+
+/// both screens at about the console's own size, the picture beside a clip.
+fn clip_picture(system: &mut System) -> (Vec<u8>, u32, u32) {
+    let (top, bottom) = (system.read_screen_scaled(Screen::Top), system.read_screen_scaled(Screen::Bottom));
+    crate::clips::smaller(crate::shot::both_screens((&top.0, top.1, top.2), (&bottom.0, bottom.1, bottom.2)), 400)
+}
+
+/// a video being made: of the clip that plays, with its length in seconds, or of the game as it is played.
+struct Filming {
+    recorder: crate::video::Recorder,
+    clip: Option<f64>,
+}
+
+impl Filming {
+    /// what Game is told, and the percent of the clip.
+    fn state(&self) -> (i32, i32) {
+        self.clip.map_or((1, 0), |clip| (2, ((self.recorder.seconds() / clip * 100.0) as i32).min(100)))
+    }
+
+    /// the app is left: a recording is a video up to here, half a clip is not the clip.
+    fn leave(&mut self) {
+        if self.recorder.runs() {
+            self.recorder.end(self.clip.is_none());
+        }
+    }
+}
+
+/// starts files/videos/<name>.mp4 with the phone's encoders.
+fn film(files: &std::path::Path, name: &str, waits: bool) -> Result<crate::video::Recorder, String> {
+    let folder = files.to_path_buf();
+    crate::video::Recorder::start(crate::video::free_name(files, name), waits, move || crate::video::free_space(&folder), crate::video::Phone::open)
+}
+
+/// both screens at the resolution they are drawn at, without what is only shown over them. it waits for the GPU.
+fn film_pictures(system: &mut System) -> [zakuro_core::Screen; 2] {
+    [Screen::Top, Screen::Bottom].map(|screen| match system.upright_screen(screen, false) {
+        Some(picture) => picture,
+        None => system.read_screen_scaled(screen),
+    })
+}
+
 pub fn run(app: &AndroidApp) -> Result<(), String> {
     // Rayon defaults to one worker per core (8 on Snapdragon 8 Gen 2); idle workers spin in the
     // kernel on the cores the emulation thread needs. Three cover the big cores beside it.
@@ -459,6 +527,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     }
     let _session = bridge::Session::start(app);
     let mut settings = launch.advanced.clone();
+    if settings.rewind && settings.run_ahead {
+        // both note down what memory held before a write; the setting's text says so
+        log::info!("Run-ahead is off while Rewind is on.");
+        settings.run_ahead = false;
+    }
     if settings.run_ahead && (settings.interpolate || settings.frame_generation || settings.dump_textures) {
         platform::message(app, "Run-ahead disabled for interpolation, frame generation or texture dumping.");
         settings.run_ahead = false;
@@ -486,6 +559,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         log::info!("custom driver: TU_DEBUG=sysmem");
     }
     zakuro_gpu::backend::set_renderer_options(settings.renderer_options());
+    zakuro_gpu::raster::set_ambient_occlusion(settings.occlusion_samples(), settings.occlusion_strength as u32);
     // dropped when run returns: the connection first, then the room this device opened
     let (mut _room_server, mut room): (Option<zakuro_core::room::Server>, Option<zakuro_core::room::Connection>) = (None, None);
     // the room settings asked for at start, joined on a thread while the game loads
@@ -496,6 +570,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     // Declared before surfaces/core so custom libraries outlive every Vulkan object.
     let driver = crate::driver::Driver::load(launch.driver.as_ref())?;
     let mut paused = false;
+    // what Game was told of clips, the step of a playback's speed, and where the clips of all games lie
+    let (mut clip_told, mut clip_speed) = (0, 0);
+    // the last moments being written, and their seconds
+    let mut moment: Option<(std::thread::JoinHandle<Result<std::path::PathBuf, String>>, f32)> = None;
+    let files = app.internal_data_path().ok_or("the app has no folder of its own")?;
+    // the video being made, and what Game was told of it
+    let (mut video, mut video_told): (Option<Filming>, _) = (None, (0, 0));
+    crate::clips::forget_parts(&files.join("videos"));
     let (mut keyboard_shown, mut keyboard_refused) = (false, false);
     for axis in [
         Axis::Z,
@@ -514,6 +596,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     // The main presenter while Android has taken its window away (app switch).
     let mut parked: Option<Surface> = None;
     let mut system: Option<System> = None;
+    // resume.state is still to be loaded; GAME_FRAMES when the game started, and whether it has drawn since
+    let (mut resume, mut frames_at_start, mut drawn) = (launch.resume, 0u64, false);
+    // waits for an open write when dropped, however this function ends
+    let mut writer = crate::storage::Writer::default();
     let mut state_key = String::new();
     let mut hold: Option<Instant> = None;
     let (mut pace_since, mut pace_frames, mut panel_outruns_60) = (Instant::now(), 0u32, false);
@@ -631,6 +717,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         s.presenter.detach_surface();
                         parked = Some(s);
                     }
+                    if let Some(film) = &mut video {
+                        film.leave();
+                    }
                     audio = None;
                     input = Input::default();
                     bridge::clear_input();
@@ -664,6 +753,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
                 MainEvent::Pause | MainEvent::Stop => {
                     resumed = false;
+                    if let Some(film) = &mut video {
+                        film.leave();
+                    }
                     audio = None;
                     input = Input::default();
                     bridge::clear_input();
@@ -673,6 +765,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     surface = None;
                     parked = None;
                     audio = None;
+                }
+                MainEvent::LowMemory => {
+                    if let Some(system) = &mut system {
+                        log::warn!("low memory, the points to rewind to go");
+                        system.forget_points();
+                    }
                 }
                 MainEvent::InputAvailable => input.read(app, surface.as_ref(), &settings),
                 MainEvent::RedrawNeeded { .. } => {
@@ -734,8 +832,111 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         for command in bridge::pending() {
             if let Some(system) = &mut system {
                 system.discard_prediction()?;
+                if system.plays_clip() {
+                    match command {
+                        Command::Restart => stop_clip(app, system, None)?,
+                        Command::Save(_) | Command::Load(_) | Command::ReloadCheats | Command::JoinRoom | Command::Rewind | Command::Clip(0 | 1 | 4) => {
+                            platform::message(app, "Stop the clip first.");
+                            continue;
+                        }
+                        _ => {}
+                    }
+                } else if system.records_clip() {
+                    match command {
+                        Command::Restart => stop_clip(app, system, Some("the game restarts"))?,
+                        Command::Load(_) => stop_clip(app, system, Some("a state was loaded"))?,
+                        Command::ReloadCheats => stop_clip(app, system, Some("the cheats changed"))?,
+                        _ => {}
+                    }
+                }
             }
             match command {
+                Command::Clip(slot) => {
+                    let Some(system) = &mut system else {
+                        platform::message(app, "Game has not started yet");
+                        continue;
+                    };
+                    match slot {
+                        0 if system.records_clip() => stop_clip(app, system, None)?,
+                        0 => {
+                            let id = system.title.as_ref().map_or(0, |title| title.program_id());
+                            let path = crate::clips::free_name(&crate::clips::folder(&files, id), "Clip");
+                            let picture = clip_picture(system);
+                            match system.record_clip(&path, &state_key) {
+                                Ok(()) => {
+                                    std::thread::spawn(move || {
+                                        if let Err(error) = crate::clips::write_picture(&path, picture) {
+                                            log::warn!("clip picture: {error}");
+                                        }
+                                    });
+                                }
+                                Err(error) => platform::message(app, &format!("Not recording: {error}.")),
+                            }
+                        }
+                        1 if !settings.rewind => platform::message(app, "Turn on Rewind in this game's settings to save the last moments."),
+                        1 if moment.is_some() => platform::message(app, "The last moments are still being saved."),
+                        1 => {
+                            let id = system.title.as_ref().map_or(0, |title| title.program_id());
+                            let path = crate::clips::free_name(&crate::clips::folder(&files, id), "Moment");
+                            let picture = clip_picture(system);
+                            match system.last_moments(&path, &state_key) {
+                                Ok((seconds, write)) => {
+                                    let write = move || {
+                                        let path = write()?;
+                                        if let Err(error) = crate::clips::write_picture(&path, picture) {
+                                            log::warn!("clip picture: {error}");
+                                        }
+                                        Ok(path)
+                                    };
+                                    match std::thread::Builder::new().name("moment".into()).spawn(write) {
+                                        Ok(thread) => moment = Some((thread, seconds)),
+                                        Err(error) => platform::message(app, &format!("Not saved: {error}.")),
+                                    }
+                                }
+                                Err(error) => platform::message(app, &format!("Not saved: {error}.")),
+                            }
+                        }
+                        4 => {
+                            match &mut video {
+                                Some(film) if film.clip.is_none() && film.recorder.runs() => film.recorder.end(true),
+                                Some(_) => platform::message(app, "Not recording: another video is still being made."),
+                                None if system.gpu.draws_on_gpu() && !system.gpu.shows_directly() => {
+                                    platform::message(app, "Not recording: the screens cannot be read without slowing the game. Restart the game and try again.");
+                                }
+                                None => match film(&files, &launch.name, false) {
+                                    Ok(recorder) => video = Some(Filming { recorder, clip: None }),
+                                    Err(error) => platform::message(app, &format!("Not recording: {error}.")),
+                                },
+                            }
+                            continue;
+                        }
+                        2 | 5 if system.plays_clip() => stop_clip(app, system, None)?,
+                        3 if system.plays_clip() => {
+                            clip_speed = (clip_speed + 1) % crate::clips::SPEEDS.len();
+                            continue;
+                        }
+                        _ => continue,
+                    }
+                    (audio, input) = (None, Input::default());
+                    bridge::clear_input();
+                    next_frame = Instant::now();
+                    slow_watch.ignore_until(next_frame + Duration::from_secs(5));
+                }
+                Command::Rewind if !settings.rewind => platform::message(app, "Turn on Rewind in this game's settings."),
+                Command::Rewind => {
+                    let Some(system) = &mut system else {
+                        platform::message(app, "Game has not started yet");
+                        continue;
+                    };
+                    match system.rewind() {
+                        Ok(seconds) => platform::message(app, &format!("Back {seconds:.0} s.")),
+                        Err(error) => platform::message(app, &format!("Not rewound: {error}.")),
+                    }
+                    (audio, input) = (None, Input::default());
+                    bridge::clear_input();
+                    next_frame = Instant::now();
+                    slow_watch.ignore_until(next_frame + Duration::from_secs(5));
+                }
                 Command::Pause => {
                     paused = true;
                     audio = None;
@@ -759,6 +960,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                             system.cheats = zakuro_core::cheats::load(&zakuro_core::cheats::path(&launch.data, program_id));
                             log::info!("cheats reloaded, {} on", system.cheats.iter().filter(|cheat| cheat.enabled).count());
                             system.cheats.extend(enhancements);
+                            // the points were taken with the old ones
+                            system.forget_points();
                         }
                     }
                 }
@@ -790,6 +993,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     platform::message(app, "Joining the room…");
                 }
                 Command::Restart => {
+                    if let Some(film) = &mut video {
+                        film.leave();
+                    }
                     system = None;
                     if let Some(s) = &mut surface {
                         s.cpu_images = [None, None, None];
@@ -839,6 +1045,20 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     input.finger = None;
                     bridge::clear_input();
                 }
+                Command::SaveResume => {
+                    // still waiting to be loaded, the file is where the player left off: it stays
+                    if let Some(system) = system.as_mut().filter(|_| !resume) {
+                        let id = system.title.as_ref().map(|title| title.program_id()).unwrap_or(0);
+                        let path = crate::storage::resume_path(&launch.data, id, &state_key);
+                        let clip_playing = system.plays_clip();
+                        let in_room = room.is_some() || joining.is_some();
+                        if let Err(error) = crate::storage::save_resume(&mut writer, &path, clip_playing, in_room, drawn, || system.save_state()) {
+                            platform::message(app, &format!("Where you left off not saved: {error}"));
+                        }
+                        next_frame = Instant::now();
+                        slow_watch.ignore_until(next_frame + Duration::from_secs(5));
+                    }
+                }
                 Command::Save(slot) | Command::Load(slot) => {
                     if let Some(system) = &mut system {
                         let id = system
@@ -871,6 +1091,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
             }
         }
+        if let Some(error) = writer.error() {
+            platform::message(app, &format!("Where you left off not saved: {error}"));
+        }
         if zakuro_core::services::host_archive::storage_full() {
             platform::message(app, "No space left: the game could not save. Free some storage and save again.");
         }
@@ -878,11 +1101,117 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             system.discard_prediction()?;
             use zakuro_core::services::nfc;
             let amiibo = nfc::Amiibo::open(std::path::Path::new(&path));
-            if amiibo.is_none() && !path.is_empty() {
+            if system.plays_clip() {
+                platform::message(app, "Stop the clip first.");
+            } else if amiibo.is_none() && !path.is_empty() {
                 platform::message(app, "That file is not an amiibo dump (532, 540 or 572 bytes).");
             } else {
                 nfc::place(system, amiibo);
             }
+        }
+        if let Some((system, path)) = system.as_mut().and_then(|system| Some((system, bridge::clip_picked()?))) {
+            let id = system.title.as_ref().map_or(0, |title| title.program_id());
+            let clip = if joining.is_some() { Err("the game is joining a room".into()) } else if video.is_some() { Err("a video is still being made".into()) } else {
+                crate::clips::inside(&crate::clips::folder(&files, id), std::path::Path::new(&path)).and_then(|path| zakuro_core::clip::Clip::open(&path))
+            };
+            let played = clip.and_then(|clip| {
+                let complete = clip.complete;
+                system.play_clip(clip, &state_key).map(|()| complete)
+            });
+            match played {
+                Ok(true) => {}
+                Ok(false) => platform::message(app, "This clip was cut off, it plays up to there."),
+                Err(error) => {
+                    platform::message(app, &format!("Clip not played: {error}."));
+                    platform::clip_state(app, clip_told);
+                }
+            }
+            clip_speed = 0;
+            (audio, input) = (None, Input::default());
+            bridge::clear_input();
+            next_frame = Instant::now();
+            slow_watch.ignore_until(next_frame + Duration::from_secs(5));
+        }
+        if let Some((system, path)) = system.as_mut().and_then(|system| Some((system, bridge::export_picked()?))) {
+            let id = system.title.as_ref().map_or(0, |title| title.program_id());
+            let clip = if joining.is_some() { Err("the game is joining a room".into()) } else if video.is_some() { Err("another video is still being made".into()) } else {
+                crate::clips::inside(&crate::clips::folder(&files, id), std::path::Path::new(&path)).and_then(|path| Ok((zakuro_core::clip::Clip::open(&path)?, path)))
+            };
+            let started = clip.and_then(|(clip, path)| {
+                let seconds = f64::from(clip.length()) / 60.0;
+                let name = format!("{} - {}", launch.name, path.file_stem().unwrap_or_default().to_string_lossy());
+                system.play_clip(clip, &state_key)?;
+                Ok((name, seconds))
+            });
+            match started {
+                Ok((name, clip)) => match film(&files, &name, true) {
+                    Ok(recorder) => video = Some(Filming { recorder, clip: Some(clip) }),
+                    Err(error) => {
+                        platform::message(app, &format!("Clip not saved as a video: {error}."));
+                        stop_clip(app, system, None)?;
+                    }
+                },
+                Err(error) => {
+                    platform::message(app, &format!("Clip not saved as a video: {error}."));
+                    platform::clip_state(app, clip_told);
+                }
+            }
+            // Game hears of it either way
+            video_told = (-1, 0);
+            (audio, input) = (None, Input::default());
+            bridge::clear_input();
+            next_frame = Instant::now();
+            slow_watch.ignore_until(next_frame + Duration::from_secs(5));
+        }
+        if let Some(film) = &mut video {
+            // stopped from the menu
+            if film.clip.is_some() && !system.as_ref().is_some_and(System::plays_clip) {
+                film.leave();
+            }
+            let result = film.recorder.done();
+            if let Some(system) = system.as_mut().filter(|system| film.clip.is_some() && system.plays_clip() && (result.is_some() || !film.recorder.runs())) {
+                stop_clip(app, system, None)?;
+                (audio, input) = (None, Input::default());
+                bridge::clear_input();
+                next_frame = Instant::now();
+                slow_watch.ignore_until(next_frame + Duration::from_secs(5));
+            }
+            if let Some(result) = result {
+                video = None;
+                if let Some(system) = &mut system {
+                    system.gpu.film_end();
+                }
+                match result {
+                    Ok(Some(done)) => {
+                        if let Some(why) = done.why {
+                            platform::message(app, &format!("The video ends early: {why}."));
+                        }
+                        platform::video_state(app, 3, 100, &done.path.to_string_lossy());
+                        video_told = (3, 100);
+                    }
+                    Ok(None) => platform::message(app, "Video not saved."),
+                    Err(error) => platform::message(app, &format!("Video not saved: {error}.")),
+                }
+            }
+        }
+        let video_now = video.as_ref().map_or((0, 0), Filming::state);
+        if video_told != video_now {
+            video_told = video_now;
+            platform::video_state(app, video_now.0, video_now.1, "");
+        }
+        if let Some((thread, seconds)) = moment.take_if(|(thread, _)| thread.is_finished()) {
+            match thread.join().unwrap_or_else(|_| Err("it stopped halfway".into())) {
+                Ok(path) => {
+                    let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                    platform::message(app, &format!("{name} saved, the last {seconds:.0} s."));
+                }
+                Err(error) => platform::message(app, &format!("The last moments were not saved: {error}.")),
+            }
+        }
+        let clip_now = system.as_ref().map_or(0, |system| if system.records_clip() { 1 } else if system.plays_clip() { 2 } else { 0 });
+        if clip_told != clip_now {
+            clip_told = clip_now;
+            platform::clip_state(app, clip_now);
         }
         // a title waiting on the software keyboard gets an Android text dialog
         if let Some(system) = &mut system {
@@ -898,7 +1227,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
                 keyboard_refused = refused;
             }
-            match system.keyboard_request() {
+            // a clip brings what was typed
+            match system.keyboard_request().filter(|_| !system.plays_clip()) {
                 Some(request) if !keyboard_shown => {
                     platform::show_keyboard(app, request, keyboard_refused);
                     keyboard_shown = true;
@@ -1004,6 +1334,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     }
                 }
             }).map_err(|e| e.to_string())?;
+            loaded.forget_clip_saves();
+            if let Some(title) = &loaded.title {
+                crate::clips::forget_parts(&crate::clips::folder(&files, title.program_id()));
+            }
             if settings.aot && settings.native_mods && !active.state_key.is_empty() {
                 loaded.load_native_mods(&launch.code.with_file_name("mods.so"));
             }
@@ -1033,6 +1367,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             if settings.region >= 0 {
                 loaded.config.region = settings.region as u8;
             }
+            if settings.rewind {
+                log::info!("rewind on, up to {} s back", settings.rewind_seconds);
+                loaded.start_rewind(settings.rewind_seconds as u32)?;
+            }
             // dump_textures: each new texture as a PNG in the app's external folder, which a computer
             // reaches over USB (Android/data/<package>/files), else under the game's data folder
             let base = app.external_data_path().unwrap_or_else(|| launch.data.clone());
@@ -1041,6 +1379,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 log::info!("saving textures to {}", dump.display());
             }
             zakuro_gpu::pack::set_dump_folder(dump);
+            (frames_at_start, drawn) = (zakuro_core::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed), false);
             if let Some(room) = &room {
                 link_room(&mut loaded, room, &room_settings, &launch);
             }
@@ -1180,15 +1519,20 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         if system.gpu.interpolates() != interpolate {
             system.set_interpolation(interpolate);
         }
-        let virtual_input = bridge::input();
+        if let Some(bindings) = bridge::touch_bindings() {
+            input.set_touch_bindings(&mut settings.touch_bindings, bindings);
+        }
+        let mut virtual_input = bridge::input();
         // Java runs them: quick load confirms first, saving takes the thumbnail.
         for hotkey in input.hotkeys(&settings, &virtual_input) {
             platform::hotkey(app, hotkey);
         }
-        if let Some(on) = input.toggle_fast_forward(&settings, &virtual_input) {
+        if let Some(on) = input.toggle_fast_forward(&settings, &virtual_input).filter(|_| !system.plays_clip()) {
             platform::message(app, if on { "Fast-forward on" } else { "Fast-forward off" });
         }
-        let speed = if input.fast_forward(&settings, &virtual_input) { settings.fast_forward_speed } else { settings.speed_limit };
+        // the clip a video is made of plays as fast as it can and without sound
+        let filming = video.as_ref().is_some_and(|film| film.clip.is_some() && film.recorder.runs());
+        let speed = if filming { 0 } else if system.plays_clip() { crate::clips::SPEEDS[clip_speed] } else { input.speed(&settings, &virtual_input) };
         if speed != effective_speed {
             effective_speed = speed;
             slow_watch.ignore_until(Instant::now());
@@ -1201,19 +1545,24 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             platform::start_performance_hints(app, target.as_nanos() as i64);
             log::info!("Fast-forward speed changed: {}%", speed);
         }
+        // with two displays each shows its screen, nothing to enlarge
+        let enlarged = input.enlarge(&settings, &virtual_input, Instant::now()) && second.is_none();
+        if s.enlarged != enlarged {
+            s.enlarged = enlarged;
+            s.configure(&main_view(&settings, second.is_some()));
+        }
         let blow = input.held(&settings, &virtual_input, Binding::Blow);
         if blowing.swap(blow, std::sync::atomic::Ordering::Relaxed) != blow {
             system.discard_prediction()?;
         }
-        let mut configured = input.configured(&settings, &virtual_input, motion);
         if let (Some(external), Some((x, y, width, height))) = (&second, bridge::second_touch()) {
-            configured.touch =
-                geometry::touch(&external.settings, width, height, x, y).or(configured.touch);
+            virtual_input.over = geometry::touch(&external.settings, width, height, x, y);
         }
         if let Some([x, y]) = virtual_input.screen {
             let (width, height) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
-            configured.touch = s.touch(x * width, y * height).or(configured.touch);
+            virtual_input.over = s.touch(x * width, y * height).or(virtual_input.over);
         }
+        let configured = input.configured(&settings, &virtual_input, motion);
         if benchmark_frames == 0 {
             predicted_frames = 0;
             if option_env!("ZAKURO_QA_TRACE").is_some() { qa_prediction_counts = [0; 4]; }
@@ -1225,6 +1574,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         let (outcome, cycles) = system.advance_frame(configured)?;
         let sound = system.take_audio();
+        if let Some(film) = &mut video {
+            film.recorder.add(cycles, system.guest_refresh_rate(), &sound, |at| match filming {
+                true => Some((at, film_pictures(system))),
+                false => system.film(at),
+            });
+        }
         let prediction_eligible = settings.run_ahead && outcome == FrameOutcome::Completed && speed == 100
             && joining.is_none() && (display_paced || Instant::now() >= next_present);
         let prediction_ready = prediction_eligible && run_ahead_budget.ready();
@@ -1269,12 +1624,44 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             retry_audio = Instant::now() + Duration::from_secs(2);
         }
         if let Some(audio) = &audio {
-            audio.push(&sound, if settings.mute { 0.0 } else { settings.volume });
+            audio.push(&sound, if settings.mute || filming { 0.0 } else { settings.volume });
+        }
+        if let Some(why) = system.clip_ended().map(str::to_owned) {
+            let playing = system.plays_clip();
+            if let Some(film) = video.as_mut().filter(|_| filming) {
+                film.recorder.end(true);
+            }
+            stop_clip(app, system, Some(&why))?;
+            if playing {
+                (audio, input) = (None, Input::default());
+                bridge::clear_input();
+                next_frame = Instant::now();
+                slow_watch.ignore_until(next_frame + Duration::from_secs(5));
+                // how the clip's game ended is not how the player's did
+                continue;
+            }
         }
         match outcome {
             FrameOutcome::Completed => {}
             FrameOutcome::Exited => break,
             FrameOutcome::Faulted => return Err(format!("game faulted: {}", system.debug_output)),
+        }
+        // the game's first picture: Java learns that the spot can be kept, and resume.state is
+        // loaded as a slot is into a running game
+        if !drawn && zakuro_core::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed) > frames_at_start {
+            drawn = true;
+            platform::game_drawn(app);
+        }
+        if resume && drawn {
+            resume = false;
+            let id = system.title.as_ref().map(|title| title.program_id()).unwrap_or(0);
+            let path = crate::storage::resume_path(&launch.data, id, &state_key);
+            writer.wait();
+            if let Err(error) = crate::storage::load(&path).and_then(|bytes| system.load_state(&bytes)) {
+                platform::message(app, &format!("Could not continue where you left off: {error}"));
+            }
+            next_frame = Instant::now();
+            slow_watch.ignore_until(next_frame + Duration::from_secs(5));
         }
         let present_start = Instant::now();
         // Under FIFO the display is the cap; a timer gate would drop frames that arrive a hair early.
@@ -1392,7 +1779,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             stats_cycles = 0;
             stats_start = Instant::now();
             // Too slow for 120 means slow motion: show 60 instead until the next start (no flapping).
-            if adaptive_120 && system.guest_refresh_rate() == 120
+            if adaptive_120 && !system.plays_clip() && system.guest_refresh_rate() == 120
                 && slow_watch.drops_to_60(window_start, elapsed, effective_speed, compiled, speed)
             {
                 system.set_guest_refresh_rate(60);

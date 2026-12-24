@@ -36,6 +36,8 @@ impl System {
     /// Called only after committed sound has been drained, before presentation.
     pub fn predict_frame(&mut self) -> Result<bool, String> {
         if self.speculating()
+            || self.clip.is_some()
+            || self.rewind.is_some()
             || self.exited
             || self.broke
             || self.room.is_some()
@@ -93,6 +95,9 @@ impl System {
     /// Advances exactly one authoritative frame, even when the predicted
     /// picture was already presented. Only its committed audio is consumed.
     pub fn advance_frame(&mut self, input: InputState) -> Result<(FrameOutcome, u64), String> {
+        if self.clip.is_some() {
+            return Ok(self.advance_clip(input));
+        }
         if self.prediction.as_ref().is_some_and(|p| p.input == input) {
             let prediction = self.prediction.take().unwrap();
             self.memory.commit_speculation();
@@ -108,9 +113,14 @@ impl System {
             ));
         }
         self.discard_prediction()?;
+        self.before_rewindable(input);
         self.set_input(input);
         let before = self.cpu.cycles;
+        let started = self.rewind.is_some().then(std::time::Instant::now);
         let outcome = self.run_frame();
+        if let Some(started) = started {
+            self.after_rewindable(started.elapsed());
+        }
         Ok((outcome, self.cpu.cycles.saturating_sub(before)))
     }
 

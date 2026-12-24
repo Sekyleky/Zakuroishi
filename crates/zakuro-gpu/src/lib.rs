@@ -20,6 +20,7 @@ pub mod shader;
 pub mod state;
 pub mod tev;
 pub mod texture;
+mod upscale;
 
 use format::ColorFormat;
 pub use interpolation::Matches;
@@ -28,6 +29,7 @@ pub use backend::{layout, place, GpuScreen, Overlay, OverlayMesh, OverlayTexture
 pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
 #[cfg(feature = "vulkan")]
 pub use device::SharedDevice;
+pub use upscale::TextureUpscale;
 #[cfg(feature = "vulkan")]
 pub use raster::hardware::{take_caller_stats, take_wait_stats};
 
@@ -170,6 +172,11 @@ struct Immediate {
 /// a screen's picture, upright RGBA, and twice the scale it is at, see
 /// Gpu::scaled.
 pub type Picture = (std::sync::Arc<Vec<u8>>, u32);
+
+/// a screen for a video, RGBA with its width and height.
+pub type FilmedScreen = (std::sync::Arc<Vec<u8>>, u32, u32);
+/// both screens for a video and when they were asked for.
+pub type Filmed = (u64, [FilmedScreen; 2]);
 
 /// the picture a display transfer left for a screen, drawn scaled by the
 /// host's GPU, to be shown once the GPU finishes it.
@@ -728,6 +735,7 @@ impl Gpu {
         let direct = if hardware.direct() { ", shown straight from the GPU," } else { "" };
         let name = format!("{} at {scale}x{shaded}{direct}", hardware.name());
         self.resources.hardware = Some(hardware);
+        self.resources.textures.set_upscale(backend::renderer_options().map_or(TextureUpscale::Off, |options| options.texture_upscale));
         Ok(name)
     }
 
@@ -835,6 +843,29 @@ impl Gpu {
         #[cfg(not(feature = "vulkan"))]
         let _ = screen;
         None
+    }
+
+    /// takes both screens for a video, where they are on the GPU or as the
+    /// CPU has them, and gives those of an earlier call once the GPU is done
+    /// with them. it never waits for the GPU.
+    pub fn film(&mut self, at: u64, screens: [Result<GpuScreen, FilmedScreen>; 2]) -> Option<Filmed> {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            return hardware.film(at, screens).unwrap_or_else(|error| {
+                log::error!("the GPU could not film the screens, {error}");
+                None
+            });
+        }
+        let [Err(top), Err(bottom)] = screens else { return None };
+        Some((at, [top, bottom]))
+    }
+
+    /// the video is over, what the GPU held for it goes.
+    pub fn film_end(&mut self) {
+        #[cfg(feature = "vulkan")]
+        if let Some(Err(error)) = self.resources.hardware.as_mut().map(|hardware| hardware.film_end()) {
+            log::error!("the GPU could not finish filming, {error}");
+        }
     }
 
     /// a screen's picture or the picture in between, upright RGBA the way

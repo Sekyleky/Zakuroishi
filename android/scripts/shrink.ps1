@@ -20,6 +20,7 @@ $engines = @{ Game = (Get-RustText 'crates/zakuro-android/src'); LowPowerGame = 
 $native = [regex]::Matches($engines.Game, '"([a-z]\w+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 $java = Get-Content -Raw -LiteralPath "$app/Game.java"
 $called = @($native | Where-Object { $java -match "\b$_\s*\(" })
+$called = @($called + 'clipState' + 'gameDrawn' + 'videoState' | Sort-Object -Unique)   # the native side looks them up by name
 if ($called -notcontains 'prepareSaves') { throw 'No native-called Game methods found for the R8 rules' }
 $components = @([regex]::Matches((Get-Content -Raw -LiteralPath $Manifest), '<(?:activity|service|receiver|provider)\s[^>]*?android:name="(?:\.|io\.github\.zakuro\.android\.)(\w+)"') | ForEach-Object { $_.Groups[1].Value })
 $rules = @($components | ForEach-Object { "-keep class io.github.zakuro.android.$_ { <init>(); }" }) +

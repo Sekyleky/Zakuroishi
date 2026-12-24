@@ -79,6 +79,8 @@ pub struct Launch {
     pub console_id: Option<u64>,
     /// local wireless rooms are allowed: the build has the network permission.
     pub rooms: bool,
+    /// load resume.state once the game has drawn.
+    pub resume: bool,
 }
 
 pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
@@ -124,6 +126,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         camera,
         console_id,
         rooms,
+        resume,
     ) = with_activity(app, |env, activity| {
         let intent = env
             .call_method(activity, "getIntent", "()Landroid/content/Intent;", &[])?
@@ -166,6 +169,10 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         let hooks: String = env.get_string(&JString::from(hooks))?.into();
         let key = env.new_string("rooms")?;
         let rooms = env
+            .call_method(&intent, "getBooleanExtra", "(Ljava/lang/String;Z)Z", &[JValue::Object(&key), JValue::Bool(0)])?
+            .z()?;
+        let key = env.new_string("resume")?;
+        let resume = env
             .call_method(&intent, "getBooleanExtra", "(Ljava/lang/String;Z)Z", &[JValue::Object(&key), JValue::Bool(0)])?
             .z()?;
         let key = env.new_string("texture_packs")?;
@@ -216,6 +223,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
             camera,
             console_id,
             rooms,
+            resume,
         ))
     })?;
     let advanced = crate::settings::Advanced::parse(&advanced_json)?;
@@ -271,6 +279,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         camera,
         console_id,
         rooms,
+        resume,
     })
 }
 
@@ -319,12 +328,27 @@ pub fn close_second_display(app: &AndroidApp) {
             .map(|_| ())
     });
 }
+/// the started game has drawn its first picture, so where it is left can be kept.
+pub fn game_drawn(app: &AndroidApp) {
+    let _ = with_activity(app, |env, activity| env.call_method(activity, "gameDrawn", "()V", &[]).map(|_| ()));
+}
 pub fn state_key(app: &AndroidApp, key: &str) {
     java_text(app, "setModStateKey", key);
 }
 pub fn message(app: &AndroidApp, text: &str) {
     log::info!("{text}");
     java_text(app, "showNativeMessage", text);
+}
+/// what Game shows about clips: 0 nothing, 1 recording, 2 playing one.
+pub fn clip_state(app: &AndroidApp, state: i32) {
+    let _ = with_activity(app, |env, activity| env.call_method(activity, "clipState", "(I)V", &[JValue::Int(state)]).map(|_| ()));
+}
+/// what Game shows about videos: 0 nothing, 1 recording one, 2 saving a clip as one, this many percent of it, 3 this one is done.
+pub fn video_state(app: &AndroidApp, state: i32, percent: i32, path: &str) {
+    let _ = with_activity(app, |env, activity| {
+        let path = env.new_string(path)?;
+        env.call_method(activity, "videoState", "(IILjava/lang/String;)V", &[JValue::Int(state), JValue::Int(percent), JValue::Object(&path)]).map(|_| ())
+    });
 }
 /// hands Game the screenshot's RGBA pixels to store in Pictures/Zakuroishi.
 pub fn screenshot(app: &AndroidApp, pixels: &[u8], width: u32, height: u32) {

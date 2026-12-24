@@ -1,4 +1,4 @@
-use crate::settings::{Advanced, Filter, Layout, PictureEffect, ScreenRotation, StereoMode};
+use crate::settings::{Advanced, Filter, InsetCorner, Layout, PictureEffect, ScreenRotation, StereoMode};
 use zakuro_gpu::backend::ScreenOrientation;
 use zakuro_gpu::{ScreenFilter, ScreenLayout, Shown, Stereo, Viewport};
 
@@ -35,6 +35,26 @@ pub fn console(mut settings: Advanced, places: Option<[[f32; 3]; 2]>) -> Advance
     settings
 }
 
+/// the screens with EnlargeScreen on: the small one big and the big one small,
+/// or in a one-screen layout the other screen. stacked and side by side go to
+/// the big-and-small layout with the bottom screen big. with the on-screen
+/// console it is Swap screens, the cut-outs trading pictures; the player's own
+/// custom layout stays as placed.
+pub fn enlarged(settings: &Advanced, on: bool) -> Advanced {
+    let mut result = settings.clone();
+    if on {
+        if settings.layout == Layout::Custom && settings.console.is_none() {
+            return result;
+        }
+        // no small screen to swap with: the other one goes big
+        if matches!(settings.layout, Layout::Stacked | Layout::SideBySide) {
+            result.layout = Layout::LargeTop;
+        }
+        result.swap_screens = !result.swap_screens;
+    }
+    result
+}
+
 pub fn layout(settings: &Advanced) -> ScreenLayout {
     match settings.layout {
         Layout::Stacked => ScreenLayout::Stacked,
@@ -44,6 +64,7 @@ pub fn layout(settings: &Advanced) -> ScreenLayout {
         Layout::LargeTop => ScreenLayout::LargeTop,
         Layout::Hybrid => ScreenLayout::Hybrid,
         Layout::Custom => ScreenLayout::Custom,
+        Layout::Inset => ScreenLayout::Inset,
     }
 }
 pub fn spacing(settings: &Advanced) -> zakuro_gpu::backend::ScreenSpacing {
@@ -51,6 +72,13 @@ pub fn spacing(settings: &Advanced) -> zakuro_gpu::backend::ScreenSpacing {
         gap: settings.screen_gap as f32,
         small: settings.small_screen as f32 / 100.0,
         custom: settings.console.unwrap_or([[settings.top_x, settings.top_y, settings.top_size], [settings.bottom_x, settings.bottom_y, settings.bottom_size]].map(|place| place.map(|percent| percent as f32 / 100.0))),
+        inset: zakuro_gpu::backend::Inset {
+            left: matches!(settings.inset_corner, InsetCorner::TopLeft | InsetCorner::BottomLeft),
+            lower: matches!(settings.inset_corner, InsetCorner::BottomLeft | InsetCorner::BottomRight),
+            size: settings.inset_size as f32 / 100.0,
+            opacity: settings.inset_opacity as f32 / 100.0,
+            ..Default::default()
+        },
     }
 }
 pub fn filter(settings: &Advanced) -> ScreenFilter {
@@ -68,6 +96,7 @@ pub fn effect(settings: &Advanced) -> (zakuro_gpu::PictureEffect, f32) {
         PictureEffect::VividColours => Effect::Vivid,
         PictureEffect::Scanlines => Effect::Scanlines,
         PictureEffect::SmoothEdges => Effect::Smooth,
+        PictureEffect::Upscale => Effect::Upscale,
         PictureEffect::Custom => Effect::Custom,
     };
     (effect, settings.effect_strength as f32 / 100.0)
@@ -115,7 +144,14 @@ pub fn orientation(settings: &Advanced) -> ScreenOrientation {
 }
 pub fn touch(settings: &Advanced, width: u32, height: u32, x: f32, y: f32) -> Option<(u16, u16)> {
     let orientation = orientation(settings);
-    places(settings, width, height, true)
+    let mut drawn = places(settings, width, height, true);
+    // the inset lies over the big screen: what is drawn on top takes the touch
+    if settings.layout == Layout::Inset {
+        drawn.reverse();
+        drawn.retain(|(v, _)| x >= v.x && x < v.x + v.width && y >= v.y && y < v.y + v.height);
+        drawn.truncate(1);
+    }
+    drawn
         .into_iter()
         .find_map(|(v, shown)| {
             (shown == Shown::Bottom)
@@ -402,6 +438,118 @@ mod tests {
             }
         }
         assert!(checked > 300, "{checked}");
+    }
+    #[test]
+    fn enlarging_on_the_console_trades_the_cut_outs_as_swap_screens_does() {
+        // cut-outs: the top screen's above, the bottom screen's below
+        let cut = Some([[0.25, 0.0, 0.5], [0.3, 0.6, 0.4]]);
+        for layout in [Layout::Stacked, Layout::Inset, Layout::Custom] {
+            let shown = console(Advanced { layout, ..Advanced::default() }, cut);
+            let big = enlarged(&shown, true);
+            assert_eq!(big, Advanced { swap_screens: true, ..shown.clone() });
+            let (before, after) = (places(&shown, 1000, 1000, false), places(&big, 1000, 1000, false));
+            assert_eq!((before[0].1, after[0].1), (Shown::Top, Shown::Bottom));
+            assert_eq!((before[1].1, after[1].1), (Shown::Bottom, Shown::Top));
+            // fitted into the other's cut-out with the picture's shape kept
+            for (v, shown) in &after {
+                let width = if *shown == Shown::Bottom { 320.0 } else { 400.0 };
+                assert!((v.width / v.height - width / 240.0).abs() < 0.01, "{v:?}");
+            }
+            // touches follow the bottom screen
+            let middle = |v: &Viewport| (v.x + v.width / 2.0, v.y + v.height / 2.0);
+            let (upper, lower) = (middle(&after[0].0), middle(&after[1].0));
+            assert_eq!(touch(&big, 1000, 1000, upper.0, upper.1), Some((160, 120)));
+            assert_eq!(touch(&big, 1000, 1000, lower.0, lower.1), None);
+            assert_eq!(touch(&shown, 1000, 1000, lower.0, lower.1), Some((160, 120)));
+            // and with Swap screens already on, enlarging puts them back
+            assert!(!enlarged(&big, true).swap_screens);
+        }
+    }
+    #[test]
+    fn enlarging_swaps_the_inset_with_the_big_screen_and_touch_follows() {
+        let inset = Advanced { layout: Layout::Inset, ..Advanced::default() };
+        assert_eq!(enlarged(&inset, false), inset);
+        let big = enlarged(&inset, true);
+        assert_eq!(places(&big, 1280, 720, false)[0].1, Shown::Bottom);
+        assert_eq!(touch(&inset, 1280, 720, 640.0, 360.0), None);
+        assert_eq!(touch(&big, 1280, 720, 640.0, 360.0), Some((160, 120)));
+        for layout in [Layout::Stacked, Layout::SideBySide] {
+            let settings = Advanced { layout, ..Advanced::default() };
+            let big = enlarged(&settings, true);
+            assert_eq!((big.layout, big.swap_screens), (Layout::LargeTop, true));
+        }
+        let custom = Advanced { layout: Layout::Custom, ..Advanced::default() };
+        assert_eq!(enlarged(&custom, true), custom);
+        let top = Advanced { layout: Layout::TopOnly, ..Advanced::default() };
+        assert_eq!(places(&enlarged(&top, true), 1280, 720, false)[0].1, Shown::Bottom);
+    }
+    #[test]
+    fn the_inset_lies_in_its_corner_over_the_big_screen_and_takes_the_touch_there() {
+        // 1280x720: the top screen 1200x720 centred at 40, or the bottom one 960x720 at 160;
+        // the inset 25% of the width, 320 wide
+        for (corner, right, lower) in [
+            (InsetCorner::TopRight, true, false),
+            (InsetCorner::TopLeft, false, false),
+            (InsetCorner::BottomRight, true, true),
+            (InsetCorner::BottomLeft, false, true),
+        ] {
+            for swap_screens in [false, true] {
+                let settings = Advanced { layout: Layout::Inset, inset_corner: corner, inset_size: 25, swap_screens, ..Advanced::default() };
+                let drawn = places(&settings, 1280, 720, false);
+                let (main, inset) = (drawn[0], drawn[1]);
+                let (big, small) = if swap_screens { (Shown::Bottom, Shown::Top) } else { (Shown::Top, Shown::Bottom) };
+                assert_eq!((main.1, inset.1), (big, small), "the inset is drawn last");
+                let height = if swap_screens { 192.0 } else { 240.0 };
+                assert_eq!((inset.0.width, inset.0.height), (320.0, height));
+                assert_eq!((inset.0.x, inset.0.y), (if right { 960.0 } else { 0.0 }, if lower { 720.0 - height } else { 0.0 }));
+                assert_eq!((main.0.y, main.0.height, main.0.width), (0.0, 720.0, if swap_screens { 960.0 } else { 1200.0 }));
+                let inside = touch(&settings, 1280, 720, inset.0.x + 160.5, inset.0.y + height / 2.0);
+                let middle = touch(&settings, 1280, 720, 640.0, 360.0);
+                if swap_screens {
+                    // the top screen's inset covers the bottom one and takes its touches away
+                    assert_eq!((inside, middle), (None, Some((160, 120))));
+                    let under = (inset.0.x.max(main.0.x) + 1.0, inset.0.y + 1.0);
+                    assert!(under.0 < main.0.x + main.0.width);
+                    assert_eq!(touch(&settings, 1280, 720, under.0, under.1), None);
+                } else {
+                    assert_eq!((inside, middle), (Some((160, 120)), None));
+                }
+            }
+        }
+    }
+    #[test]
+    fn the_inset_turns_stretches_and_scales_with_the_rest() {
+        let base = Advanced { layout: Layout::Inset, ..Advanced::default() };
+        // stretched, the big screen is the window; the inset keeps its shape
+        let drawn = places(&Advanced { stretch: true, swap_screens: true, ..base.clone() }, 1280, 720, false);
+        assert_eq!((drawn[0].0.x, drawn[0].0.y, drawn[0].0.width, drawn[0].0.height), (0.0, 0.0, 1280.0, 720.0));
+        assert!((drawn[1].0.width / drawn[1].0.height - 400.0 / 240.0).abs() < 0.01);
+        // whole numbers: 1920x1080 shows the top screen at 4 and the 537 px inset at 1
+        let drawn = places(&Advanced { integer_scale: true, ..base.clone() }, 1920, 1080, false);
+        assert_eq!((drawn[0].0.width, drawn[0].0.height, drawn[1].0.width, drawn[1].0.height), (1600.0, 960.0, 320.0, 240.0));
+        for screen_rotation in [ScreenRotation::Normal, ScreenRotation::Clockwise, ScreenRotation::UpsideDown, ScreenRotation::Counterclockwise] {
+            for stereo in [StereoMode::Off, StereoMode::SideBySide, StereoMode::HalfSideBySide, StereoMode::Anaglyph] {
+                for swap_screens in [false, true] {
+                    let settings = Advanced { screen_rotation, stereo, swap_screens, ..base.clone() };
+                    let name = format!("{screen_rotation:?} {stereo:?} swap {swap_screens}");
+                    let drawn = places(&settings, 1920, 1080, true);
+                    for (v, _) in &drawn {
+                        assert!(v.x >= -0.01 && v.y >= -0.01 && v.x + v.width <= 1920.01 && v.y + v.height <= 1080.01, "{name} {v:?}");
+                    }
+                    for pair in drawn.chunks(2) {
+                        assert!(pair[0].0.width * pair[0].0.height > pair[1].0.width * pair[1].0.height, "{name}: the big one first");
+                    }
+                    for (v, shown) in &drawn {
+                        if *shown == Shown::Bottom {
+                            let (x, y) = point(&settings, *v, [200.5, 150.5]);
+                            let hit = touch(&settings, 1920, 1080, x, y);
+                            // the big bottom screen may be under the inset there
+                            assert!(hit == Some((200, 150)) || (swap_screens && hit.is_none()), "{name}: {hit:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn stretch_fills_display_and_stereo_bottoms_both_accept_touch() {

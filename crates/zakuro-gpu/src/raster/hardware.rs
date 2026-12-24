@@ -107,6 +107,7 @@ use crate::GpuMemory;
 use hasher::{QuickMap, QuickSet};
 
 mod hasher;
+pub(super) mod occlusion;
 
 const SHADE_SPIRV: &[u8] = include_bytes!("../../shaders/shade.vert.spv");
 const VERTEX_SPIRV: &[u8] = include_bytes!("../../shaders/raster.vert.spv");
@@ -367,7 +368,8 @@ pub(super) struct Shading<'a> {
     pub(super) semantics: [u32; 24],
     /// left, bottom, width and height.
     pub(super) viewport: (f32, f32, f32, f32),
-    /// what clip x and y in perspective are multiplied by, for widescreen.
+    /// what clip x and y in perspective are multiplied by, for widescreen
+    /// and the field of view.
     pub(super) narrows: Option<(f32, f32)>,
     /// the face culling register.
     pub(super) cull: u32,
@@ -560,6 +562,28 @@ struct Copying {
     picture: Arc<crate::pack::Picture>,
     used: u64,
 }
+
+/// screens on their way to the host for a video, see film.
+struct Films {
+    /// screens drawn larger than the video are made smaller in it.
+    small: Image,
+    waiting: Vec<Film>,
+}
+
+struct Film {
+    /// room for both screens, one after the other.
+    buffer: Buffer,
+    /// the batch that fills it.
+    batch: u64,
+    /// when it was asked for, none when it is free.
+    at: Option<u64>,
+    screens: [Result<(u32, u32), crate::FilmedScreen>; 2],
+}
+
+/// the most a video shows of each screen.
+const FILM_SIZES: [(u32, u32); 2] = [(800, 480), (640, 480)];
+/// a copy waits for the next batch to go, and for the GPU.
+const FILMS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -1115,9 +1139,10 @@ enum Work {
     Copy,
     Download,
     Barrier,
+    Occlusion,
 }
 
-const WORK_NAMES: [&str; 9] = ["other", "draw", "upload", "clear", "transfer", "capture", "copy", "download", "barrier"];
+const WORK_NAMES: [&str; 10] = ["other", "draw", "upload", "clear", "transfer", "capture", "copy", "download", "barrier", "occlusion"];
 
 /// what the pipeline statistics count, in the order the results come.
 const STATISTICS: vk::QueryPipelineStatisticFlags = vk::QueryPipelineStatisticFlags::from_raw(
@@ -1244,6 +1269,8 @@ struct Replaced {
     width: u32,
     height: u32,
     levels: u32,
+    /// the game's own texture upscaled rather than a pack's picture.
+    upscaled: bool,
 }
 
 impl Replaced {
@@ -1272,6 +1299,9 @@ struct Filtering {
     /// 256ths.
     levels: (u8, u8),
     bias: i16,
+    /// takes several samples along the way a texture seen at an angle is
+    /// squeezed.
+    anisotropic: bool,
 }
 
 impl Filtering {
@@ -1290,6 +1320,12 @@ impl Filtering {
     /// gives, so that one drawn a little smaller than its own size, as at 3
     /// times the console's resolution, stays as sharp as it is.
     fn picture(bound: &BoundTexture, smallest: u32) -> Filtering {
+        let lod = bound.lod;
+        if bound.levels > 1 && bound.replacement.as_ref().is_some_and(|material| material.upscaled_bytes().is_some()) {
+            // the texture's own sizes follow the one twice as large
+            let least = if lod.min == 0 { 0 } else { lod.min + 1 };
+            return Filtering { levels: (least, lod.max + 1), ..Filtering::of(bound) };
+        }
         Filtering {
             minify: bound.linear,
             between: smallest > 0 && bound.linear,
@@ -1306,7 +1342,7 @@ impl Filtering {
 
     /// what a unit that is off samples with.
     const OFF: Filtering =
-        Filtering { magnify: false, minify: false, between: false, s: Wrap::ClampToEdge, t: Wrap::ClampToEdge, levels: (0, 0), bias: 0 };
+        Filtering { magnify: false, minify: false, between: false, s: Wrap::ClampToEdge, t: Wrap::ClampToEdge, levels: (0, 0), bias: 0, anisotropic: false };
 }
 
 /// how long a refresh spends uploading texture pack pictures, and how many
@@ -1329,6 +1365,12 @@ fn replacement_fits(spent: std::time::Duration, uploaded: u64, bytes: u64) -> bo
 fn upload_fits(spent: std::time::Duration, uploaded: u64, bytes: u64, deferred: bool) -> bool {
     spent < REPLACING_TIME && (bytes <= UPLOAD_BYTES.saturating_sub(uploaded) || (uploaded == 0 && deferred))
 }
+
+/// what the game's textures upscaled may take of the GPU's memory together,
+/// and no more than half of what the pictures may, and how many are made or
+/// wait to be uploaded at once.
+const UPSCALED_BYTES: u64 = 512 << 20;
+const UPSCALING_MOST: usize = 16;
 
 /// pictures up to this size are staged in the ring rather than a buffer
 /// of their own, which takes a while to make.
@@ -2027,6 +2069,8 @@ pub struct Hardware {
     samplers: QuickMap<Filtering, vk::Sampler>,
     /// the furthest a sampler's bias reaches, past which a unit's is cut.
     max_bias: f32,
+    /// the most samples anisotropic filtering takes, 1 for none.
+    pub(super) anisotropy: f32,
     ring: Buffer,
     used: u64,
     /// vertex arrays kept across batches, how much of it they take, and
@@ -2055,6 +2099,9 @@ pub struct Hardware {
     /// how many of them may stay, each being memory of its own, of which
     /// some drivers give out 4096 in all.
     replaced_most: usize,
+    /// the bytes of those that are textures upscaled, and the most they may be.
+    pub(super) upscaled_bytes: u64,
+    pub(super) upscaled_budget: u64,
     /// how long this refresh spent uploading them, and how many
     /// bytes it uploaded.
     replacing: (std::time::Duration, u64),
@@ -2073,6 +2120,7 @@ pub struct Hardware {
     spare: Vec<Buffer>,
     /// pictures being copied to staging memory, by hash.
     copying: HashMap<u64, Copying>,
+    films: Option<Films>,
     /// pictures put off for their size, by hash.
     deferred: std::collections::HashSet<u64>,
     /// pictures asked for and not uploaded yet, by hash, with the batch
@@ -2143,6 +2191,8 @@ pub struct Hardware {
     held: Vec<Recorded>,
     renderings: u64,
     draws: u64,
+    /// the ambient occlusion of the top screen's scene, when it is on.
+    occlusion: Option<occlusion::Occlusion>,
     /// the pipelines compiled before, kept on disk between runs, so a
     /// combination of fragment stages seen once does not stall again.
     pipeline_cache: vk::PipelineCache,
@@ -2164,6 +2214,7 @@ impl Hardware {
         let kept_pipelines: Option<Arc<std::path::Path>> = kept_pipelines.map(Into::into);
         let (instance, device, physical, family) = (shared.instance.clone(), shared.device.clone(), shared.physical, shared.family);
         let (logic_ops, statistics, dynamic) = (shared.logic_ops, shared.statistics, shared.dynamic);
+        let most_samples = anisotropy().min(shared.anisotropy);
         // SAFETY: the physical device came from this instance
         let properties = unsafe { instance.get_physical_device_properties(physical) };
         let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -2326,6 +2377,7 @@ impl Hardware {
                 samples: None,
                 samplers: QuickMap::default(),
                 max_bias: properties.limits.max_sampler_lod_bias,
+                anisotropy: most_samples,
                 used: 0,
                 heap: unmade(),
                 heap_used: 0,
@@ -2340,6 +2392,8 @@ impl Hardware {
                 replaced_bytes: 0,
                 // half the GPU's own memory, up to 4 GiB, and a quarter, up
                 // to 2, of an integrated one's, which is the computer's
+                upscaled_bytes: 0,
+                upscaled_budget: UPSCALED_BYTES,
                 replaced_budget: {
                     let heaps = &memory_types.memory_heaps[..memory_types.memory_heap_count as usize];
                     let local = heaps.iter().filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|heap| heap.size);
@@ -2359,6 +2413,7 @@ impl Hardware {
                 picture_heap: std::cell::RefCell::new(Vec::new()),
                 spare: Vec::new(),
                 copying: HashMap::new(),
+                films: None,
                 deferred: std::collections::HashSet::new(),
                 waiting: HashMap::new(),
                 replacing_from: 0,
@@ -2401,6 +2456,7 @@ impl Hardware {
                 held: Vec::new(),
                 renderings: 0,
                 draws: 0,
+                occlusion: occlusion::Occlusion::wanted(&instance, physical, depth_format),
                 pipeline_cache,
                 kept_pipelines,
             };
@@ -3175,7 +3231,7 @@ impl Hardware {
             Some(index) => index,
             None => {
                 let (format, usage, aspect) = surface_image(kind, self.depth_format);
-                let image = self.image(scaled(width, self.scale2), scaled(height, self.scale2), format, usage, aspect)?;
+                let image = self.image(scaled(width, self.scale2), scaled(height, self.scale2), format, usage | self.occlusion_usage(kind), aspect)?;
                 let native = match self.scale2 {
                     2 => None,
                     // scaled on the CPU on its way to and from memory
@@ -3337,7 +3393,7 @@ impl Hardware {
         };
         if self.surfaces[index].twin.is_none() {
             let (format, usage, aspect) = surface_image(kind, self.depth_format);
-            let image = self.image(width, height, format, usage, aspect)?;
+            let image = self.image(width, height, format, usage | self.occlusion_usage(kind), aspect)?;
             self.surfaces[index].twin = Some(image);
         }
         self.mark(Work::Copy, false);
@@ -3586,6 +3642,9 @@ impl Hardware {
             replaced.used = batch;
             return Some((replaced.image.view, replaced.smallest(size)));
         }
+        if material.upscaled_bytes().is_some_and(|bytes| !self.upscales(material, bytes)) {
+            return None;
+        }
         if self.crowded() || batch < self.replacing_from {
             return None;
         }
@@ -3655,7 +3714,9 @@ impl Hardware {
                 material.release();
                 self.waiting.remove(&hash);
                 self.replaced_bytes += bytes;
-                let replaced = Replaced { image, bytes, used: batch, width, height, levels: picture.levels.len() as u32 };
+                let upscaled = material.upscaled_bytes().is_some();
+                self.upscaled_bytes += if upscaled { bytes } else { 0 };
+                let replaced = Replaced { image, bytes, used: batch, width, height, levels: picture.levels.len() as u32, upscaled };
                 let found = (replaced.image.view, replaced.smallest(size));
                 self.replaced.insert(hash, replaced);
                 Some(found)
@@ -3667,6 +3728,18 @@ impl Hardware {
                 None
             }
         }
+    }
+
+    /// whether a texture may be upscaled now: there is something in it to
+    /// upscale, room for it, and not too many on the way already.
+    fn upscales(&mut self, material: &Arc<Material>, bytes: u64) -> bool {
+        if material.broken() {
+            self.waiting.remove(&material.hash());
+            return false;
+        }
+        self.upscaled_bytes + bytes <= self.upscaled_budget.min(self.replaced_budget / 2)
+            && (self.waiting.contains_key(&material.hash())
+                || self.waiting.values().filter(|(material, _)| material.upscaled_bytes().is_some()).count() < UPSCALING_MOST)
     }
 
     /// uploads a picture and its smaller sizes, through the ring when there
@@ -3776,6 +3849,12 @@ impl Hardware {
         }
     }
 
+    /// the most samples the device filters with.
+    #[cfg(test)]
+    pub(super) fn device_anisotropy(&self) -> f32 {
+        self._shared.anisotropy
+    }
+
     /// a sampler for a unit.
     fn sampler(&mut self, filtering: Filtering) -> Result<vk::Sampler, String> {
         if let Some(&sampler) = self.samplers.get(&filtering) {
@@ -3790,6 +3869,8 @@ impl Hardware {
         let filter = |linear: bool| if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
         let between = if filtering.between { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST };
         let info = vk::SamplerCreateInfo::default()
+            .anisotropy_enable(filtering.anisotropic)
+            .max_anisotropy(if filtering.anisotropic { self.anisotropy } else { 0.0 })
             .mag_filter(filter(filtering.magnify))
             .min_filter(filter(filtering.minify))
             .mipmap_mode(between)
@@ -3983,6 +4064,7 @@ impl Hardware {
     /// into.
     pub(crate) fn filled(&mut self, addr: u32, bytes: &[u8]) -> Result<(), String> {
         let end = addr as u64 + bytes.len() as u64;
+        self.occlude_filled(addr, bytes.len() as u32);
         for index in 0..self.surfaces.len() {
             let surface = &self.surfaces[index];
             let size = surface.size() as usize;
@@ -4655,6 +4737,7 @@ impl Hardware {
             }
         };
         let (bottom, top) = (bottom + raise, top + raise);
+        self.occlude_before(memory, draw, (height, raise), rows);
 
         // frame interpolation draws it into the twins of its buffers too, the
         // draw in between where it moved, as it is where its buffers or what
@@ -4706,10 +4789,13 @@ impl Hardware {
                         None => {
                             let (view, picture) = self.texture(bound)?;
                             (views[unit], twin_views[unit]) = (view, view);
-                            match picture {
+                            let filtering = match picture {
                                 Some(smallest) => Filtering::picture(bound, smallest),
                                 None => Filtering::of(bound),
-                            }
+                            };
+                            // where the game blends texels itself, never a drawn buffer
+                            let anisotropic = self.anisotropy > 1.0 && filtering.magnify && filtering.minify && !bound.lookup;
+                            Filtering { anisotropic, ..filtering }
                         }
                     };
                     samplers[unit] = self.sampler(filtering)?;
@@ -5156,6 +5242,9 @@ impl Hardware {
         // the heap starts over before the next draw
         self.arrays.clear();
         self.heap_used = HEAP_SIZE;
+        if let Some(occlusion) = &mut self.occlusion {
+            occlusion.forget();
+        }
         for surface in &mut self.surfaces {
             surface.untwin();
             surface.shadow.clear();
@@ -5289,6 +5378,7 @@ impl Hardware {
         if read_start < output_end && (t.output as u64) < read_end {
             return Ok(false);
         }
+        self.occlude_transferred(t.input);
         self.begin()?;
         // a flush looking one of them up drops what the other had checked
         let (source, target) = loop {
@@ -5867,10 +5957,8 @@ impl Hardware {
             false => self.surfaces[index].upright.is_some(),
         };
         if !made {
-            let mut usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
-            if crate::backend::renderer_options().is_some_and(|options| options.frame_generation) {
-                usage |= vk::ImageUsageFlags::TRANSFER_SRC;
-            }
+            // copied out of for frame generation, a saved picture and a video
+            let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
             self.end_rendering();
             let image = self.image(width, height, COLOR_FORMAT, usage, vk::ImageAspectFlags::COLOR)?;
             let upright = Some(Upright { image, batch: 0, current: false });
@@ -5982,6 +6070,136 @@ impl Hardware {
     pub(crate) fn upright_picture(&mut self, screen: ScreenRef, between: bool) -> Option<Picture> {
         let (pixels, _) = self.upright_pixels(screen, between).ok()?;
         Some((crop(Arc::new(pixels), screen, self.scale2), self.scale2))
+    }
+
+    /// takes both screens for a video and gives the oldest ones the GPU is
+    /// done with, with the time they were asked for. it does not wait: with
+    /// nothing free these are left out. a screen comes as it is drawn, and
+    /// no larger than FILM_SIZES. one the CPU drew comes along as given.
+    pub(crate) fn film(&mut self, at: u64, screens: [Result<crate::GpuScreen, crate::FilmedScreen>; 2]) -> Result<Option<crate::Filmed>, String> {
+        let done = self.filmed()?;
+        self.begin()?;
+        self.end_rendering();
+        if self.films.is_none() {
+            let usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
+            let small = self.image(FILM_SIZES[0].0, FILM_SIZES[0].1, COLOR_FORMAT, usage, vk::ImageAspectFlags::COLOR)?;
+            self.films = Some(Films { small, waiting: Vec::new() });
+        }
+        let Some(mut films) = self.films.take() else { return Ok(done) };
+        let recorded = self.record_film(&mut films, at, screens);
+        self.films = Some(films);
+        recorded.map(|()| done)
+    }
+
+    fn record_film(&mut self, films: &mut Films, at: u64, screens: [Result<crate::GpuScreen, crate::FilmedScreen>; 2]) -> Result<(), String> {
+        let second = u64::from(FILM_SIZES[0].0 * FILM_SIZES[0].1 * 4);
+        let free = match films.waiting.iter().position(|film| film.at.is_none()) {
+            Some(free) => free,
+            None if films.waiting.len() == FILMS => return Ok(()),
+            None => {
+                let buffer = self.buffer(second + u64::from(FILM_SIZES[1].0 * FILM_SIZES[1].1 * 4), vk::BufferUsageFlags::TRANSFER_DST, true)?;
+                films.waiting.push(Film { buffer, batch: 0, at: None, screens: [Ok((0, 0)), Ok((0, 0))] });
+                films.waiting.len() - 1
+            }
+        };
+        let film = &mut films.waiting[free];
+        (film.at, film.batch) = (Some(at), self.batch);
+        let color = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        for (index, screen) in screens.into_iter().enumerate() {
+            film.screens[index] = screen.map(|screen| {
+                let (most, [x, y, width, height]) = (FILM_SIZES[index], screen.rect);
+                let (mut image, mut from, mut size) = (screen.image, (x as i32, y as i32), (width, height));
+                self.unfenced = true;
+                self.barrier();
+                self.unfenced = true;
+                if width > most.0 || height > most.1 {
+                    let corner = |x: u32, y: u32, z: i32| vk::Offset3D { x: x as i32, y: y as i32, z };
+                    // ponytail: four pixels for each, all of them at 4x, a few left out at 5x
+                    let blit = [vk::ImageBlit::default()
+                        .src_subresource(color)
+                        .src_offsets([corner(x, y, 0), corner(x + width, y + height, 1)])
+                        .dst_subresource(color)
+                        .dst_offsets([corner(0, 0, 0), corner(most.0, most.1, 1)])];
+                    let general = vk::ImageLayout::GENERAL;
+                    // SAFETY: recording, outside rendering, between two images in the general layout
+                    unsafe { self.device.cmd_blit_image(self.commands, image, general, films.small.image, general, &blit, vk::Filter::LINEAR) };
+                    self.barrier();
+                    self.unfenced = true;
+                    (image, from, size) = (films.small.image, (0, 0), most);
+                }
+                let region = vk::BufferImageCopy::default()
+                    .buffer_offset(second * index as u64)
+                    .image_subresource(color)
+                    .image_offset(vk::Offset3D { x: from.0, y: from.1, z: 0 })
+                    .image_extent(vk::Extent3D { width: size.0, height: size.1, depth: 1 });
+                // SAFETY: recording, outside rendering, no more than the buffer has room for
+                unsafe { self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, film.buffer.buffer, &[region]) };
+                size
+            });
+        }
+        let to_host = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        // SAFETY: recording, outside rendering
+        unsafe { self.device.cmd_pipeline_barrier2(self.commands, &vk::DependencyInfo::default().memory_barriers(&to_host)) };
+        Ok(())
+    }
+
+    /// the oldest screens taken for a video, once the GPU is done with them.
+    fn filmed(&mut self) -> Result<Option<crate::Filmed>, String> {
+        let oldest = |films: &Films| films.waiting.iter().enumerate().filter_map(|(i, film)| Some((film.at?, i, film.batch))).min();
+        let Some((at, index, batch)) = self.films.as_ref().and_then(oldest) else { return Ok(None) };
+        // a title that draws nothing sends no batch along
+        if batch == self.batch {
+            self.submit()?;
+        }
+        self.retire_finished()?;
+        if self.in_flight.front().is_some_and(|frame| frame.pending.is_some_and(|pending| pending <= batch)) {
+            return Ok(None);
+        }
+        let Some(film) = self.films.as_mut().map(|films| &mut films.waiting[index]) else { return Ok(None) };
+        film.at = None;
+        if film.buffer.incoherent {
+            let range = [vk::MappedMemoryRange::default().memory(film.buffer.memory).offset(0).size(vk::WHOLE_SIZE)];
+            // SAFETY: the memory is mapped and the GPU is done with it
+            unsafe { self.device.invalidate_mapped_memory_ranges(&range) }.map_err(vk_error("invalidate memory"))?;
+        }
+        let mut start = 0;
+        let screens = [0, 1].map(|index| {
+            let from = start;
+            start += (FILM_SIZES[index].0 * FILM_SIZES[index].1 * 4) as usize;
+            match std::mem::replace(&mut film.screens[index], Ok((0, 0))) {
+                Ok((width, height)) => {
+                    // SAFETY: the batch that filled the buffer is done, and nothing writes it before film.at is set again
+                    let pixels = unsafe { std::slice::from_raw_parts(film.buffer.mapped.add(from), (width * height * 4) as usize) };
+                    (Arc::new(pixels.to_vec()), width, height)
+                }
+                Err(given) => given,
+            }
+        });
+        Ok(Some((at, screens)))
+    }
+
+    /// no more is filmed: what was held for it goes.
+    pub(crate) fn film_end(&mut self) -> Result<(), String> {
+        let Some(films) = &self.films else { return Ok(()) };
+        if let Some(last) = films.waiting.iter().map(|film| film.batch).max() {
+            self.wait_for(last)?;
+        }
+        self.drop_films();
+        Ok(())
+    }
+
+    /// only once the GPU is done with them.
+    fn drop_films(&mut self) {
+        if let Some(films) = self.films.take() {
+            self.destroy_image(&films.small);
+            for film in &films.waiting {
+                self.destroy_buffer(&film.buffer);
+            }
+        }
     }
 
     /// the image the picture in between a screen's picture and the one
@@ -6377,23 +6595,27 @@ impl Hardware {
                 self.keep_staging(copy.staging);
             }
         }
-        if !self.crowded() {
+        let upscaled_budget = self.upscaled_budget.min(self.replaced_budget / 2);
+        if !self.crowded() && self.upscaled_bytes <= upscaled_budget / 8 * 7 {
             return;
         }
-        let mut idle: Vec<(u64, u64)> = self
+        // textures upscaled before the pack's pictures
+        let mut idle: Vec<(bool, u64, u64)> = self
             .replaced
             .iter()
             .filter(|(_, replaced)| batch - replaced.used > REPLACED_IDLE)
-            .map(|(&hash, replaced)| (replaced.used, hash))
+            .map(|(&hash, replaced)| (!replaced.upscaled, replaced.used, hash))
             .collect();
         idle.sort_unstable();
-        for (_, hash) in idle {
-            if self.replaced_bytes <= self.replaced_budget / 4 * 3 && self.replaced.len() <= self.replaced_most / 4 * 3 {
+        for (picture, _, hash) in idle {
+            let roomy = self.replaced_bytes <= self.replaced_budget / 4 * 3 && self.replaced.len() <= self.replaced_most / 4 * 3;
+            if roomy && (picture || self.upscaled_bytes <= upscaled_budget / 4 * 3) {
                 break;
             }
             if let Some(replaced) = self.replaced.remove(&hash) {
                 self.destroy_image(&replaced.image);
                 self.replaced_bytes -= replaced.bytes;
+                self.upscaled_bytes -= if replaced.upscaled { replaced.bytes } else { 0 };
             }
         }
     }
@@ -6772,6 +6994,8 @@ impl Drop for Hardware {
         // SAFETY: waits for the GPU before anything it uses goes
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.drop_occlusion();
+            self.drop_films();
             // threads still copying write into staging buffers
             for copy in self.copying.values() {
                 while !copy.done.load(Ordering::Acquire) {
@@ -7066,11 +7290,13 @@ pub(crate) fn render_device(
         .extended_dynamic_state3_logic_op_enable(dynamic.logic_op);
     let mut logic_op_state = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default().extended_dynamic_state2_logic_op(true);
     // what the GPU shades counted along with its times
+    let anisotropic = (cfg!(test) || anisotropy() > 1.0) && supported.sampler_anisotropy == vk::TRUE;
     let statistics = std::env::var_os("ZAKURO_GPU_TIMES").is_some() && supported.pipeline_statistics_query == vk::TRUE;
     let frame_generation = crate::backend::renderer_options().is_some_and(|options| options.frame_generation);
     let features = vk::PhysicalDeviceFeatures::default()
         .depth_clamp(true)
         .logic_op(logic_ops)
+        .sampler_anisotropy(anisotropic)
         .pipeline_statistics_query(statistics)
         .shader_storage_image_extended_formats(frame_generation && supported.shader_storage_image_extended_formats == vk::TRUE)
         .shader_storage_image_write_without_format(frame_generation && supported.shader_storage_image_write_without_format == vk::TRUE);
@@ -7100,7 +7326,15 @@ pub(crate) fn render_device(
     // SAFETY: a queue the device was made with
     let queue = unsafe { device.get_device_queue(family, 0) };
     let (_entry, instance) = (entry.clone(), instance.clone());
-    Ok(SharedDevice { _entry, instance, physical, family, device, queue, logic_ops, statistics, dynamic })
+    // SAFETY: the physical device came from this instance
+    let limits = unsafe { instance.get_physical_device_properties(physical) }.limits;
+    let anisotropy = if anisotropic { limits.max_sampler_anisotropy } else { 1.0 };
+    Ok(SharedDevice { _entry, instance, physical, family, device, queue, logic_ops, statistics, anisotropy, dynamic })
+}
+
+/// the samples of anisotropic filtering asked for, 1 for none.
+fn anisotropy() -> f32 {
+    crate::backend::renderer_options().map_or(1, |options| options.anisotropy) as f32
 }
 
 /// which of the blend state the device lets draws set as they go, none

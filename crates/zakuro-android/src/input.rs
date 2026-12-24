@@ -1,10 +1,17 @@
 //! Platform-independent controller mapping and motion/cursor configuration.
-use crate::settings::{Advanced, Binding, DpadMode, LeftStick, RightStick};
-use std::collections::{BTreeSet, VecDeque};
+use crate::settings::{Advanced, Binding, DpadMode, LeftStick, RightStick, TouchBindings};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use zakuro_core::microphone::{Microphone, Noise};
 use zakuro_core::services::hid::{InputState, MotionSample, PadState};
+
+/// Whether a key is the emulator's to take; any other falls back to Android. `binding` is None
+/// for a key with a touch spot, so that is asked too.
+pub fn accepts(settings: &Advanced, code: i32) -> bool {
+    settings.touch_bindings.contains_key(&code) || settings.binding(code).is_some() || settings.tilt_button.keycode() == Some(code)
+}
 
 /// With the Turbo key held, A, B, X and Y pulse 2 frames down, 2 up: 15 presses a second at 60 fps.
 pub fn turbo(buttons: PadState, held: bool, frame: u32) -> PadState {
@@ -14,6 +21,37 @@ pub fn turbo(buttons: PadState, held: bool, frame: u32) -> PadState {
 /// How far behind the handheld's microphone a game may fall, in seconds, before the oldest of what it heard goes, down to KEEP.
 const MOST: f64 = 0.25;
 const KEEP: f64 = 0.05;
+
+/// EnlargeScreen held shorter than this stays as it switched, longer it goes back on release.
+const TAP: Duration = Duration::from_millis(300);
+
+/// How close to the bottom screen's edge a dragged stylus goes before it lifts and starts again.
+const EDGE: f32 = 10.0;
+
+/// Who held the stylus down in the last frame.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Pen {
+    #[default]
+    Up,
+    /// a finger.
+    Finger,
+    /// the ZR tap of the cursor.
+    Cursor,
+    /// the HoldStylus key.
+    Hold,
+    /// the right stick, dragging.
+    Drag,
+    /// a key of touch_bindings.
+    Spot(i32),
+}
+impl Pen {
+    /// whether going from this to another lifts the stylus for a frame, so the game sees two
+    /// touches and not a drag between them. finger and ZR tap go on as they always did.
+    fn lifts(self, next: Pen) -> bool {
+        let mine = |pen| !matches!(pen, Pen::Up | Pen::Finger | Pen::Cursor);
+        self != Pen::Up && next != Pen::Up && self != next && (mine(self) || mine(next))
+    }
+}
 
 /// What the handheld's microphone heard and the game has not, one channel at its own rate.
 #[derive(Default)]
@@ -74,7 +112,7 @@ pub struct BlowMicrophone {
 impl BlowMicrophone {
     pub fn new(blowing: Arc<AtomicBool>, listen: Option<Listen>) -> Self {
         // a breath on a microphone is about as loud as it gets, as the desktop's
-        Self { blowing, noise: Noise::new(0.8), listen, open: None, heard: Arc::default(), position: 0.0 }
+        Self { blowing, noise: Noise::new(zakuro_core::clip::BREATH), listen, open: None, heard: Arc::default(), position: 0.0 }
     }
 }
 impl Microphone for BlowMicrophone {
@@ -99,6 +137,12 @@ impl Microphone for BlowMicrophone {
             self.noise.read(rate, out);
         }
     }
+    fn hears_room(&self) -> bool {
+        self.listen.is_some()
+    }
+    fn blowing(&self) -> bool {
+        self.blowing.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -107,6 +151,8 @@ pub struct VirtualInput {
     pub touch: Option<(u16, u16)>,
     /// a finger on a screen of the on-screen console, as a share of the main window.
     pub screen: Option<[f32; 2]>,
+    /// where a finger on a screen of the console or the second display is, which wins over every other touch.
+    pub over: Option<(u16, u16)>,
     pub sticks: [Option<[f32; 2]>; 2],
     pub keys: BTreeSet<i32>,
 }
@@ -447,6 +493,206 @@ mod tests {
     }
 
     #[test]
+    fn a_key_with_a_touch_spot_is_taken_and_one_with_nothing_is_not() {
+        // F1 has a spot only, A has a spot and a button, L2 and the hat have spots and arrive as axes too
+        let mut settings = Advanced::parse(r#"{"touch_bindings":{"131":[10,20],"96":[30,40],"104":[50,60],"19":[70,80]}}"#).unwrap();
+        for code in [131, 96, 104, 19, 97] {
+            assert!(accepts(&settings, code), "{code}");
+        }
+        assert!(!accepts(&settings, 132));
+        // a spot sent to the running game counts at once
+        Input::default().set_touch_bindings(&mut settings.touch_bindings, [(132, [1, 2])].into());
+        assert!(accepts(&settings, 132));
+        assert!(!accepts(&settings, 131));
+    }
+
+    /// Key events as runtime.rs notes them, then a frame: the bottom screen's share of a 1280x720 window.
+    #[test]
+    fn enlarging_changes_the_layout_by_the_keys_own_time_however_long_a_frame_takes() {
+        use crate::geometry::{enlarged, places};
+        for layout in ["inset", "stacked"] {
+            let settings = Advanced::parse(&format!(r#"{{"layout":"{layout}","controller_bindings":{{"99":"enlarge_screen"}}}}"#)).unwrap();
+            let none = VirtualInput::default();
+            let start = Instant::now();
+            let mut input = Input::default();
+            // one frame a second; events (down, ms) that arrived since the last one
+            let mut frame = |second: u64, events: &[(bool, i64)]| {
+                for &(down, ms) in events {
+                    if down { input.keys.insert(99); input.latched.insert(99); } else { input.keys.remove(&99); }
+                    input.timed(99, down, ms * 1_000_000);
+                }
+                let big = input.enlarge(&settings, &none, start + Duration::from_secs(second));
+                input.configured(&settings, &none, None);
+                let shown = places(&enlarged(&settings, big), 1280, 720, false);
+                shown.iter().find(|(_, shown)| *shown == zakuro_gpu::backend::Shown::Bottom).map(|(v, _)| v.width * v.height).unwrap()
+            };
+            let small = frame(0, &[]);
+            // a tap seen down in one frame and up in the next stays
+            assert!(frame(1, &[(true, 1000)]) > small, "{layout}");
+            assert!(frame(2, &[(false, 1080)]) > small, "{layout}: a tap");
+            // a tap inside one frame takes it back
+            assert_eq!(frame(3, &[(true, 3000), (false, 3080)]), small, "{layout}: a tap within a frame");
+            // a hold shows while held and goes on release
+            assert!(frame(4, &[(true, 4000)]) > small, "{layout}");
+            assert!(frame(5, &[]) > small, "{layout}");
+            assert_eq!(frame(6, &[(false, 6000)]), small, "{layout}: a hold");
+            // a hold over within one frame changes nothing
+            assert_eq!(frame(7, &[(true, 6100), (false, 6900)]), small, "{layout}");
+        }
+    }
+
+    #[test]
+    fn enlarge_screen_holds_while_held_and_a_short_press_toggles() {
+        let settings = Advanced::parse(r#"{"controller_bindings":{"106":"enlarge_screen"}}"#).unwrap();
+        let none = VirtualInput::default();
+        let start = Instant::now();
+        let mut input = Input::default();
+        let at = |input: &mut Input, down: bool, ms: u64| {
+            if down { input.keys.insert(106); } else { input.keys.remove(&106); }
+            input.enlarge(&settings, &none, start + Duration::from_millis(ms))
+        };
+        assert!(!at(&mut input, false, 0));
+        // held long: big while held, back on release
+        assert!(at(&mut input, true, 10));
+        assert!(at(&mut input, true, 500));
+        assert!(!at(&mut input, false, 510));
+        // short press: stays big until the next short press
+        assert!(at(&mut input, true, 1000));
+        assert!(at(&mut input, false, 1299));
+        assert!(!at(&mut input, true, 2000));
+        assert!(!at(&mut input, false, 2100));
+        // holding it while big shows the normal screens until release
+        at(&mut input, true, 3000);
+        at(&mut input, false, 3100);
+        assert!(!at(&mut input, true, 4000));
+        assert!(at(&mut input, false, 5000));
+        at(&mut input, true, 6000);
+        at(&mut input, false, 6100);
+        // a press and release between two frames toggles too
+        input.latched.insert(106);
+        assert!(at(&mut input, false, 7000));
+        assert!(input.configured(&settings, &none, None).buttons.is_empty());
+    }
+
+    fn stick(x: f32, y: f32) -> VirtualInput {
+        VirtualInput { sticks: [None, Some([x, y])], ..VirtualInput::default() }
+    }
+
+    #[test]
+    fn stylus_drag_starts_at_the_centre_lifts_at_the_edge_and_a_finger_wins() {
+        let settings = Advanced { right_stick: RightStick::StylusDrag, cursor_speed: 5.0, ..Advanced::default() };
+        let mut input = Input::default();
+        let run = |input: &mut Input, virtual_input: &VirtualInput| input.configured(&settings, virtual_input, None);
+        assert_eq!(run(&mut input, &stick(0.0, 0.0)).touch, None);
+        // full right, 20 pixels a frame: centre, seven steps, up at the edge, centre again
+        let touches: Vec<_> = (0..11).map(|_| run(&mut input, &stick(1.0, 0.0))).map(|s| { assert_eq!(s.c_stick_x, 0.0); s.touch.map(|t| t.0) }).collect();
+        assert_eq!(touches, [Some(160), Some(180), Some(200), Some(220), Some(240), Some(260), Some(280), Some(300), None, Some(160), Some(180)]);
+        // up on the stick is up on the screen
+        assert_eq!(run(&mut input, &stick(0.0, 0.0)).touch, None);
+        assert_eq!(run(&mut input, &stick(0.0, 1.0)).touch, Some((160, 120)));
+        assert_eq!(run(&mut input, &stick(0.0, 1.0)).touch, Some((160, 100)));
+        // a finger takes over at once after a lift, and the stick starts again at the centre after one
+        let both = VirtualInput { touch: Some((5, 5)), ..stick(1.0, 0.0) };
+        assert_eq!(run(&mut input, &both).touch, None);
+        assert_eq!(run(&mut input, &both).touch, Some((5, 5)));
+        let over = VirtualInput { over: Some((7, 7)), ..both.clone() };
+        assert_eq!(run(&mut input, &over).touch, Some((7, 7)), "a finger moving on");
+        assert_eq!(run(&mut input, &stick(1.0, 0.0)).touch, None);
+        assert_eq!(run(&mut input, &stick(1.0, 0.0)).touch, Some((160, 120)));
+    }
+
+    #[test]
+    fn hold_stylus_keeps_the_stylus_down_at_the_cursor_and_a_finger_wins() {
+        let settings = Advanced::parse(r#"{"right_stick":"cursor","controller_bindings":{"107":"hold_stylus"}}"#).unwrap();
+        let mut input = Input::default();
+        input.keys.insert(107);
+        assert_eq!(input.configured(&settings, &VirtualInput::default(), None).touch, Some((160, 120)));
+        // the cursor moves with the stylus down
+        let moved = input.configured(&settings, &stick(1.0, 0.0), None);
+        assert_eq!(moved.touch, Some((164, 120)));
+        assert!(moved.buttons.is_empty());
+        let finger = VirtualInput { over: Some((9, 9)), ..VirtualInput::default() };
+        assert_eq!(input.configured(&settings, &finger, None).touch, None);
+        assert_eq!(input.configured(&settings, &finger, None).touch, Some((9, 9)));
+        assert_eq!(input.configured(&settings, &VirtualInput::default(), None).touch, None);
+        assert_eq!(input.configured(&settings, &VirtualInput::default(), None).touch, Some((164, 120)));
+        input.keys.clear();
+        assert_eq!(input.configured(&settings, &VirtualInput::default(), None).touch, None);
+        // only the cursor has somewhere to put it
+        input.keys.insert(107);
+        let c_stick = Advanced { right_stick: RightStick::CStick, ..settings };
+        assert_eq!(input.configured(&c_stick, &VirtualInput::default(), None).touch, None);
+    }
+
+    #[test]
+    fn touch_bindings_touch_while_held_and_the_last_pressed_wins() {
+        let mut settings = Advanced::parse(r#"{"touch_bindings":{"96":[10,20],"97":[30,40]},"controller_bindings":{"96":"quick_save"}}"#).unwrap();
+        let none = VirtualInput::default();
+        let mut input = Input::default();
+        let run = |input: &mut Input, settings: &Advanced| input.configured(settings, &none, None);
+        input.keys.insert(97);
+        assert!(input.hotkeys(&settings, &none).is_empty());
+        let state = run(&mut input, &settings);
+        assert_eq!((state.touch, state.buttons), (Some((30, 40)), PadState::empty()));
+        // the second takes over after a lift, and gives back when released
+        input.keys.insert(96);
+        assert!(input.hotkeys(&settings, &none).is_empty(), "a touch key runs no hotkey");
+        assert_eq!(run(&mut input, &settings).touch, None);
+        assert_eq!(run(&mut input, &settings).touch, Some((10, 20)));
+        input.keys.remove(&96);
+        assert_eq!(run(&mut input, &settings).touch, None);
+        assert_eq!(run(&mut input, &settings).touch, Some((30, 40)));
+        // a short press while another holds still arrives
+        input.latched.insert(96);
+        assert_eq!(run(&mut input, &settings).touch, None);
+        assert_eq!(run(&mut input, &settings).touch, Some((10, 20)));
+        assert_eq!(run(&mut input, &settings).touch, None);
+        assert_eq!(run(&mut input, &settings).touch, Some((30, 40)));
+        // a changed or removed spot lets go until the key is pressed again, and presses no button
+        let mut bindings = settings.touch_bindings.clone();
+        input.set_touch_bindings(&mut bindings, TouchBindings::from([(97, [50, 60])]));
+        settings.touch_bindings = bindings;
+        assert_eq!(run(&mut input, &settings).touch, None);
+        assert_eq!(run(&mut input, &settings).touch, None);
+        input.keys.clear();
+        run(&mut input, &settings);
+        input.keys.insert(97);
+        assert_eq!(run(&mut input, &settings).touch, Some((50, 60)));
+        let mut bindings = settings.touch_bindings.clone();
+        input.set_touch_bindings(&mut bindings, TouchBindings::new());
+        settings.touch_bindings = bindings;
+        let state = run(&mut input, &settings);
+        assert_eq!((state.touch, state.buttons), (None, PadState::empty()));
+        // no finger is overridden
+        input.keys.clear();
+        run(&mut input, &settings);
+        settings.touch_bindings.insert(96, [10, 20]);
+        input.keys.insert(96);
+        let finger = VirtualInput { touch: Some((1, 1)), ..VirtualInput::default() };
+        assert_eq!(input.configured(&settings, &finger, None).touch, Some((1, 1)));
+    }
+
+    #[test]
+    fn slow_motion_runs_while_held_and_fast_forward_wins() {
+        let mut settings = Advanced::parse(r#"{"controller_bindings":{"104":"slow_motion","105":"fast_forward"}}"#).unwrap();
+        let none = VirtualInput::default();
+        let mut input = Input::default();
+        assert_eq!(input.speed(&settings, &none), 100);
+        input.keys.insert(104);
+        assert_eq!(input.speed(&settings, &none), 50);
+        assert!(input.configured(&settings, &none, None).buttons.is_empty());
+        input.keys.insert(105);
+        assert_eq!(input.speed(&settings, &none), 150);
+        input.keys.remove(&105);
+        settings.speed_limit = 30;
+        assert_eq!(input.speed(&settings, &none), 30);
+        settings.speed_limit = 0;
+        assert_eq!(input.speed(&settings, &none), 50);
+        input.keys.clear();
+        assert_eq!(input.speed(&settings, &none), 0);
+    }
+
+    #[test]
     fn cursor_click_release_and_stick_release_do_not_leave_stale_input() {
         let settings = Advanced {
             right_stick: RightStick::Cursor,
@@ -475,6 +721,9 @@ pub struct Input {
     /// release between two frames still reaches the game for one (`latch_short_presses`).
     pub latched: BTreeSet<i32>,
     pub latched_touch: Option<(u16, u16)>,
+    /// Android's time, ns, each key or axis bit went down at, and how long those let go since the last frame were down.
+    down_at: BTreeMap<i32, i64>,
+    lasted: BTreeMap<i32, Duration>,
     /// Presses that went down and up between two frames, for the benchmark line.
     pub short_presses: u32,
     /// Hotkeys down at the last `hotkeys` call, so holding one does not repeat it.
@@ -483,6 +732,16 @@ pub struct Input {
     held_toggles: BTreeSet<i32>,
     /// Fast-forward switched on by the toggle binding.
     toggled: bool,
+    pen: Pen,
+    /// keys of touch_bindings down, the last pressed at the end.
+    spots: Vec<i32>,
+    /// keys whose spot changed while down: nothing until released.
+    let_go: BTreeSet<i32>,
+    /// where the right stick drags the stylus, while it is down.
+    drag: Option<[f32; 2]>,
+    /// the screens are the other way round, and since when the EnlargeScreen key has been down.
+    enlarged: bool,
+    enlarge_since: Option<Instant>,
     /// `configured` calls, one an emulation frame, for the turbo pulse.
     frame: u32,
     #[cfg(target_os = "android")]
@@ -497,10 +756,18 @@ impl Default for Input {
             axes: BTreeSet::new(),
             latched: BTreeSet::new(),
             latched_touch: None,
+            down_at: BTreeMap::new(),
+            lasted: BTreeMap::new(),
             short_presses: 0,
             held_hotkeys: BTreeSet::new(),
             held_toggles: BTreeSet::new(),
             toggled: false,
+            pen: Pen::Up,
+            spots: Vec::new(),
+            let_go: BTreeSet::new(),
+            drag: None,
+            enlarged: false,
+            enlarge_since: None,
             frame: 0,
             #[cfg(target_os = "android")]
             finger: None,
@@ -513,6 +780,19 @@ impl Input {
     pub fn fast_forward(&self, settings: &Advanced, virtual_input: &VirtualInput) -> bool {
         self.toggled || self.held(settings, virtual_input, Binding::FastForward)
     }
+    /// The speed to run at, percent, 0 unlimited: fast-forward, else slow motion while its key is held
+    /// and never faster than the speed limit, else the speed limit.
+    pub fn speed(&self, settings: &Advanced, virtual_input: &VirtualInput) -> i32 {
+        if self.fast_forward(settings, virtual_input) {
+            settings.fast_forward_speed
+        } else if !self.held(settings, virtual_input, Binding::SlowMotion) {
+            settings.speed_limit
+        } else if settings.speed_limit == 0 {
+            settings.slow_motion_speed
+        } else {
+            settings.slow_motion_speed.min(settings.speed_limit)
+        }
+    }
     /// Flips the fast-forward toggle once per press of its key, however long held; call once a frame
     /// before `configured`. Returns the new state when it changed.
     pub fn toggle_fast_forward(&mut self, settings: &Advanced, virtual_input: &VirtualInput) -> Option<bool> {
@@ -522,6 +802,56 @@ impl Input {
             .any(|code| settings.binding(*code) == Some(Binding::FastForwardToggle) && !self.held_toggles.contains(code));
         self.held_toggles = held;
         if pressed { self.toggled = !self.toggled; Some(self.toggled) } else { None }
+    }
+    /// Whether the small screen shows big: while the EnlargeScreen key is held, and from one short press
+    /// to the next; call once a frame before `configured`.
+    pub fn enlarge(&mut self, settings: &Advanced, virtual_input: &VirtualInput, now: Instant) -> bool {
+        // the key's own time down when Android gave it: a slow frame must not make a tap a hold
+        let lasted = self.lasted.iter().find(|(code, _)| settings.binding(**code) == Some(Binding::EnlargeScreen)).map(|(_, held)| *held);
+        if self.held(settings, virtual_input, Binding::EnlargeScreen) {
+            if self.enlarge_since.is_none() {
+                self.enlarge_since = Some(now);
+                self.enlarged = !self.enlarged;
+            }
+        } else if let Some(since) = self.enlarge_since.take() {
+            if lasted.unwrap_or_else(|| now.saturating_duration_since(since)) >= TAP {
+                self.enlarged = !self.enlarged;
+            }
+        } else if self.latched.iter().any(|code| settings.binding(*code) == Some(Binding::EnlargeScreen)) {
+            // down and up between two frames; a hold that short of a frame is over already
+            if lasted.is_none_or(|held| held < TAP) {
+                self.enlarged = !self.enlarged;
+            }
+        }
+        self.enlarged
+    }
+    /// The dragged stylus this frame: down at the centre, then on by the stick each frame, up at
+    /// the edge or with the stick let go. `free` is false while something else holds the stylus.
+    fn drag_stylus(&mut self, [x, y]: [f32; 2], speed: f32, free: bool) -> Option<[f32; 2]> {
+        self.drag = match self.drag {
+            _ if !free || (x == 0.0 && y == 0.0) => None,
+            // only after a frame with the stylus up
+            None => (self.pen == Pen::Up).then_some([160.0, 120.0]),
+            Some([at_x, at_y]) => {
+                let next = [at_x + x * speed * 4.0, at_y - y * speed * 4.0];
+                ((EDGE..320.0 - EDGE).contains(&next[0]) && (EDGE..240.0 - EDGE).contains(&next[1])).then_some(next)
+            }
+        };
+        self.drag
+    }
+    /// Replaces touch_bindings in a running game; a key down whose spot changed or went away lets go.
+    pub fn set_touch_bindings(&mut self, bindings: &mut TouchBindings, new: TouchBindings) {
+        self.let_go.extend(self.spots.iter().copied().filter(|code| new.get(code) != bindings.get(code)));
+        self.spots.retain(|code| !self.let_go.contains(code));
+        *bindings = new;
+    }
+    /// Notes a key or axis bit going down or up at Android's event time.
+    pub fn timed(&mut self, code: i32, down: bool, ns: i64) {
+        if down {
+            self.down_at.entry(code).or_insert(ns);
+        } else if let Some(at) = self.down_at.remove(&code) {
+            self.lasted.insert(code, Duration::from_nanos(ns.saturating_sub(at).max(0) as u64));
+        }
     }
     /// Whether a key bound to `binding` is down.
     pub fn held(&self, settings: &Advanced, virtual_input: &VirtualInput, binding: Binding) -> bool {
@@ -548,10 +878,12 @@ impl Input {
         let mut input = self.state;
         self.frame = self.frame.wrapping_add(1);
         let turbo_held = self.held(settings, virtual_input, Binding::Turbo);
+        let hold_stylus = self.held(settings, virtual_input, Binding::HoldStylus);
         let short: Vec<i32> = self.latched.iter().filter(|code| !self.keys.contains(code) && !self.axes.contains(code)).copied().collect();
         self.short_presses += short.len() as u32;
         let latched_touch = self.latched_touch.take();
         self.latched.clear();
+        self.lasted.clear();
         let short = if settings.latch_short_presses { short } else { Vec::new() };
         input.buttons = PadState::from_bits_truncate(virtual_input.buttons);
         let selected_gate = settings.tilt_button.keycode();
@@ -560,8 +892,21 @@ impl Input {
             || (settings.tilt_button.guest_bits() & virtual_input.buttons != 0);
         // keys bound to a stick direction, summed per stick; opposite keys cancel
         let mut pushed = [[0.0f32; 2]; 2];
+        let down: BTreeSet<i32> = self.keys.union(&virtual_input.keys).chain(&self.axes).chain(&short).copied().collect();
+        self.let_go.retain(|code| down.contains(code));
+        self.spots.retain(|code| down.contains(code));
+        for code in &down {
+            if settings.touch_bindings.contains_key(code) && !self.spots.contains(code) && !self.let_go.contains(code) {
+                self.spots.push(*code);
+            }
+        }
+        // the 3DS has one touch point: the last pressed has it
+        let spot = self.spots.last().and_then(|code| Some((*code, *settings.touch_bindings.get(code)?)));
         for code in self.keys.union(&virtual_input.keys).chain(&self.axes).chain(&short) {
-            let gate_key = settings.binding(*code).is_none_or(|b| !matches!(b, Binding::FastForward | Binding::FastForwardToggle | Binding::Turbo | Binding::Blow) && b.hotkey().is_none())
+            if settings.touch_bindings.contains_key(code) || self.let_go.contains(code) {
+                continue;
+            }
+            let gate_key = settings.binding(*code).is_none_or(|b| !matches!(b, Binding::FastForward | Binding::FastForwardToggle | Binding::Turbo | Binding::Blow | Binding::EnlargeScreen | Binding::HoldStylus | Binding::SlowMotion) && b.hotkey().is_none())
                 && (selected_gate == Some(*code)
                     || settings.controller_bindings.get(code) == Some(&Binding::MotionGate));
             motion_gate |= gate_key;
@@ -617,6 +962,8 @@ impl Input {
         }
         input.buttons = turbo(input.buttons, turbo_held, self.frame);
         input.touch = virtual_input.touch.or(input.touch).or(latched_touch.filter(|_| settings.latch_short_presses));
+        let finger = input.touch.is_some() || virtual_input.over.is_some();
+        let mut pen = if input.touch.is_some() { Pen::Finger } else { Pen::Up };
         input.motion = motion
             .filter(|_| settings.motion_enabled)
             .map(|mut sample| {
@@ -643,11 +990,44 @@ impl Input {
                 (self.cursor[1] - right_y * settings.cursor_speed * 4.0).clamp(0.0, 239.0);
             if input.buttons.contains(PadState::ZR) {
                 input.touch = Some((self.cursor[0] as u16, self.cursor[1] as u16));
+                pen = Pen::Cursor;
+            } else if hold_stylus && !finger {
+                input.touch = Some((self.cursor[0] as u16, self.cursor[1] as u16));
+                pen = Pen::Hold;
             }
             input.buttons.remove(PadState::ZR);
             input.c_stick_x = 0.0;
             input.c_stick_y = 0.0;
         }
+        if !stick_motion && settings.right_stick == RightStick::StylusDrag {
+            if let Some([x, y]) = self.drag_stylus([input.c_stick_x, input.c_stick_y], settings.cursor_speed, !finger && spot.is_none()) {
+                input.touch = Some((x as u16, y as u16));
+                pen = Pen::Drag;
+            }
+            input.c_stick_x = 0.0;
+            input.c_stick_y = 0.0;
+        } else {
+            self.drag = None;
+        }
+        if let Some((code, [x, y])) = spot.filter(|_| !finger) {
+            input.touch = Some((x, y));
+            pen = Pen::Spot(code);
+        }
+        if let Some(touch) = virtual_input.over {
+            input.touch = Some(touch);
+            pen = Pen::Finger;
+        }
+        if self.pen.lifts(pen) {
+            // a short press must not be lost to the lift: it touches in the next frame
+            if let Pen::Spot(code) = pen {
+                if short.contains(&code) {
+                    self.latched.insert(code);
+                }
+            }
+            input.touch = None;
+            pen = Pen::Up;
+        }
+        self.pen = pen;
         input
     }
 }

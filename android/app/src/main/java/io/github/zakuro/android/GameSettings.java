@@ -49,22 +49,30 @@ final class GameSettings {
     }
     static final Setting[] ALL = {
         flag("Display", "dual_display", "Bottom screen on second display", false, "Shows the 3DS bottom screen on the second display."),
-        choice("Display", "layout", "Screen layout", "stacked", "stacked|side_by_side|large_top|hybrid|custom|top_only|bottom_only", "How the two 3DS screens share one display."),
+        choice("Display", "layout", "Screen layout", "stacked", "stacked|side_by_side|large_top|hybrid|inset|custom|top_only|bottom_only", "How the two 3DS screens share one display. Inset puts one small in a corner of the other."),
+        choice("Display", "inset_corner", "Inset corner", "top_right", "top_right|top_left|bottom_right|bottom_left", "Where the small screen sits."),
+        number("Display", "inset_size", "Inset size (%)", 28, 15, 50, "Width of the small screen, in percent of the display."),
+        number("Display", "inset_opacity", "Inset opacity (%)", 100, 30, 100, "Lower values let the big screen show through."),
         flag("Display", "swap_screens", "Swap top and bottom screens", false, "Exchange their positions in the selected layout."),
         flag("Display", "external_stretch", "Fill second display", false, "Fill the physical second display independently of the main display. Can change the picture proportions."),
         flag("Display", "late_screens", "Delay second display by one frame", false, "Let the second display use the previous frame to reduce GPU waits. Turn off for the newest picture."),
         choice("Display", "orientation", "Display orientation", "landscape", "auto|landscape|portrait", "Automatic follows device rotation. Landscape and Portrait follow the sensor within the selected orientation."),
         choice("Display", "screen_rotation", "Screen rotation", "normal", "normal|clockwise|counterclockwise|upside_down", "Turns both screens inside the display, to hold the handheld sideways for book-style games. Touch turns with them."),
         choice("Display", "filter", "Picture filter", "smooth", "smooth|sharp|pixels", "How the screens look when scaled."),
-        choice("Display", "picture_effect", "Picture effect", "none", "none|sharpen|vivid_colours|scanlines|smooth_edges|custom", "Sharpen: crisper detail. Vivid colours: richer colour and contrast. Scanlines: darkened lines like an old screen. Smooth edges: softens jagged edges. Custom shader: your own picture shader from the shaders folder, 2D only."),
+        choice("Display", "picture_effect", "Picture effect", "none", "none|sharpen|vivid_colours|scanlines|smooth_edges|upscale|custom", "Upscale: redraws edges sharply, costs some speed. Sharpen: crisper detail. Vivid colours: richer colour and contrast. Scanlines: darkened lines like an old screen. Smooth edges: softens jagged edges. Custom shader: your own picture shader from the shaders folder, 2D only."),
         number("Display", "effect_strength", "Effect strength (%)", 50, 0, 100, "How strongly the picture effect applies."),
         text("Display", "custom_shader", "Custom shader file", "For Custom shader: a .glsl file name in Android/data/io.github.zakuro.android/files/shaders. If it does not compile, the normal picture shows and a message says why."),
+        number("Display", "field_of_view", "Field of view (%)", 100, 80, 130, "Above 100 shows more of 3D scenes; things can pop in at the edges."),
         number("Display", "top_width", "Top screen shape", 400f, 320, 800, "Original 5:3, 16:9 or 21:9. Wide shapes show more of a game's 3D to the sides and stretch its menus and 2D."),
         flag("Display", "widen_3d", "Show more 3D in wide shapes", true, "With a wide top screen shape, draw 3D scenes wider instead of stretching them. Things a game leaves out at the screen's edge can pop in. Built-in 16:9 mods force 16:9 and this on; turn off only for external widescreen codes."),
         number("Display", "screen_gap", "Screen gap", 0, 0, 40, "Space between the two screens, in console pixels, in Stacked and Side by side."),
         number("Display", "small_screen", "Small screen size (%)", 50, 25, 100, "Size of the small screens in Large top and Hybrid, in percent."),
         flag("Display", "stretch", "Fill the available screen area", false, "Changes the picture's proportions to fill its area."),
         flag("Display", "integer_scale", "Whole-pixel scaling", false, "Use whole scaling steps where the layout allows."),
+        choice("Display", "texture_upscale", "Texture upscaling", "off", "off|smooth|crisp", "Sharpens a game's textures without an HD pack; costs speed and memory."),
+        number("Display", "anisotropy", "Anisotropic filtering", 1, 1, 16, "Keeps floors and roads sharp at a distance; higher costs a little speed."),
+        choice("Display", "ambient_occlusion", "Ambient occlusion", "off", "off|low|high", "Experimental. Soft shade where 3D surfaces meet; costs speed. Applies when the game starts next."),
+        number("Display", "occlusion_strength", "Occlusion strength (%)", 50, 10, 100, "How dark that shade is."),
         choice("Display", "background", "Background colour", "black", "black|dark_grey|grey|white|custom", "The colour around and between the screens. Custom uses the colour below."),
         text("Display", "background_hex", "Custom background colour (#RRGGBB)", "For Custom: # and six hex digits, like #203040. Anything else shows black."),
         number("Display", "top_x", "Custom: top screen left (%)", 27, 0, 100, "Used by the Custom layout. Where the top screen's left edge is, in percent of the display width."),
@@ -82,7 +90,9 @@ final class GameSettings {
         number("Performance", "speed_limit", "Game speed limit (%)", 100, 0, 400, "100% runs at the game's intended speed. Higher values allow faster emulation; 0 removes the limit. Actual speed depends on the device and game."),
         number("Performance", "fast_forward_speed", "Fast-forward speed (hold button, %)", 150, 0, 400, "Hold your mapped Fast-forward button for this speed. Release it to restore the normal speed setting. 0 is unlimited."),
         number("Performance", "frame_cap", "Frame rate cap", 60, 0, 240, "Limits pictures presented per second. Zero is unlimited. This does not speed up the game's clock."),
-        flag("Performance", "run_ahead", "Run-ahead (1 frame)", false, "Experimental. Predicts one frame to reduce input delay at normal speed. Costs CPU and GPU time. Unavailable with 120 FPS mods, frame generation, interpolation or texture dumping. Restart to apply."),
+        flag("Performance", "run_ahead", "Run-ahead (1 frame)", false, "Experimental. Predicts one frame to reduce input delay at normal speed. Costs CPU and GPU time. Unavailable with Rewind, 120 FPS mods, frame generation, interpolation or texture dumping. Restart to apply."),
+        flag("Advanced", "rewind", "Rewind", false, "Adds Rewind to the game menu, using up to 256 MB and turning run-ahead off. Rewinding does not undo an in-game save."),
+        number("Advanced", "rewind_seconds", "Rewind length (seconds)", 30, 10, 60, "How far back you can go; longer uses more memory."),
         flag("Advanced", "vsync_pacing", "Pace to display refresh (vsync)", true, "At normal speed and the 60 FPS cap, present on each display refresh for even frame times; fast-forward still presents freely. Turn off to present without waiting, as before. Takes effect immediately."),
         flag("Advanced", "request_wait_idle", "Service requests wait for the reply even when idle", false, "Off: a request to a system service is answered at once when no other game thread could run, so the core no longer waits on the GPU for every request. On brings back the old wait, to compare. Requires restart."),
         flag("Advanced", "short_vsync_queue", "Vsync: show frames sooner", false, "With vsync pacing, keep fewer finished frames queued for the display. On a custom Turnip driver the picture shows about 17 ms sooner; the system driver gains nothing and stutters slightly more. Takes effect immediately."),
@@ -97,12 +107,14 @@ final class GameSettings {
         flag("Advanced", "warm_vertex_programs", "Warm up vertex programs at launch", true, "Remember the CPU vertex programs this game used and compile them in the background when it starts, so attacks and cutscenes seen before don't stutter. Turn off only to compare. Requires restart."),
         flag("Advanced", "warm_pipelines", "Warm up GPU pipelines at launch", true, "Remember the GPU pipelines this game used and create them in the background when it starts. Turn off only to compare. Requires restart."),
         flag("Performance", "custom_driver", "Use selected custom Vulkan driver", false, "Requires an imported ARM64 Android Vulkan driver and packaged native driver support. Restart after changing. Driver compatibility depends on your GPU."),
+        flag("System", "resume_state", "Continue where you left off", false, "Keeps a save state when you leave a game; saving inside the game is still the safe way."),
         choice("Controls", "button_mapping", "Face button layout", "nintendo", "nintendo|xbox", "Choose Nintendo positions or Xbox button labels."),
         choice("Controls", "dpad_mode", "D-pad mode", "dpad", "dpad|circle_pad", "What the D-pad drives: the 3DS D-pad, or the Circle Pad at full tilt (for games that only read the stick)."),
         choice("Controls", "left_stick", "Left stick", "circle_pad", "circle_pad|dpad", "Map the physical left stick to the Circle Pad or D-pad."),
-        choice("Controls", "right_stick", "Right stick", "c_stick", "c_stick|cursor", "Use the C-stick or move a cursor on the bottom screen."),
+        choice("Controls", "right_stick", "Right stick", "c_stick", "c_stick|cursor|stylus_drag", "C-stick, a touch cursor, or a stylus that drags on the bottom screen."),
         number("Controls", "deadzone", "Stick dead zone", 0.15f, 0, 0.9f, "Ignore small stick movement around the center."),
         number("Controls", "cursor_speed", "Touch cursor speed", 1f, 0.1f, 5, "Speed of the right-stick touch cursor."),
+        number("Controls", "slow_motion_speed", "Slow motion speed (%)", 50, 25, 90, "Game speed while Slow motion is on."),
         flag("Advanced", "latch_short_presses", "Never miss a quick tap", true, "A button or touch pressed and released within one frame still reaches the game for that frame. Turn off only to compare. Requires restart."),
         flag("Controls", "touch_controls", "On-screen console", true, "For phones and foldables: draws a handheld around the game with both screens, a Circle Pad, D-pad, C-stick and buttons. It fits itself to the device and how you hold it; Screen layout and Display orientation count only while it is hidden."),
         choice("Controls", "console_style", "Console style", "zakuroishi", "zakuroishi|classic|new|simple", "Zakuroishi: jewel buttons in your theme colour. Classic: like the first 3DS, without C-stick, ZL and ZR. New: like the New 3DS, with coloured buttons. Simple: only see-through buttons and bigger screens."),
@@ -179,7 +191,8 @@ final class GameSettings {
         return -1;
     }
     static final String[] BINDING_TARGETS = {"fast_forward","a","b","x","y","l","r","zl","zr","start","select","up","down","left","right","none","motion_gate","quick_save","quick_load","swap_screens","screenshot","pause_menu","cycle_layout",
-        "circle_up","circle_down","circle_left","circle_right","c_up","c_down","c_left","c_right","turbo","blow","fast_forward_toggle"};
+        "circle_up","circle_down","circle_left","circle_right","c_up","c_down","c_left","c_right","turbo","blow","fast_forward_toggle",
+        "enlarge_screen","hold_stylus","slow_motion","rewind","record_clip","save_moment"};
     final String id;
     String name;
     String driver = "";
@@ -193,6 +206,11 @@ final class GameSettings {
     boolean textures;
     final Map<String, Object> values = new LinkedHashMap<>();
     final Map<String, String> controllerBindings = new LinkedHashMap<>();
+    /** Android key code to the spot of the bottom screen (320×240) that button taps. */
+    final Map<String, List<Integer>> touchBindings = new LinkedHashMap<>();
+    static final int TOUCH_W = 320, TOUCH_H = 240;
+    static boolean validCode(String code) { return code.matches("[0-9]{1,4}") && Integer.parseInt(code) <= 1024; }
+    static boolean validSpot(int x, int y) { return x >= 0 && x < TOUCH_W && y >= 0 && y < TOUCH_H; }
     static final List<String> MOD_IDS = Arrays.asList("fps60", "fps120", "wide169", "widefade", "freecam", "nolod");
     final Set<String> gameMods = new LinkedHashSet<>();
     void toggleMod(String mod, boolean on) {
@@ -221,10 +239,12 @@ final class GameSettings {
     boolean changed(Setting setting) { return base != null && !setting.normalize(values.get(setting.key)).equals(inherited(setting)); }
     boolean changedResolution() { return base != null && resolution != base.resolution; }
     boolean changedBindings() { return base != null && !controllerBindings.equals(base.controllerBindings); }
+    Map<String, List<Integer>> inheritedTouch() { return base == null ? Collections.emptyMap() : base.touchBindings; }
     /** Drops this game's overrides in the draft; its driver choice stays. */
     void useDefaults() {
         for (Setting setting : ALL) if (!setting.key.equals("custom_driver")) values.put(setting.key, inherited(setting));
         resolution = inheritedResolution(); controllerBindings.clear(); controllerBindings.putAll(inheritedBindings());
+        touchBindings.clear(); touchBindings.putAll(inheritedTouch());
     }
     static GameSettings from(Map<String, ?> prefs, String id) {
         if (id == null || !id.matches("[0-9A-Fa-f]{16}")) throw new IllegalArgumentException("Invalid game ID");
@@ -253,6 +273,14 @@ final class GameSettings {
             String[] parts = ((String)item).split("=", 2);
             if (parts.length == 2 && parts[0].matches("[0-9]{1,4}") && Integer.parseInt(parts[0]) <= 1024 && Arrays.asList(BINDING_TARGETS).contains(parts[1]))
                 settings.controllerBindings.put(parts[0],parts[1]);
+        }
+        Object spots = prefs.get(id + ".advanced.touch_bindings");
+        if (!(spots instanceof Set<?>)) settings.touchBindings.putAll(settings.inheritedTouch());
+        else for (Object item : (Set<?>) spots) {
+            if (!(item instanceof String) || !((String) item).matches("[0-9]{1,4}=[0-9]{1,3},[0-9]{1,3}")) continue;
+            String[] parts = ((String) item).split("[=,]");
+            int x = Integer.parseInt(parts[1]), y = Integer.parseInt(parts[2]);
+            if (validCode(parts[0]) && validSpot(x, y)) settings.touchBindings.put(parts[0], Arrays.asList(x, y));
         }
         return settings;
     }
@@ -290,7 +318,7 @@ final class GameSettings {
     }
     GameSettings copy() {
         GameSettings result = new GameSettings(id); result.base = base; result.driver = driver; result.name = name; result.resolution = resolution; result.textures = textures;
-        result.controllerBindings.putAll(controllerBindings); result.values.putAll(values); result.enhancements.addAll(enhancements); result.gameMods.addAll(gameMods); return result;
+        result.controllerBindings.putAll(controllerBindings); result.touchBindings.putAll(touchBindings); result.values.putAll(values); result.enhancements.addAll(enhancements); result.gameMods.addAll(gameMods); return result;
     }
     boolean flag(String key) { return Boolean.TRUE.equals(values.get(key)); }
     float number(String key) { return ((Number) values.get(key)).floatValue(); }
@@ -312,6 +340,12 @@ final class GameSettings {
         for (Map.Entry<String,String> binding : controllerBindings.entrySet()) bindings.add(binding.getKey() + "=" + binding.getValue());
         if (controllerBindings.equals(inheritedBindings())) edit.remove(id + ".advanced.controller_bindings");
         else edit.putStringSet(id + ".advanced.controller_bindings", bindings);
+        if (touchBindings.equals(inheritedTouch())) edit.remove(id + ".advanced.touch_bindings");
+        else {
+            Set<String> spots = new HashSet<>();
+            for (Map.Entry<String, List<Integer>> spot : touchBindings.entrySet()) spots.add(spot.getKey() + "=" + spot.getValue().get(0) + "," + spot.getValue().get(1));
+            edit.putStringSet(id + ".advanced.touch_bindings", spots);
+        }
         if (!id.equals(DEFAULTS)) edit.putString(id + ".advanced.game_mods", String.join("+", gameMods));
         edit.putStringSet(id + ".advanced.enhancements", new HashSet<>(enhancements));
         // Complete before handing control to the separate game process or restarting its runtime.
@@ -335,6 +369,7 @@ final class GameSettings {
     }
     // A restart from either UI copies the launch intent, including its device profile.
     void apply(Intent intent, File version) {
+        intent.removeExtra("resume"); // asked at each launch from the library, never carried into a restart
         intent.putExtra("game_id", id); intent.putExtra("game_name", name.isEmpty() && version != null ? GameMetadata.name(version, id) : name);
         intent.putExtra("resolution", resolution); intent.putExtra("texture_packs", textures && hasTextures(version, id));
         intent.removeExtra("driver_dir"); intent.removeExtra("driver_name");
@@ -363,6 +398,13 @@ final class GameSettings {
             case "background_hex": return "custom".equals(values.get("background"));
             case "custom_shader": return "custom".equals(values.get("picture_effect"));
             case "effect_strength": return !"none".equals(values.get("picture_effect"));
+            case "inset_corner": case "inset_size": case "inset_opacity": return "inset".equals(values.get("layout"));
+            // low-performance mode is another engine without these; occlusion also needs the hardware renderer
+            case "field_of_view": return !Boolean.TRUE.equals(values.get("low_power"));
+            case "ambient_occlusion": return !Boolean.TRUE.equals(values.get("low_power")) && !Boolean.FALSE.equals(values.get("hardware_renderer"));
+            case "occlusion_strength": return visible("ambient_occlusion", values) && !"off".equals(values.get("ambient_occlusion"));
+            case "resume_state": return !Boolean.TRUE.equals(values.get("low_power")); // another engine
+            case "rewind_seconds": return Boolean.TRUE.equals(values.get("rewind"));
             default: return true;
         }
     }
@@ -404,11 +446,21 @@ final class GameSettings {
             if (!bindingFirst) out.append(','); bindingFirst = false;
             quote(out,binding.getKey()); out.append(':'); quote(out,binding.getValue());
         }
-        out.append("},\"enhancements\":["); boolean first = true;
+        out.append("},\"touch_bindings\":").append(touchJson());
+        out.append(",\"enhancements\":["); boolean first = true;
         for (String enhancement : enhancements) {
             if (!first) out.append(','); first = false; quote(out, enhancement);
         }
         return out.append("]}").toString();
+    }
+    /** {"96":[x,y],...}, as the settings JSON and nativeTouchBindings take it. */
+    String touchJson() {
+        StringBuilder out = new StringBuilder("{");
+        for (Map.Entry<String, List<Integer>> spot : touchBindings.entrySet()) {
+            if (out.length() > 1) out.append(',');
+            quote(out, spot.getKey()); out.append(":[").append(spot.getValue().get(0)).append(',').append(spot.getValue().get(1)).append(']');
+        }
+        return out.append('}').toString();
     }
     private static void quote(StringBuilder out, String text) {
         out.append('"');

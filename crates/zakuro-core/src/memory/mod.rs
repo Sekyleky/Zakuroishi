@@ -167,6 +167,18 @@ pub struct GpuSync {
 // the system that set it runs the CPU.
 unsafe impl Send for Memory {}
 
+/// puts a page in a copy of the memories, in the order a saved state has
+/// them, FCRAM, VRAM, the DSP's and AXI WRAM.
+pub(crate) fn put_in(memories: &mut [Vec<u8>; 4], page: u32, bytes: &[u8]) {
+    let bases = [FCRAM_PADDR, VRAM_PADDR, DSP_RAM_PADDR, AXI_WRAM_PADDR];
+    for (memory, base) in memories.iter_mut().zip(bases) {
+        let at = page.wrapping_sub(base) as usize;
+        if let Some(into) = memory.get_mut(at..at.saturating_add(bytes.len())) {
+            into.copy_from_slice(bytes);
+        }
+    }
+}
+
 /// what a saved state keeps of the memory map, the memory's bytes apart.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MapState {
@@ -293,6 +305,53 @@ impl Memory {
         self.speculation = None;
         // The committed guards are already live. Reopen other pages lazily on
         // first write instead of rebuilding both CPU tables between predictions.
+    }
+
+    /// gives what each page written since the last call held before, by its
+    /// physical address, and notes that down anew, for crate::rewind. the
+    /// memory map is not in it. there is no run-ahead next to it.
+    pub(crate) fn next_undo(&mut self) -> HashMap<u32, Box<[u8]>> {
+        self.speculation.get_or_insert_with(|| Speculation {
+            allocation: Default::default(),
+            // there already, so that a change of the map copies none
+            tables: Some(Default::default()),
+            guards: BTreeMap::new(),
+            write_guards: BTreeMap::new(),
+            mappings: BTreeMap::new(),
+            watched: Default::default(),
+            watches: 0,
+            faults: BTreeMap::new(),
+            faulted: 0,
+        });
+        self.cpu_write_table.fill(std::ptr::null_mut());
+        self.phys.next_speculation()
+    }
+
+    /// how many bytes next_undo would give.
+    pub(crate) fn undo_size(&self) -> usize {
+        self.phys.noted().map_or(0, |pages| pages.len() * PAGE_SIZE as usize)
+    }
+
+    pub(crate) fn each_undo(&self, mut put: impl FnMut(u32, &[u8])) {
+        self.phys.noted().into_iter().flatten().for_each(|(&page, bytes)| put(page, bytes));
+    }
+
+    /// puts the pages back as they were at the last next_undo, and ends it.
+    pub(crate) fn undo(&mut self) {
+        self.phys.end_speculation(true);
+        self.end_undo();
+    }
+
+    pub(crate) fn end_undo(&mut self) {
+        self.phys.end_speculation(false);
+        // pages open again at their first write, as after a commit
+        self.speculation = None;
+    }
+
+    pub(crate) fn put_page(&mut self, page: u32, bytes: &[u8]) {
+        if let Some(memory) = self.phys.host_slice_mut(page, bytes.len() as u32) {
+            memory.copy_from_slice(bytes);
+        }
     }
 
     fn note_map_change(&mut self) {

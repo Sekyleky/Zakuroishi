@@ -33,6 +33,36 @@ final class GameLaunch {
         settings.apply(context,intent,version);
         return intent;
     }
+    /** Asks "Continue where you left off?" when there is something to continue, then starts: true = load resume.state. */
+    static void askResume(android.app.Activity a, String id, java.util.function.Consumer<Boolean> start) {
+        if (!canResume(a, id)) { start.accept(false); return; }
+        boolean[] resume = {false};
+        new android.app.AlertDialog.Builder(a).setTitle("Continue where you left off?")
+                .setMessage("Start normally starts the game as usual; the kept state stays until you leave again.")
+                .setPositiveButton("Continue", (d, w) -> resume[0] = true).setNegativeButton("Start normally", null)
+                .setOnDismissListener(d -> start.accept(resume[0])).show();
+    }
+    private static boolean canResume(Context context, String id) {
+        try {
+            GameSettings settings = GameSettings.load(context, id);
+            if (!settings.flag("resume_state") || settings.flag("low_power")) return false;
+            File states = new File(GameImport.active(context, id), "data/states/" + id);
+            String key = context.getSharedPreferences("played", Context.MODE_MULTI_PROCESS).getString(id + ".stateKey", "");
+            if (key.matches("[a-f0-9]{64}")) states = new File(states, key); // as Game.stateFile
+            try (SaveArchive.Guard guard = SaveArchive.lock(context.getFilesDir(), id)) { // held while the game runs: then nothing to ask
+                return newer(new File(states, "resume.state"), SaveArchive.userDir(context.getFilesDir(), id));
+            }
+        } catch (Exception e) { return false; } // start normally
+    }
+    /** Only a state newer than everything in the game's saves is offered, so an old one never hides newer progress. */
+    static boolean newer(File state, java.nio.file.Path saves) {
+        if (!state.isFile() || state.length() == 0) return false;
+        if (!java.nio.file.Files.exists(saves)) return true;
+        long time = state.lastModified();
+        try (java.util.stream.Stream<java.nio.file.Path> all = java.nio.file.Files.walk(saves)) { // links are not followed
+            return all.allMatch(path -> path.toFile().lastModified() < time);
+        } catch (java.io.IOException | java.io.UncheckedIOException e) { return false; }
+    }
     /** Low-performance mode: Pocket Native's engine in its own process, with code built for it and the same saves. */
     private static Intent lowPower(Context context, String id, File version, GameSettings settings) throws Exception {
         File code = new File(version, NativeLibrary.LOW_POWER);

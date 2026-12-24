@@ -462,10 +462,17 @@ and settings still requiring a port.
 
   It is compiled when the game's window opens. If the file is missing, too large or does not compile, the normal picture shows and a message names the file and the first error with its line. The shader applies in 2D only: with 3D on, the 3D picture shows without it. The Picture filter setting does not apply to it (screen_at is plain bilinear). Host-checked (the example compiles to SPIR-V; broken and oversized files are refused), not run on device.
 
+- **Inset** (Display → Screen layout): one screen small in a corner of the other; **Inset corner**, **Inset size** and **Inset opacity** set where, how big and how see-through.
+- **Texture upscaling** (Display: Off, Smooth or Crisp; default Off) doubles the size of the game's own textures where no HD pack has a picture; HD-pack pictures always win. It costs speed and memory.
+- **Anisotropic filtering** (Display, 1 to 16, default 1) keeps floors and roads sharp at a distance.
+- **Upscale** (Picture effect) redraws the edges of the finished picture more sharply.
+- **Field of view** (Display, 80 to 130%, default 100) widens or narrows the top screen's 3D. Above 100, games can miss objects at the edges.
+- **Ambient occlusion** (Display, experimental, default Off) adds soft shade where 3D surfaces meet. It needs the hardware renderer and applies from the next game start.
+
 A selects and B cancels in the library. In play, open the pause menu for resume,
 save and load states (quick slot and slots 1-9; X quick-saves and Y quick-loads),
-restart, screen swap, gyro recalibration and settings. B or Cancel in a list or
-question goes back to the pause menu. The **HUD** tile shows or hides the clock and
+restart, screen swap, motion reset and settings. B or Cancel in a list or
+question goes back to the pause menu. **Reset motion** recalibrates device motion. The **HUD** tile shows or hides the clock and
 battery at once and remembers it for the game. **Screenshot** saves both screens, the top
 above the bottom, as one PNG in `Pictures/Zakuroishi` (host-checked, not run on device). Without a
 gamepad an on-screen console draws a handheld around the game, with both screens, sticks and
@@ -475,7 +482,7 @@ Nintendo/Xbox face layout, remapping, stick dead zone, C-stick/touch cursor and
 stick-generated motion. Bottom-screen touch remains available on the game image.
 
 Device motion uses the accelerometer and gyroscope when available. Hold the
-handheld still briefly after resume, then use recalibration if aiming drifts.
+handheld still briefly after resume, then use **Reset motion** if aiming drifts.
 Sensitivity and axis inversion are per game. The Thor's physical sensor axes,
 latency and calibration still require hardware verification.
 
@@ -686,10 +693,11 @@ with their save time (file modified time); overwriting and loading ask first, an
 removes its whole `states` folder, so every slot goes with it.
 Each save also writes a small `N.png` thumbnail beside `N.state` (the game as the pause menu opened, or at the Quick save hotkey), shown in the slot list; states from older builds show a blank tile and load as before.
 **Button mapping** can also bind Quick save, Quick load (asks first), Swap screens, Screenshot and Pause menu to controller buttons; they act once per press and never reach the game. It can also bind a button to a Circle Pad or C-stick direction (up, down, left, right): held, it pushes that stick all the way, over what the stick itself does; two opposite buttons cancel (checked on the AYN Thor).
-**Cycle layout** (a Button mapping action) switches the screen layout live to the next of Top over bottom, Side by side, Large top, Hybrid, Custom, Top screen only and Bottom screen only, then back, with a short message naming it; like Swap screens it lasts for the session and does not change saved settings. With Bottom screen on second display and a second display connected it only says "Layout is fixed with two displays". Host-checked, not run on device.
+**Cycle layout** (a Button mapping action) switches the screen layout live to the next of Top over bottom, Side by side, Large top, Hybrid, Inset, Custom, Top screen only and Bottom screen only, then back, with a short message naming it; like Swap screens it lasts for the session and does not change saved settings. With Bottom screen on second display and a second display connected it only says "Layout is fixed with two displays". Host-checked, not run on device.
 **Turbo** (a Button mapping action): while held, A, B, X and Y that are also held repeat about 15 times a second (2 frames down, 2 up); alone it does nothing. Host-checked, not run on device.
 **Blow into microphone** (a Button mapping action): while held, the game's microphone hears blowing (noise); otherwise it hears silence, as Android gives games no real microphone yet. Host-checked, not run on device.
 **Fast-forward (toggle)** (a Button mapping action): one press turns fast-forward on, the next turns it off, with a short message; it runs at the Fast-forward speed setting, and the hold-to-run Fast-forward button still works alongside it. Host-checked, not run on device.
+**Button mapping** can also bind **Enlarge small screen**, **Stylus down (hold)** and **Slow motion** (speed: **Slow motion speed**, under Controls). Enlarge in Stacked or Side by side shows the bottom screen big. With **Right stick** set to stylus drag, the stick drags the stylus on the bottom screen. **Touch buttons…** makes a gamepad button tap a chosen spot of the bottom screen.
 
 Reimport keeps in-game saves; quick states are version-specific and are not a
 substitute for in-game saving. Component replacement keeps the current import's
@@ -697,6 +705,13 @@ state files. Old imports and component backups are retained deliberately and are
 deleted automatically; **Tools → Storage** lists them and deletes one at a
 time after a confirm. Large imports need space for both old and new copies. App-private data is not ordinarily browsable in Android's
 Files app. Back up saves before uninstalling or clearing app data.
+
+## Rewind, clips, resume and videos
+
+- **Rewind** (Advanced, default off) adds Rewind to the pause menu and to Button mapping. Each press goes back about 5 seconds. It turns Run-ahead off, and in-game saves stay as they are.
+- **Clips:** **Record clip** in the pause menu records, and **Clips…** plays a clip back without changing your save. With Rewind on, **Save the last moments** (Button mapping) keeps what just happened as a clip.
+- **Continue where you left off** (System, default off) keeps a save state when you leave a game and offers it at the next start. Saving inside the game is still the safe way.
+- **Videos:** save a clip as a video, or choose **Record video** in the pause menu. Videos are 800x960 MP4 files with the top screen above the bottom one and the game's sound, without the clock or on-screen buttons. They hold only picture and sound. A 120 FPS game is saved at 60. They are saved in `Movies/Zakuroishi`.
 
 ## Tools menu
 

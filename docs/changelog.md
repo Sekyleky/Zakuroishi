@@ -4,6 +4,13 @@
 
 - A player with a stalled connection no longer blocks others from joining or playing in a local wireless room.
 - Game titles no longer have a striped shadow over bright background pictures, and the side panel's title is fully bright.
+- New **Inset** screen layout: one screen small in a corner of the other.
+- Gamepad buttons can enlarge the small screen, hold and drag the stylus, or tap a chosen spot of the bottom screen.
+- Slow motion, **Continue where you left off** and sharper picture options, all off by default: anisotropic filtering, an Upscale picture effect, and 2x upscaling of the game's own textures (Smooth or Crisp) where no HD pack has one.
+- **Field of view** for the top screen's 3D (80 to 130 percent) and experimental **ambient occlusion**, both off by default.
+- Record clips and play them back without touching your save, rewind a few seconds, and save the last moments as a clip.
+- Save a clip as a video, or record a video while you play: both screens and the sound as an MP4.
+- Debug mode can now drive a running game over adb.
 
 ## 0.9.1 — Glass on the bottom screen, lighter menus (2026-12-24)
 

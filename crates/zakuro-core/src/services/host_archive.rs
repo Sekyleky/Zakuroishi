@@ -75,6 +75,11 @@ impl HostArchive {
         HostArchive::at(base.join("sdmc"))
     }
 
+    /// moves it where moved says, false when that is nowhere.
+    pub(crate) fn move_to(&mut self, moved: impl Fn(&Path) -> Option<PathBuf>) -> bool {
+        moved(&self.root).map(|root| self.root = root).is_some()
+    }
+
     pub fn exists(&self) -> bool {
         self.root.is_dir()
     }
@@ -82,6 +87,7 @@ impl HostArchive {
     /// creates the archive empty, discarding anything already in it, both
     /// how a title makes its save the first time and how it wipes one.
     pub fn format(&self, info: FormatInfo) -> Result<(), ResultCode> {
+        changing();
         if self.root.exists() {
             std::fs::remove_dir_all(&self.root).map_err(io_error)?;
         }
@@ -96,6 +102,7 @@ impl HostArchive {
         if !self.exists() {
             return Err(errors::FS_NOT_FOUND_INVALID_STATE);
         }
+        changing();
         std::fs::remove_dir_all(&self.root).map_err(io_error)?;
         let _ = std::fs::remove_file(self.format_path());
         Ok(())
@@ -152,6 +159,7 @@ impl HostArchive {
             // other makes its first save look broken
             return Err(if self.root.ends_with("sdmc") { errors::FS_NOT_FOUND } else { errors::FS_FILE_NOT_FOUND });
         }
+        changing();
         std::fs::File::create(&host).map_err(io_error)?;
         Ok(host)
     }
@@ -164,6 +172,7 @@ impl HostArchive {
         if !Self::parent_exists(&host) {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
+        changing();
         std::fs::File::create(&host).and_then(|file| file.set_len(size)).map_err(|error| {
             // none rather than one of the wrong size, which the title would
             // take for its save
@@ -177,6 +186,7 @@ impl HostArchive {
         if !host.is_file() {
             return Err(errors::FS_FILE_NOT_FOUND);
         }
+        changing();
         std::fs::remove_file(host).map_err(io_error)
     }
 
@@ -188,6 +198,7 @@ impl HostArchive {
         if to.exists() {
             return Err(errors::FS_FILE_ALREADY_EXISTS);
         }
+        changing();
         std::fs::rename(from, to).map_err(io_error)
     }
 
@@ -199,6 +210,7 @@ impl HostArchive {
         if !Self::parent_exists(&host) {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
+        changing();
         std::fs::create_dir(host).map_err(io_error)
     }
 
@@ -207,6 +219,7 @@ impl HostArchive {
         if !host.is_dir() || host == self.root {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
+        changing();
         if recursive {
             return std::fs::remove_dir_all(host).map_err(io_error);
         }
@@ -224,6 +237,7 @@ impl HostArchive {
         if to.exists() {
             return Err(errors::FS_DIRECTORY_ALREADY_EXISTS);
         }
+        changing();
         std::fs::rename(from, to).map_err(io_error)
     }
 
@@ -272,8 +286,23 @@ pub fn read_at(path: &Path, offset: u64, buffer: &mut [u8]) -> usize {
     total
 }
 
+thread_local! {
+    static WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// how often the save data was about to change so far, by this thread, the
+/// one the console runs on.
+pub(crate) fn writes() -> u64 {
+    WRITES.get()
+}
+
+fn changing() {
+    WRITES.set(WRITES.get() + 1);
+}
+
 /// writes data at offset, growing the file if needed.
 pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> Result<(), ResultCode> {
+    changing();
     std::fs::OpenOptions::new()
         .write(true)
         .open(path)
@@ -308,6 +337,7 @@ pub fn size_of(path: &Path) -> u64 {
 }
 
 pub fn set_size(path: &Path, size: u64) -> Result<(), ResultCode> {
+    changing();
     std::fs::OpenOptions::new()
         .write(true)
         .open(path)
