@@ -130,6 +130,21 @@ impl Gpu {
         self.sync_memory(memory, 0, u32::MAX);
     }
 
+    /// as write_back_all, but where the host's GPU drew, what is left of the
+    /// work is given back, for another thread, and memory stays as it is.
+    pub fn write_back_later<M: GpuMemory>(&mut self, memory: &mut M) -> Option<crate::Drawn> {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            match hardware.copy_drawn(memory) {
+                Ok(Some(drawn)) => return Some(drawn),
+                Ok(None) => {}
+                Err(error) => log::error!("the GPU could not copy a buffer, {error}"),
+            }
+        }
+        self.write_back_all(memory);
+        None
+    }
+
     /// lets go of what the host's GPU drew and decoded, memory having been
     /// put back as a saved state had it, and of what the last draws left to
     /// the next.

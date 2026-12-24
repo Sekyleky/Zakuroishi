@@ -1,6 +1,7 @@
 //! fs:USER, the filesystem service, plus the file and directory sessions it
 //! hands out.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -137,16 +138,17 @@ pub struct OpenFile {
 /// an open file as a saved state keeps it, the ROM image it reads by its
 /// place among the title's, see state::images.
 #[derive(serde::Serialize, serde::Deserialize)]
-pub struct SavedFile {
+pub struct SavedFile<'a> {
     path: String,
-    backing: SavedBacking,
+    backing: SavedBacking<'a>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-enum SavedBacking {
+enum SavedBacking<'a> {
     RomImage { image: u32, offset: u64, size: u64 },
     Host(PathBuf),
-    Memory(Vec<u8>),
+    /// the open file's own, borrowed to be written.
+    Memory(#[serde(serialize_with = "crate::state::arrays::bytes")] Cow<'a, [u8]>),
     Layered { layered: u32, image: u32 },
 }
 
@@ -155,12 +157,12 @@ type Images<'a> = (&'a [std::sync::Arc<zakuro_fs::RomImage>], &'a [std::sync::Ar
 impl OpenFile {
     /// the file as a saved state keeps it, none when it reads an image the
     /// title does not have.
-    pub fn save(&self, (images, layers): Images) -> Option<SavedFile> {
+    pub fn save(&self, (images, layers): Images) -> Option<SavedFile<'_>> {
         let place = |image: &std::sync::Arc<zakuro_fs::RomImage>| images.iter().position(|known| std::sync::Arc::ptr_eq(known, image)).map(|i| i as u32);
         let backing = match &self.backing {
             FileBacking::RomImage { image, offset, size } => SavedBacking::RomImage { image: place(image)?, offset: *offset, size: *size },
             FileBacking::Host(path) => SavedBacking::Host(path.clone()),
-            FileBacking::Memory(bytes) => SavedBacking::Memory(bytes.clone()),
+            FileBacking::Memory(bytes) => SavedBacking::Memory(Cow::Borrowed(bytes)),
             FileBacking::Layered(layered, image) => SavedBacking::Layered {
                 layered: layers.iter().position(|known| std::sync::Arc::ptr_eq(known, layered))? as u32,
                 image: place(image)?,
@@ -170,13 +172,13 @@ impl OpenFile {
     }
 }
 
-impl SavedFile {
+impl SavedFile<'_> {
     /// the file open again, on the title's images.
     pub fn open(self, (images, layers): Images) -> Option<OpenFile> {
         let backing = match self.backing {
             SavedBacking::RomImage { image, offset, size } => FileBacking::RomImage { image: images.get(image as usize)?.clone(), offset, size },
             SavedBacking::Host(path) => FileBacking::Host(path),
-            SavedBacking::Memory(bytes) => FileBacking::Memory(bytes),
+            SavedBacking::Memory(bytes) => FileBacking::Memory(bytes.into_owned()),
             SavedBacking::Layered { layered, image } => {
                 FileBacking::Layered(layers.get(layered as usize)?.clone(), images.get(image as usize)?.clone())
             }

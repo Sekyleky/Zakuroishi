@@ -32,6 +32,7 @@ ndk-sys = "0.6"
 # the free space a video needs; the standard library cannot tell it
 libc = "0.2"
 raw-window-handle = "0.6"
+rayon.workspace = true
 zakuro-common = { path = "../zakuro-common" }
 zakuro-core = { path = "../zakuro-core" }
 zakuro-fs = { path = "../zakuro-fs" }

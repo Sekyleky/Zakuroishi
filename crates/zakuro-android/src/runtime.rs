@@ -18,12 +18,13 @@ use raw_window_handle::{
     AndroidDisplayHandle, DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle,
     WindowHandle,
 };
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zakuro_common::Screen;
 use zakuro_core::{Config, FrameOutcome, System};
 use zakuro_gpu::{
     backend::{framegen, vulkan::VulkanPresenter}, GpuScreen, Overlay, OverlayMesh, OverlayTexture,
-    OverlayVertex, PresentError, Presenter, ScreenImage,
+    OverlayVertex, PresentError, Presenter, ScreenImage, SharedDevice,
 };
 
 // Keep a NativeWindow reference until its Vulkan surface has been destroyed.
@@ -66,14 +67,24 @@ struct Surface {
     cpu_images: [Option<zakuro_core::Screen>; 3],
 }
 impl Surface {
-    fn new(window: NativeWindow, settings: &Advanced, entry: ash::Entry) -> Result<Self, String> {
+    /// device is the renderer's, for a second display to show its images too.
+    fn new(window: NativeWindow, settings: &Advanced, entry: ash::Entry, device: Option<Arc<SharedDevice>>) -> Result<Self, String> {
         let window = Window(window);
         request_frame_rate(&window, 60.0);
         let size = (
             window.0.width().max(1) as u32,
             window.0.height().max(1) as u32,
         );
-        let presenter = VulkanPresenter::with_entry(&window, size, entry).map_err(|e| {
+        let on_device = device.and_then(|device| {
+            VulkanPresenter::with_device(&window, size, device)
+                .inspect_err(|e| log::warn!("the second display gets its screens read back, {e}"))
+                .ok()
+        });
+        let presenter = match on_device {
+            Some(presenter) => Ok(presenter),
+            None => VulkanPresenter::with_entry(&window, size, entry),
+        }
+        .map_err(|e| {
             format!("Could not start Vulkan. Zakuro needs a Vulkan 1.3 capable driver. {e}")
         })?;
         let mut surface = Self {
@@ -88,6 +99,12 @@ impl Surface {
         };
         surface.configure(settings);
         Ok(surface)
+    }
+    /// shows the renderer's images straight when this presenter is on its device.
+    fn share_with(&mut self, renderer: Option<&Arc<SharedDevice>>) {
+        self.shared = renderer.is_some_and(|renderer| {
+            self.presenter.shared_device().is_some_and(|own| Arc::ptr_eq(&own, renderer))
+        });
     }
     /// Presents to Android's next window on the same Vulkan device, so the renderer's
     /// images stay shared at full resolution after an app switch.
@@ -593,6 +610,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     }
     let mut surface: Option<Surface> = None;
     let mut second: Option<Surface> = None;
+    // The device the renderer draws on, once a game loaded and its screens can be shown from it.
+    let mut renderer_device: Option<Arc<SharedDevice>> = None;
     // The main presenter while Android has taken its window away (app switch).
     let mut parked: Option<Surface> = None;
     let mut system: Option<System> = None;
@@ -696,7 +715,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         _ => false,
                     };
                     if let (false, Some(window)) = (reattached, app.native_window()) {
-                        match Surface::new(window, &main_view(&settings, second.is_some()), driver.entry.clone()) {
+                        match Surface::new(window, &main_view(&settings, second.is_some()), driver.entry.clone(), None) {
                             Ok(mut s) => {
                                 s.load_picture_shader(app);
                                 // Keep the default mailbox path at every speed; the guest timer controls game speed.
@@ -1237,17 +1256,25 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 _ => {}
             }
         }
-        if let Some(window) = bridge::second_surface() {
+        // Left queued until the main surface exists: made before it, the second display gets a
+        // Vulkan device of its own and its screens have to be read back.
+        if let Some(window) = (surface.is_some() || parked.is_some()).then(bridge::second_surface).flatten() {
             second = None;
             if settings.dual_display {
                 if let Some(window) = window {
+                    let device = renderer_device.clone().or_else(|| {
+                        surface.as_ref().or(parked.as_ref()).and_then(|main| main.presenter.shared_device())
+                    });
                     match Surface::new(
                         window,
                         &geometry::display(&settings, true, true),
                         driver.entry.clone(),
+                        device,
                     ) {
                         Ok(mut external) => {
+                            external.share_with(renderer_device.as_ref());
                             external.load_picture_shader(app);
+                            log::info!("second display shares the renderer's device: {}", external.shared);
                             second = Some(external);
                         }
                         Err(error) => {
@@ -1290,6 +1317,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 return Err("The selected custom driver cannot supply the Vulkan device required by this renderer. Choose Software 3D rendering or System driver.".into());
             }
             s.shared = device.is_some() && !settings.gpu_readback;
+            renderer_device = device.clone().filter(|_| s.shared);
+            if let Some(external) = &mut second {
+                let was = external.shared;
+                external.share_with(renderer_device.as_ref());
+                if external.shared != was {
+                    log::info!("second display shares the renderer's device: {}", external.shared);
+                }
+            }
             let addons = launch.addons.as_ref().map(|(dir, id)| crate::addons::find(dir, *id)).unwrap_or_default();
             if !addons.problems.is_empty() {
                 platform::message(app, &format!("Not used: {}.", addons.problems.join("; ")));
@@ -1705,7 +1740,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 if limit_second {
                     next_secondary = (next_secondary + Duration::from_secs_f64(1.0 / 60.0)).max(present_start);
                 }
-                // Separate Vulkan devices cannot consume the main renderer's image views.
+                // on the renderer's device where it can be, else its screens are read back
                 if let Err(error) = external.present(
                     system,
                     (settings.right_stick == RightStick::Cursor).then_some(input.cursor),
@@ -1744,10 +1779,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             // where this frame's emulation time went (nested: gpu holds decode/vertices/upload/submit)
             let parts: Vec<String> = zakuro_gpu::FRAME_PARTS.iter().zip(&zakuro_gpu::FRAME_NS)
                 .map(|(name, ns)| format!("{name}_ms={:.2}", ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6)).collect();
-            log::info!("frame hitch parts {}", parts.join(" "));
+            // the core it ended on tells a slow one from more work
+            log::info!("frame hitch parts {} core={}", parts.join(" "), unsafe { libc::sched_getcpu() });
         }
         benchmark_frames += 1;
         if stats_start.elapsed() >= Duration::from_secs(1) {
+            platform::avoid_slow_cores();
             if system.guest_refresh_rate() == 120 {
                 panel_hz = f64::from(platform::refresh_hz(app));
             }

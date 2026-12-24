@@ -1,15 +1,19 @@
 //! software rasterization of PICA200 draw calls.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex};
 
 use rayon::prelude::*;
+use wide::{f32x4, i32x4};
 
 use crate::registers::*;
 use crate::lighting::{Lighting, Tables};
 
 #[cfg(feature = "vulkan")]
 pub(crate) mod hardware;
+#[cfg(test)]
+mod vertex_tests;
 use crate::texture::TextureFormat;
 use crate::upscale::TextureUpscale;
 use crate::shader::{self, ShaderUnit, Vec4};
@@ -280,8 +284,9 @@ impl InputPlan {
     /// sit together in memory, or the vertices between them make it much
     /// longer than the count drawn needs.
     fn copy<M: GpuMemory>(&self, memory: &mut M, base: u32, (low, high): (u32, u32), count: u32) -> Option<Vec<Vec<u8>>> {
-        let mut arrays = Vec::with_capacity(self.loaders.len());
-        for loader in &self.loaders {
+        let mut arrays = COPIES.take();
+        arrays.resize_with(self.loaders.len(), Vec::new);
+        for (loader, array) in self.loaders.iter().zip(&mut arrays) {
             let size = loader.size as usize;
             let (first, last) = (base + loader.offset + low * loader.stride, base + loader.offset + high * loader.stride);
             let len = (last - first) as usize + size;
@@ -292,7 +297,8 @@ impl InputPlan {
             if memory.translate(last) != start.wrapping_add(last - first) {
                 return None;
             }
-            arrays.push(memory.slice(start, len)?.to_vec());
+            array.clear();
+            array.extend_from_slice(memory.slice(start, len)?);
         }
         Some(arrays)
     }
@@ -314,6 +320,64 @@ impl InputPlan {
         let mut inputs = Vec::new();
         self.fetch_all(memory, base, &[vertex_index], &mut inputs);
         inputs[0]
+    }
+}
+
+/// a field of four vertices into rows, from an array's bytes and where each
+/// vertex's field starts in them, what LoaderPlan::place reads a vertex at
+/// a time.
+#[inline(always)]
+fn field_rows(bytes: &[u8], at: [usize; shader::QUAD], ty: u32, count: u32, rows: &mut [[f32; shader::QUAD]; 4]) {
+    /// the bytes at a place, zeros past the array: a field can end there,
+    /// though not the components it does not have.
+    #[inline(always)]
+    fn read<const N: usize>(bytes: &[u8], at: usize, end: &mut [u8; N]) -> [u8; N] {
+        #[cold]
+        fn tail(bytes: &[u8], end: &mut [u8]) {
+            end[..bytes.len()].copy_from_slice(bytes);
+        }
+        let bytes = &bytes[at..];
+        *bytes.first_chunk().unwrap_or_else(|| {
+            tail(bytes, end);
+            end
+        })
+    }
+    /// the words of each a number of bytes in.
+    #[inline(always)]
+    fn words(bytes: &[u8], at: [usize; shader::QUAD], offset: usize) -> i32x4 {
+        let word = |at: usize| i32::from_le_bytes(read(bytes, (at + offset).min(bytes.len()), &mut [0; 4]));
+        i32x4::new([word(at[0]), word(at[1]), word(at[2]), word(at[3])])
+    }
+    let mut put = |values: [f32x4; 4]| {
+        for (row, values) in rows.iter_mut().zip(values) {
+            *row = values.to_array();
+        }
+    };
+    let float = i32x4::round_float;
+    match ty {
+        0 => {
+            let words = words(bytes, at, 0);
+            put([float(words << 24 >> 24), float(words << 16 >> 24), float(words << 8 >> 24), float(words >> 24)]);
+        }
+        1 => {
+            let (words, byte) = (words(bytes, at, 0), i32x4::splat(0xFF));
+            put([float(words & byte), float(words >> 8 & byte), float(words >> 16 & byte), float(words >> 24 & byte)]);
+        }
+        2 => {
+            let (first, second) = (words(bytes, at, 0), words(bytes, at, 4));
+            put([float(first << 16 >> 16), float(first >> 16), float(second << 16 >> 16), float(second >> 16)]);
+        }
+        _ => {
+            let vertex = |at: usize| {
+                let bytes = read::<16>(bytes, at, &mut [0; 16]);
+                let word = |i: usize| f32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+                f32x4::new([word(0), word(4), word(8), word(12)])
+            };
+            put(f32x4::transpose([vertex(at[0]), vertex(at[1]), vertex(at[2]), vertex(at[3])]));
+        }
+    }
+    for (row, value) in rows.iter_mut().zip([0.0, 0.0, 0.0, 1.0]).skip(count as usize) {
+        *row = [value; shader::QUAD];
     }
 }
 
@@ -462,6 +526,25 @@ struct Vertex {
 }
 
 impl Vertex {
+    /// a vertex of its values in the order VertexPlan has them.
+    fn new(values: [f32; VALUES]) -> Vertex {
+        let v = values;
+        Vertex {
+            clip: [v[0], v[1], v[2], v[3]],
+            color: [v[4], v[5], v[6], v[7]],
+            texcoords: [[v[8], v[9]], [v[10], v[11]], [v[12], v[13]]],
+            quaternion: [v[14], v[15], v[16], v[17]],
+            view: [v[18], v[19], v[20]],
+            texcoord0_w: v[21],
+        }
+    }
+
+    fn values(&self) -> [f32; VALUES] {
+        let ([x, y, z, w], [r, g, b, a], [i, j, k, l]) = (self.clip, self.color, self.quaternion);
+        let ([[u0, v0], [u1, v1], [u2, v2]], [vx, vy, vz]) = (self.texcoords, self.view);
+        [x, y, z, w, r, g, b, a, u0, v0, u1, v1, u2, v2, i, j, k, l, vx, vy, vz, self.texcoord0_w]
+    }
+
     /// the vertex a fraction t of the way from self to other, which is
     /// how clipping makes new vertices where an edge crosses a plane.
     fn lerp(&self, other: &Vertex, t: f32) -> Vertex {
@@ -577,7 +660,10 @@ fn pack_outputs(outputs: &[Vec4; shader::OUTPUT_REGISTERS], mask: u32) -> [Vec4;
     packed
 }
 
-/// where each of a vertex's 22 values comes from in a stage's output
+/// how many values a vertex has.
+const VALUES: usize = 22;
+
+/// where each of a vertex's values comes from in a stage's output
 /// registers, worked out once a draw from the output map and the stage's
 /// output mask: what packing the outputs and picking the varyings out of
 /// them gives, without packing every vertex.
@@ -586,7 +672,7 @@ struct VertexPlan {
     /// the output register times four plus the component, or PLAN_ZERO or
     /// PLAN_ONE, in the order of clip, color, texcoords, quaternion, view
     /// and set 0's w.
-    from: [u8; 22],
+    from: [u8; VALUES],
 }
 
 /// a value that no output register gives.
@@ -609,7 +695,7 @@ impl VertexPlan {
         // an attribute past the enabled registers is packed as zero
         let read = |(attribute, component): (usize, usize)| registers[attribute].map_or(PLAN_ZERO, |register| (register * 4 + component) as u8);
         let or = |slot: Option<(usize, usize)>, missing: u8| slot.map_or(missing, read);
-        let mut from = [PLAN_ZERO; 22];
+        let mut from = [PLAN_ZERO; VALUES];
         for i in 0..4 {
             from[i] = read(map.position[i]);
             from[4 + i] = or(map.color[i], PLAN_ONE);
@@ -631,18 +717,114 @@ impl VertexPlan {
     /// picks the rasterizer's varyings out of a vertex's output registers.
     fn vertex(&self, outputs: &[Vec4; shader::OUTPUT_REGISTERS]) -> Vertex {
         let outputs = outputs.as_flattened();
-        let get = |i: usize| match self.from[i] {
+        Vertex::new(self.from.map(|from| match from {
             PLAN_ZERO => 0.0,
             PLAN_ONE => 1.0,
             from => outputs[from as usize],
+        }))
+    }
+
+    /// the same for a quad of vertices.
+    fn quad(&self, outputs: &shader::Rows) -> Quad {
+        let outputs = outputs.as_flattened();
+        self.from.map(|from| match from {
+            PLAN_ZERO => [0.0; shader::QUAD],
+            PLAN_ONE => [1.0; shader::QUAD],
+            from => outputs[from as usize],
+        })
+    }
+}
+
+/// four vertices, each of their values in a row, the way the shader leaves
+/// them.
+type Quad = [[f32; shader::QUAD]; VALUES];
+
+/// a draw's vertices through the shaders.
+#[derive(Default)]
+struct Shaded {
+    quads: Vec<Quad>,
+    /// the vertices there are, the last quad's lanes past them being
+    /// anything.
+    count: usize,
+}
+
+impl Shaded {
+    fn vertex(&self, i: usize) -> Vertex {
+        let quad = &self.quads[i / shader::QUAD];
+        Vertex::new(std::array::from_fn(|value| quad[value][i % shader::QUAD]))
+    }
+}
+
+impl FromIterator<Vertex> for Shaded {
+    fn from_iter<I: IntoIterator<Item = Vertex>>(vertices: I) -> Shaded {
+        let mut shaded = Shaded::default();
+        for vertex in vertices {
+            let lane = shaded.count % shader::QUAD;
+            if lane == 0 {
+                shaded.quads.push([[0.0; shader::QUAD]; VALUES]);
+            }
+            let quad = shaded.quads.last_mut().expect("just made");
+            for (row, value) in quad.iter_mut().zip(vertex.values()) {
+                row[lane] = value;
+            }
+            shaded.count += 1;
+        }
+        shaded
+    }
+}
+
+/// where a draw's vertices come from.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Inputs(&'a [[Vec4; shader::INPUT_REGISTERS]]),
+    /// the vertices named, out of a draw's arrays.
+    Arrays(&'a Arrays, &'a [u32]),
+}
+
+impl Source<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Source::Inputs(inputs) => inputs.len(),
+            Source::Arrays(_, vertices) => vertices.len(),
+        }
+    }
+
+    /// what every vertex's inputs hold before load.
+    fn start(&self) -> &[Vec4; shader::INPUT_REGISTERS] {
+        match self {
+            Source::Inputs(_) => &[shader::ZERO; shader::INPUT_REGISTERS],
+            Source::Arrays(arrays, _) => &arrays.plan.template,
+        }
+    }
+
+    /// the registers read of the quad of vertices from first on, as
+    /// run_quads wants them.
+    #[inline]
+    fn load(&self, first: usize, read: u16, rows: &mut shader::Rows) {
+        let (arrays, vertices) = match self {
+            Source::Inputs(inputs) => return shader::to_rows(read, &inputs[first..], rows),
+            Source::Arrays(arrays, vertices) => (arrays, vertices),
         };
-        Vertex {
-            clip: [get(0), get(1), get(2), get(3)],
-            color: [get(4), get(5), get(6), get(7)],
-            texcoords: [[get(8), get(9)], [get(10), get(11)], [get(12), get(13)]],
-            quaternion: [get(14), get(15), get(16), get(17)],
-            view: [get(18), get(19), get(20)],
-            texcoord0_w: get(21),
+        let vertices: [u32; shader::QUAD] = std::array::from_fn(|lane| vertices[(first + lane).min(vertices.len() - 1)]);
+        for (loader, bytes) in arrays.plan.loaders.iter().zip(&arrays.arrays) {
+            let at = vertices.map(|vertex| ((vertex - arrays.low) * loader.stride) as usize);
+            for field in loader.fields.iter().filter(|field| read & 1 << field.register != 0) {
+                let [a, b, c, d] = at;
+                let offset = field.offset as usize;
+                field_rows(bytes, [a + offset, b + offset, c + offset, d + offset], field.ty, field.count, &mut rows[field.register]);
+            }
+        }
+    }
+
+    /// each vertex's inputs on their own.
+    fn inputs(&self) -> std::borrow::Cow<'_, [[Vec4; shader::INPUT_REGISTERS]]> {
+        match self {
+            Source::Inputs(inputs) => (*inputs).into(),
+            Source::Arrays(arrays, vertices) => {
+                let mut inputs = Vec::new();
+                arrays.plan.decode(&arrays.arrays, arrays.low, vertices, &mut inputs);
+                inputs.into()
+            }
         }
     }
 }
@@ -652,17 +834,20 @@ impl VertexPlan {
 /// producing the vertices the rasterizer assembles. order says which input
 /// each vertex comes from when an index buffer repeats them, and comes back
 /// to say which of the vertices made each one is, none for the geometry
-/// shader's, which come in order.
+/// shader's, which come in order. split is how many vertices are enough.
+/// the vertices go into shaded, over what it had.
 fn process_vertices<'a>(
     registers: &[u32],
     vertex_shader: &ShaderUnit,
     geometry_shader: &ShaderUnit,
-    inputs: &[[Vec4; shader::INPUT_REGISTERS]],
-    order: Option<&'a [usize]>,
-) -> (Vec<Vertex>, Option<&'a [usize]>) {
+    source: Source,
+    order: Option<&'a [u32]>,
+    split: usize,
+    shaded: &mut Shaded,
+) -> Option<&'a [u32]> {
     let _timed = crate::timed(2);
     if log::log_enabled!(log::Level::Trace) {
-        if let Some(input) = inputs.first() {
+        if let Some(input) = source.inputs().first() {
             let used_uniforms = vertex_shader.float_uniforms.iter().filter(|u| **u != shader::ZERO).count();
             log::trace!(
                 "vertex shader: entry {}, {used_uniforms} non-zero uniforms, output mask 0x{:X}, \
@@ -677,17 +862,35 @@ fn process_vertices<'a>(
     if registers[REG_GEOSTAGE_CONFIG] & 0x3 == 2 {
         // the results in draw order, which repeats vertices an index buffer
         // names more than once
-        let shaded = shade(registers, vertex_shader, inputs);
+        let outputs = shade(registers, vertex_shader, &source.inputs(), split);
         let outputs: Box<dyn Iterator<Item = [Vec4; 16]>> = match order {
-            Some(order) => Box::new(order.iter().map(|&i| shaded[i])),
-            None => Box::new(shaded.iter().copied()),
+            Some(order) => Box::new(order.iter().map(|&i| outputs[i as usize])),
+            None => Box::new(outputs.iter().copied()),
         };
-        return (geometry_stage(registers, geometry_shader, &map, outputs), None);
+        *shaded = geometry_stage(registers, geometry_shader, &map, outputs, split).into_iter().collect();
+        return None;
     }
     // each vertex made once, by the threads that shade it
     let plan = VertexPlan::new(&map, registers[REG_VS_OUTPUT_MASK]);
-    let vertices = shade_with(vertex_shader, inputs, |outputs| plan.vertex(&outputs));
-    (vertices, order)
+    shaded.count = source.len();
+    shaded.quads.resize(shaded.count.div_ceil(shader::QUAD), [[0.0; shader::QUAD]; VALUES]);
+    let shade = |from: usize, quads: &mut [Quad]| {
+        let count = (quads.len() * shader::QUAD).min(source.len() - from);
+        shader::run_quads(
+            vertex_shader,
+            source.start(),
+            count,
+            |first, read, rows| source.load(from + first, read, rows),
+            |first, _, rows| quads[first / shader::QUAD] = plan.quad(rows),
+        );
+    };
+    if shaded.count < split {
+        shade(0, &mut shaded.quads);
+    } else {
+        let chunk = parallel_chunk(shaded.count);
+        shaded.quads.par_chunks_mut(chunk / shader::QUAD).enumerate().for_each(|(i, quads)| shade(i * chunk, quads));
+    }
+    order
 }
 
 /// a draw's vertices, as shader inputs or already through the shaders.
@@ -698,7 +901,7 @@ enum Vertices<'a> {
         geometry_shader: &'a ShaderUnit,
         inputs: &'a [[Vec4; shader::INPUT_REGISTERS]],
         /// which input each vertex is, when an index buffer repeats them.
-        order: Option<&'a [usize]>,
+        order: Option<&'a [u32]>,
     },
     /// vertex arrays for the GPU to decode and shade.
     #[cfg(feature = "vulkan")]
@@ -708,36 +911,116 @@ enum Vertices<'a> {
         /// each vertex of the draw, counted from the first of the arrays.
         order: hardware::RawOrder<'a>,
     },
-    Shaded(&'a [Vertex]),
+    Shaded(&'a Shaded),
     /// through the shaders and placed on the screen by another thread, see
     /// hand_out.
-    Prepared(&'a Prepared),
+    Prepared(&'a Lent),
 }
 
 impl Vertices<'_> {
     fn len(&self) -> usize {
         match self {
-            Vertices::Unshaded { inputs, order, .. } => order.map_or(inputs.len(), <[usize]>::len),
+            Vertices::Unshaded { inputs, order, .. } => order.map_or(inputs.len(), <[u32]>::len),
             #[cfg(feature = "vulkan")]
             Vertices::Raw { order, .. } => order.len(),
-            Vertices::Shaded(shaded) => shaded.len(),
-            Vertices::Prepared(prepared) => prepared.order.as_ref().map_or(prepared.shaded.len(), Vec::len),
+            Vertices::Shaded(shaded) => shaded.count,
+            Vertices::Prepared(prepared) => prepared.order().map_or(prepared.shaded.count, <[u32]>::len),
         }
     }
 }
 
 /// a draw's vertices through the shaders, then clipped, culled and placed
 /// on the screen as the GPU or the software fill takes them.
+#[derive(Default)]
 struct Prepared {
-    shaded: Vec<Vertex>,
-    /// which of the shaded vertices each vertex of the draw is.
-    order: Option<Vec<usize>>,
+    shaded: Shaded,
+    /// which of the shaded vertices each vertex of the draw is, when it is
+    /// ordered, they come in order otherwise.
+    order: Vec<u32>,
+    ordered: bool,
+    /// the vertices drawn, once each, by their number in the arrays.
+    vertices: Vec<u32>,
     placement: Placement,
+    /// where place puts each vertex and what it clips with.
+    placing: Placing,
+}
+
+impl Prepared {
+    fn order(&self) -> Option<&[u32]> {
+        self.ordered.then_some(&self.order[..])
+    }
+
+    /// about how many bytes its buffers are.
+    fn size(&self) -> usize {
+        let vertices = self.shaded.quads.capacity() * size_of::<Quad>() + self.placement.placed.capacity() * size_of::<Screen>();
+        vertices + (self.order.capacity() + self.vertices.capacity() + self.placement.indices.capacity()) * 4 + self.placing.slots.capacity() * size_of::<Slot>()
+    }
+}
+
+/// buffers of draws that are done, for the next draws to fill. one thread
+/// fills them and another lets go of them, so no thread could keep its own,
+/// and allocating them each time costs more than some of the work.
+struct Spare<T> {
+    /// the buffers and the bytes they take.
+    kept: Mutex<(Vec<T>, usize)>,
+    /// the most bytes kept.
+    most: usize,
+    size: fn(&T) -> usize,
+}
+
+impl<T: Default> Spare<T> {
+    const fn new(most: usize, size: fn(&T) -> usize) -> Spare<T> {
+        Spare { kept: Mutex::new((Vec::new(), 0)), most, size }
+    }
+
+    fn take(&self) -> T {
+        let mut kept = self.kept.lock().unwrap();
+        let buffers = kept.0.pop().unwrap_or_default();
+        kept.1 -= (self.size)(&buffers);
+        buffers
+    }
+
+    fn give(&self, buffers: T) {
+        let size = (self.size)(&buffers);
+        let mut kept = self.kept.lock().unwrap();
+        if kept.1 + size <= self.most {
+            kept.1 += size;
+            kept.0.push(buffers);
+        }
+    }
+}
+
+/// what about 130,000 vertices take, prepared and as their arrays' bytes.
+static SPARE: Spare<Prepared> = Spare::new(24 << 20, Prepared::size);
+static COPIES: Spare<Vec<Vec<u8>>> = Spare::new(8 << 20, |arrays| arrays.iter().map(Vec::capacity).sum());
+
+/// a draw's vertices in buffers that go back to the spare ones.
+struct Lent(Prepared);
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        SPARE.give(std::mem::take(&mut self.0));
+    }
+}
+
+impl std::ops::Deref for Lent {
+    type Target = Prepared;
+
+    fn deref(&self) -> &Prepared {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Lent {
+    fn deref_mut(&mut self) -> &mut Prepared {
+        &mut self.0
+    }
 }
 
 /// the triangles of a draw on the screen. each vertex inside the volume
 /// lands once however many triangles share it, the triangles index those,
 /// and what clipping makes goes after them.
+#[derive(Default)]
 struct Placement {
     placed: Vec<Screen>,
     indices: Vec<u32>,
@@ -756,6 +1039,7 @@ struct Seen {
     /// none while the geometry stage is off.
     geometry_shader: Option<ShaderUnit>,
     fixed_attributes: [Vec4; 16],
+    view: Option<View>,
 }
 
 /// a draw's vertex work, handed to another thread by the walk ahead of a
@@ -779,17 +1063,17 @@ enum Work {
     Waiting(Fetched),
     Running,
     /// none for a draw with no viewport to place it in.
-    Done(Option<Prepared>),
+    Done(Option<Lent>),
     /// taken, or not wanted any more.
     Gone,
 }
 
 impl Job {
-    /// does the work, unless another thread took it.
-    fn run(&self, seen: &Seen) {
+    /// does the work, unless another thread took it, and says whether it did.
+    fn run(&self, seen: &Seen) -> bool {
         let mut state = self.state.lock().unwrap();
         if !matches!(*state, Work::Waiting(_)) {
-            return;
+            return false;
         }
         let Work::Waiting(fetched) = std::mem::replace(&mut *state, Work::Running) else {
             unreachable!("work that was waiting")
@@ -798,13 +1082,27 @@ impl Job {
         let prepared = prepare(seen, fetched);
         *self.state.lock().unwrap() = Work::Done(prepared);
         self.done.notify_all();
+        true
     }
 }
 
 impl Handed {
-    /// the work done, here if no thread started on it yet. none when the
-    /// draw has no viewport, or the thread doing it died.
-    fn take(self) -> Option<Option<Prepared>> {
+    /// a draw's vertex work, on its way to the pool.
+    fn new(seen: Arc<Seen>, writes: Option<u64>, fetched: Fetched) -> Handed {
+        let job = Arc::new(Job { state: Mutex::new(Work::Waiting(fetched)), done: Condvar::new() });
+        let (shared, work) = (seen.clone(), job.clone());
+        rayon::spawn(move || _ = work.run(&shared));
+        Handed { seen, writes, job }
+    }
+
+    /// the work done, here if no thread started on it yet. while another
+    /// thread is at it, this one does what still waits of the draws ahead
+    /// rather than sleep. none when the draw has no viewport, or the thread
+    /// doing it died.
+    fn take(self, ahead: &VecDeque<Option<Handed>>) -> Option<Option<Lent>> {
+        // once started on, a draw's work never waits again, so one pass
+        // over them finds all there is
+        let mut ahead = ahead.iter().flatten();
         let mut state = self.job.state.lock().unwrap();
         loop {
             match std::mem::replace(&mut *state, Work::Gone) {
@@ -814,7 +1112,12 @@ impl Handed {
                 }
                 Work::Running => {
                     *state = Work::Running;
-                    state = self.job.done.wait(state).unwrap();
+                    drop(state);
+                    let helped = ahead.any(|next| next.job.run(&next.seen));
+                    state = self.job.state.lock().unwrap();
+                    if !helped && matches!(*state, Work::Running) {
+                        state = self.job.done.wait(state).unwrap();
+                    }
                 }
                 Work::Done(prepared) => return Some(prepared),
                 Work::Gone => return None,
@@ -928,11 +1231,9 @@ pub(crate) fn hand_out<M: GpuMemory>(
         vertex_shader: vertex_shader.for_draw(),
         geometry_shader: (registers[REG_GEOSTAGE_CONFIG] & 0x3 == 2).then(|| geometry_shader.for_draw()),
         fixed_attributes: *fixed_attributes,
+        view: resources.view,
     });
-    let job = Arc::new(Job { state: Mutex::new(Work::Waiting(fetched)), done: Condvar::new() });
-    let (shared, work) = (seen.clone(), job.clone());
-    rayon::spawn(move || work.run(&shared));
-    Some(Handed { seen, writes, job })
+    Some(Handed::new(seen, writes, fetched))
 }
 
 /// what the walk ahead read of a draw's vertices: the shader inputs of
@@ -940,12 +1241,13 @@ pub(crate) fn hand_out<M: GpuMemory>(
 /// is when it is indexed, or what the thread doing the work decodes them
 /// from.
 enum Fetched {
-    Inputs(Vec<[Vec4; shader::INPUT_REGISTERS]>, Option<Vec<usize>>),
+    Inputs(Vec<[Vec4; shader::INPUT_REGISTERS]>, Option<Vec<u32>>),
     Arrays(Box<Arrays>),
 }
 
 /// a draw's index buffer and the bytes of its arrays from the first vertex
 /// it names to the last, copied, with the plan that decodes them.
+#[cfg_attr(test, derive(Clone))]
 struct Arrays {
     plan: InputPlan,
     /// the index buffer's bytes and whether they are halfwords, none for a
@@ -959,40 +1261,25 @@ struct Arrays {
 }
 
 impl Arrays {
-    /// the shader inputs as fetch makes them, on the thread doing the work.
-    fn decode(&self) -> (Vec<[Vec4; shader::INPUT_REGISTERS]>, Option<Vec<usize>>) {
+    /// the vertices the draw names, once each, and which of them each
+    /// vertex of the draw is when it is indexed, and whether it is.
+    fn vertices(&self, vertices: &mut Vec<u32>, order: &mut Vec<u32>) -> bool {
         thread_local! {
-            static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::default();
+            static NAMES: std::cell::RefCell<Names> = std::cell::RefCell::default();
         }
-        SCRATCH.with_borrow_mut(|scratch| {
-            match &self.indices {
-                Some((bytes, short)) => {
-                    scratch.indices.clear();
-                    if *short {
-                        scratch.indices.extend(bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b) as u32));
-                    } else {
-                        scratch.indices.extend(bytes.iter().map(|&b| b as u32));
-                    }
-                    scratch.unique();
-                }
-                None => {
-                    scratch.unique.clear();
-                    scratch.unique.extend((0..self.count).map(|i| self.first + i));
-                }
+        match &self.indices {
+            Some((bytes, true)) => {
+                let indices = bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b) as u32);
+                NAMES.with_borrow_mut(|names| names.unique(indices, vertices, order));
             }
-            let mut inputs = DECODED.take();
-            self.plan.decode(&self.arrays, self.low, &scratch.unique, &mut inputs);
-            (inputs, self.indices.is_some().then(|| scratch.order.clone()))
-        })
+            Some((bytes, false)) => NAMES.with_borrow_mut(|names| names.unique(bytes.iter().map(|&b| b as u32), vertices, order)),
+            None => {
+                vertices.clear();
+                vertices.extend(self.first..self.first + self.count);
+            }
+        }
+        self.indices.is_some()
     }
-}
-
-thread_local! {
-    /// the inputs a thread decoded its last draw's vertices into, kept for
-    /// its next: a large draw's are a megabyte, which comes fresh from the
-    /// system each time on Windows. each thread has its own, so a draw
-    /// never decodes into inputs another one still reads.
-    static DECODED: std::cell::Cell<Vec<[Vec4; shader::INPUT_REGISTERS]>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// the fewest vertices a draw needs for its work to go to another thread,
@@ -1002,24 +1289,34 @@ const HAND_OUT_FROM: u32 = 64;
 
 /// a draw's vertex work, on whichever thread does it: the vertices through
 /// the shaders, then placed on the screen.
-fn prepare(seen: &Seen, fetched: Fetched) -> Option<Prepared> {
+fn prepare(seen: &Seen, fetched: Fetched) -> Option<Lent> {
     static OFF: std::sync::OnceLock<ShaderUnit> = std::sync::OnceLock::new();
     let registers = &seen.registers[..];
     let viewport = viewport(registers)?;
-    let (inputs, order) = match fetched {
-        Fetched::Inputs(inputs, order) => (inputs, order),
-        Fetched::Arrays(arrays) => arrays.decode(),
-    };
     let geometry_shader = seen.geometry_shader.as_ref().unwrap_or_else(|| OFF.get_or_init(ShaderUnit::new));
-    let (shaded, kept) = process_vertices(registers, &seen.vertex_shader, geometry_shader, &inputs, order.as_deref());
-    // kept for the thread's next draw, up to 8192 vertices (2 MiB): a rare huge draw allocates as before
-    if inputs.capacity() <= 8192 {
-        DECODED.set(inputs);
-    }
+    let mut lent = Lent(SPARE.take());
+    let Prepared { shaded, order, ordered, vertices, placement, placing } = &mut *lent;
+    let source = match &fetched {
+        Fetched::Inputs(inputs, named) => {
+            order.clear();
+            order.extend(named.iter().flatten());
+            *ordered = named.is_some();
+            Source::Inputs(inputs)
+        }
+        Fetched::Arrays(arrays) => {
+            *ordered = arrays.vertices(vertices, order);
+            Source::Arrays(arrays, vertices)
+        }
+    };
+    let given = ordered.then_some(&order[..]);
+    let given = process_vertices(registers, &seen.vertex_shader, geometry_shader, source, given, HANDED_SPLIT, shaded);
+    place(registers, shaded, given, viewport, seen.view, placement, placing);
     // the geometry shader's vertices come in order
-    let order = if kept.is_some() { order } else { None };
-    let placement = place(registers, &shaded, order.as_deref(), viewport);
-    Some(Prepared { shaded, order, placement })
+    *ordered = given.is_some();
+    if let Fetched::Arrays(arrays) = fetched {
+        COPIES.give(arrays.arrays);
+    }
+    Some(lent)
 }
 
 /// how much narrower than itself the top screen's 3D is drawn, as f32 bits,
@@ -1072,14 +1369,23 @@ pub fn set_ambient_occlusion(samples: u32, strength: u32) {
     let _ = (samples, strength);
 }
 
+/// what set_wide and set_field_of_view make of the game's view, (1, 1)
+/// leaving it alone.
+pub type View = (f32, f32);
+
+pub fn view() -> View {
+    let read = |factor: &std::sync::atomic::AtomicU32| f32::from_bits(factor.load(std::sync::atomic::Ordering::Relaxed));
+    (read(&NARROW), read(&ZOOM))
+}
+
 /// what clip x and y of a draw's vertices in perspective, w not 1, are
 /// multiplied by: in a viewport the top screen's shape, at its size or twice
 /// it one way, as games drawing for smoother edges have it, and testing
 /// depth, the scenery, where fades and bars over it don't and keep to the
 /// screen's edges.
-fn narrows(registers: &[u32], viewport: (f32, f32, f32, f32)) -> Option<(f32, f32)> {
-    let read = |factor: &std::sync::atomic::AtomicU32| f32::from_bits(factor.load(std::sync::atomic::Ordering::Relaxed));
-    narrows_by(read(&NARROW), read(&ZOOM), registers, viewport)
+fn narrows(registers: &[u32], viewport: (f32, f32, f32, f32), kept: Option<View>) -> Option<(f32, f32)> {
+    let (narrow, zoom) = kept.unwrap_or_else(view);
+    narrows_by(narrow, zoom, registers, viewport)
 }
 
 fn narrows_by(narrow: f32, zoom: f32, registers: &[u32], (_, _, width, height): (f32, f32, f32, f32)) -> Option<(f32, f32)> {
@@ -1114,26 +1420,32 @@ fn viewport(registers: &[u32]) -> Option<(f32, f32, f32, f32)> {
     Some((viewport_x, viewport_y, viewport_width, viewport_height))
 }
 
+/// the buffers place works with, kept from one draw to the next.
+#[derive(Default)]
+struct Placing {
+    /// where each vertex is among those placed, OUTSIDE for one that is
+    /// not, and its x and y, in one place for the triangles.
+    slots: Vec<Slot>,
+    polygon: Vec<Vertex>,
+    spare: Vec<Vertex>,
+    screen: Vec<Screen>,
+}
+
 /// a draw's shaded vertices assembled into triangles and placed on the
-/// screen, clipped to the volume and culled.
-fn place(registers: &[u32], shaded: &[Vertex], order: Option<&[usize]>, viewport: (f32, f32, f32, f32)) -> Placement {
-    let narrowed: Vec<Vertex>;
-    let shaded = match narrows(registers, viewport) {
-        Some((x, y)) => {
-            narrowed = shaded.iter().map(|&v| if v.clip[3] == 1.0 { v } else { Vertex { clip: [v.clip[0] * x, v.clip[1] * y, v.clip[2], v.clip[3]], ..v } }).collect();
-            &narrowed[..]
-        }
-        None => shaded,
-    };
-    // GPUREG_PRIMITIVE_CONFIG bits [9:8], 0 = triangle list, 1 = strip,
-    // 2 = fan, 3 = whatever the geometry shader emitted, which is a list.
-    let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 0x3;
-    // GPUREG_FACECULLING_CONFIG, 0 keeps everything, 1 keeps triangles
-    // wound clockwise and 2 counter-clockwise, as seen with y pointing up.
-    let cull_mode = registers[REG_FACE_CULLING] & 0x3;
-    // which of the vertices made each vertex of the draw is
-    let at = |i: usize| order.map_or(i, |order| order[i]);
-    let triangle_indices = assemble(topology, order.map_or(shaded.len(), <[usize]>::len));
+/// screen, clipped to the volume and culled, into placement, over what it
+/// had.
+fn place(
+    registers: &[u32],
+    shaded: &Shaded,
+    order: Option<&[u32]>,
+    viewport: (f32, f32, f32, f32),
+    kept: Option<View>,
+    placement: &mut Placement,
+    placing: &mut Placing,
+) {
+    let Placement { placed, indices, .. } = placement;
+    let Placing { slots, polygon, spare, screen } = placing;
+    let narrow = narrows(registers, viewport, kept);
     // on a buffer upside down the window's rows run from its top, and the
     // triangles that turns over cull as they would the right way up
     let flip = upside_down(registers).then(|| buffer_size(registers, viewport).1 as f32);
@@ -1144,56 +1456,194 @@ fn place(registers: &[u32], shaded: &[Vertex], order: Option<&[usize]>, viewport
         })
     };
 
-    let triangles = triangle_indices.len();
-    let mut clipped_away = 0u32;
-    let mut culled = 0u32;
-    const OUTSIDE: u32 = u32::MAX;
-    let mut placed: Vec<Screen> = Vec::with_capacity(shaded.len());
-    let slots: Vec<u32> = shaded
-        .iter()
-        .map(|vertex| match inside(vertex).then(|| to_window(vertex)).flatten() {
-            Some(screen) => {
-                placed.push(screen);
-                placed.len() as u32 - 1
-            }
-            None => OUTSIDE,
-        })
-        .collect();
-    let mut indices: Vec<u32> = Vec::with_capacity(triangles * 3);
-    let culls = |p: &Screen, q: &Screen, r: &Screen| {
-        let counter_clockwise = (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x) > 0.0;
-        cull_mode != 0 && (counter_clockwise != flip.is_some()) == (cull_mode == 1)
-    };
-    let (mut polygon, mut spare, mut screen) = (Vec::new(), Vec::new(), Vec::new());
-    for (ia, ib, ic) in triangle_indices {
-        let (a, b, c) = (at(ia), at(ib), at(ic));
-        let [sa, sb, sc] = [slots[a], slots[b], slots[c]];
-        if sa != OUTSIDE && sb != OUTSIDE && sc != OUTSIDE {
-            if culls(&placed[sa as usize], &placed[sb as usize], &placed[sc as usize]) {
-                culled += 1;
-            } else {
-                indices.extend([sa, sb, sc]);
-            }
+    placed.clear();
+    slots.clear();
+    placed.reserve(shaded.count);
+    slots.reserve(shaded.count);
+    let mut screens = [Screen::default(); shader::QUAD];
+    for (i, quad) in shaded.quads.iter().enumerate() {
+        let inside = place_quad(quad, narrow, viewport, flip, &mut screens);
+        let there = shaded.count - i * shader::QUAD;
+        let first = placed.len() as u32;
+        if inside == 0b1111 && there >= shader::QUAD {
+            placed.extend_from_slice(&screens);
+            slots.extend_from_slice(&[0, 1, 2, 3].map(|lane| (first + lane, screens[lane as usize].x, screens[lane as usize].y)));
             continue;
         }
-        clip_triangle([shaded[a], shaded[b], shaded[c]], &mut polygon, &mut spare);
+        for (lane, screen) in screens.iter().enumerate().take(there) {
+            if inside & 1 << lane == 0 {
+                slots.push((OUTSIDE, 0.0, 0.0));
+                continue;
+            }
+            slots.push((placed.len() as u32, screen.x, screen.y));
+            placed.push(*screen);
+        }
+    }
+
+    // GPUREG_PRIMITIVE_CONFIG bits [9:8], 0 = triangle list, 1 = strip,
+    // 2 = fan, 3 = whatever the geometry shader emitted, which is a list.
+    let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 0x3;
+    // GPUREG_FACECULLING_CONFIG, 0 keeps everything, 1 keeps triangles
+    // wound clockwise and 2 counter-clockwise, as seen with y pointing up.
+    let cull_mode = registers[REG_FACE_CULLING] & 0x3;
+    // which way the triangles left out are wound on the window
+    let cull = (cull_mode != 0).then_some((cull_mode == 1) != flip.is_some());
+    let count = order.map_or(shaded.count, <[u32]>::len);
+    let triangles = if topology == 1 || topology == 2 { count.saturating_sub(2) } else { count / 3 };
+    let mut clipped_away = 0u32;
+    // a triangle with a vertex outside, clipped, its triangles' indices
+    // going after the first written of indices, and how many there are then
+    let mut clip = |corners: [u32; 3], indices: &mut Vec<u32>, mut written: usize| {
+        let corners = corners.map(|i| {
+            let mut vertex = shaded.vertex(i as usize);
+            if let Some((x, y)) = narrow.filter(|_| vertex.clip[3] != 1.0) {
+                vertex.clip[0] *= x;
+                vertex.clip[1] *= y;
+            }
+            vertex
+        });
+        clip_triangle(corners, polygon, spare);
         screen.clear();
         screen.extend(polygon.iter().filter_map(to_window));
         if screen.len() < 3 || screen.len() != polygon.len() {
             clipped_away += 1;
-            continue;
+            return written;
         }
-        if culls(&screen[0], &screen[1], &screen[2]) {
-            culled += 1;
-            continue;
+        let at = |i: usize| (0, screen[i].x, screen[i].y);
+        if cull == Some(counter_clockwise(at(0), at(1), at(2))) {
+            return written;
         }
         let first = placed.len() as u32;
-        placed.extend_from_slice(&screen);
+        placed.extend_from_slice(screen);
+        // what more triangles than the one take room for
+        indices.resize(indices.len() + (screen.len() - 3) * 3, 0);
         for i in 1..screen.len() as u32 - 1 {
-            indices.extend([first, first + i, first + i + 1]);
+            indices[written..written + 3].copy_from_slice(&[first, first + i, first + i + 1]);
+            written += 3;
+        }
+        written
+    };
+    // the vertices of a triangle, as assemble puts them
+    let strip = |t: usize| [t + t % 2, t + 1 - t % 2, t + 2];
+    let fan = |t: usize| [0, t + 1, t + 2];
+    let list = |t: usize| [t * 3, t * 3 + 1, t * 3 + 2];
+    let drawn = match (topology, order) {
+        (1, Some(order)) => face(triangles, |t| strip(t).map(|i| order[i]), slots, cull, indices, &mut clip),
+        (1, None) => face(triangles, |t| strip(t).map(|i| i as u32), slots, cull, indices, &mut clip),
+        (2, Some(order)) => face(triangles, |t| fan(t).map(|i| order[i]), slots, cull, indices, &mut clip),
+        (2, None) => face(triangles, |t| fan(t).map(|i| i as u32), slots, cull, indices, &mut clip),
+        (_, Some(order)) => face(triangles, |t| list(t).map(|i| order[i]), slots, cull, indices, &mut clip),
+        (_, None) => face(triangles, |t| list(t).map(|i| i as u32), slots, cull, indices, &mut clip),
+    };
+    let culled = (triangles - drawn) as u32 - clipped_away;
+    (placement.triangles, placement.clipped_away, placement.culled) = (triangles, clipped_away, culled);
+}
+
+/// what a vertex outside the volume has for its place among those placed.
+const OUTSIDE: u32 = u32::MAX;
+
+/// where a vertex is among those placed, and its x and y on the screen.
+type Slot = (u32, f32, f32);
+
+/// whether a triangle is wound counter-clockwise as seen with y pointing up.
+#[inline(always)]
+fn counter_clockwise(p: Slot, q: Slot, r: Slot) -> bool {
+    (q.1 - p.1) * (r.2 - p.2) - (q.2 - p.2) * (r.1 - p.1) > 0.0
+}
+
+/// the indices of a draw's triangles into indices, but for those wound the
+/// way cull says, the ones with a vertex outside through clip, and how many
+/// of the triangles there is anything of.
+#[inline(always)]
+fn face(
+    triangles: usize,
+    corners: impl Fn(usize) -> [u32; 3],
+    slots: &[Slot],
+    cull: Option<bool>,
+    indices: &mut Vec<u32>,
+    clip: &mut dyn FnMut([u32; 3], &mut Vec<u32>, usize) -> usize,
+) -> usize {
+    // room for every triangle still to come, past the ones written
+    indices.resize(triangles * 3, 0);
+    let (mut next, mut written, mut drawn) = (0, 0, 0);
+    while next < triangles {
+        // those up to the next with a vertex outside
+        let first = written;
+        let out = &mut indices[..];
+        while next < triangles {
+            let [a, b, c] = corners(next).map(|i| slots[i as usize]);
+            if a.0.max(b.0).max(c.0) == OUTSIDE {
+                break;
+            }
+            // written either way and kept or not, a processor has a hard
+            // time guessing which way a triangle faces
+            out[written..written + 3].copy_from_slice(&[a.0, b.0, c.0]);
+            written += if cull == Some(counter_clockwise(a, b, c)) { 0 } else { 3 };
+            next += 1;
+        }
+        drawn += (written - first) / 3;
+        if next < triangles {
+            let before = written;
+            written = clip(corners(next), indices, written);
+            drawn += (written > before) as usize;
+            next += 1;
         }
     }
-    Placement { placed, indices, triangles, clipped_away, culled }
+    indices.truncate(written);
+    drawn
+}
+
+/// puts a quad on the screen, as to_screen puts each of its vertices there,
+/// and gives a bit for each inside the volume, see inside. the others are
+/// anything.
+#[inline]
+fn place_quad(
+    quad: &Quad,
+    narrow: Option<(f32, f32)>,
+    viewport: (f32, f32, f32, f32),
+    flip: Option<f32>,
+    screens: &mut [Screen; shader::QUAD],
+) -> u32 {
+    let (vx, vy, vw, vh) = viewport;
+    let (one, half) = (f32x4::splat(1.0), f32x4::splat(0.5));
+    let mut rows = quad.map(f32x4::new);
+    let [mut x, mut y, z, w, ..] = rows;
+    if let Some((across, along)) = narrow {
+        let flat = w.simd_eq(one);
+        x = flat.select(x, x * f32x4::splat(across));
+        y = flat.select(y, y * f32x4::splat(along));
+    }
+    let zero = f32x4::splat(0.0);
+    let inside = (w - f32x4::splat(1e-5)).simd_ge(zero) & z.simd_le(zero) & (z + w).simd_ge(zero);
+    let inside = inside.to_bitmask();
+    if inside == 0 {
+        return 0;
+    }
+    let inv_w = one / w;
+    // on a sixteenth of a pixel, halves away from zero
+    let snap = |c: f32x4| f32x4::new((c * f32x4::splat(16.0)).to_array().map(f32::round)) / f32x4::splat(16.0);
+    for row in &mut rows[4..] {
+        *row *= inv_w;
+    }
+    rows[0] = snap(f32x4::splat(vx) + (x * inv_w * half + half) * f32x4::splat(vw));
+    rows[1] = snap(f32x4::splat(vy) + (y * inv_w * half + half) * f32x4::splat(vh));
+    if let Some(height) = flip {
+        rows[1] = f32x4::splat(height) - rows[1];
+    }
+    rows[2] = z * inv_w;
+    rows[3] = inv_w;
+    // the rows turned into vertices, four values of each at a time
+    let (blocks, rest) = rows.as_chunks::<4>();
+    for (i, block) in blocks.iter().enumerate() {
+        for (screen, values) in screens.iter_mut().zip(f32x4::transpose(*block)) {
+            screen.values()[i * 4..i * 4 + 4].copy_from_slice(&values.to_array());
+        }
+    }
+    let &[a, b] = rest else { unreachable!("two values more") };
+    for (screen, values) in screens.iter_mut().zip(f32x4::transpose([a, b, zero, zero])) {
+        screen.values()[VALUES - 2..].copy_from_slice(&values.to_array()[..2]);
+    }
+    inside
 }
 
 /// whether texture unit 0 is projected, a texture of type 3 in bits 28-30
@@ -1310,30 +1760,30 @@ impl LastSemantics {
 /// threads, fewer cost more in handing them out than the threads save, on
 /// a laptop's four cores most of all.
 const PARALLEL_VERTICES: usize = 512;
+/// the same for a draw handed out. the pool has the frame's other draws to
+/// do, and a thread waiting for the rest of a split one starts on those,
+/// nested in it, which keeps the draw the walk waits for from getting done.
+const HANDED_SPLIT: usize = 8192;
 /// the fewest vertices each thread takes at a time, whole batches of the
 /// shader's.
 const PARALLEL_CHUNK: usize = 64;
 
-fn shade(registers: &[u32], unit: &ShaderUnit, inputs: &[[Vec4; shader::INPUT_REGISTERS]]) -> Vec<[Vec4; 16]> {
-    let mask = registers[REG_VS_OUTPUT_MASK];
-    shade_with(unit, inputs, |outputs| pack_outputs(&outputs, mask))
+/// how many of count vertices split over threads go together: a few chunks
+/// a thread, handing out many small ones costs more than the threads
+/// waiting on the last.
+fn parallel_chunk(count: usize) -> usize {
+    (count / (rayon::current_num_threads() * 4)).next_multiple_of(8).max(PARALLEL_CHUNK)
 }
 
-/// runs the vertex shader over inputs, over threads when there are enough
-/// of them, and what to do with each one's outputs on the thread that made
-/// them, in the inputs' order.
-fn shade_with<T: Send>(
-    unit: &ShaderUnit,
-    inputs: &[[Vec4; shader::INPUT_REGISTERS]],
-    then: impl Fn([Vec4; shader::OUTPUT_REGISTERS]) -> T + Sync,
-) -> Vec<T> {
-    if inputs.len() < PARALLEL_VERTICES {
-        return shader::run_vertices(unit, inputs).into_iter().map(then).collect();
+/// each vertex's outputs as pack_outputs packs them, in the inputs' order,
+/// over threads when there are split of them.
+fn shade(registers: &[u32], unit: &ShaderUnit, inputs: &[[Vec4; shader::INPUT_REGISTERS]], split: usize) -> Vec<[Vec4; 16]> {
+    let mask = registers[REG_VS_OUTPUT_MASK];
+    let packed = |inputs| shader::run_vertices(unit, inputs).into_iter().map(|outputs| pack_outputs(&outputs, mask));
+    if inputs.len() < split {
+        return packed(inputs).collect();
     }
-    // a few chunks a thread, handing out many small ones costs more than
-    // the threads waiting on the last
-    let chunk = (inputs.len() / (rayon::current_num_threads() * 4)).next_multiple_of(8).max(PARALLEL_CHUNK);
-    inputs.par_chunks(chunk).flat_map_iter(|chunk| shader::run_vertices(unit, chunk).into_iter().map(&then)).collect()
+    inputs.par_chunks(parallel_chunk(inputs.len())).flat_map_iter(packed).collect()
 }
 
 fn geometry_stage(
@@ -1341,6 +1791,7 @@ fn geometry_stage(
     unit: &ShaderUnit,
     map: &OutputMap,
     vertex_outputs: impl Iterator<Item = [Vec4; 16]>,
+    split: usize,
 ) -> Vec<Vertex> {
     let mode = registers[REG_GS_CONFIG] & 0xFF;
     if mode == 2 {
@@ -1367,7 +1818,7 @@ fn geometry_stage(
         pending.clear();
     }
     // many primitives go over threads, like many vertices do
-    let emitted: Vec<Vec<_>> = if invocations.len() < PARALLEL_VERTICES / 4 {
+    let emitted: Vec<Vec<_>> = if invocations.len() < split / 4 {
         shader::run_geometry_many(unit, &invocations)
     } else {
         invocations.par_chunks(PARALLEL_CHUNK / 4).flat_map_iter(|chunk| shader::run_geometry_many(unit, chunk)).collect()
@@ -1435,7 +1886,8 @@ fn fixed_geometry(registers: &[u32], unit: &ShaderUnit, map: &OutputMap, vertex_
 
 /// screen-space vertex, with every varying pre-divided by w so the
 /// rasterizer only has to interpolate linearly and divide once per pixel.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
 struct Screen {
     x: f32,
     y: f32,
@@ -1448,6 +1900,16 @@ struct Screen {
     quaternion_over_w: Vec4,
     view_over_w: [f32; 3],
     texcoord0_w_over_w: f32,
+}
+
+impl Screen {
+    /// the values in the order the fields are in.
+    #[inline(always)]
+    fn values(&mut self) -> &mut [f32; VALUES] {
+        const { assert!(size_of::<Screen>() == VALUES * size_of::<f32>()) };
+        // SAFETY: nothing but the values, laid out in order
+        unsafe { &mut *std::ptr::from_mut(self).cast() }
+    }
 }
 
 fn to_screen(vertex: &Vertex, viewport: (f32, f32, f32, f32)) -> Option<Screen> {
@@ -1658,6 +2120,8 @@ pub struct Resources {
     pub light_tables: Tables,
     pub proctex_tables: crate::proctex::Tables,
     pub fog_table: crate::fog::Table,
+    /// see Gpu::set_view.
+    pub(crate) view: Option<View>,
     /// boxed, a draw takes it for itself and puts it back, which moved a
     /// thousand bytes each way.
     scratch: Option<Box<Scratch>>,
@@ -1734,15 +2198,9 @@ impl Resources {
 #[derive(Default)]
 struct Scratch {
     bytes: Vec<u8>,
-    indices: Vec<u32>,
-    /// for each vertex index, the stamp of the last draw that named it and
-    /// its place among that draw's vertices. a draw stamps the entries it
-    /// uses instead of clearing a table as long as its largest index.
-    stamps: Vec<u32>,
-    places: Vec<u32>,
-    stamp: u32,
+    names: Names,
     unique: Vec<u32>,
-    order: Vec<usize>,
+    order: Vec<u32>,
     inputs: Vec<[Vec4; shader::INPUT_REGISTERS]>,
     plans: Plans,
     /// the arrays a draw hands the GPU to decode.
@@ -1750,32 +2208,43 @@ struct Scratch {
     raw: hardware::RawInputs,
 }
 
-impl Scratch {
+/// which vertices a draw names.
+#[derive(Default)]
+struct Names {
+    /// for each vertex index, the stamp of the last draw that named it and
+    /// its place among that draw's vertices. a draw stamps the entries it
+    /// uses instead of clearing a table as long as its largest index.
+    named: Vec<(u32, u32)>,
+    stamp: u32,
+}
+
+impl Names {
     /// the vertices the indices name, each once, in the order they first
     /// come, and each index's place among them.
-    fn unique(&mut self) {
-        let last = self.indices.iter().copied().max().unwrap_or(0) as usize;
-        if self.stamps.len() <= last {
-            self.stamps.resize(last + 1, 0);
-            self.places.resize(last + 1, 0);
+    fn unique(&mut self, indices: impl ExactSizeIterator<Item = u32> + Clone, unique: &mut Vec<u32>, order: &mut Vec<u32>) {
+        let last = indices.clone().max().unwrap_or(0) as usize;
+        if self.named.len() <= last {
+            self.named.resize(last + 1, (0, 0));
         }
         self.stamp = self.stamp.wrapping_add(1);
         if self.stamp == 0 {
             // the stamps came around, none of the old ones may match
-            self.stamps.fill(0);
+            self.named.fill((0, 0));
             self.stamp = 1;
         }
-        self.unique.clear();
-        self.order.clear();
-        for &index in &self.indices {
-            let i = index as usize;
-            if self.stamps[i] != self.stamp {
-                self.stamps[i] = self.stamp;
-                self.places[i] = self.unique.len() as u32;
-                self.unique.push(index);
-            }
-            self.order.push(self.places[i] as usize);
+        // written whether an index is new or not, which nothing can guess
+        unique.resize(indices.len(), 0);
+        order.resize(indices.len(), 0);
+        let mut count = 0;
+        for (place, index) in order.iter_mut().zip(indices) {
+            let named = &mut self.named[index as usize];
+            let new = named.0 != self.stamp;
+            *place = if new { count as u32 } else { named.1 };
+            *named = (self.stamp, *place);
+            unique[count] = index;
+            count += new as usize;
         }
+        unique.truncate(count);
     }
 }
 
@@ -1808,6 +2277,10 @@ pub struct TextureCache {
     threaded_lookup: Option<bool>,
     /// how textures without a pack's picture are upscaled.
     upscale: TextureUpscale,
+    /// whether sheets of text are drawn from their letters' outlines.
+    redraw: bool,
+    /// text that was written over since, by hash, as it may come back.
+    texts: std::collections::HashMap<u64, Arc<crate::pack::Material>>,
 }
 
 /// address, format, width, height and how many sizes.
@@ -1832,16 +2305,32 @@ struct Decoded {
     /// how often its bytes changed, and the list they last did in.
     changes: u32,
     changed: u64,
+    /// the longest its bytes stayed the same between two changes, in lists,
+    /// but for pauses too long to be of one writing.
+    pause: u64,
     /// the texture upscaled, for each way it was drawn past its edges and
-    /// blended.
-    upscaled: Vec<(([Wrap; 2], bool), Arc<crate::pack::Material>)>,
+    /// blended, and each filter.
+    upscaled: Upscaled,
+    /// that of its text before more was written on it.
+    before: Upscaled,
+    /// whether what it held before was text.
+    text: bool,
 }
+
+type Upscaled = Vec<(([Wrap; 2], bool, TextureUpscale), Arc<crate::pack::Material>)>;
 
 /// the pack's picture for a texture, set once its lookup has run.
 type Lookup = Arc<std::sync::OnceLock<Option<Arc<crate::pack::Material>>>>;
 fn found(lookup: &Lookup) -> Option<Arc<crate::pack::Material>> {
     lookup.get().cloned().flatten()
 }
+
+/// how many texts written over since are kept.
+const KEPT_TEXTS: usize = 32;
+
+/// how long a texture may stay the same, in lists, and still count as being
+/// written.
+const WRITING: u64 = 120;
 
 /// how many texels the cache holds before it starts over, 256 MiB of them.
 const CACHED_TEXELS: usize = 64 * 1024 * 1024;
@@ -1860,31 +2349,75 @@ impl TextureCache {
         self.forget();
     }
 
+    /// draws sheets of text from their outlines from now on, or not.
+    pub fn set_redraw(&mut self, redraw: bool) {
+        self.redraw = redraw;
+        crate::upscale::forget_text();
+        self.forget();
+    }
+
     /// the texture upscaled, unless the pack has a picture for it or may yet
     /// find one, it can't be a picture itself, or its bytes changed a short
     /// while ago, as a video's or a screen's drawn by the CPU do: half a
     /// second or so the first time, and twice that each time after, up to
-    /// half a minute.
-    fn upscaled(&mut self, key: TextureKey, wraps: [Wrap; 2], straight: bool) -> Option<Arc<crate::pack::Material>> {
+    /// half a minute. text to be redrawn waits a third of a second each
+    /// time, as letters are added to its sheet while the game goes on, or
+    /// twice as long as the writing has paused before, so that a line typed
+    /// out does not go back and forth. more letters on text redrawn already
+    /// come without a wait, and that draws until they do. a texture drawn without a filter is
+    /// redrawn if it is text and otherwise left alone.
+    fn upscaled(&mut self, key: TextureKey, wraps: [Wrap; 2], straight: bool, linear: bool) -> Option<Arc<crate::pack::Material>> {
         let (_, format, width, height, levels) = key;
-        if !crate::upscale::worth(format, width, height) {
+        let filter = if linear { self.upscale } else { TextureUpscale::Off };
+        let redraw = self.redraw && (linear || levels == 1) && crate::upscale::text(format, width, height, levels, wraps);
+        let filtered = filter != TextureUpscale::Off && crate::upscale::worth(format, width, height);
+        if !filtered && !redraw {
             return None;
         }
         let decoded = self.entries.get_mut(&key)?;
-        let settled = decoded.changes == 0 || self.list - decoded.changed >= 30 << decoded.changes.min(6);
-        if !settled || !matches!(decoded.replacement.get(), Some(None)) {
+        if !matches!(decoded.replacement.get(), Some(None)) {
             return None;
         }
         // past a border the texture's own edge goes on, see Hardware::sampler
         let wraps = wraps.map(|wrap| if wrap == Wrap::ClampToBorder { Wrap::ClampToEdge } else { wrap });
-        if let Some((_, material)) = decoded.upscaled.iter().find(|(made, _)| *made == (wraps, straight)) {
+        let way = (wraps, straight, filter);
+        if let Some((_, material)) = decoded.upscaled.iter().find(|(made, _)| *made == way) {
             return Some(material.clone());
         }
-        let game = crate::upscale::Job { texels: decoded.texels.clone(), width, height, levels, wraps, straight, filter: self.upscale };
         let mut hash = std::hash::DefaultHasher::new();
-        std::hash::Hash::hash(&(decoded.hash, format, width, height, levels, wraps, straight, self.upscale), &mut hash);
-        let material = crate::pack::Material::upscaled(std::hash::Hasher::finish(&hash), game);
-        decoded.upscaled.push(((wraps, straight), material.clone()));
+        std::hash::Hash::hash(&(decoded.hash, format, width, height, levels, wraps, straight, filter, redraw), &mut hash);
+        let hash = std::hash::Hasher::finish(&hash);
+        // the same text as once before needs no wait, nor more of it
+        if let Some(material) = self.texts.get(&hash).filter(|_| redraw) {
+            material.pass(false);
+            decoded.upscaled.push((way, material.clone()));
+            return Some(material.clone());
+        }
+        let before = decoded.before.iter().find(|(made, _)| *made == way).map(|(_, material)| material.clone()).filter(|before| !before.broken());
+        let wait = match redraw {
+            true if before.is_some() => 0,
+            true => (2 * decoded.pause).clamp(if decoded.text { 2 } else { 20 }, 2 * WRITING),
+            false => 30 << decoded.changes.min(6),
+        };
+        if decoded.changes > 0 && self.list - decoded.changed < wait {
+            return None;
+        }
+        let game = crate::upscale::Job {
+            texels: decoded.texels.clone(),
+            width,
+            height,
+            levels,
+            wraps,
+            straight,
+            filter,
+            linear,
+            redraw: redraw.then_some((format, key.0)),
+            content: decoded.changes + 1,
+            known: before.is_some(),
+            redrawn: Default::default(),
+        };
+        let material = crate::pack::Material::upscaled(hash, game, before);
+        decoded.upscaled.push((way, material.clone()));
         Some(material)
     }
 
@@ -1892,6 +2425,7 @@ impl TextureCache {
     /// state had it.
     pub fn forget(&mut self) {
         self.entries.clear();
+        self.texts.clear();
         self.texels = 0;
     }
 
@@ -1983,11 +2517,33 @@ impl TextureCache {
                     }
                 }
                 decoded.bytes.copy_from_slice(data);
-                decoded.texels = copy;
                 decoded.hash = hash;
+                let same = self.list - decoded.changed;
+                if decoded.changes > 0 && same < WRITING {
+                    decoded.pause = decoded.pause.max(same);
+                }
                 decoded.changes = decoded.changes.saturating_add(1);
+                if self.redraw && decoded.changes.is_power_of_two() && decoded.changes >= 32 {
+                    crate::upscale::note_changing(key, decoded.changes + 1, decoded.pause);
+                }
                 decoded.changed = self.list;
-                decoded.upscaled.clear();
+                // what was drawn of text goes on being drawn while more is
+                // added where it was clear, until that has been too
+                let grown = self.redraw && levels == 1 && decoded.texels.iter().zip(copy.iter()).all(|(old, new)| old == new || old[3] == 0);
+                let asked = std::mem::take(&mut decoded.upscaled);
+                asked.iter().for_each(|(_, material)| material.pass(true));
+                if !asked.is_empty() {
+                    decoded.before = asked.into_iter().filter(|(_, material)| material.is_text()).collect();
+                    decoded.text = !decoded.before.is_empty();
+                    if self.texts.len() >= KEPT_TEXTS {
+                        self.texts.clear();
+                    }
+                    self.texts.extend(decoded.before.iter().map(|(_, material)| (material.hash(), material.clone())));
+                }
+                if !grown {
+                    decoded.before.clear();
+                }
+                decoded.texels = copy;
                 decoded.replacement = lookup(&self.pack, threaded, &mut self.rows, data, &decoded.texels, key);
             }
             if decoded.hash == hash {
@@ -2034,7 +2590,10 @@ impl TextureCache {
             watch: None,
             changes: 0,
             changed: 0,
+            pause: 0,
             upscaled: Vec::new(),
+            before: Vec::new(),
+            text: false,
         };
         let replacement = found(&replacement);
         if let Some(old) = self.entries.insert(key, decoded) {
@@ -2306,10 +2865,10 @@ fn bind_texture<M: GpuMemory>(
     let lookup = (unit == 0 && !matches!(config >> 28 & 7, 0 | 3)) || crate::lighting::shadow_unit(registers, unit);
     // a buffer drawn into is the GPU's, not a pack's picture
     let mut replacement = replacement.filter(|_| drawn.is_none());
-    if cache.upscale != TextureUpscale::Off && replacement.is_none() && drawn.is_none() && linear && !lookup && !reads_normals(registers, unit) {
+    if (cache.upscale != TextureUpscale::Off || cache.redraw) && replacement.is_none() && drawn.is_none() && (linear || cache.redraw) && !lookup && !reads_normals(registers, unit) {
         // blended as they are over what is there, not by their alpha
         let added = registers[REG_COLOR_OPERATION] & 0x100 != 0 && registers[REG_BLEND_FUNC] >> 16 & 0xF == 1 && registers[REG_BLEND_FUNC] >> 20 & 0xF != 0;
-        replacement = cache.upscaled(key, [wrap_s, wrap_t], !added);
+        replacement = cache.upscaled(key, [wrap_s, wrap_t], !added, linear);
     }
     Some(BoundTexture {
         texels,
@@ -3130,7 +3689,8 @@ pub fn draw<M: GpuMemory>(
     memory: &mut M,
     resources: &mut Resources,
     indexed: bool,
-    handed: Option<Handed>,
+    // the draw's vertex work, and that of the draws after it.
+    handed: Option<(Handed, &VecDeque<Option<Handed>>)>,
 ) -> u32 {
     let vertex_count = registers[REG_VERTEX_COUNT];
     if vertex_count == 0 || vertex_count > 0x1_0000 {
@@ -3139,8 +3699,8 @@ pub fn draw<M: GpuMemory>(
 
     // the vertex work another thread did, when the walk ahead saw the draw
     // as it is
-    if let Some(handed) = handed.filter(|handed| handed.holds(registers, vertex_shader, geometry_shader, fixed_attributes, memory.writes())) {
-        match handed.take() {
+    if let Some((handed, ahead)) = handed.filter(|(handed, _)| handed.holds(registers, vertex_shader, geometry_shader, fixed_attributes, memory.writes())) {
+        match handed.take(ahead) {
             Some(Some(prepared)) => {
                 rasterize(registers, memory, resources, Vertices::Prepared(&prepared));
                 return vertex_count;
@@ -3241,13 +3801,12 @@ fn read_indices<M: GpuMemory>(registers: &[u32], memory: &mut M, scratch: &mut S
 fn fetch<M: GpuMemory>(registers: &[u32], memory: &mut M, scratch: &mut Scratch, indexed: bool) {
     let vertex_count = registers[REG_VERTEX_COUNT];
     if indexed {
-        scratch.indices.clear();
+        let Scratch { bytes, names, unique, order, .. } = scratch;
         if registers[REG_INDEX_ARRAY] & 0x8000_0000 != 0 {
-            scratch.indices.extend(scratch.bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b) as u32));
+            names.unique(bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b) as u32), unique, order);
         } else {
-            scratch.indices.extend(scratch.bytes.iter().map(|&b| b as u32));
+            names.unique(bytes.iter().map(|&b| b as u32), unique, order);
         }
-        scratch.unique();
     } else {
         let first_vertex = registers[REG_VERTEX_OFFSET];
         scratch.unique.clear();
@@ -3363,7 +3922,7 @@ fn primitives<'a>(
     topology: u32,
     count: usize,
     raw: Option<hardware::RawOrder<'a>>,
-    order: Option<&[usize]>,
+    order: Option<&[u32]>,
     assembled: &'a mut Vec<u32>,
 ) -> hardware::Primitives<'a> {
     use hardware::RawOrder;
@@ -3378,13 +3937,14 @@ fn primitives<'a>(
             let bytes = &bytes[..count];
             assemble_into(topology, count, |i| bytes[i] as u32 - first, assembled);
         }
-        None => assemble_into(topology, count, |i| order.map_or(i, |order| order[i]) as u32, assembled),
+        None => assemble_into(topology, count, |i| order.map_or(i as u32, |order| order[i]), assembled),
     }
     hardware::Primitives::Triangles(assembled)
 }
 
 /// the vertices of each triangle out of count of them, for a list, a strip
 /// (1) or a fan (2).
+#[cfg(test)]
 fn assemble(topology: u32, count: usize) -> Vec<(usize, usize, usize)> {
     match topology {
         1 => (2..count).map(|i| if i % 2 == 0 { (i - 2, i - 1, i) } else { (i - 1, i - 2, i) }).collect(),
@@ -3538,7 +4098,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
                 primitives,
                 semantics: resources.semantics.get(registers),
                 viewport,
-                narrows: narrows(registers, viewport),
+                narrows: narrows(registers, viewport, resources.view),
                 cull: cull_mode,
             };
             let drawn = hardware.draw(memory, &state.hardware(registers, hardware::Geometry::Shaded(&shading)));
@@ -3550,19 +4110,23 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
             }
         }
     }
-    let (processed, placed_here);
+    let mut lent;
     // the order goes to the software path the GPU falls back on alone
     #[cfg_attr(not(feature = "vulkan"), allow(unused_variables))]
     let (shaded, order, placement) = match vertices {
-        Vertices::Prepared(prepared) => (&prepared.shaded[..], prepared.order.as_deref(), &prepared.placement),
+        Vertices::Prepared(prepared) => (&prepared.shaded, prepared.order(), &prepared.placement),
         Vertices::Shaded(shaded) => {
-            placed_here = place(registers, shaded, None, viewport);
-            (shaded, None, &placed_here)
+            lent = Lent(SPARE.take());
+            let Prepared { placement, placing, .. } = &mut *lent;
+            place(registers, shaded, None, viewport, resources.view, placement, placing);
+            (shaded, None, &*placement)
         }
         Vertices::Unshaded { vertex_shader, geometry_shader, inputs, order } => {
-            processed = process_vertices(registers, vertex_shader, geometry_shader, inputs, order);
-            placed_here = place(registers, &processed.0, processed.1, viewport);
-            (&processed.0[..], processed.1, &placed_here)
+            lent = Lent(SPARE.take());
+            let Prepared { shaded, placement, placing, .. } = &mut *lent;
+            let order = process_vertices(registers, vertex_shader, geometry_shader, Source::Inputs(inputs), order, PARALLEL_VERTICES, shaded);
+            place(registers, shaded, order, viewport, resources.view, placement, placing);
+            (&*shaded, order, &*placement)
         }
         // arrays the GPU did not draw, which the CPU decodes first
         #[cfg(feature = "vulkan")]
@@ -3598,8 +4162,8 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         if drawn.iter().any(Option::is_some) {
             let hardware = resources.hardware.take();
             // which of the vertices made each vertex of the draw is
-            let at = |i: usize| order.map_or(i, |order| order[i]);
-            let in_order: Vec<Vertex> = (0..order.map_or(shaded.len(), <[usize]>::len)).map(|i| shaded[at(i)]).collect();
+            let at = |i: usize| order.map_or(i, |order| order[i] as usize);
+            let in_order: Shaded = (0..order.map_or(shaded.count, <[u32]>::len)).map(|i| shaded.vertex(at(i))).collect();
             let drawn = rasterize(registers, memory, resources, Vertices::Shaded(&in_order));
             resources.hardware = hardware;
             return drawn;
@@ -3641,7 +4205,8 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     }
 
     if log::log_enabled!(log::Level::Trace) {
-        let first_screen = shaded.first().and_then(|v| to_screen(v, viewport));
+        let first = (shaded.count > 0).then(|| shaded.vertex(0));
+        let first_screen = first.and_then(|v| to_screen(&v, viewport));
         log::trace!(
             "draw result: {vertex_count} verts, {triangle_count} tris ({clipped_away} clipped \
              away, {culled} culled), {} pixels written ({} failed depth, {} failed stencil, {} failed alpha), \
@@ -3654,7 +4219,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
             stats.stencil_failed,
             stats.alpha_failed,
             textures[0].is_some(),
-            shaded.first().map(|v| v.clip),
+            first.map(|v| v.clip),
             registers[REG_DEPTH_COLOR_MASK],
             registers[REG_COLOR_OPERATION],
             registers[REG_BLEND_FUNC],
@@ -3907,7 +4472,7 @@ mod tests {
     const DEPTH: u32 = 0x3000;
 
     /// the inverse of decode_float24, for normal values.
-    fn float24(value: f32) -> u32 {
+    pub(super) fn float24(value: f32) -> u32 {
         if value == 0.0 {
             return 0;
         }
@@ -3918,10 +4483,10 @@ mod tests {
 
     /// an 8x8 RGBA8 target with color writes on and a D24S8 buffer beside it.
     fn rasterize_shaded<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Resources, shaded: &[Vertex]) -> u32 {
-        rasterize(registers, memory, resources, Vertices::Shaded(shaded)).unwrap_or(0)
+        rasterize(registers, memory, resources, Vertices::Shaded(&shaded.iter().copied().collect())).unwrap_or(0)
     }
 
-    fn target_registers() -> Vec<u32> {
+    pub(super) fn target_registers() -> Vec<u32> {
         let mut registers = vec![0u32; 0x300];
         registers[REG_VIEWPORT_WIDTH] = float24(4.0);
         registers[REG_VIEWPORT_HEIGHT] = float24(4.0);
@@ -4304,7 +4869,21 @@ mod tests {
     /// over a 64x64 target, so many times across and down, and gives the red
     /// of each pixel, by rows of memory.
     #[cfg(feature = "vulkan")]
-    fn drawn_times(resources: &mut Resources, [across, down]: [f32; 2], parameters: u32, levels: u32, texel: impl Fn(u32, u32) -> u8) -> Vec<u8> {
+    fn drawn_times(resources: &mut Resources, times: [f32; 2], parameters: u32, levels: u32, texel: impl Fn(u32, u32) -> u8) -> Vec<u8> {
+        drawn_channel(resources, times, parameters, levels, 0, texel)
+    }
+
+    /// that, the texel being the red of an opaque texture, shown by operand
+    /// 0, or the alpha of a black one, shown by 2.
+    #[cfg(feature = "vulkan")]
+    fn drawn_channel(
+        resources: &mut Resources,
+        [across, down]: [f32; 2],
+        parameters: u32,
+        levels: u32,
+        operand: u32,
+        texel: impl Fn(u32, u32) -> u8,
+    ) -> Vec<u8> {
         const TEXTURE: u32 = 0x10_0000;
         const TARGET: u32 = 0x20_0000;
         let mut memory = ConsoleMemory::default();
@@ -4312,9 +4891,9 @@ mod tests {
         let mut texels: Vec<u8> = (0..size * size).map(|i| texel(i % size, i / size)).collect();
         let mut at = TEXTURE;
         for _ in 0..levels {
-            for (i, &red) in texels.iter().enumerate() {
+            for (i, &value) in texels.iter().enumerate() {
                 let i = i as u32;
-                memory.write(at + crate::format::morton_offset(i % size, i / size, size, 4), &[0xFF, 0, 0, red]);
+                memory.write(at + crate::format::morton_offset(i % size, i / size, size, 4), &if operand == 0 { [0xFF, 0, 0, value] } else { [value, 0, 0, 0] });
             }
             at += size * size * 4;
             size /= 2;
@@ -4336,6 +4915,7 @@ mod tests {
         registers[REG_TEXTURE0_PARAMETERS] = parameters | 2 << 8 | 2 << 12;
         registers[REG_TEXTURE0_LOD] = (levels - 1) << 16;
         registers[0x0C0] = 0x3 | (0x3 << 16);
+        registers[0x0C1] = operand;
         for stage in [0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8] {
             registers[stage] = 0xF | (0xF << 16);
         }
@@ -4416,7 +4996,7 @@ mod tests {
         for levels in [1, 4] {
             let Some(mut off) = start(TextureUpscale::Off, None) else { return };
             let plain = [near, far].map(|times| drawn_times(&mut off, times, LINEAR, levels, slanted));
-            for upscale in [TextureUpscale::Smooth, TextureUpscale::Crisp] {
+            for upscale in [TextureUpscale::Smooth, TextureUpscale::Crisp, TextureUpscale::Crisp4x] {
                 let mut resources = start(upscale, None).unwrap();
                 assert!(drawn_times(&mut resources, near, LINEAR, levels, slanted) == plain[0], "the texture itself draws at once");
                 let began = std::time::Instant::now();
@@ -4449,6 +5029,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// text is redrawn also where the game samples points, and once it has
+    /// been its letters never go back to what they were while more are added,
+    /// nor come out otherwise than in a texture that had them all at once.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn letters_added_to_redrawn_text_leave_the_others_as_they_are() {
+        let start = || {
+            let mut resources = Resources { hardware: Some(hardware::Hardware::new().ok()?), ..Default::default() };
+            resources.textures.set_redraw(true);
+            Some(resources)
+        };
+        // slanted strokes of their own height each, eight texels apart
+        let letters = |count: u32| {
+            move |x: u32, y: u32| {
+                // the first row drawn is the texture's last
+                let y = 63 - y;
+                let (letter, from) = (x / 8, x as f32 % 8.0 - (y as f32 - 4.0) / 6.0);
+                if letter < count && (4..14 + letter).contains(&y) { ((1.5 - (from - 1.5).abs()).clamp(0.0, 1.0) * 255.0) as u8 } else { 0 }
+            }
+        };
+        // a quarter of the texture, each texel two pixels wide
+        let shown = |resources: &mut Resources, count: u32| drawn_channel(resources, [0.5; 2], 0, 1, 2, letters(count));
+        let redrawn = |count: u32| {
+            let mut resources = start()?;
+            let plain = shown(&mut resources, count);
+            let began = std::time::Instant::now();
+            loop {
+                let drawn = shown(&mut resources, count);
+                if drawn != plain {
+                    return Some((resources, plain, drawn));
+                }
+                assert!(began.elapsed().as_secs() < 10, "never redrawn");
+            }
+        };
+        let Some((mut resources, _, three)) = redrawn(3) else { return };
+        let (_, plain, four) = redrawn(4).unwrap();
+        assert!(three != four && plain != four);
+        let began = std::time::Instant::now();
+        loop {
+            resources.textures.begin_list();
+            let drawn = shown(&mut resources, 4);
+            if drawn == four {
+                break;
+            }
+            assert!(drawn == three, "the letters before, until all are redrawn");
+            assert!(began.elapsed().as_secs() < 10, "the fourth never came");
+        }
+        // the old text back is there at once
+        resources.textures.begin_list();
+        assert!(shown(&mut resources, 3) == three);
     }
 
     /// textures upscaled keep to their room, and one drawn no longer makes
@@ -4486,24 +5118,76 @@ mod tests {
         cache.set_upscale(TextureUpscale::Crisp);
         cache.begin_list();
         cache.decoded(key, &bytes(3));
-        let first = cache.upscaled(key, wraps, true).expect("a texture never changed");
-        assert!(Arc::ptr_eq(&first, &cache.upscaled(key, wraps, true).unwrap()), "made once");
-        let clamped = cache.upscaled(key, [Wrap::ClampToEdge; 2], true).unwrap();
+        let first = cache.upscaled(key, wraps, true, true).expect("a texture never changed");
+        assert!(Arc::ptr_eq(&first, &cache.upscaled(key, wraps, true, true).unwrap()), "made once");
+        let clamped = cache.upscaled(key, [Wrap::ClampToEdge; 2], true, true).unwrap();
         assert_ne!(first.hash(), clamped.hash());
-        assert_ne!(first.hash(), cache.upscaled(key, wraps, false).unwrap().hash());
-        assert_eq!(clamped.hash(), cache.upscaled(key, [Wrap::ClampToBorder; 2], true).unwrap().hash());
+        assert_ne!(first.hash(), cache.upscaled(key, wraps, false, true).unwrap().hash());
+        assert_eq!(clamped.hash(), cache.upscaled(key, [Wrap::ClampToBorder; 2], true, true).unwrap().hash());
         for (change, wait) in [(1, 60), (2, 120), (3, 240)] {
             cache.decoded(key, &bytes(3 + change));
             for list in 0..wait {
-                assert!(cache.upscaled(key, wraps, true).is_none(), "change {change}, list {list}");
+                assert!(cache.upscaled(key, wraps, true, true).is_none(), "change {change}, list {list}");
                 cache.begin_list();
             }
-            assert!(cache.upscaled(key, wraps, true).is_some(), "change {change}");
+            assert!(cache.upscaled(key, wraps, true, true).is_some(), "change {change}");
         }
         cache.set_pack(Some(crate::pack::pack_for(&bytes(3), TextureFormat::Rgba8, 16, 16)));
-        assert!(cache.decoded(key, &bytes(3)).1.is_some() && cache.upscaled(key, wraps, true).is_none(), "the pack has it");
+        assert!(cache.decoded(key, &bytes(3)).1.is_some() && cache.upscaled(key, wraps, true, true).is_none(), "the pack has it");
         cache.set_upscale(TextureUpscale::Off);
         assert!(cache.decoded(key, &bytes(9)).1.is_none());
+        // redrawing text takes only the formats letters come in, and with
+        // letters added waits no longer each time
+        cache.set_pack(None);
+        cache.set_redraw(true);
+        cache.begin_list();
+        let opaque = (0x3000, TextureFormat::Rgb565, 16, 16, 1);
+        cache.decoded(opaque, &bytes(3)[..512]);
+        assert!(cache.upscaled(opaque, wraps, true, true).is_none(), "not a format of text");
+        // nor one with smaller sizes in a format pictures come in, or mirrored
+        let mipped = (0x4000, TextureFormat::Rgba8, 16, 16, 2);
+        cache.decoded(mipped, &[bytes(3), bytes(3)[..256].to_vec()].concat());
+        assert!(cache.upscaled(mipped, wraps, true, true).is_none());
+        cache.decoded(key, &bytes(3));
+        assert!(cache.upscaled(key, [Wrap::MirroredRepeat; 2], true, true).is_none());
+        let sheet = (0x2000, TextureFormat::A8, 16, 16, 1);
+        let mut seed = 3;
+        let mut change = |cache: &mut TextureCache| {
+            seed += 1;
+            cache.decoded(sheet, &bytes(seed)[..256]);
+        };
+        change(&mut cache);
+        assert!(cache.upscaled(sheet, wraps, true, true).is_some());
+        for _ in 0..4 {
+            change(&mut cache);
+            for _ in 0..20 {
+                assert!(cache.upscaled(sheet, wraps, true, true).is_none());
+                cache.begin_list();
+            }
+            assert!(cache.upscaled(sheet, wraps, true, true).is_some());
+            (0..WRITING).for_each(|_| cache.begin_list());
+        }
+        // but a line typed out with a pause in it is not redrawn in the next
+        // pause as long, only once it is done
+        for lists in [3, 3, 40, 3, 3, 40, 3, 60, 3] {
+            change(&mut cache);
+            (0..lists).for_each(|_| cache.begin_list());
+        }
+        change(&mut cache);
+        for _ in 0..120 {
+            assert!(cache.upscaled(sheet, wraps, true, true).is_none());
+            cache.begin_list();
+        }
+        assert!(cache.upscaled(sheet, wraps, true, true).is_some());
+        // text drawn without a filter is redrawn too, but nothing upscaled
+        cache.set_upscale(TextureUpscale::Crisp);
+        cache.decoded(sheet, &bytes(3)[..256]);
+        cache.decoded(opaque, &bytes(3)[..512]);
+        assert!(cache.upscaled(sheet, wraps, true, false).is_some() && cache.upscaled(opaque, wraps, true, false).is_none());
+        assert!(cache.upscaled(opaque, wraps, true, true).is_some());
+        cache.set_redraw(false);
+        cache.decoded(sheet, &bytes(3)[..256]);
+        assert!(cache.upscaled(sheet, wraps, true, false).is_none());
     }
 
     #[test]
@@ -4880,9 +5564,9 @@ mod tests {
                 })
                 .to_vec()
         };
-        let draw = |gpu: bool, rows: u32, inputs: &[[Vec4; shader::INPUT_REGISTERS]]| {
+        let draw = |gpu: bool, own_view: bool, rows: u32, inputs: &[[Vec4; shader::INPUT_REGISTERS]]| {
             #[allow(unused_mut)]
-            let mut resources = Resources::default();
+            let mut resources = Resources { view: own_view.then_some((1.0, 1.0)), ..Resources::default() };
             #[cfg(feature = "vulkan")]
             if gpu {
                 resources.hardware = hardware::Hardware::new().ok();
@@ -4913,17 +5597,19 @@ mod tests {
             bytes
         };
         for gpu in [false, true] {
-            let own = draw(gpu, 400, &quad(2.0, (1.0, 1.0)));
+            let own = draw(gpu, false, 400, &quad(2.0, (1.0, 1.0)));
             for (percent, top_width, factors) in [(100, 400.0, (1.0, 1.0)), (125, 400.0, (0.8, 0.8)), (80, 400.0, (1.25, 1.25)), (125, 500.0, (0.8, 0.8 * 0.8))] {
-                let expected = draw(gpu, 400, &quad(2.0, factors));
+                let expected = draw(gpu, false, 400, &quad(2.0, factors));
                 assert_eq!(expected == own, percent == 100);
-                let (flat, bottom) = (draw(gpu, 400, &quad(1.0, (1.0, 1.0))), draw(gpu, 320, &quad(2.0, (1.0, 1.0))));
+                let (flat, bottom) = (draw(gpu, false, 400, &quad(1.0, (1.0, 1.0))), draw(gpu, false, 320, &quad(2.0, (1.0, 1.0))));
                 set_field_of_view(percent);
                 set_wide(top_width);
-                let seen = [draw(gpu, 400, &quad(2.0, (1.0, 1.0))), draw(gpu, 400, &quad(1.0, (1.0, 1.0))), draw(gpu, 320, &quad(2.0, (1.0, 1.0)))];
+                let seen = [draw(gpu, false, 400, &quad(2.0, (1.0, 1.0))), draw(gpu, false, 400, &quad(1.0, (1.0, 1.0))), draw(gpu, false, 320, &quad(2.0, (1.0, 1.0)))];
+                let kept = draw(gpu, true, 400, &quad(2.0, (1.0, 1.0)));
                 set_field_of_view(100);
                 set_wide(400.0);
                 assert!(seen == [expected, flat, bottom], "{percent} percent at {top_width}, on the GPU {gpu}");
+                assert!(kept == own, "the game's own view, {percent} percent at {top_width}, on the GPU {gpu}");
             }
         }
     }
@@ -5017,7 +5703,7 @@ mod tests {
             memory.write(COLOR, &[0; 64 * 4]);
         }
         let mut inputs = vec![[shader::ZERO; shader::INPUT_REGISTERS]; 65536];
-        let order: Vec<usize> = (0..6).collect();
+        let order: Vec<u32> = (0..6).collect();
         for (k, &pick) in picks.iter().enumerate() {
             unit.float_uniforms[0] = colors[pick];
             for (input, &(x, y)) in inputs.iter_mut().zip(&corners(k)) {
@@ -5033,6 +5719,77 @@ mod tests {
         gpu.read(COLOR, &mut b);
         assert!(a.chunks(4).all(|pixel| pixel != [0; 4]), "every pixel drawn");
         assert!(a == b, "{a:?} against {b:?}");
+    }
+
+    /// what copy_drawn gives, run late on another thread, is what a flush
+    /// at its time writes: several pictures, CPU writes beside the drawing
+    /// kept, and nothing of what was drawn or written since.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_later_write_back_gives_what_a_flush_would_have() {
+        for scale in [1, 2] {
+            let Ok(mut hardware) = hardware::Hardware::new() else { return };
+            hardware.set_scale(scale);
+            let mut first = target_registers();
+            first[REG_DEPTH_COLOR_MASK] |= 1 << 12;
+            let mut second = first.clone();
+            second[REG_COLOR_BUFFER_ADDRESS] = 0x5000 >> 3;
+            second[REG_DEPTH_BUFFER_ADDRESS] = 0x7000 >> 3;
+            let mut memory = ConsoleMemory::default();
+            for (i, byte) in memory.flat[..0x8000].iter_mut().enumerate() {
+                *byte = i as u8;
+            }
+            let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+            let half = |z, color| cover(z, color)[..3].to_vec();
+            rasterize_shaded(&first, &mut memory, &mut resources, &half(-0.5, RED));
+            rasterize_shaded(&second, &mut memory, &mut resources, &half(-0.25, GREEN));
+
+            // twice, the first not yet read when the second is taken
+            let mut taken = Vec::new();
+            for round in 0..2u8 {
+                // written since the images matched memory, which stays
+                memory.write(COLOR + 4 * u32::from(round), &[9, 8, 7, round]);
+                let before = memory.flat.clone();
+                let hardware = resources.hardware.as_mut().unwrap();
+                let later = hardware.copy_drawn(&mut memory).unwrap().expect("something was drawn");
+                assert!(memory.flat == before, "memory is left alone");
+                taken.push((later, before));
+                memory.write(COLOR + 64, &[round; 8]);
+                rasterize_shaded(&first, &mut memory, &mut resources, &half(-0.75, if round == 0 { GREEN } else { RED }));
+            }
+            let pieces: Vec<_> = taken
+                .into_iter()
+                .map(|(later, before)| (std::thread::spawn(later).join().unwrap().unwrap(), before))
+                .collect();
+
+            // the same again on another device with a flush where each copy was
+            // taken
+            for (rounds, (pieces, mut held)) in pieces.into_iter().enumerate() {
+                let Ok(mut hardware) = hardware::Hardware::new() else { return };
+                hardware.set_scale(scale);
+                let mut memory = ConsoleMemory::default();
+                for (i, byte) in memory.flat[..0x8000].iter_mut().enumerate() {
+                    *byte = i as u8;
+                }
+                let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+                rasterize_shaded(&first, &mut memory, &mut resources, &half(-0.5, RED));
+                rasterize_shaded(&second, &mut memory, &mut resources, &half(-0.25, GREEN));
+                memory.write(COLOR, &[9, 8, 7, 0]);
+                if rounds == 1 {
+                    // the batch ended there, so the next draw looks at memory
+                    resources.hardware.as_mut().unwrap().copy_drawn(&mut memory).unwrap();
+                    memory.write(COLOR + 64, &[0; 8]);
+                    rasterize_shaded(&first, &mut memory, &mut resources, &half(-0.75, GREEN));
+                    memory.write(COLOR + 4, &[9, 8, 7, 1]);
+                }
+                resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
+                assert_eq!(pieces.len(), 4, "two colors and two depths");
+                for (addr, bytes) in &pieces {
+                    held[*addr as usize..*addr as usize + bytes.len()].copy_from_slice(bytes);
+                }
+                assert!(held == memory.flat, "scale {scale}, copy {rounds}");
+            }
+        }
     }
 
     /// the GPU has the CPU's reads of the depth it draws ask for it first,
@@ -5867,7 +6624,7 @@ mod tests {
                 input[1] = [random(), random(), random(), random()];
                 input[2] = [1.0, 0.0, 0.0, 0.0];
             }
-            let order: Vec<usize> = (0..12).map(|_| (random() * 24.0) as usize).collect();
+            let order: Vec<u32> = (0..12).map(|_| (random() * 24.0) as u32).collect();
             let vertices = Vertices::Unshaded { vertex_shader: &unit, geometry_shader: &unit, inputs: &inputs, order: Some(&order) };
 
             let mut software = ConsoleMemory::default();
@@ -6382,7 +7139,7 @@ mod tests {
                     memory.write(0x8000, &[1]);
                 }
                 assert_eq!(handed.holds(drawn, &unit, &unit, &fixed, memory.writes()), holds);
-                draw(drawn, &unit, &unit, &fixed, &mut memory, &mut Resources::default(), true, Some(handed));
+                draw(drawn, &unit, &unit, &fixed, &mut memory, &mut Resources::default(), true, Some((handed, &VecDeque::new())));
                 let (got, expected) = (pixels(&mut memory), alone(drawn));
                 assert!(expected.chunks(4).filter(|pixel| *pixel != [0; 4]).count() > 50, "too little drawn to tell");
                 assert!(got == expected, "base 0x{base:08X}, a draw that holds {holds} drew differently");
@@ -6417,14 +7174,18 @@ mod tests {
             let plan = plans.update(&registers, &fixed).clone();
             let (count, range) = (vertices * 3 / 2, (0, vertices - 1));
             let mut times = Vec::new();
+            let (mut unique, mut order, mut rows) = (Vec::new(), Vec::new(), [[[0.0; shader::QUAD]; 4]; shader::INPUT_REGISTERS]);
             for _ in 0..5 {
                 let start = std::time::Instant::now();
                 for _ in 0..1000 {
                     let arrays = plan.copy(&mut memory, BASE, range, count).expect("in one piece");
                     let job = Arrays { plan: plan.clone(), indices: Some((indices.clone(), true)), first: 0, count, low: range.0, arrays };
-                    let (inputs, order) = job.decode();
-                    std::hint::black_box((&inputs, &order));
-                    DECODED.set(inputs);
+                    job.vertices(&mut unique, &mut order);
+                    let source = Source::Arrays(&job, &unique);
+                    for first in (0..unique.len()).step_by(shader::QUAD) {
+                        source.load(first, !0, &mut rows);
+                        std::hint::black_box(&rows);
+                    }
                 }
                 times.push(start.elapsed());
             }
@@ -6471,7 +7232,7 @@ mod tests {
             .collect();
         // the first 1536 squares of a grid of 64 by 64 vertices as a mesh
         // names them, two triangles a square
-        let order: Vec<usize> = (0..1536)
+        let order: Vec<u32> = (0..1536)
             .map(|k| k / 63 * 64 + k % 63)
             .flat_map(|v| [v, v + 1, v + 64, v + 1, v + 65, v + 64])
             .collect();
@@ -6489,9 +7250,12 @@ mod tests {
             times.sort();
             times[2]
         };
-        let shaded = process_vertices(&registers, &unit, &unit, &inputs, Some(&order)).0;
-        let shade = median(&mut || _ = std::hint::black_box(process_vertices(&registers, &unit, &unit, &inputs, Some(&order))));
-        let place = median(&mut || _ = std::hint::black_box(place(&registers, &shaded, Some(&order), viewport)));
+        let Prepared { mut shaded, mut placement, mut placing, .. } = Prepared::default();
+        let shade = median(&mut || {
+            process_vertices(&registers, &unit, &unit, Source::Inputs(&inputs), Some(&order), PARALLEL_VERTICES, &mut shaded);
+        });
+        let place = median(&mut || place(&registers, &shaded, Some(&order), viewport, None, &mut placement, &mut placing));
+        std::hint::black_box(&placement);
         eprintln!("vertex_work_speed 4096 vertices: shade {shade:?}, place {place:?} a draw, median of 5");
     }
 
@@ -7345,7 +8109,7 @@ mod tests {
                 let relative: Vec<u32> = (0..count as u32).map(|i| i * 7 % 5).collect();
                 let halves: Vec<u8> = relative.iter().flat_map(|&i| (1000 + i as u16).to_le_bytes()).collect();
                 let bytes: Vec<u8> = relative.iter().map(|&i| 100 + i as u8).collect();
-                let order: Vec<usize> = (0..count).map(|i| (i * 3) % 4).collect();
+                let order: Vec<u32> = (0..count as u32).map(|i| (i * 3) % 4).collect();
                 let cases = [
                     ("halfwords", Some(RawOrder::Indexed { bytes: &halves, short: true, first: 1000 }), None, &relative),
                     ("bytes", Some(RawOrder::Indexed { bytes: &bytes, short: false, first: 100 }), None, &relative),
@@ -8001,6 +8765,59 @@ mod tests {
             on.registers = own.clone();
         }
         assert!(on.frame(true, true) == (first, 3), "and the next frame has it again");
+    }
+
+    /// no fill comes where a title draws over its depth to start it afresh,
+    /// and a draw testing the other way ends no scene.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn occlusion_takes_depth_drawn_over_and_a_turned_test() {
+        let Some(mut on) = Occluded::new(6, 1) else { return };
+        let own = on.registers.clone();
+        on.fill(Occluded::COLOR);
+        on.registers[REG_DEPTH_COLOR_MASK] = 0xF << 8 | 1 | 1 << 4 | 1 << 12;
+        on.draw(&cover(0.0, RED));
+        on.registers = own.clone();
+        on.scene(true);
+        assert_eq!(on.show().1, 1, "depth started afresh by a draw");
+
+        on.fill(Occluded::DEPTH);
+        on.scene(false);
+        on.registers[REG_DEPTH_COLOR_MASK] = 0xF << 8 | 1 | 4 << 4;
+        on.scene(true);
+        on.registers = own;
+        on.scene(true);
+        assert_eq!(on.show().1, 2, "a test turned within the scene");
+    }
+
+    /// the title's fog lies over the corners: its share of a color stays, the
+    /// surface's own darkens as it does without fog.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn occlusion_darkens_under_the_fog() {
+        let Some(mut on) = Occluded::new(12, 1) else { return };
+        let (clear, _) = on.frame(true, false);
+        let mut off = Occluded::new(0, 1).unwrap();
+        let (bare, _) = off.frame(true, false);
+        // half of every color is the fog's, light grey
+        for scene in [&mut on, &mut off] {
+            for _ in 0..crate::fog::ENTRIES {
+                scene.resources.fog_table.write(&mut scene.registers, 1024 << 13);
+            }
+            scene.registers[crate::fog::REG_MODE] = 5;
+            scene.registers[crate::fog::REG_COLOR] = 0x00C8_C8C8;
+        }
+        let (fogged, ran) = on.frame(true, false);
+        assert_eq!(ran, 2);
+        let (plain, _) = off.frame(true, false);
+        let mut darker = 0;
+        for (((clear, bare), fogged), plain) in clear.iter().zip(&bare).zip(&fogged).zip(&plain) {
+            let lost = i32::from(plain[1]) - i32::from(fogged[1]);
+            let expected = (i32::from(bare[1]) - i32::from(clear[1])) / 2;
+            assert!(lost.abs_diff(expected) <= 2, "{lost} lost under fog, {expected} expected");
+            darker += u32::from(lost > 10);
+        }
+        assert!(darker > 100, "{darker}");
     }
 
     /// the picture in between gets the same as the title's own.

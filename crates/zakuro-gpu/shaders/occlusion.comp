@@ -17,6 +17,8 @@ layout(set = 0, binding = 0) uniform texture2D depths;
 // how open each point is in red, its nearness in the others
 layout(set = 0, binding = 1, rgba8) uniform image2D open;
 layout(set = 0, binding = 2, rgba8) uniform image2D colors;
+// the title's fog table, a factor and a step to the next
+layout(set = 0, binding = 3, std430) readonly buffer Haze { vec2 table[128]; } haze;
 
 layout(push_constant) uniform Occlusion {
     // the pixels the scene is drawn in, the first, then how many
@@ -25,7 +27,7 @@ layout(push_constant) uniform Occlusion {
     vec2 nearness;
     float strength;
     int samples;
-    // the fog's color, and whether there is any
+    // the fog's color, then 0 for none, 1, or 2 read from the far end
     vec4 fog;
     // pixels of the scene to one of open, across and down
     int step;
@@ -160,9 +162,16 @@ void main() {
     }
     vec4 color = imageLoad(colors, scene.area.xy + at);
     if (scene.fog.a > 0.0) {
-        // what the fog hides has nothing to darken
-        vec3 apart = abs(color.rgb - scene.fog.rgb);
-        open_here = mix(1.0, open_here, clamp(max(apart.r, max(apart.g, apart.b)) * 4.0, 0.0, 1.0));
+        // the fog lies in front of the surface: its share of the color stays,
+        // the factor at this depth being what the draws mixed it in with
+        float depth = texelFetch(depths, scene.area.xy + at, 0).r;
+        float index = (scene.fog.a > 1.5 ? 1.0 - depth : depth) * 128.0;
+        float entry = clamp(floor(index), 0.0, 127.0);
+        vec2 lookup = haze.table[int(entry)];
+        float factor = clamp(lookup.x + lookup.y * (index - entry), 0.0, 1.0);
+        vec3 own = max(color.rgb - scene.fog.rgb * (1.0 - factor), 0.0);
+        imageStore(colors, scene.area.xy + at, vec4(color.rgb - own * (1.0 - open_here), color.a));
+        return;
     }
     imageStore(colors, scene.area.xy + at, vec4(color.rgb * open_here, color.a));
 }

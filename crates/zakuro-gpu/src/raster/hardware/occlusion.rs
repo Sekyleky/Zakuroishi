@@ -7,8 +7,9 @@
 //! draw into the same colors that is none of those, at a fill of its depth,
 //! where a draw reads it as a texture or where a display transfer takes it.
 //! wherever that is not certain the frame goes without: a depth buffer that
-//! was not cleared since its last scene, which could darken a picture twice,
-//! two depth maps in one scene, a w-buffer.
+//! was not cleared since its last scene, by a fill or by a draw that writes
+//! it whatever it holds, which could darken a picture twice, two depth maps in
+//! one scene, a w-buffer.
 
 use super::*;
 
@@ -24,6 +25,8 @@ pub(in crate::raster) fn set_ambient_occlusion(samples: u32, strength: u32) {
 const SPIRV: &[u8] = include_bytes!("../../../shaders/occlusion.comp.spv");
 /// the push constants, words.
 const WORDS: usize = 14;
+/// the fog table's bytes.
+const HAZE: u64 = (fog::ENTRIES * 8) as u64;
 
 /// the scene being drawn into a color buffer.
 struct Scene {
@@ -32,13 +35,33 @@ struct Scene {
     depth: (u32, u32, u32),
     /// a depth's nearness is it times the first plus the second.
     nearness: [f32; 2],
+    /// which way it keeps the nearer surface.
+    compare: u32,
     /// the pixels it is drawn in, left, bottom, right and top, and those as
     /// rows of memory.
     area: [i32; 4],
     rows: (u32, u32),
-    fog: Option<u32>,
+    fog: Option<Fog>,
     /// it has its occlusion or goes without, until the frame's end.
     done: bool,
+}
+
+/// the fog a scene's draws mixed in.
+struct Fog {
+    color: u32,
+    /// the table is read from the far end.
+    flip: bool,
+    table: [[f32; 2]; fog::ENTRIES],
+}
+
+impl Fog {
+    fn of(draw: &Draw) -> Option<Fog> {
+        draw.fog.then(|| Fog {
+            color: draw.registers[fog::REG_COLOR],
+            flip: draw.registers[fog::REG_MODE] & 1 << 16 != 0,
+            table: *draw.fog_table.entries(),
+        })
+    }
 }
 
 pub(super) struct Occlusion {
@@ -48,9 +71,11 @@ pub(super) struct Occlusion {
     /// how open each point is, for the largest buffer so far.
     open: Option<(Image, u32, u32)>,
     scenes: Vec<Scene>,
-    /// memory filled and not drawn a scene's depth into since, as address
-    /// and length.
+    /// memory filled, or depth drawn over, and not drawn a scene's depth into
+    /// since, as address and length.
     filled: Vec<(u32, u32)>,
+    /// transfers since a scene last had it.
+    idle: u32,
     /// views and images batches up to the one named may still read.
     retired: Vec<(u64, vk::ImageView, Option<Image>)>,
     /// how many times it ran and the scene transferred last, for the tests.
@@ -78,11 +103,21 @@ impl Occlusion {
             open: None,
             scenes: Vec::new(),
             filled: Vec::new(),
+            idle: 0,
             retired: Vec::new(),
             ran: 0,
             #[cfg(test)]
             last: None,
         }
+    }
+
+    /// memory holds nothing of an earlier picture's depth any more.
+    fn cleared(&mut self, addr: u32, len: u32) {
+        self.filled.retain(|&entry| entry != (addr, len));
+        if self.filled.len() >= 32 {
+            self.filled.remove(0);
+        }
+        self.filled.push((addr, len));
     }
 
     /// memory is not what it was, no scene goes on.
@@ -176,13 +211,15 @@ impl Hardware {
             // a scene goes on
             (Some(at), Some((addr, _))) => {
                 let scene = &mut occlusion.scenes[at];
-                let same = match nearness(draw.depth_map, compare) {
+                // some test the other way for a few draws, as Super Mario 3D
+                // Land does, the depths mean what they did
+                let same = match nearness(draw.depth_map, compare).and(nearness(draw.depth_map, scene.compare)) {
                     Some([factor, step]) => (factor / scene.nearness[0] - 1.0).abs() < 0.01 && (step - scene.nearness[1]).abs() < 0.02,
                     // those that only draw where others did
                     None => !draw.depth_map.w_buffer,
                 };
                 scene.done |= addr != scene.depth.0 || !same;
-                scene.fog = scene.fog.or(draw.fog.then(|| draw.registers[fog::REG_COLOR]));
+                scene.fog = scene.fog.take().or_else(|| Fog::of(draw));
             }
             // one ends, but for draws that change no colors
             (Some(_), None) if writes_color => self.finish_scenes(&mut occlusion, |scene| scene.color == color),
@@ -198,11 +235,22 @@ impl Hardware {
                         color,
                         depth: (addr, draw.width, height),
                         nearness,
+                        compare,
                         area: [left.max(0), bottom.max(0) + raise, right.min(draw.width as i32), top.min(draw.height as i32) + raise],
                         rows,
-                        fog: draw.fog.then(|| draw.registers[fog::REG_COLOR]),
+                        fog: Fog::of(draw),
                         done: false,
                     });
+                }
+            }
+            // titles also start their depth afresh by drawing over it, a quad
+            // as Ocarina of Time 3D does or the sky as Mario Kart 7, which
+            // passes always, and so is never scenery
+            (None, None) => {
+                let mask = draw.registers[REG_DEPTH_COLOR_MASK];
+                if let Some((addr, bytes)) = draw.depth.filter(|_| compare == 1 && mask & 1 != 0 && mask >> 12 & 1 != 0) {
+                    let row = draw.width * bytes;
+                    occlusion.cleared(addr + rows.0 * row, (rows.1 - rows.0) * row);
                 }
             }
             _ => {}
@@ -218,10 +266,7 @@ impl Hardware {
         // at the bytes a pixel takes at least, neighbours are left alone
         occlusion.scenes.retain(|scene| !over(scene.color, 2));
         self.finish_scenes(&mut occlusion, |scene| over(scene.depth, 2));
-        if occlusion.filled.len() >= 32 {
-            occlusion.filled.remove(0);
-        }
-        occlusion.filled.push((addr, len));
+        occlusion.cleared(addr, len);
         self.occlusion = Some(occlusion);
     }
 
@@ -230,6 +275,10 @@ impl Hardware {
     pub(super) fn occlude_transferred(&mut self, input: u32) {
         let Some(mut occlusion) = self.occlusion.take() else { return };
         self.finish_scenes(&mut occlusion, |scene| within(input, scene.color, 4));
+        occlusion.idle = occlusion.idle.saturating_add(1);
+        if occlusion.idle == 600 {
+            log::info!("ambient occlusion is on, but the last 600 transfers found no 3D scene to darken");
+        }
         #[cfg(test)]
         if let Some(at) = occlusion.scenes.iter().position(|scene| within(input, scene.color, 4)) {
             occlusion.last = Some(occlusion.scenes.remove(at));
@@ -277,9 +326,13 @@ impl Hardware {
         }
         words[4..7].copy_from_slice(&[scene.nearness[0], scene.nearness[1], occlusion.strength].map(f32::to_bits));
         words[7] = occlusion.samples;
-        if let Some(fog) = scene.fog {
-            let [r, g, b, _] = fog.to_le_bytes().map(|c| (c as f32 / 255.0).to_bits());
-            words[8..12].copy_from_slice(&[r, g, b, 1f32.to_bits()]);
+        let mut haze = [0u8; HAZE as usize];
+        if let Some(fog) = &scene.fog {
+            let [r, g, b, _] = fog.color.to_le_bytes().map(|c| (c as f32 / 255.0).to_bits());
+            words[8..12].copy_from_slice(&[r, g, b, if fog.flip { 2f32 } else { 1f32 }.to_bits()]);
+            for (out, value) in haze.as_chunks_mut::<4>().0.iter_mut().zip(fog.table.as_flattened()) {
+                *out = value.to_le_bytes();
+            }
         }
         words[12] = step;
         let rows = scene.rows;
@@ -291,7 +344,8 @@ impl Hardware {
         occlusion.retired = kept;
         self.destroy_retired(gone);
         if occlusion.compute.is_none() {
-            let bindings = [vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::STORAGE_IMAGE];
+            use vk::DescriptorType as Type;
+            let bindings = [Type::SAMPLED_IMAGE, Type::STORAGE_IMAGE, Type::STORAGE_IMAGE, Type::STORAGE_BUFFER];
             occlusion.compute = Some(self.compute(SPIRV, &bindings, WORDS as u32 * 4)?);
         }
         let points = ((area[2] as u32).div_ceil(step), (area[3] as u32).div_ceil(step));
@@ -303,6 +357,10 @@ impl Hardware {
         }
         let (Some(compute), Some((open, ..))) = (&occlusion.compute, &occlusion.open) else { return Ok(()) };
         let (layout, pipeline, open) = (compute.layout, compute.pipeline, open.view);
+
+        let offset = self.stage(HAZE, self.storage_alignment)?;
+        self.ring(offset, HAZE).copy_from_slice(&haze);
+        let haze = [vk::DescriptorBufferInfo::default().buffer(self.ring.buffer).offset(offset).range(HAZE)];
 
         self.mark(Work::Occlusion, false);
         let twinned = self.surfaces[color].twinned;
@@ -317,9 +375,13 @@ impl Hardware {
             occlusion.retired.push((self.batch, depths, None));
             let views = [depths, open, self.surface_view(color, twin)];
             let infos = views.map(|view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)]);
-            let writes: [_; 3] = std::array::from_fn(|binding| {
-                let kind = if binding == 0 { vk::DescriptorType::SAMPLED_IMAGE } else { vk::DescriptorType::STORAGE_IMAGE };
-                vk::WriteDescriptorSet::default().dst_binding(binding as u32).descriptor_type(kind).image_info(&infos[binding])
+            let writes: [_; 4] = std::array::from_fn(|binding| {
+                let write = vk::WriteDescriptorSet::default().dst_binding(binding as u32);
+                match binding {
+                    0 => write.descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&infos[0]),
+                    1 | 2 => write.descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&infos[binding]),
+                    _ => write.descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&haze),
+                }
             });
             for (smoothing, size) in [(0, points), (1, (area[2] as u32, area[3] as u32))] {
                 words[13] = smoothing;
@@ -343,6 +405,7 @@ impl Hardware {
             self.surfaces[color].twin_changed();
         }
         occlusion.ran += 1;
+        occlusion.idle = 0;
         Ok(())
     }
 

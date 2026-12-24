@@ -26,10 +26,10 @@ fn touch_spots<'de, D: serde::Deserializer<'de>>(from: D) -> Result<TouchBinding
 }
 
 macro_rules! choice {
-    ($name:ident, $default:ident, $($variant:ident),+ $(,)?) => {
+    ($name:ident, $default:ident, $($(#[$meta:meta])* $variant:ident),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
-        pub enum $name { $($variant),+ }
+        pub enum $name { $($(#[$meta])* $variant),+ }
         impl Default for $name { fn default() -> Self { Self::$default } }
     };
 }
@@ -38,7 +38,7 @@ choice!(InsetCorner, TopRight, TopRight, TopLeft, BottomRight, BottomLeft);
 choice!(Filter, Smooth, Smooth, Sharp, Pixels);
 choice!(ScreenRotation, Normal, Normal, Clockwise, Counterclockwise, UpsideDown);
 choice!(PictureEffect, None, None, Sharpen, VividColours, Scanlines, SmoothEdges, Upscale, Custom);
-choice!(TextureUpscale, Off, Off, Smooth, Crisp);
+choice!(TextureUpscale, Off, Off, Smooth, Crisp, #[serde(rename = "crisp_4x")] Crisp4x);
 choice!(AmbientOcclusion, Off, Off, Low, High);
 choice!(Background, Black, Black, DarkGrey, Grey, White, Custom);
 choice!(ButtonMapping, Nintendo, Nintendo, Xbox);
@@ -329,6 +329,8 @@ pub struct Advanced {
     pub anisotropy: i32,
     /// textures without an HD picture drawn from one of twice their size.
     pub texture_upscale: TextureUpscale,
+    /// Draw the letters of the game's text from their outlines.
+    pub redraw_text: bool,
     /// save each new texture as a PNG in the data folder's dump/textures/<title id>, for packs.
     pub dump_textures: bool,
     /// the desktop queue (~125 ms target, drift trim, time stretch, fades); off is 0.2.0's.
@@ -465,6 +467,7 @@ impl Default for Advanced {
             tile_passes: true,
             anisotropy: 1,
             texture_upscale: TextureUpscale::Off,
+            redraw_text: false,
             dump_textures: false,
             audio_queue_managed: true,
             low_latency_audio: false,
@@ -510,10 +513,12 @@ impl Advanced {
             kept_arrays: self.kept_arrays,
             tile_passes: self.tile_passes,
             anisotropy: self.anisotropy as u8,
+            redraw_text: self.redraw_text,
             texture_upscale: match self.texture_upscale {
                 TextureUpscale::Off => zakuro_gpu::TextureUpscale::Off,
                 TextureUpscale::Smooth => zakuro_gpu::TextureUpscale::Smooth,
                 TextureUpscale::Crisp => zakuro_gpu::TextureUpscale::Crisp,
+                TextureUpscale::Crisp4x => zakuro_gpu::TextureUpscale::Crisp4x,
             },
             frame_generation: self.frame_generation,
         }
@@ -927,10 +932,12 @@ mod tests {
     fn texture_upscale_defaults_to_off_and_parses() {
         use zakuro_gpu::TextureUpscale as Upscale;
         assert_eq!(Advanced::parse("{}").unwrap().renderer_options().texture_upscale, Upscale::Off);
-        for (name, upscale) in [("off", Upscale::Off), ("smooth", Upscale::Smooth), ("crisp", Upscale::Crisp)] {
+        for (name, upscale) in [("off", Upscale::Off), ("smooth", Upscale::Smooth), ("crisp", Upscale::Crisp), ("crisp_4x", Upscale::Crisp4x)] {
             assert_eq!(Advanced::parse(&format!(r#"{{"texture_upscale":"{name}"}}"#)).unwrap().renderer_options().texture_upscale, upscale);
         }
-        assert!(Advanced::parse(r#"{"texture_upscale":"xbrz"}"#).is_err());
+        assert!(Advanced::parse(r#"{"texture_upscale":"crisp4x"}"#).is_err());
+        assert!(!Advanced::parse("{}").unwrap().renderer_options().redraw_text);
+        assert!(Advanced::parse(r#"{"redraw_text":true}"#).unwrap().renderer_options().redraw_text);
     }
     #[test]
     fn background_parses_and_custom_hex_is_strict() {

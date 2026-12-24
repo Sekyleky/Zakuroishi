@@ -463,7 +463,8 @@ and settings still requiring a port.
   It is compiled when the game's window opens. If the file is missing, too large or does not compile, the normal picture shows and a message names the file and the first error with its line. The shader applies in 2D only: with 3D on, the 3D picture shows without it. The Picture filter setting does not apply to it (screen_at is plain bilinear). Host-checked (the example compiles to SPIR-V; broken and oversized files are refused), not run on device.
 
 - **Inset** (Display → Screen layout): one screen small in a corner of the other; **Inset corner**, **Inset size** and **Inset opacity** set where, how big and how see-through.
-- **Texture upscaling** (Display: Off, Smooth or Crisp; default Off) doubles the size of the game's own textures where no HD pack has a picture; HD-pack pictures always win. It costs speed and memory.
+- **Texture upscaling** (Display: Off, Smooth, Crisp or Crisp 4x; default Off) makes the game's own textures twice as large (Crisp 4x: four times, for textures up to 512x256) where no HD pack has a picture; HD-pack pictures always win. It costs speed and memory.
+- **Redraw text** (Display, default Off) traces the letters of a game's text textures and draws them as smooth, sharp outlines, with or without texture upscaling; text too small or thin to redraw well stays as it is.
 - **Anisotropic filtering** (Display, 1 to 16, default 1) keeps floors and roads sharp at a distance.
 - **Upscale** (Picture effect) redraws the edges of the finished picture more sharply.
 - **Field of view** (Display, 80 to 130%, default 100) widens or narrows the top screen's 3D. Above 100, games can miss objects at the edges.

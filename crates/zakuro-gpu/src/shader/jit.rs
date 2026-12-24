@@ -25,11 +25,12 @@ use cranelift_module::{Linkage, Module};
 
 use super::batch::Triangle;
 use super::isa::OpCode;
-use super::{if_ranges, Op, Operand, Program, ShaderUnit, Vec4, FLOAT_UNIFORMS, INPUT_REGISTERS, OUTPUT_REGISTERS, PROGRAM_SIZE, TEMP_REGISTERS};
+use super::{if_ranges, to_rows, Op, Operand, Program, Rows, ShaderUnit, Vec4};
+use super::{FLOAT_UNIFORMS, INPUT_REGISTERS, OUTPUT_REGISTERS, PROGRAM_SIZE, TEMP_REGISTERS};
 
 /// how many vertices a compiled program shades together, a vector of the
 /// host's each.
-const LANES: usize = 4;
+const LANES: usize = super::QUAD;
 
 /// how many instructions the interpreter runs at most, past which it takes
 /// a program for broken and stops it.
@@ -50,10 +51,16 @@ const KEPT: usize = 1024;
 /// allocator that takes a third of the time for code a fifth slower, so that
 /// it runs compiled soon after it is first drawn with, and again in full
 /// once it has shaded HOT batches, the quick code shading meanwhile.
+///
+/// both multiply without the shader's rule that zero times infinity is
+/// zero, which takes seven instructions more, and give the batch back when
+/// a NaN came out, as one does wherever the rule would have done anything.
+/// a program that gets there often is compiled a last time with the rule.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Tier {
     Quick,
     Full,
+    Careful,
 }
 
 /// how many batches a program compiled quickly shades before it is compiled
@@ -63,10 +70,13 @@ const HOT: u64 = 4096;
 /// what a compiled program reads and writes, the registers as rows of lanes.
 #[repr(C, align(16))]
 pub(super) struct Context {
-    inputs: [[[f32; LANES]; 4]; INPUT_REGISTERS],
-    outputs: [[[f32; LANES]; 4]; OUTPUT_REGISTERS],
+    inputs: Rows,
+    outputs: Rows,
     /// what the helpers take and give back.
     scratch: [[f32; LANES]; 4],
+    /// the uniforms the program reads by their number, a component in every
+    /// lane, one instruction to load rather than three.
+    rows: [[[f32; LANES]; 4]; FLOAT_UNIFORMS],
     /// what a uniform past the last reads.
     zero: [f32; 4],
     uniforms: *const Vec4,
@@ -76,11 +86,18 @@ pub(super) struct Context {
 }
 
 impl Context {
-    fn new(unit: &ShaderUnit) -> Context {
+    fn new(unit: &ShaderUnit, compiled: &Compiled) -> Context {
+        let mut rows = [[[0.0; LANES]; 4]; FLOAT_UNIFORMS];
+        for (i, (row, uniform)) in rows.iter_mut().zip(unit.float_uniforms.iter()).enumerate() {
+            if compiled.uniforms & (1 << i) != 0 {
+                *row = uniform.map(|component| [component; LANES]);
+            }
+        }
         Context {
             inputs: [[[0.0; LANES]; 4]; INPUT_REGISTERS],
             outputs: [[[0.0; LANES]; 4]; OUTPUT_REGISTERS],
             scratch: [[0.0; LANES]; 4],
+            rows,
             zero: [0.0; 4],
             uniforms: unit.float_uniforms.as_ptr(),
             bools: unit.bool_uniforms as u32,
@@ -88,53 +105,6 @@ impl Context {
             emitted: std::ptr::null_mut(),
         }
     }
-
-    /// the inputs the program reads into rows, lanes past the last vertex
-    /// repeating it, so that they branch its way.
-    fn fill(&mut self, read: u16, inputs: &[[Vec4; INPUT_REGISTERS]]) {
-        // a whole batch, as nearly all are, reads its lanes without
-        // checking each one against the last
-        if let Ok(full) = <&[[Vec4; INPUT_REGISTERS]; LANES]>::try_from(inputs) {
-            for register in registers(read) {
-                for (component, row) in self.inputs[register].iter_mut().enumerate() {
-                    *row = std::array::from_fn(|lane| full[lane][register][component]);
-                }
-            }
-            return;
-        }
-        let last = inputs.len() - 1;
-        for register in registers(read) {
-            for (component, row) in self.inputs[register].iter_mut().enumerate() {
-                *row = std::array::from_fn(|lane| inputs[lane.min(last)][register][component]);
-            }
-        }
-    }
-
-    /// the outputs the program writes out of rows, for the vertices there are.
-    fn drain(&self, written: u16, outputs: &mut [[Vec4; OUTPUT_REGISTERS]]) {
-        if let Ok(full) = <&mut [[Vec4; OUTPUT_REGISTERS]; LANES]>::try_from(&mut *outputs) {
-            for register in registers(written) {
-                for (lane, output) in full.iter_mut().enumerate() {
-                    output[register] = std::array::from_fn(|component| self.outputs[register][component][lane]);
-                }
-            }
-            return;
-        }
-        for register in registers(written) {
-            for (lane, output) in outputs.iter_mut().enumerate() {
-                output[register] = std::array::from_fn(|component| self.outputs[register][component][lane]);
-            }
-        }
-    }
-}
-
-/// the registers a mask has, lowest first.
-fn registers(mut mask: u16) -> impl Iterator<Item = usize> {
-    std::iter::from_fn(move || {
-        let register = (mask != 0).then(|| mask.trailing_zeros() as usize)?;
-        mask &= mask - 1;
-        Some(register)
-    })
 }
 
 /// what the lanes of a geometry shader emit, the way batch's emitters keep
@@ -221,13 +191,17 @@ pub(super) struct Compiled {
     module: Option<JITModule>,
     function: unsafe extern "C" fn(*mut Context) -> u32,
     tier: Tier,
-    /// whether it is being compiled again in full.
+    /// the uniforms it reads by their number, one bit each.
+    uniforms: u128,
+    /// whether it is being compiled again, in full or with care.
     upgrading: AtomicBool,
     /// the batches it ran and gave back, it gives up on a program whose
     /// vertices part ways often, which batch shades better. wide enough
     /// not to come round in a long session.
     runs: AtomicU64,
     returned: AtomicU64,
+    /// the batches given back for a NaN.
+    nans: AtomicU64,
     /// the batches given back where the lanes parted ways, for the tests.
     parted: AtomicU64,
     given_up: AtomicBool,
@@ -248,17 +222,30 @@ impl Drop for Compiled {
     }
 }
 
+/// what a program's code gives back a batch with.
+const PARTED: i64 = 1;
+const NAN: i64 = 2;
+
 impl Compiled {
     /// runs it over up to LANES vertices filled in, false when it gave the
     /// batch back.
     fn run(&self, context: &mut Context) -> bool {
         // SAFETY: the function was compiled for a context laid out like this
         // one, which outlives the call
-        let ran = unsafe { (self.function)(context) } == 0;
-        if !ran {
-            self.parted.fetch_add(1, Ordering::Relaxed);
-        }
-        ran
+        let gave = unsafe { (self.function)(context) } as i64;
+        match gave {
+            PARTED => self.parted.fetch_add(1, Ordering::Relaxed),
+            NAN => self.nans.fetch_add(1, Ordering::Relaxed),
+            _ => return true,
+        };
+        false
+    }
+
+    /// whether so many batches came back for a NaN that shading them again
+    /// costs more than the care would: one in thirty-two.
+    fn wants_care(&self) -> bool {
+        let nans = self.nans.load(Ordering::Relaxed);
+        nans >= 16 && nans * 32 > self.runs.load(Ordering::Relaxed)
     }
 
     /// how many batches it gave back where their lanes parted ways, for the
@@ -268,6 +255,12 @@ impl Compiled {
         self.parted.load(Ordering::Relaxed)
     }
 
+    /// whether it multiplies by the shader's rule, for the tests.
+    #[cfg(test)]
+    pub(super) fn careful(&self) -> bool {
+        self.tier == Tier::Careful
+    }
+
     /// how many batches it gave back for any reason, for the tests.
     #[cfg(test)]
     pub(super) fn returned(&self) -> u64 {
@@ -275,10 +268,11 @@ impl Compiled {
     }
 
     /// counts batches run and given back, giving up once a quarter of them
-    /// came back.
+    /// came back for anything but a NaN.
     fn counted(&self, runs: u64, returned: u64) {
         let runs = self.runs.fetch_add(runs, Ordering::Relaxed) + runs;
         let returned = self.returned.fetch_add(returned, Ordering::Relaxed) + returned;
+        let returned = returned.saturating_sub(self.nans.load(Ordering::Relaxed));
         if runs >= 64 && returned * 4 > runs && !self.given_up.swap(true, Ordering::Relaxed) {
             log::debug!(target: "zakuro_gpu::shader::jit", "a program whose vertices part ways {returned} times in {runs} goes back to the interpreter");
         }
@@ -320,9 +314,14 @@ pub(super) fn compiled(unit: &ShaderUnit, program: &Arc<Program>) -> Option<Arc<
     match kept.get(&key) {
         Some(Slot::Done(found)) => {
             let found = found.clone().filter(|compiled| !compiled.given_up.load(Ordering::Relaxed))?;
-            if found.tier == Tier::Quick && found.runs.load(Ordering::Relaxed) >= HOT && !found.upgrading.swap(true, Ordering::Relaxed) {
+            let better = match found.tier {
+                Tier::Quick | Tier::Full if found.wants_care() => Some(Tier::Careful),
+                Tier::Quick if found.runs.load(Ordering::Relaxed) >= HOT => Some(Tier::Full),
+                _ => None,
+            };
+            if let Some(tier) = better.filter(|_| !found.upgrading.swap(true, Ordering::Relaxed)) {
                 drop(kept);
-                upgrade(program.clone(), key, found.clone());
+                upgrade(program.clone(), key, found.clone(), tier);
             }
             return Some(found);
         }
@@ -346,11 +345,11 @@ pub(super) fn compiled(unit: &ShaderUnit, program: &Arc<Program>) -> Option<Arc<
     None
 }
 
-/// compiles a program in full behind the game's own quick compiles, its
-/// quick code shading meanwhile, and puts it in the quick code's place,
-/// unless that has gone since.
-fn upgrade(program: Arc<Program>, key: (u64, u32), quick: Arc<Compiled>) {
-    queue().push(Job { source: Source::Ready(program), key, record: None, warm: false, tier: Tier::Full, quick: Some(quick) });
+/// compiles a program again, in full or with care, behind the game's own
+/// quick compiles, its code so far shading meanwhile, and puts it in that
+/// code's place, unless that has gone since.
+fn upgrade(program: Arc<Program>, key: (u64, u32), quick: Arc<Compiled>, tier: Tier) {
+    queue().push(Job { source: Source::Ready(program), key, record: None, warm: false, tier, quick: Some(quick) });
 }
 
 /// a program to compile.
@@ -362,7 +361,7 @@ struct Job {
     /// from the programs saved, not the game's.
     warm: bool,
     tier: Tier,
-    /// the quick code a full compile replaces, see upgrade.
+    /// the code it replaces, see upgrade.
     quick: Option<Arc<Compiled>>,
 }
 
@@ -475,27 +474,30 @@ fn compile_logged(program: &Program, entry: u32, tier: Tier) -> Option<Arc<Compi
     found
 }
 
-/// shades the vertices, LANES at a time, giving the batches the program
+/// shades count vertices as run_quads does, giving the batches the program
 /// gives back to fallback.
-pub(super) fn run_vertices(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_quads(
     compiled: &Compiled,
     unit: &ShaderUnit,
     program: &Program,
-    inputs: &[[Vec4; INPUT_REGISTERS]],
-    outputs: &mut [[Vec4; OUTPUT_REGISTERS]],
-    mut fallback: impl FnMut(&[[Vec4; INPUT_REGISTERS]], &mut [[Vec4; OUTPUT_REGISTERS]]),
+    start: &[Vec4; INPUT_REGISTERS],
+    count: usize,
+    mut load: impl FnMut(usize, u16, &mut Rows),
+    mut store: impl FnMut(usize, u16, &Rows),
+    mut fallback: impl FnMut(&Rows, &mut Rows),
 ) {
-    let mut context = Context::new(unit);
+    let mut context = Context::new(unit, compiled);
+    context.inputs = start.map(|register| register.map(|component| [component; LANES]));
     let (mut runs, mut returned) = (0, 0);
-    for (inputs, outputs) in inputs.chunks(LANES).zip(outputs.chunks_mut(LANES)) {
-        context.fill(program.inputs, inputs);
+    for first in (0..count).step_by(LANES) {
+        load(first, program.inputs, &mut context.inputs);
         runs += 1;
-        if compiled.run(&mut context) {
-            context.drain(program.outputs, outputs);
-        } else {
+        if !compiled.run(&mut context) {
             returned += 1;
-            fallback(inputs, outputs);
+            fallback(&context.inputs, &mut context.outputs);
         }
+        store(first, program.outputs, &context.outputs);
     }
     compiled.counted(runs, returned);
 }
@@ -511,10 +513,10 @@ pub(super) fn run_geometry(
     triangles: &mut Vec<Vec<Triangle>>,
     mut fallback: impl FnMut(&[[Vec4; INPUT_REGISTERS]], &mut Vec<Vec<Triangle>>),
 ) {
-    let mut context = Context::new(unit);
+    let mut context = Context::new(unit, compiled);
     let (mut runs, mut returned) = (0, 0);
     for inputs in inputs.chunks(LANES) {
-        context.fill(program.inputs, inputs);
+        to_rows(program.inputs, inputs, &mut context.inputs);
         let mut emitted = Emitted::new(program.outputs);
         context.emitted = &mut emitted;
         runs += 1;
@@ -789,10 +791,14 @@ pub(super) fn compile(program: &Program, entry: u32, tier: Tier) -> Result<Compi
     let verify = if cfg!(debug_assertions) { "true" } else { "false" };
     let allocator = match tier {
         Tier::Quick => "single_pass",
-        Tier::Full => "backtracking",
+        Tier::Full | Tier::Careful => "backtracking",
     };
     let flagged = [
-        ("opt_level", "speed"),
+        // optimizing moves what is worked out down to where it is stored,
+        // the end of the program, but not the loads it comes from, so all
+        // of those are alive at once and go through the stack. the code is
+        // built in the order it should run in, with nothing twice
+        ("opt_level", "none"),
         ("use_colocated_libcalls", "false"),
         ("is_pic", "false"),
         ("enable_verifier", verify),
@@ -846,7 +852,7 @@ pub(super) fn compile(program: &Program, entry: u32, tier: Tier) -> Result<Compi
 
     // none when its states go too many ways or too deep, found before
     // anything is built
-    Compiler::build(&mut builder, program, entry, helpers).ok_or("it goes too many ways or too deep")?;
+    let uniforms = Compiler::build(&mut builder, program, entry, helpers, tier == Tier::Careful).ok_or("it goes too many ways or too deep")?;
     builder.seal_all_blocks();
     builder.finalize(module.target_config());
 
@@ -868,9 +874,11 @@ pub(super) fn compile(program: &Program, entry: u32, tier: Tier) -> Result<Compi
         module: Some(module),
         function,
         tier,
+        uniforms,
         upgrading: AtomicBool::new(false),
         runs: AtomicU64::new(0),
         returned: AtomicU64::new(0),
+        nans: AtomicU64::new(0),
         parted: AtomicU64::new(0),
         given_up: AtomicBool::new(false),
     })
@@ -921,10 +929,33 @@ struct Compiler<'a, 'b, 'c> {
     /// the others keeping what they had, inside a branch the vertices
     /// parted at.
     mask: Option<Value>,
+    /// whether multiplying keeps the shader's rule, see Tier.
+    careful: bool,
+    /// what NaNs came out so far, in the blocks before, a NaN or all ones in
+    /// the lanes that had any.
+    nan: Variable,
+    /// what multiplying gave in the block being compiled that nothing looked
+    /// at yet for NaNs, nor went into something that is still to be, which
+    /// would have the NaN too.
+    unchecked: Vec<Value>,
+    /// values negated, and what of.
+    negated: Vec<(Value, Value)>,
+    /// what came of a reciprocal, infinite for a zero, which titles do
+    /// multiply with zero, making a vector of no length one long. these keep
+    /// the rule.
+    reciprocals: Vec<Value>,
+    /// the uniforms read by their number.
+    direct: u128,
+    /// the uniforms read through an address register in the block being
+    /// compiled, by the register's value and the number added, and each
+    /// lane of such values.
+    indexed: Vec<((Value, i64), [Value; 4])>,
+    lanes: Vec<(Value, [Value; LANES])>,
 }
 
 impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
-    fn build(builder: &'a mut FunctionBuilder<'b>, program: &'c Program, entry: u32, helpers: Helpers) -> Option<()> {
+    /// compiles it all, giving the uniforms it reads by their number.
+    fn build(builder: &'a mut FunctionBuilder<'b>, program: &'c Program, entry: u32, helpers: Helpers, careful: bool) -> Option<u128> {
         let graph = Graph::explore(program, entry)?;
         // the first block filled in is the one the function starts at
         let start = builder.create_block();
@@ -954,6 +985,7 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         let repeats = std::array::from_fn(|_| declare(builder, types::I32, none));
         let full = builder.ins().iconst(types::I32, BUDGET);
         let budget = declare(builder, types::I32, full);
+        let nan = declare(builder, types::F32X4, zero);
 
         let mut compiler = Compiler {
             builder,
@@ -977,6 +1009,14 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
             checks: Vec::new(),
             give_back,
             mask: None,
+            careful,
+            nan,
+            unchecked: Vec::new(),
+            negated: Vec::new(),
+            reciprocals: Vec::new(),
+            direct: 0,
+            indexed: Vec::new(),
+            lanes: Vec::new(),
         };
         compiler.builder.seal_block(start);
         // the first state, in the start's block unless something goes back
@@ -995,9 +1035,43 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
             compiler.check_budget();
         }
         compiler.builder.switch_to_block(give_back);
-        let returned = compiler.builder.ins().iconst(types::I32, 1);
+        let returned = compiler.builder.ins().iconst(types::I32, PARTED);
         compiler.builder.ins().return_(&[returned]);
-        Some(())
+        Some(compiler.direct)
+    }
+
+    /// ends the block being compiled: the NaNs in it are kept for the end of
+    /// the program, and its values, which the next block may not have, are
+    /// forgotten.
+    fn leave_block(&mut self) {
+        let unchecked = std::mem::take(&mut self.unchecked);
+        if !unchecked.is_empty() {
+            let mut nan = self.builder.use_var(self.nan);
+            if cfg!(target_arch = "aarch64") {
+                // the larger of two is NaN when either is, in one instruction
+                for value in unchecked {
+                    nan = self.builder.ins().fmax(nan, value);
+                }
+            } else {
+                for pair in unchecked.chunks(2) {
+                    let nans = self.builder.ins().fcmp(FloatCC::Unordered, pair[0], pair[pair.len() - 1]);
+                    let nans = self.floats(nans);
+                    nan = self.builder.ins().bor(nan, nans);
+                }
+            }
+            self.builder.def_var(self.nan, nan);
+        }
+        self.negated.clear();
+        self.reciprocals.clear();
+        self.indexed.clear();
+        self.lanes.clear();
+    }
+
+    /// a value goes into another that is looked at for NaNs, or into one
+    /// that is.
+    fn absorb(&mut self, value: Value) {
+        let of = self.negated.iter().find(|(negated, _)| *negated == value).map_or(value, |&(_, of)| of);
+        self.unchecked.retain(|&unchecked| unchecked != of && unchecked != value);
     }
 
     /// an instruction run, counted against the budget where it is kept.
@@ -1077,6 +1151,9 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
     fn emit(&mut self, mut state: usize) {
         loop {
             self.done[state] = true;
+            if !matches!(self.graph.steps[state], Step::Run { .. } | Step::Leave(_)) {
+                self.leave_block();
+            }
             let next = match self.graph.steps[state] {
                 Step::Finish => {
                     self.finish();
@@ -1121,6 +1198,7 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
                 }
             };
             if !self.inline(next) {
+                self.leave_block();
                 let target = self.to(next);
                 self.builder.ins().jump(target, &[]);
                 self.landed();
@@ -1318,8 +1396,16 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
 
     fn finish(&mut self) {
         self.store_outputs();
-        let ran = self.builder.ins().iconst(types::I32, 0);
-        self.builder.ins().return_(&[ran]);
+        let gave = if self.careful {
+            self.builder.ins().iconst(types::I32, 0)
+        } else {
+            let nan = self.builder.use_var(self.nan);
+            let nan = self.builder.ins().fcmp(FloatCC::Unordered, nan, nan);
+            let any = self.builder.ins().vany_true(nan);
+            let any = self.builder.ins().uextend(types::I32, any);
+            self.builder.ins().imul_imm_s(any, NAN)
+        };
+        self.builder.ins().return_(&[gave]);
     }
 
     fn splat(&mut self, value: f32) -> Value {
@@ -1351,22 +1437,28 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         self.builder.ins().select(inside, at, zero)
     }
 
-    /// a source's components, swizzled and negated as its descriptor says.
-    fn source(&mut self, operand: &Operand) -> [Value; 4] {
+    /// a source's components, swizzled and negated as its descriptor says,
+    /// those of needed, a bit each, x the lowest. the others are not
+    /// loaded, zeros stand for them.
+    fn source(&mut self, operand: &Operand, needed: u8) -> [Value; 4] {
         let flags = constant();
         let register = operand.register as usize;
+        let read = (0..4).filter(|component| needed & (1 << component) != 0).fold(0u8, |read, component| read | 1 << operand.swizzle[component]);
+        let load = |compiler: &mut Self, rows: usize| -> [Value; 4] {
+            std::array::from_fn(|component| match read & (1 << component) {
+                0 => compiler.splat(0.0),
+                _ => compiler.builder.ins().load(types::F32X4, flags, compiler.context, (rows + component * 16) as i32),
+            })
+        };
         let value: [Value; 4] = match register {
-            0x00..=0x0F => std::array::from_fn(|component| {
-                let at = offset_of!(Context, inputs) + (register * 4 + component) * 16;
-                self.builder.ins().load(types::F32X4, flags, self.context, at as i32)
-            }),
+            0x00..=0x0F => load(self, offset_of!(Context, inputs) + register * 64),
             0x10..=0x1F => std::array::from_fn(|component| self.builder.use_var(self.temps[register - 0x10][component])),
             _ => {
                 let base = register as i64 - 0x20;
                 match operand.index {
                     0 => {
-                        let pointer = self.builder.ins().iadd_imm_s(self.uniforms, base * 16);
-                        self.uniform_at(pointer, flags)
+                        self.direct |= 1 << base;
+                        load(self, offset_of!(Context, rows) + base as usize * 64)
                     }
                     3 => {
                         let counter = self.builder.use_var(self.loop_counter);
@@ -1377,25 +1469,70 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
                     index => {
                         // each lane's own uniform, an address register apart
                         let offsets = self.builder.use_var(self.address[index as usize - 1]);
-                        let mut rows = [self.splat(0.0); 4];
-                        for lane in 0..LANES as u8 {
-                            let offset = self.builder.ins().extractlane(offsets, lane);
-                            let index = self.builder.ins().iadd_imm_s(offset, base);
-                            let pointer = self.uniform_pointer(index);
-                            for (component, row) in rows.iter_mut().enumerate() {
-                                let scalar = self.builder.ins().load(types::F32, flags, pointer, (component * 4) as i32);
-                                *row = self.builder.ins().insertlane(*row, scalar, lane);
-                            }
-                        }
-                        rows
+                        self.uniforms_apart(offsets, base)
                     }
                 }
             }
         };
-        std::array::from_fn(|component| {
-            let row = value[operand.swizzle[component] as usize];
-            if operand.negate { self.builder.ins().fneg(row) } else { row }
+        let value = operand.swizzle.map(|component| value[component as usize]);
+        if !operand.negate {
+            return value;
+        }
+        value.map(|row| {
+            let negated = self.builder.ins().fneg(row);
+            self.negated.push((negated, row));
+            if self.reciprocals.contains(&row) {
+                self.reciprocals.push(negated);
+            }
+            negated
         })
+    }
+
+    /// each lane's own uniform, its offset and a number added, as rows. a
+    /// matrix is read a row after the other, and often for the normal again
+    /// after the position, so what was read is kept to the end of the block.
+    fn uniforms_apart(&mut self, offsets: Value, base: i64) -> [Value; 4] {
+        if let Some((_, rows)) = self.indexed.iter().find(|(key, _)| *key == (offsets, base)) {
+            return *rows;
+        }
+        let lanes = match self.lanes.iter().find(|(of, _)| *of == offsets) {
+            Some((_, lanes)) => *lanes,
+            None => {
+                let lanes = std::array::from_fn(|lane| self.builder.ins().extractlane(offsets, lane as u8));
+                self.lanes.push((offsets, lanes));
+                lanes
+            }
+        };
+        let [a, b, c, d] = lanes.map(|offset| {
+            let index = self.builder.ins().iadd_imm_s(offset, base);
+            let pointer = self.uniform_pointer(index);
+            self.builder.ins().load(types::I8X16, constant(), pointer, 0)
+        });
+        // four vectors turned into four rows, words of the first two
+        // interleaved, then halves
+        const LOW_WORDS: [u8; 4] = [0, 4, 1, 5];
+        const HIGH_WORDS: [u8; 4] = [2, 6, 3, 7];
+        const LOW_HALVES: [u8; 4] = [0, 1, 4, 5];
+        const HIGH_HALVES: [u8; 4] = [2, 3, 6, 7];
+        let (ab, cd) = (self.words(a, b, LOW_WORDS), self.words(c, d, LOW_WORDS));
+        let (ab_high, cd_high) = (self.words(a, b, HIGH_WORDS), self.words(c, d, HIGH_WORDS));
+        let rows = [
+            self.words(ab, cd, LOW_HALVES),
+            self.words(ab, cd, HIGH_HALVES),
+            self.words(ab_high, cd_high, LOW_HALVES),
+            self.words(ab_high, cd_high, HIGH_HALVES),
+        ];
+        let little = MemFlagsData::new().with_endianness(cranelift_codegen::ir::Endianness::Little);
+        let rows = rows.map(|row| self.builder.ins().bitcast(types::F32X4, little, row));
+        self.indexed.push(((offsets, base), rows));
+        rows
+    }
+
+    /// four words picked out of the eight of two vectors.
+    fn words(&mut self, a: Value, b: Value, picked: [u8; 4]) -> Value {
+        let bytes: Vec<u8> = picked.iter().flat_map(|word| (0..4).map(move |byte| word * 4 + byte)).collect();
+        let picked = self.builder.func.dfg.immediates.push(bytes.into());
+        self.builder.ins().shuffle(a, b, picked)
     }
 
     fn write(&mut self, op: &Op, value: [Value; 4]) {
@@ -1415,15 +1552,30 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
 
     /// the shader's multiply, zero rather than NaN for zero times infinity,
     /// a NaN product of two numbers zeroed in each lane the way the
-    /// interpreter's is, without a branch.
+    /// interpreter's is, without a branch. left as it comes, for whoever
+    /// asked to have what becomes of it looked at, unless it keeps the rule.
     fn multiply(&mut self, a: Value, b: Value) -> Value {
         let product = self.builder.ins().fmul(a, b);
-        let nan = self.builder.ins().fcmp(FloatCC::Unordered, product, product);
-        let numbers = self.builder.ins().fcmp(FloatCC::Ordered, a, b);
-        let zeroed = self.builder.ins().band(nan, numbers);
+        if !self.careful && !self.reciprocals.contains(&a) && !self.reciprocals.contains(&b) {
+            self.absorb(a);
+            self.absorb(b);
+            return product;
+        }
+        let [product_number, a_number, b_number] = [product, a, b].map(|value| self.builder.ins().fcmp(FloatCC::Equal, value, value));
+        let numbers = self.builder.ins().band(a_number, b_number);
+        let zeroed = self.builder.ins().band_not(numbers, product_number);
         let zeroed = self.floats(zeroed);
         // the bits of +0.0 are none, one and-not on x86
         self.builder.ins().band_not(product, zeroed)
+    }
+
+    /// has a value that products went into looked at for NaNs at the end of
+    /// the block, see unchecked.
+    fn check(&mut self, value: Value) -> Value {
+        if !self.careful {
+            self.unchecked.push(value);
+        }
+        value
     }
 
     /// a dot product of an instruction's two sources over the first count
@@ -1431,15 +1583,20 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
     /// fourth source's w added after for dph.
     fn dot(&mut self, a: &[Value; 4], b: &[Value; 4], count: usize, w: bool) -> Value {
         let start = std::iter::empty::<f32>().sum::<f32>();
-        let mut sum = self.splat(start);
-        for component in 0..count {
+        let mut sum = self.multiply(a[0], b[0]);
+        // adding to the negative zero sums start from changes nothing
+        if start.to_bits() != (-0.0f32).to_bits() {
+            let start = self.splat(start);
+            sum = self.builder.ins().fadd(start, sum);
+        }
+        for component in 1..count {
             let product = self.multiply(a[component], b[component]);
             sum = self.builder.ins().fadd(sum, product);
         }
         if w {
             sum = self.builder.ins().fadd(sum, b[3]);
         }
-        sum
+        self.check(sum)
     }
 
     /// floats through a helper, the rows in scratch and back.
@@ -1465,20 +1622,51 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
             // what the interpreter leaves alone
             return;
         }
-        let sources = if matches!(op.opcode, OpCode::Mad | OpCode::MadI) { 3 } else { 2 };
-        let values: Vec<[Value; 4]> = op.sources[..sources].iter().map(|operand| self.source(operand)).collect();
-        let (a, b) = (values[0], values[1]);
+        // the components the mask leaves out are not worked out, whose NaNs
+        // would count
+        let written = |component: usize| op.mask & (0b1000 >> component) != 0;
+        let each = (0..4).filter(|&component| written(component)).fold(0u8, |each, component| each | 1 << component);
+        // the components of each source that make a difference
+        let needed = match op.opcode {
+            OpCode::Mad | OpCode::MadI => [each; 3],
+            OpCode::Dp3 => [0b0111, 0b0111, 0],
+            OpCode::Dp4 => [0b1111, 0b1111, 0],
+            OpCode::Dph | OpCode::DphI => [0b0111, 0b1111, 0],
+            OpCode::Rcp | OpCode::Rsq | OpCode::Ex2 | OpCode::Lg2 => [0b0001, 0, 0],
+            OpCode::Dst | OpCode::DstI => [0b0110, 0b1010, 0],
+            OpCode::LitP => [0b1011, 0, 0],
+            OpCode::Mova => [0b0011, 0, 0],
+            OpCode::Cmp => [0b0011, 0b0011, 0],
+            OpCode::Flr => [0b1111, 0, 0],
+            OpCode::Mov => [each, 0, 0],
+            _ => [each, each, 0],
+        };
+        let mut values = [[self.splat(0.0); 4]; 3];
+        for ((value, operand), needed) in values.iter_mut().zip(&op.sources).zip(needed) {
+            if needed != 0 {
+                *value = self.source(operand, needed);
+            }
+        }
+        let [a, b, _] = values;
         let pairs = |compiler: &mut Self, f: fn(&mut Self, Value, Value) -> Value| -> [Value; 4] {
-            std::array::from_fn(|component| f(compiler, a[component], b[component]))
+            std::array::from_fn(|component| if written(component) { f(compiler, a[component], b[component]) } else { a[component] })
         };
         let result: [Value; 4] = match op.opcode {
             OpCode::Add => pairs(self, |c, x, y| c.builder.ins().fadd(x, y)),
-            OpCode::Mul => pairs(self, |c, x, y| c.multiply(x, y)),
+            OpCode::Mul => pairs(self, |c, x, y| {
+                let product = c.multiply(x, y);
+                c.check(product)
+            }),
             OpCode::Mad | OpCode::MadI => {
                 let c = values[2];
                 std::array::from_fn(|component| {
+                    if !written(component) {
+                        return c[component];
+                    }
                     let product = self.multiply(a[component], b[component]);
-                    self.builder.ins().fadd(product, c[component])
+                    self.absorb(c[component]);
+                    let sum = self.builder.ins().fadd(product, c[component]);
+                    self.check(sum)
                 })
             }
             // x when it is greater, else y, which is how NaN behaves on hardware
@@ -1502,12 +1690,16 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
             }
             OpCode::Rcp => {
                 let one = self.splat(1.0);
-                [self.builder.ins().fdiv(one, a[0]); 4]
+                let result = self.builder.ins().fdiv(one, a[0]);
+                self.reciprocals.push(result);
+                [result; 4]
             }
             OpCode::Rsq => {
                 let one = self.splat(1.0);
                 let root = self.builder.ins().sqrt(a[0]);
-                [self.builder.ins().fdiv(one, root); 4]
+                let result = self.builder.ins().fdiv(one, root);
+                self.reciprocals.push(result);
+                [result; 4]
             }
             OpCode::Ex2 => [self.helped(self.helpers.exp2, &[a[0]])[0]; 4],
             OpCode::Lg2 => [self.helped(self.helpers.log2, &[a[0]])[0]; 4],
@@ -1522,6 +1714,7 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
             OpCode::Dst | OpCode::DstI => {
                 let one = self.splat(1.0);
                 let product = self.multiply(a[1], b[1]);
+                self.check(product);
                 [one, product, a[2], b[3]]
             }
             OpCode::LitP => {

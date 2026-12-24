@@ -104,9 +104,25 @@ pub(crate) fn held_at_60(frames: u32, elapsed: Duration) -> bool {
     (29.0..31.0).contains(&fps)
 }
 
+/// The cores less than half as fast as the fastest, by each one's capacity.
+/// None unless four others are left, for the emulation and its three helpers.
+pub(crate) fn slow_cores(capacities: &[u32]) -> Vec<usize> {
+    let fastest = capacities.iter().copied().max().unwrap_or(0);
+    let slow: Vec<usize> = (0..capacities.len()).filter(|&core| capacities[core] * 2 < fastest).collect();
+    if capacities.len() - slow.len() < 4 { Vec::new() } else { slow }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_cores_are_left_only_where_four_fast_ones_remain() {
+        assert_eq!(slow_cores(&[280, 280, 280, 855, 855, 855, 855, 1024]), [0, 1, 2]);
+        assert!(slow_cores(&[380, 380, 380, 380, 380, 380, 1024, 1024]).is_empty());
+        assert!(slow_cores(&[790, 790, 790, 790, 790, 790, 1024, 1024]).is_empty());
+        assert!(slow_cores(&[]).is_empty());
+    }
 
     #[test]
     fn only_four_slow_seconds_of_play_in_a_row_drop_120_to_60() {

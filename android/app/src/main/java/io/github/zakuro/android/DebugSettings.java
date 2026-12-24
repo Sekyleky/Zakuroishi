@@ -28,13 +28,7 @@ public final class DebugSettings extends BroadcastReceiver {
             String set = intent.getStringExtra("set");
             if (set != null) {
                 JSONObject object = new JSONObject(set); Map<String, Object> changes = new LinkedHashMap<>();
-                for (Iterator<String> keys = object.keys(); keys.hasNext();) { String key = keys.next(); Object value = object.get(key);
-                    if (value instanceof JSONObject) { // controller_bindings: {"<Android key code>":"<target>"}
-                        Map<String, Object> map = new LinkedHashMap<>(); JSONObject inner = (JSONObject) value;
-                        for (Iterator<String> names = inner.keys(); names.hasNext();) { String name = names.next(); map.put(name, inner.get(name)); }
-                        value = map;
-                    }
-                    changes.put(key, value); }
+                for (Iterator<String> keys = object.keys(); keys.hasNext();) { String key = keys.next(); changes.put(key, SettingsTransfer.unwrap(object.get(key))); }
                 settings = settings.copy(); apply(settings, changes); settings.save(context);
             }
             setResult(0, json(settings), null);
@@ -100,6 +94,20 @@ public final class DebugSettings extends BroadcastReceiver {
                         if (!String.valueOf(binding.getKey()).matches("[0-9]{1,4}") || !Arrays.asList(GameSettings.BINDING_TARGETS).contains(binding.getValue()))
                             throw new IllegalArgumentException("controller_bindings maps a key code to one of " + String.join("|", GameSettings.BINDING_TARGETS));
                     staged.put(key, value); break;
+                case "touch_bindings": { // {"<Android key code>":[x,y]}, the whole set; SettingsTransfer imports through here too
+                    if (!(value instanceof Map)) throw new IllegalArgumentException("touch_bindings must be an object");
+                    Map<String, List<Integer>> spots = new LinkedHashMap<>();
+                    for (Map.Entry<?, ?> spot : ((Map<?, ?>) value).entrySet()) {
+                        String code = String.valueOf(spot.getKey()); Object at = spot.getValue();
+                        if (!GameSettings.validCode(code) || !(at instanceof List<?>) || ((List<?>) at).size() != 2
+                                || !(((List<?>) at).get(0) instanceof Number) || !(((List<?>) at).get(1) instanceof Number))
+                            throw new IllegalArgumentException("Invalid touch button " + code);
+                        int x = ((Number) ((List<?>) at).get(0)).intValue(), y = ((Number) ((List<?>) at).get(1)).intValue();
+                        if (!GameSettings.validSpot(x, y)) throw new IllegalArgumentException("Invalid touch button " + code);
+                        spots.put(code, Arrays.asList(x, y));
+                    }
+                    staged.put(key, spots); break;
+                }
                 default: {
                     GameSettings.Setting setting = null;
                     for (GameSettings.Setting candidate : GameSettings.ALL) if (candidate.key.equals(key)) setting = candidate;
@@ -120,6 +128,10 @@ public final class DebugSettings extends BroadcastReceiver {
                 case "controller_bindings":
                     s.controllerBindings.clear();
                     for (Map.Entry<?, ?> binding : ((Map<?, ?>) change.getValue()).entrySet()) s.controllerBindings.put(String.valueOf(binding.getKey()), (String) binding.getValue());
+                    break;
+                case "touch_bindings":
+                    s.touchBindings.clear();
+                    for (Map.Entry<?, ?> spot : ((Map<?, ?>) change.getValue()).entrySet()) s.touchBindings.put((String) spot.getKey(), Arrays.asList((Integer) ((List<?>) spot.getValue()).get(0), (Integer) ((List<?>) spot.getValue()).get(1)));
                     break;
                 default: s.values.put(change.getKey(), change.getValue());
             }

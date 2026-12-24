@@ -231,6 +231,10 @@ pub struct System {
     /// the last few instruction addresses, so a fault can say how it got there.
     history: [u32; HISTORY_LENGTH],
     history_index: usize,
+    /// how long the last state written was, and what its services, files and
+    /// memory map took to write, see state.
+    state_size: usize,
+    state_parts: [std::time::Duration; 3],
     /// frames completed since boot.
     pub frames: u64,
     /// the console's clock at boot, in milliseconds since 1900.
@@ -346,6 +350,8 @@ impl System {
             prefetch_aborts: BTreeMap::new(),
             history: [0; HISTORY_LENGTH],
             history_index: 0,
+            state_size: 0,
+            state_parts: Default::default(),
             frames: 0,
             boot_clock,
             next_frame_boundary: CYCLES_PER_FRAME,
@@ -1604,6 +1610,21 @@ impl System {
     }
 }
 
+/// the physical address of an address translate made, in the linear heap or
+/// VRAM.
+fn physical(linear_base: u32, addr: u32) -> Option<u32> {
+    // the linear heap and VRAM are physical memory in order, so what
+    // translate made of a physical address leads back to it. VRAM first,
+    // from the old linear heap's base a New 3DS's heap size reaches it
+    if (VRAM_VADDR..VRAM_VADDR + VRAM_SIZE).contains(&addr) {
+        Some(VRAM_PADDR + (addr - VRAM_VADDR))
+    } else if addr >= linear_base && addr - linear_base < FCRAM_SIZE_NEW3DS {
+        Some(FCRAM_PADDR + (addr - linear_base))
+    } else {
+        None
+    }
+}
+
 /// adapter letting the GPU reach guest memory by physical address.
 struct GuestMemory<'a> {
     memory: &'a mut Memory,
@@ -1613,19 +1634,8 @@ struct GuestMemory<'a> {
 }
 
 impl GuestMemory<'_> {
-    /// the physical address of an address translate made, in the linear
-    /// heap or VRAM.
     fn physical(&self, addr: u32) -> Option<u32> {
-        // the linear heap and VRAM are physical memory in order, so what
-        // translate made of a physical address leads back to it. VRAM first,
-        // from the old linear heap's base a New 3DS's heap size reaches it
-        if (VRAM_VADDR..VRAM_VADDR + VRAM_SIZE).contains(&addr) {
-            Some(VRAM_PADDR + (addr - VRAM_VADDR))
-        } else if addr >= self.linear_base && addr - self.linear_base < FCRAM_SIZE_NEW3DS {
-            Some(FCRAM_PADDR + (addr - self.linear_base))
-        } else {
-            None
-        }
+        physical(self.linear_base, addr)
     }
 
     /// the bytes at addr in the host's memory, where they sit together.
@@ -1643,6 +1653,10 @@ impl GpuMemory for GuestMemory<'_> {
     fn write(&mut self, addr: u32, data: &[u8]) {
         self.writes += 1;
         self.memory.write_bytes(addr, data);
+    }
+
+    fn mapped(&mut self, addr: u32, len: u32) -> bool {
+        (addr & !0xFFF..addr + len).step_by(0x1000).all(|page| self.physical(page).is_some() && self.memory.page_read(page).is_some())
     }
 
     fn read_u32(&mut self, addr: u32) -> u32 {

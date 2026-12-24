@@ -72,11 +72,12 @@ public final class SettingsBridgeCheck {
         // the newer choices, each the Rust enum of the same values
         String[][] choices={{"inset_corner","top_right|top_left|bottom_right|bottom_left","InsetCorner, TopRight, TopRight, TopLeft, BottomRight, BottomLeft"},
             {"right_stick","c_stick|cursor|stylus_drag","RightStick, CStick, CStick, Cursor, StylusDrag"},
-            {"texture_upscale","off|smooth|crisp","TextureUpscale, Off, Off, Smooth, Crisp"},
+            {"texture_upscale","off|smooth|crisp|crisp_4x","TextureUpscale, Off, Off, Smooth, Crisp, #[serde(rename = \"crisp_4x\")] Crisp4x"},
             {"ambient_occlusion","off|low|high","AmbientOcclusion, Off, Off, Low, High"}};
         for(String[] choice:choices)
             if(Arrays.stream(GameSettings.ALL).noneMatch(setting->setting.key.equals(choice[0]) && String.join("|",setting.choices).equals(choice[1])) || !settings.contains("choice!("+choice[2]+");"))
                 throw new AssertionError(choice[0]+" choices differ from Rust");
+        if(!settings.contains("pub redraw_text: bool,")) throw new AssertionError("redraw_text is not a Rust setting");
         // rendering resolution: the Intent extra is clamped to the Java range
         if(!settings.contains("pub const MAX_RESOLUTION: u32 = "+GameSettings.MAX_RESOLUTION+";") || !platform.contains("crate::settings::resolution(resolution)"))
             throw new AssertionError("The resolution extra is not clamped to GameSettings.MAX_RESOLUTION");

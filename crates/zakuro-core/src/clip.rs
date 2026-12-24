@@ -23,6 +23,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use zakuro_gpu::raster::View;
+
 use crate::camera::Camera;
 use crate::cheats::Cheat;
 use crate::memory::Permission;
@@ -40,6 +42,8 @@ const CHECK_EVERY: u32 = 300;
 const MOST_FRAMES: u32 = 120 * 60 * 60;
 /// the most a file, the settings and the save data in it take.
 const MOST_FILE: u64 = 512 << 20;
+/// the game's own view of its 3D, which rewind starts from.
+pub(crate) const OWN_VIEW: View = (1.0, 1.0);
 const MOST_HEAD: usize = 4 << 20;
 const MOST_SAVES: usize = 64 << 20;
 /// the most of a title's own data a hash covers.
@@ -118,6 +122,9 @@ pub(crate) enum Record {
     Point(u64),
     /// the recording ended here, as it should.
     End,
+    /// the view of the 3D from here on. every clip notes one at its first
+    /// frame, one without any plays with what is set.
+    View(f32, f32),
 }
 
 /// the files and folders of the save data, folders without bytes, a folder
@@ -155,11 +162,17 @@ fn hash(bytes: &[u8], seed: u64) -> u64 {
 /// drew and the sound decoder wrote is on the linear heap, which is left
 /// out: the first gets to memory whenever something asks for it.
 fn console_hash(system: &System) -> u64 {
-    let registers = postcard::to_allocvec(&(&system.cpu, &system.kernel.threads)).unwrap_or_default();
-    let mut sum = hash(&registers, 0);
+    let mut sum = 0;
+    hashed(system, |part| sum = hash(part, sum));
+    sum
+}
+
+/// what console_hash covers, part after part, the registers and then pages.
+fn hashed(system: &System, mut part: impl FnMut(&[u8])) {
+    part(&postcard::to_allocvec(&(&system.cpu, &system.kernel.threads)).unwrap_or_default());
     let mut page = |addr: u32| {
         if let Some(bytes) = system.memory.page_read(addr) {
-            sum = hash(bytes, sum);
+            part(bytes);
         }
     };
     for thread in &system.kernel.threads {
@@ -174,7 +187,22 @@ fn console_hash(system: &System) -> u64 {
         left -= size;
         (mapping.base..mapping.base + size).step_by(0x1000).for_each(&mut page);
     }
-    sum
+}
+
+/// a copy of what console_hash covers, for another thread to hash.
+#[derive(Default)]
+pub(crate) struct Hashed {
+    bytes: Vec<u8>,
+    /// how long the registers at the start are.
+    registers: usize,
+}
+
+impl Hashed {
+    /// what console_hash would give of the console the copy is of.
+    pub(crate) fn hash(&self) -> u64 {
+        let (registers, pages) = self.bytes.split_at(self.registers);
+        pages.chunks(0x1000).fold(hash(registers, 0), |sum, page| hash(page, sum))
+    }
 }
 
 /// the save data in a folder.
@@ -299,6 +327,12 @@ fn sane(input: &InputState, motion: &Option<MotionSample>) -> bool {
 }
 
 impl Clip {
+    /// as recorded before clips noted their view.
+    #[cfg(test)]
+    pub(crate) fn forget_views(&mut self) {
+        self.records.retain(|(_, record)| !matches!(record, Record::View(..)));
+    }
+
     pub fn open(path: &Path) -> Result<Clip, String> {
         let failed = |error: std::io::Error| format!("the clip could not be read, {error}");
         if std::fs::metadata(path).map_err(failed)?.len() > MOST_FILE {
@@ -468,6 +502,7 @@ pub(crate) struct Recorder {
     writer: Writer,
     frame: u32,
     last: Option<InputState>,
+    view: Option<View>,
     blowing: Arc<AtomicBool>,
     host: Host,
     /// why it recorded nothing more.
@@ -585,8 +620,16 @@ impl System {
             || self.services.nfc.has_amiibo()
     }
 
-    pub(crate) fn console_hash(&self) -> u64 {
-        console_hash(self)
+    /// copies what console_hash covers over what the copy held.
+    pub(crate) fn copy_hashed(&self, into: &mut Hashed) {
+        into.bytes.clear();
+        into.registers = 0;
+        hashed(self, |part| {
+            if into.bytes.is_empty() {
+                into.registers = part.len();
+            }
+            into.bytes.extend_from_slice(part);
+        });
     }
 
     /// starts recording a clip into a file. mods is the frontend's name for
@@ -612,7 +655,7 @@ impl System {
         host = Host { camera: self.camera.take(), microphone: self.microphone.take() };
         let blowing = Arc::new(AtomicBool::new(false));
         self.microphone = Some(Box::new(Breath { noise, blowing: blowing.clone() }));
-        let mut recorder = Recorder { writer, frame: 0, last: None, blowing, host, ended: None };
+        let mut recorder = Recorder { writer, frame: 0, last: None, view: None, blowing, host, ended: None };
         // the game goes on from the state as a playback will, without what a
         // state leaves out, the sound decoder's overlap and the loops watched
         let result = self.read_state(&state, None);
@@ -690,6 +733,8 @@ impl System {
             folder: folder.clone(),
         };
         head.settings.put(self);
+        // what is set, until the clip notes its own
+        self.gpu.set_view(None);
         self.cheats = head
             .cheats
             .into_iter()
@@ -716,6 +761,7 @@ impl System {
     /// console to go on with.
     pub fn stop_clip(&mut self) -> Result<Option<PathBuf>, String> {
         let Some(clip) = self.clip.take() else { return Ok(None) };
+        self.gpu.set_view(None);
         match *clip {
             Session::Recording(mut recorder) => {
                 let host = std::mem::take(&mut recorder.host);
@@ -789,7 +835,7 @@ impl Recorder {
         }
     }
 
-    fn before_frame(&mut self, system: &System, input: InputState) -> InputState {
+    fn before_frame(&mut self, system: &mut System, input: InputState) -> InputState {
         if self.ended.is_none() {
             self.ended = if system.guest_refresh_rate != self.writer.refresh_rate {
                 Some("the game's frame rate changed".into())
@@ -807,6 +853,12 @@ impl Recorder {
             self.last = Some(input);
             self.write(&Record::Input(input, input.motion));
         }
+        let view = zakuro_gpu::raster::view();
+        if self.view != Some(view) {
+            self.view = Some(view);
+            self.write(&Record::View(view.0, view.1));
+        }
+        system.gpu.set_view(Some(view));
         input
     }
 
@@ -845,6 +897,7 @@ impl Player {
                 Record::Input(input, motion) => self.input = InputState { motion, ..input },
                 Record::Blow(on) => self.blowing.store(on, Ordering::Relaxed),
                 Record::Keyboard(text, button) => services::keyboard::answer(system, &text, button as usize),
+                Record::View(narrow, zoom) => system.gpu.set_view(Some((narrow, zoom))),
                 Record::Check(_) | Record::Point(_) | Record::End => self.compare(system, &record),
             }
         }

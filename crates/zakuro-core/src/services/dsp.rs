@@ -440,3 +440,11 @@ mod tests {
         assert_eq!(Some(object), system.services.dsp.semaphore_event_object, "the same event");
     }
 }
+
+#[cfg(test)]
+impl DspState {
+    pub(crate) fn fill_busy(&mut self) {
+        self.voices.fill_busy();
+        self.pipes[2] = vec![5; 0x1000];
+    }
+}

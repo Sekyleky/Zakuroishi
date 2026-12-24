@@ -1,15 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 — Rewind, clips, videos and sharper pictures (2026-12-24)
 
+Release notes: [0.10.0](releases/android-0.10.0.md). Installs over 0.9.1 and keeps games, settings and saves.
+
+- **Rewind** a few seconds, and save the last moments as a clip.
+- **Clips:** record what you play and play it back without touching your save. Clips keep the 3D view they were recorded with.
+- **Videos:** save a clip as an MP4, or record one while you play, with both screens and the sound.
+- **Continue where you left off** and slow motion.
+- **Inset** screen layout: one screen small in a corner of the other.
+- Gamepad buttons can enlarge the small screen, hold and drag the stylus, or tap a chosen spot of the bottom screen.
+- **Redraw text** (off by default): a game's own letters are drawn again as smooth outlines, sharp at any resolution. Very small text stays as before.
+- **Texture upscaling** (off by default): Smooth, Crisp or Crisp 4x for the game's own textures where no HD pack has one.
+- Anisotropic filtering and an Upscale picture effect, both off by default.
+- **Field of view** for the top screen's 3D (80 to 130 percent) and experimental **ambient occlusion**, both off by default.
+- **Faster with a second display:** the bottom screen's picture stays on the graphics chip. Super Mario 3D Land at 2x went from 39 to 60 FPS in our test.
+- **Lighter 3D:** working out a game's shapes takes less processor time. Super Mario 3D Land needed about a sixth less per frame in our test.
+- **Steadier light games:** the emulation stays off a device's slow processor cores, which caused late frames.
 - A player with a stalled connection no longer blocks others from joining or playing in a local wireless room.
 - Game titles no longer have a striped shadow over bright background pictures, and the side panel's title is fully bright.
-- New **Inset** screen layout: one screen small in a corner of the other.
-- Gamepad buttons can enlarge the small screen, hold and drag the stylus, or tap a chosen spot of the bottom screen.
-- Slow motion, **Continue where you left off** and sharper picture options, all off by default: anisotropic filtering, an Upscale picture effect, and 2x upscaling of the game's own textures (Smooth or Crisp) where no HD pack has one.
-- **Field of view** for the top screen's 3D (80 to 130 percent) and experimental **ambient occlusion**, both off by default.
-- Record clips and play them back without touching your save, rewind a few seconds, and save the last moments as a clip.
-- Save a clip as a video, or record a video while you play: both screens and the sound as an MP4.
 - Debug mode can now drive a running game over adb.
 
 ## 0.9.1 — Glass on the bottom screen, lighter menus (2026-12-24)

@@ -82,6 +82,10 @@ pub struct Memory {
     /// that the drawing reaches memory before a write of the CPU there, see
     /// guard_cpu_writes.
     cpu_write_table: Vec<*mut u8>,
+    /// the blocks of the tables anything was ever mapped in, all others are
+    /// null. looking through or clearing the whole of a table takes far
+    /// longer, which a point of crate::rewind did.
+    mapped: [bool; PAGE_TABLE_ENTRIES / BLOCK],
     /// the bytes of those, as guards.
     write_guards: BTreeMap<VAddr, VAddr>,
     /// how the GPU's drawing comes down for such a read or write, while the
@@ -179,7 +183,8 @@ pub(crate) fn put_in(memories: &mut [Vec<u8>; 4], page: u32, bytes: &[u8]) {
     }
 }
 
-/// what a saved state keeps of the memory map, the memory's bytes apart.
+/// what a saved state keeps of the memory map, the memory's bytes apart, see
+/// Memory::write_map.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MapState {
     mappings: Vec<Mapping>,
@@ -190,19 +195,50 @@ pub struct MapState {
     regions: [(u32, u32); 3],
 }
 
+/// a number as postcard writes one.
+fn varint(out: &mut Vec<u8>, mut value: u32) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// the pages of a block, see Memory::mapped.
+const BLOCK: usize = 512;
+
 /// a page reads or writes nothing.
 const NO_PAGE: u32 = u32::MAX;
 
 impl Memory {
-    /// the memory map as a saved state keeps it.
-    pub fn save_map(&self) -> MapState {
+    /// puts the memory map as a saved state keeps it after out, a MapState
+    /// as postcard writes it. the pages are written by hand, tens of
+    /// thousands of them going through serde one at a time took most of a
+    /// point of crate::rewind.
+    pub(crate) fn write_map(&self, out: Vec<u8>) -> postcard::Result<Vec<u8>> {
         let paddr = |pointer: *mut u8| if pointer.is_null() { NO_PAGE } else { self.phys.paddr_of(pointer).unwrap_or(NO_PAGE) };
-        let pages = (0..PAGE_TABLE_ENTRIES)
-            .filter(|&page| !self.read_table[page].is_null() || !self.write_table[page].is_null())
-            .map(|page| (page as u32, paddr(self.read_table[page]), paddr(self.write_table[page])))
-            .collect();
+        let (mut pages, mut count) = (Vec::with_capacity(1 << 18), 0);
+        for page in self.mapped_blocks().flatten() {
+            let (read, write) = (self.read_table[page], self.write_table[page]);
+            if !read.is_null() || !write.is_null() {
+                count += 1;
+                [page as u32, paddr(read), paddr(write)].into_iter().for_each(|value| varint(&mut pages, value));
+            }
+        }
+        let mappings: Vec<&Mapping> = self.mappings.values().collect();
+        let mut out = postcard::to_extend(&mappings, out)?;
+        varint(&mut out, count);
+        out.extend_from_slice(&pages);
+        // by hand too, a byte each, as postcard writes them
         let (allocated, regions) = self.phys.allocation();
-        MapState { mappings: self.mappings.values().copied().collect(), pages, allocated, regions }
+        varint(&mut out, allocated.len() as u32);
+        out.extend(allocated.iter().map(|&used| used as u8));
+        postcard::to_extend(&regions, out)
+    }
+
+    /// the pages of the tables that can be other than null, in order.
+    fn mapped_blocks(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.mapped.iter().enumerate().filter(|(_, &mapped)| mapped).map(|(block, _)| block * BLOCK..(block + 1) * BLOCK)
     }
 
     /// the memory map as a saved state had it, with nothing the GPU drew
@@ -233,6 +269,7 @@ impl Memory {
                     return Err(format!("the state maps a page to 0x{paddr:08X}, where there is no memory"));
                 };
                 let pointer = host.as_mut_ptr();
+                self.mapped[page / BLOCK] = true;
                 for table in tables {
                     [&mut self.read_table, &mut self.write_table, &mut self.cpu_read_table, &mut self.cpu_write_table][table][page] = pointer;
                 }
@@ -250,6 +287,7 @@ impl Memory {
             cpu_read_table: vec![std::ptr::null_mut(); PAGE_TABLE_ENTRIES],
             guards: BTreeMap::new(),
             cpu_write_table: vec![std::ptr::null_mut(); PAGE_TABLE_ENTRIES],
+            mapped: [false; PAGE_TABLE_ENTRIES / BLOCK],
             write_guards: BTreeMap::new(),
             gpu_sync: None,
             mappings: BTreeMap::new(),
@@ -267,7 +305,10 @@ impl Memory {
     pub fn begin_speculation(&mut self) {
         assert!(self.speculation.is_none());
         self.speculation = Some(Speculation {
-            allocation: self.phys.allocation(),
+            allocation: {
+                let (allocated, regions) = self.phys.allocation();
+                (allocated.to_vec(), regions)
+            },
             tables: None,
             guards: self.guards.clone(),
             write_guards: self.write_guards.clone(),
@@ -323,7 +364,11 @@ impl Memory {
             faults: BTreeMap::new(),
             faulted: 0,
         });
-        self.cpu_write_table.fill(std::ptr::null_mut());
+        for block in 0..self.mapped.len() {
+            if self.mapped[block] {
+                self.cpu_write_table[block * BLOCK..(block + 1) * BLOCK].fill(std::ptr::null_mut());
+            }
+        }
         self.phys.next_speculation()
     }
 
@@ -547,6 +592,7 @@ impl Memory {
             };
             let ptr = host.as_mut_ptr();
             let index = (page_vaddr >> PAGE_BITS) as usize;
+            self.mapped[index / BLOCK] = true;
             if permission.contains(Permission::READ) {
                 self.read_table[index] = ptr;
                 if !guarded_page(&self.guards, index) {
@@ -1187,6 +1233,26 @@ impl Bus for Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// the tables are only looked through where something was mapped, which
+    /// has to be all of them that a whole look finds.
+    #[test]
+    fn every_mapped_page_is_in_the_map_and_noted() {
+        let mut memory = Memory::new(false, 64 << 20);
+        let block = memory.phys.allocate(MemoryRegion::Application, 0x4000).unwrap();
+        for vaddr in [0x0010_0000, 0x081F_F000, 0x1F00_0000, 0xFFFF_C000] {
+            memory.map(vaddr, block.addr, 0x4000, Permission::RW, MemoryState::Private);
+        }
+        memory.unmap(0x1F00_1000, 0x1000);
+        let all: Vec<u32> = (0..PAGE_TABLE_ENTRIES).filter(|&page| !memory.read_table[page].is_null()).map(|page| page as u32).collect();
+        assert_eq!(all.len(), 15);
+        let written = memory.write_map(Vec::new()).unwrap();
+        let map: MapState = postcard::from_bytes(&written).unwrap();
+        assert_eq!(map.pages.iter().map(|page| page.0).collect::<Vec<_>>(), all);
+        assert_eq!(postcard::to_allocvec(&map).unwrap(), written, "as serde writes it");
+        memory.next_undo();
+        assert!(memory.cpu_write_table.iter().all(|pointer| pointer.is_null()));
+    }
 
     #[test]
     fn speculation_restores_aliases_physical_writes_and_mapping() {

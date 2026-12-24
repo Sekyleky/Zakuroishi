@@ -166,6 +166,7 @@ impl Default for BiquadFilter {
 /// and history the decoding started with, and the history it left.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct AdpcmSource {
+    #[serde(serialize_with = "crate::state::arrays::bytes")]
     data: Vec<u8>,
     count: usize,
     coefficients: [i16; 16],
@@ -230,6 +231,7 @@ struct Voice {
     /// the buffer being played.
     playing: Option<Buffer>,
     /// an ADPCM buffer, decoded when it started.
+    #[serde(serialize_with = "crate::state::arrays::samples")]
     decoded: Vec<i16>,
     /// what decoded came from. a looping buffer comes around the same
     /// again and again, and is not decoded again.
@@ -1657,6 +1659,18 @@ mod tests {
         for (i, progress) in PROGRESS.iter().enumerate() {
             let at = std::hint::black_box(i as f32) / std::hint::black_box((FRAME_SAMPLES - 1) as f32);
             assert_eq!(progress.to_bits(), at.to_bits());
+        }
+    }
+}
+
+#[cfg(test)]
+impl Voices {
+    /// every voice with a long ADPCM buffer playing, as a busy game has.
+    pub(crate) fn fill_busy(&mut self) {
+        for voice in &mut self.voices {
+            voice.queue = vec![Buffer { address: 0x2000_0000, length: 14000, format: Format::Adpcm, stereo: false, looping: true, id: 1, adpcm: Some([1, -1]), from_queue: true, play_position: 0, has_played: false }; 4];
+            voice.decoded = (0..14000).map(|i| (i * 37) as i16).collect();
+            voice.decoded_from = Some(AdpcmSource { data: (0..8000).map(|i| i as u8).collect(), count: 14000, coefficients: [1; 16], start: [2; 2], end: [3; 2] });
         }
     }
 }

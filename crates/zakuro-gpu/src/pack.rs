@@ -46,6 +46,13 @@ pub struct Material {
     /// the texture it is made from when it is the game's own upscaled, with
     /// no file.
     game: Option<Job>,
+    /// how many sizes finer than its texture's an upscaled picture starts.
+    finer: std::sync::atomic::AtomicU8,
+    /// the texture's text before more was written on it, which draws until
+    /// this has been.
+    before: Mutex<Option<Arc<Material>>>,
+    /// whether the texture has changed since, so that it need not be drawn.
+    passed: std::sync::atomic::AtomicBool,
     state: Mutex<State>,
 }
 
@@ -124,6 +131,9 @@ impl Pack {
                             path: path.clone(),
                             flipped: !config.upright,
                             game: None,
+                            finer: Default::default(),
+                            before: Default::default(),
+                            passed: Default::default(),
                             state: Mutex::new(State::OnDisk),
                         }));
                     }
@@ -146,6 +156,9 @@ impl Pack {
             materials.len(),
             if duplicates > 0 { format!(", {duplicates} files left out for another of the same hash") } else { String::new() }
         );
+        // started here, a game's thread may be kept to some cores later and
+        // those it starts with it
+        readers();
         Some(Pack { hashing: config.hashing, materials, sizes })
     }
 
@@ -171,13 +184,57 @@ impl Pack {
 impl Material {
     /// a texture of the game's own upscaled, the hash telling its bytes and
     /// how it is upscaled apart from any other's.
-    pub(crate) fn upscaled(hash: u64, game: Job) -> Arc<Material> {
-        Arc::new(Material { hash, path: PathBuf::new(), flipped: false, game: Some(game), state: Mutex::new(State::OnDisk) })
+    pub(crate) fn upscaled(hash: u64, game: Job, before: Option<Arc<Material>>) -> Arc<Material> {
+        Arc::new(Material { hash, path: PathBuf::new(), flipped: false, game: Some(game), finer: Default::default(), before: Mutex::new(before), passed: Default::default(), state: Mutex::new(State::OnDisk) })
     }
 
     /// the bytes its picture takes when it is a texture upscaled.
     pub(crate) fn upscaled_bytes(&self) -> Option<u64> {
         self.game.as_ref().map(Job::bytes)
+    }
+
+    /// how many sizes finer than the texture's own its picture starts at
+    /// when it is a texture upscaled.
+    pub(crate) fn upscaled_levels(&self) -> Option<u8> {
+        self.game.as_ref().map(|_| self.finer.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// whether it is text redrawn, or more of it than was before.
+    pub(crate) fn is_text(&self) -> bool {
+        !self.broken() && self.game.as_ref().is_some_and(|game| game.known || game.redrawn.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// the texture has changed, or changed back.
+    pub(crate) fn pass(&self, passed: bool) {
+        self.passed.store(passed, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn passed(&self) -> bool {
+        self.passed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// what the texture was before more was written on it.
+    pub(crate) fn before(&self) -> Option<Arc<Material>> {
+        self.before.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// the GPU has this one, and needs none before it, whose hashes these are.
+    pub(crate) fn outgrows(&self) -> Vec<u64> {
+        if let Some(game) = &self.game {
+            game.note_used();
+        }
+        let mut hashes = Vec::new();
+        let mut next = self.before.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        while let Some(before) = next {
+            hashes.push(before.hash);
+            next = before.before.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        }
+        hashes
+    }
+
+    /// whether its picture has been read and waits for the GPU.
+    pub(crate) fn ready(&self) -> bool {
+        matches!(*self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()), State::Read(_))
     }
 
     /// whether there is no picture to come, now or later.
@@ -236,9 +293,20 @@ impl Material {
     }
 
     fn read(&self, kept: u32) {
+        if let Some(game) = self.game.as_ref().filter(|_| self.passed()) {
+            game.note_dropped();
+            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(*state, State::Reading { .. }) {
+                *state = State::OnDisk;
+            }
+            return;
+        }
         // A panic in a reader task would leave the texture in Reading for good (and rayon aborts on one in a spawned task).
         let read = std::panic::catch_unwind(|| match &self.game {
-            Some(game) => game.run().ok_or_else(String::new),
+            Some(game) => game
+                .run()
+                .inspect(|picture| self.finer.store((picture.width / game.width).ilog2() as u8, std::sync::atomic::Ordering::Relaxed))
+                .ok_or_else(String::new),
             None => read_png(&self.path, self.flipped, kept),
         });
         let read = read.unwrap_or_else(|_| Err("the decoder panicked".into()));
@@ -296,7 +364,7 @@ fn readers() -> Option<&'static rayon::ThreadPool> {
 #[cfg(test)]
 pub(crate) fn pack_for(data: &[u8], format: TextureFormat, width: u32, height: u32) -> Arc<Pack> {
     let hash = hash(Hashing::Rows, data, format, width, height, &mut Vec::new()).expect("a hashable texture");
-    let material = Arc::new(Material { hash, path: PathBuf::new(), flipped: false, game: None, state: Mutex::new(State::OnDisk) });
+    let material = Arc::new(Material { hash, path: PathBuf::new(), flipped: false, game: None, finer: Default::default(), before: Default::default(), passed: Default::default(), state: Mutex::new(State::OnDisk) });
     Arc::new(Pack { hashing: Hashing::Rows, materials: HashMap::from([(hash, material)]), sizes: None })
 }
 
@@ -1081,7 +1149,7 @@ mod tests {
         let format = TextureFormat::Rgba8;
         let bytes = hash(Hashing::Bytes, &data, format, 8, 8, &mut rows).unwrap();
         let laid_out = hash(Hashing::Rows, &data, format, 8, 8, &mut rows).unwrap();
-        let material = |hash| Arc::new(Material { hash, path: PathBuf::new(), flipped: false, game: None, state: Mutex::new(State::OnDisk) });
+        let material = |hash| Arc::new(Material { hash, path: PathBuf::new(), flipped: false, game: None, finer: Default::default(), before: Default::default(), passed: Default::default(), state: Mutex::new(State::OnDisk) });
         for hashing in [Hashing::Bytes, Hashing::Rows] {
             for named in [bytes, laid_out] {
                 let pack = Pack { hashing, materials: HashMap::from([(named, material(named))]), sizes: Some(HashSet::from([(8, 8, format)])) };
@@ -1104,7 +1172,7 @@ mod tests {
     fn a_picture_let_go_of_while_read_is_not_kept() {
         let path = std::env::temp_dir().join(format!("zakuro-material-{}.png", std::process::id()));
         write_png(&path, 1, 1, &[1, 2, 3, 255]);
-        let material = Material { hash: 1, path: path.clone(), flipped: false, game: None, state: Mutex::new(State::Reading { wanted: true }) };
+        let material = Material { hash: 1, path: path.clone(), flipped: false, game: None, finer: Default::default(), before: Default::default(), passed: Default::default(), state: Mutex::new(State::Reading { wanted: true }) };
         material.release();
         material.read(4096);
         assert!(matches!(*material.state.lock().unwrap(), State::OnDisk));
@@ -1121,7 +1189,7 @@ mod tests {
     #[test]
     fn an_unreadable_picture_is_broken_not_left_reading() {
         let missing = std::env::temp_dir().join(format!("zakuro-missing-{}.png", std::process::id()));
-        let material = Material { hash: 1, path: missing, flipped: false, game: None, state: Mutex::new(State::Reading { wanted: true }) };
+        let material = Material { hash: 1, path: missing, flipped: false, game: None, finer: Default::default(), before: Default::default(), passed: Default::default(), state: Mutex::new(State::Reading { wanted: true }) };
         material.read(4096);
         assert!(matches!(*material.state.lock().unwrap(), State::Broken));
     }

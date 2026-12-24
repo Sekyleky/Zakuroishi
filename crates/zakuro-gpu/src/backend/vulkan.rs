@@ -256,6 +256,27 @@ impl VulkanPresenter {
         size: (u32, u32),
         entry: ash::Entry,
     ) -> Result<VulkanPresenter, PresentError> {
+        Self::build(window, size, entry, None)
+    }
+
+    /// a presenter for another window on a device a presenter already made,
+    /// a second display, so it shows the renderer's images too rather than
+    /// having them copied out to the CPU, which waits for the GPU. fails when
+    /// the device cannot present to the window.
+    pub fn with_device(
+        window: &(impl HasDisplayHandle + HasWindowHandle),
+        size: (u32, u32),
+        device: Arc<SharedDevice>,
+    ) -> Result<VulkanPresenter, PresentError> {
+        Self::build(window, size, device._entry.clone(), Some(device))
+    }
+
+    fn build(
+        window: &(impl HasDisplayHandle + HasWindowHandle),
+        size: (u32, u32),
+        entry: ash::Entry,
+        given: Option<Arc<SharedDevice>>,
+    ) -> Result<VulkanPresenter, PresentError> {
         let display = window
             .display_handle()
             .map_err(|e| fail(format!("no display handle: {e}")))?;
@@ -274,8 +295,11 @@ impl VulkanPresenter {
             .map_err(vk_fail("querying surface extensions"))?
             .to_vec();
 
-        let instance = crate::instance::new(&entry, &application, &extensions)
-            .map_err(vk_fail("creating the instance"))?;
+        let instance = match given.as_deref() {
+            Some(given) => given.instance.clone(),
+            None => crate::instance::new(&entry, &application, &extensions)
+                .map_err(vk_fail("creating the instance"))?,
+        };
 
         let surface_instance = ash::khr::surface::Instance::new(&entry, &instance);
         let surface = unsafe {
@@ -289,8 +313,19 @@ impl VulkanPresenter {
         }
         .map_err(vk_fail("creating the surface"))?;
 
-        let (physical_device, queue_family) =
-            pick_device(&instance, &surface_instance, surface)?;
+        let (physical_device, queue_family) = match given.as_deref() {
+            Some(given) => {
+                let supported = unsafe {
+                    surface_instance.get_physical_device_surface_support(given.physical, given.family, surface)
+                };
+                if !supported.unwrap_or(false) {
+                    unsafe { surface_instance.destroy_surface(surface, None) };
+                    return Err(fail("the device cannot present to this window"));
+                }
+                (given.physical, given.family)
+            }
+            None => pick_device(&instance, &surface_instance, surface)?,
+        };
 
         let properties = unsafe { instance.get_physical_device_properties(physical_device) };
         let name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) };
@@ -303,7 +338,9 @@ impl VulkanPresenter {
         // again, ZAKURO_COPY_SCREENS keeps the copies
         let copy = std::env::var_os("ZAKURO_COPY_SCREENS").is_some();
         let swapchain_extension = [ash::khr::swapchain::NAME.as_ptr()];
-        let shared = if copy || !can_render(&instance, physical_device, queue_family) {
+        let shared = if given.is_some() {
+            given
+        } else if copy || !can_render(&instance, physical_device, queue_family) {
             None
         } else {
             render_device(&entry, &instance, physical_device, queue_family, &swapchain_extension)

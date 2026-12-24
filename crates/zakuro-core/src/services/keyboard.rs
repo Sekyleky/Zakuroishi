@@ -81,6 +81,7 @@ impl Request {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Pending {
     pub request: Request,
+    #[serde(serialize_with = "crate::state::arrays::bytes")]
     config: Vec<u8>,
     /// the block the text goes back in.
     memory: Option<ObjectId>,

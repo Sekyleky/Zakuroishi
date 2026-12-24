@@ -4,6 +4,13 @@ As of 0.6.0 and the 2026-11-15/16 Thor checks ([testing notes](testing.md)). Upd
 page with each release. Nothing here has been measured on more than one device, an AYN Thor.
 Entries that name an older version describe the build tested at the time.
 
+## Not tested in 0.10.0
+
+- Redraw text: the latest changes, for typed dialogue and text with a border, were tried on test letters and
+  not in a game. Very short words, very heavy fonts and pixel fonts stay as they are.
+- All the new picture options turned on together.
+- With Rewind on, heavier games can pause for a few milliseconds each time a point is saved.
+
 ## Not tested in 0.9.0
 
 - A real update downloaded and installed by the in-app updater.

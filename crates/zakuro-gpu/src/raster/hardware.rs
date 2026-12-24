@@ -1127,6 +1127,75 @@ struct Capture {
     pictures: VecDeque<(u64, Arc<Vec<u8>>)>,
 }
 
+/// a buffer of its own for a copy of what the GPU drew that is read on
+/// another thread, with the fence to wait on. it holds the device, so the
+/// wait can outlive the renderer.
+struct Staging {
+    device: Arc<SharedDevice>,
+    buffer: Buffer,
+    fence: vk::Fence,
+    /// whether the fence was handed to the queue, and so gets signaled.
+    submitted: bool,
+}
+
+// SAFETY: the buffer's pointer is to memory that stays mapped while this
+// lives, and only the fence's one holder reads it
+unsafe impl Send for Staging {}
+unsafe impl Sync for Staging {}
+
+impl Staging {
+    /// waits for the copies and gives the buffer's bytes.
+    fn wait(&self) -> Result<&[u8], String> {
+        let device = &self.device.device;
+        // SAFETY: a fence and mapped memory of this buffer's own
+        unsafe {
+            device.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vk_error("wait for the GPU"))?;
+            if self.buffer.incoherent {
+                let range = [vk::MappedMemoryRange::default().memory(self.buffer.memory).offset(0).size(vk::WHOLE_SIZE)];
+                device.invalidate_mapped_memory_ranges(&range).map_err(vk_error("invalidate memory"))?;
+            }
+            Ok(std::slice::from_raw_parts(self.buffer.mapped, self.buffer.size as usize))
+        }
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let device = &self.device.device;
+        // SAFETY: nothing uses the buffer or the fence once it is signaled,
+        // and a lost device signals too
+        unsafe {
+            if self.submitted {
+                let _ = device.wait_for_fences(&[self.fence], true, u64::MAX);
+            }
+            device.destroy_fence(self.fence, None);
+            device.destroy_buffer(self.buffer.buffer, None);
+            device.free_memory(self.buffer.memory, None);
+        }
+    }
+}
+
+/// what write_back needs of a surface, taken when its pixels were copied.
+struct Drawn {
+    /// the buffer's address and the rows drawn.
+    addr: u32,
+    rows: (u32, u32),
+    width: u32,
+    height: u32,
+    kind: Kind,
+    tiled: bool,
+    /// where its pixels are in the staging buffer, and by how much the
+    /// image they came from was bigger than the buffer.
+    at: usize,
+    len: usize,
+    factor: u32,
+    /// the rows as memory held them, and as the image last matched them.
+    now: Vec<u8>,
+    was: Option<Vec<u8>>,
+    /// bytes of those rows a fill wrote over since.
+    stale: Option<(usize, usize)>,
+}
+
 /// kinds of work the GPU does, to tell where its time goes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Work {
@@ -1321,14 +1390,19 @@ impl Filtering {
     /// times the console's resolution, stays as sharp as it is.
     fn picture(bound: &BoundTexture, smallest: u32) -> Filtering {
         let lod = bound.lod;
-        if bound.levels > 1 && bound.replacement.as_ref().is_some_and(|material| material.upscaled_bytes().is_some()) {
-            // the texture's own sizes follow the one twice as large
-            let least = if lod.min == 0 { 0 } else { lod.min + 1 };
-            return Filtering { levels: (least, lod.max + 1), ..Filtering::of(bound) };
+        let finer = bound.replacement.as_ref().and_then(|material| material.upscaled_levels());
+        if let Some(finer) = finer.filter(|_| bound.levels > 1) {
+            // the texture's own sizes follow the finer ones
+            let least = if lod.min == 0 { 0 } else { lod.min + finer };
+            return Filtering { levels: (least, lod.max + finer), ..Filtering::of(bound) };
         }
+        // of the game's own drawn without a filter only text is redrawn,
+        // whose finer texels are not to show either
+        let linear = bound.linear || finer.is_some();
         Filtering {
-            minify: bound.linear,
-            between: smallest > 0 && bound.linear,
+            magnify: linear,
+            minify: linear,
+            between: smallest > 0 && linear,
             levels: (0, smallest as u8),
             bias: if smallest > 0 { -128 } else { 0 },
             ..Filtering::wrapping(bound)
@@ -1996,6 +2070,8 @@ fn compile_pipeline(
 pub struct Hardware {
     /// the device, maybe the presenter's too, kept until this lets go.
     _shared: Arc<SharedDevice>,
+    /// the buffer of the last copy_drawn.
+    point_staging: Option<Arc<Staging>>,
     /// whether the presenter shares the device, and shows screens straight
     /// from the images the GPU turns them upright into.
     direct: bool,
@@ -2123,6 +2199,8 @@ pub struct Hardware {
     films: Option<Films>,
     /// pictures put off for their size, by hash.
     deferred: std::collections::HashSet<u64>,
+    /// the pictures of texts that more was written on since.
+    outgrown: std::collections::HashSet<u64>,
     /// pictures asked for and not uploaded yet, by hash, with the batch
     /// they were last asked for in.
     waiting: HashMap<u64, (Arc<Material>, u64)>,
@@ -2324,6 +2402,7 @@ impl Hardware {
                 free: spares.into_iter().map(|(commands, fence)| Frame { commands, fence, ring: unmade(), pending: None }).collect(),
                 blank: Image { image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), pooled: None },
                 _shared: shared,
+                point_staging: None,
                 direct,
                 device,
                 push,
@@ -2415,6 +2494,7 @@ impl Hardware {
                 copying: HashMap::new(),
                 films: None,
                 deferred: std::collections::HashSet::new(),
+                outgrown: std::collections::HashSet::new(),
                 waiting: HashMap::new(),
                 replacing_from: 0,
                 max_image_size: properties.limits.max_image_dimension2_d,
@@ -3583,7 +3663,8 @@ impl Hardware {
     fn texture(&mut self, bound: &BoundTexture) -> Result<(vk::ImageView, Option<u32>), String> {
         let _timed = crate::timed(3);
         let size = (bound.width, bound.height);
-        if let Some((view, smallest)) = bound.replacement.as_ref().and_then(|material| self.replacement(material, size)) {
+        let replacement = bound.replacement.as_ref().and_then(|material| self.replacement(material, size).or_else(|| self.outgrown(material, size)));
+        if let Some((view, smallest)) = replacement {
             return Ok((view, Some(smallest)));
         }
         let key = Arc::as_ptr(&bound.texels) as *const u8 as usize;
@@ -3716,6 +3797,9 @@ impl Hardware {
                 self.replaced_bytes += bytes;
                 let upscaled = material.upscaled_bytes().is_some();
                 self.upscaled_bytes += if upscaled { bytes } else { 0 };
+                for hash in material.outgrows() {
+                    self.outgrown.insert(hash);
+                }
                 let replaced = Replaced { image, bytes, used: batch, width, height, levels: picture.levels.len() as u32, upscaled };
                 let found = (replaced.image.view, replaced.smallest(size));
                 self.replaced.insert(hash, replaced);
@@ -3730,6 +3814,22 @@ impl Hardware {
         }
     }
 
+    /// a text's picture from before more was written on it, the last there
+    /// is, while that is redrawn, so that its letters do not go back to what
+    /// they were.
+    fn outgrown(&mut self, material: &Arc<Material>, size: (u32, u32)) -> Option<(vk::ImageView, u32)> {
+        let mut before = material.before().filter(|_| !material.broken());
+        while let Some(text) = before {
+            if self.replaced.contains_key(&text.hash()) || text.ready() {
+                if let Some(found) = self.replacement(&text, size) {
+                    return Some(found);
+                }
+            }
+            before = text.before();
+        }
+        None
+    }
+
     /// whether a texture may be upscaled now: there is something in it to
     /// upscale, room for it, and not too many on the way already.
     fn upscales(&mut self, material: &Arc<Material>, bytes: u64) -> bool {
@@ -3739,7 +3839,7 @@ impl Hardware {
         }
         self.upscaled_bytes + bytes <= self.upscaled_budget.min(self.replaced_budget / 2)
             && (self.waiting.contains_key(&material.hash())
-                || self.waiting.values().filter(|(material, _)| material.upscaled_bytes().is_some()).count() < UPSCALING_MOST)
+                || self.waiting.values().filter(|(material, _)| material.upscaled_bytes().is_some() && !material.passed()).count() < UPSCALING_MOST)
     }
 
     /// uploads a picture and its smaller sizes, through the ring when there
@@ -5235,6 +5335,97 @@ impl Hardware {
         self.wait()
     }
 
+    /// copies what the GPU drew that guest memory lacks into a buffer of its
+    /// own and hands it over without waiting. what it gives waits for the
+    /// GPU, on any thread, and gives the bytes a flush would have written
+    /// now, leaving memory and the surfaces as they are. none when there is
+    /// nothing, or memory is not all there to be read.
+    pub(crate) fn copy_drawn<M: GpuMemory>(&mut self, memory: &mut M) -> Result<Option<crate::Drawn>, String> {
+        let _timed = crate::timed(5);
+        let mut dirty: Vec<usize> = (0..self.surfaces.len()).filter(|&i| self.surfaces[i].dirty_overlaps(0, u32::MAX)).collect();
+        // in the order write_back writes them
+        dirty.sort_by_key(|&i| self.surfaces[i].captured().is_some());
+        let all_there = dirty.iter().all(|&i| {
+            let s = &self.surfaces[i];
+            let (first, last) = s.dirty.unwrap_or((0, s.height));
+            memory.mapped(s.addr + first * s.row_bytes(), (last - first) * s.row_bytes())
+        });
+        if dirty.is_empty() || !all_there {
+            return Ok(None);
+        }
+        let total: u64 = dirty.iter().map(|&i| self.readback_size(&self.surfaces[i])).sum();
+        // the last one again, once whoever read it let go
+        let mut staging = match self.point_staging.take().map(Arc::try_unwrap) {
+            Some(Ok(staging)) if staging.buffer.size >= total => staging,
+            _ => {
+                let buffer = self.buffer(total.next_power_of_two(), vk::BufferUsageFlags::TRANSFER_DST, true)?;
+                // SAFETY: plain object creation on our device
+                let fence = unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None) };
+                match fence {
+                    Ok(fence) => Staging { device: self._shared.clone(), buffer, fence, submitted: false },
+                    Err(error) => {
+                        self.destroy_buffer(&buffer);
+                        return Err(vk_error("create a fence")(error));
+                    }
+                }
+            }
+        };
+        self.mark(Work::Download, false);
+        self.begin()?;
+        self.end_rendering();
+        let offsets = self.record_readback(&dirty, staging.buffer.buffer);
+        self.submit()?;
+        if std::mem::take(&mut staging.submitted) {
+            // SAFETY: signaled and waited for, or nobody would have let go
+            unsafe {
+                self.device.wait_for_fences(&[staging.fence], true, u64::MAX).map_err(vk_error("wait for the GPU"))?;
+                self.device.reset_fences(&[staging.fence]).map_err(vk_error("reset a fence"))?;
+            }
+        }
+        // SAFETY: nothing to run, the fence is signaled once what was
+        // submitted before it is done
+        unsafe { self.device.queue_submit(self.queue, &[], staging.fence) }.map_err(vk_error("submit"))?;
+        staging.submitted = true;
+        let drawn = dirty
+            .iter()
+            .zip(offsets)
+            .map(|(&i, offset)| {
+                let s = &self.surfaces[i];
+                let (first, last) = s.dirty.unwrap_or((0, s.height));
+                let row = s.row_bytes() as usize;
+                let rows = first as usize * row..last as usize * row;
+                let mut now = vec![0u8; rows.len()];
+                memory.read(s.addr + rows.start as u32, &mut now);
+                let was = match s.pixel {
+                    Some(pixel) => {
+                        let mut was = vec![0u8; rows.len()];
+                        crate::pattern::fill(&mut was, &pixel[..s.kind.bytes() as usize]);
+                        Some(was)
+                    }
+                    None => (s.shadow.len() == s.size() as usize).then(|| s.shadow[rows.clone()].to_vec()),
+                };
+                Drawn {
+                    addr: s.addr,
+                    rows: (first, last),
+                    width: s.width,
+                    height: s.height,
+                    kind: s.kind,
+                    tiled: s.tiled,
+                    at: offset as usize,
+                    len: self.readback_size(s) as usize,
+                    factor: self.readback_factor(s),
+                    now,
+                    was,
+                    stale: stale_in(s.stale, &rows),
+                }
+            })
+            .collect();
+        let floats = self.depth_format == FLOAT_DEPTH_FORMAT;
+        let staging = Arc::new(staging);
+        self.point_staging = Some(staging.clone());
+        Ok(Some(Box::new(move || read_drawn(&staging, floats, drawn))))
+    }
+
     /// lets go of what the GPU drew that guest memory lacks, memory having
     /// been put back as a saved state had it. each buffer takes memory's
     /// bytes at its next use.
@@ -6595,6 +6786,12 @@ impl Hardware {
                 self.keep_staging(copy.staging);
             }
         }
+        // a line typed out leaves a picture for each letter
+        let outgrown: Vec<u64> = self.outgrown.iter().copied().filter(|hash| self.replaced.get(hash).is_none_or(|replaced| batch - replaced.used > REPLACED_IDLE)).collect();
+        for hash in outgrown {
+            self.outgrown.remove(&hash);
+            self.drop_replaced(hash);
+        }
         let upscaled_budget = self.upscaled_budget.min(self.replaced_budget / 2);
         if !self.crowded() && self.upscaled_bytes <= upscaled_budget / 8 * 7 {
             return;
@@ -6612,11 +6809,15 @@ impl Hardware {
             if roomy && (picture || self.upscaled_bytes <= upscaled_budget / 4 * 3) {
                 break;
             }
-            if let Some(replaced) = self.replaced.remove(&hash) {
-                self.destroy_image(&replaced.image);
-                self.replaced_bytes -= replaced.bytes;
-                self.upscaled_bytes -= if replaced.upscaled { replaced.bytes } else { 0 };
-            }
+            self.drop_replaced(hash);
+        }
+    }
+
+    fn drop_replaced(&mut self, hash: u64) {
+        if let Some(replaced) = self.replaced.remove(&hash) {
+            self.destroy_image(&replaced.image);
+            self.replaced_bytes -= replaced.bytes;
+            self.upscaled_bytes -= if replaced.upscaled { replaced.bytes } else { 0 };
         }
     }
 
@@ -6757,21 +6958,7 @@ impl Hardware {
         self.begin()?;
         self.end_rendering();
 
-        // room for every surface to write back, colors as RGBA, depth as a
-        // word and stencil as a byte per sample. one with no image at the
-        // console's resolution, a depth buffer on a GPU that can't blit them,
-        // comes back at its scaled size and is scaled down here
-        // only whole scales come without a native depth image: set_scale keeps half off then
-        let scale = self.scale2 / 2;
-        let factor = move |s: &Surface| if scale > 1 && s.native.is_none() && matches!(s.kind, Kind::Depth(_)) { scale } else { 1 };
-        let size_of = |s: &Surface| {
-            let pixels = (s.width * s.height * factor(s) * factor(s)) as u64;
-            match s.kind {
-                Kind::Color(_) => pixels * 4,
-                Kind::Depth(_) => pixels * 5,
-            }
-        };
-        let total: u64 = dirty.iter().map(|&i| size_of(&self.surfaces[i])).sum();
+        let total: u64 = dirty.iter().map(|&i| self.readback_size(&self.surfaces[i])).sum();
         if total > self.readback.as_ref().map_or(0, |b| b.size) {
             if let Some(old) = self.readback.take() {
                 // SAFETY: the old buffer was last used by a batch already
@@ -6784,49 +6971,8 @@ impl Hardware {
             self.readback = Some(self.buffer(total.next_power_of_two(), vk::BufferUsageFlags::TRANSFER_DST, true)?);
         }
 
-        let mut offsets = Vec::with_capacity(dirty.len());
-        self.barrier();
-        if self.scale2 != 2 {
-            for &i in &dirty {
-                self.blit(i, false);
-            }
-            self.barrier();
-        }
         let readback = self.readback.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
-        let mut offset = 0;
-        for &i in &dirty {
-            let s = &self.surfaces[i];
-            let n = factor(s);
-            let extent = vk::Extent3D { width: s.width * n, height: s.height * n, depth: 1 };
-            let region = |at: u64, aspect: vk::ImageAspectFlags| {
-                vk::BufferImageCopy::default()
-                    .buffer_offset(at)
-                    .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
-                    .image_extent(extent)
-            };
-            let pixels = (s.width * s.height * n * n) as u64;
-            let regions: Vec<_> = match s.kind {
-                Kind::Color(_) => vec![region(offset, vk::ImageAspectFlags::COLOR)],
-                Kind::Depth(_) => vec![
-                    region(offset, vk::ImageAspectFlags::DEPTH),
-                    region(offset + pixels * 4, vk::ImageAspectFlags::STENCIL),
-                ],
-            };
-            let image = s.native.as_ref().unwrap_or(&s.image).image;
-            // SAFETY: recording, outside rendering, into a buffer big enough
-            // for every region
-            self.unfenced = true;
-            unsafe { self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, readback, &regions) };
-            offsets.push(offset);
-            offset += size_of(s);
-        }
-        let to_host = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
-        // SAFETY: recording
-        unsafe { self.device.cmd_pipeline_barrier2(self.commands, &vk::DependencyInfo::default().memory_barriers(&to_host)) };
+        let offsets = self.record_readback(&dirty, readback);
 
         let waiting = qa_clock();
         self.submit()?;
@@ -6843,8 +6989,8 @@ impl Hardware {
         for (&i, &offset) in dirty.iter().zip(&offsets) {
             // SAFETY: the GPU finished writing the buffer, and the range was
             // sized for this surface
-            let data = unsafe { std::slice::from_raw_parts(mapped.add(offset as usize), size_of(&self.surfaces[i]) as usize) };
-            match factor(&self.surfaces[i]) {
+            let data = unsafe { std::slice::from_raw_parts(mapped.add(offset as usize), self.readback_size(&self.surfaces[i]) as usize) };
+            match self.readback_factor(&self.surfaces[i]) {
                 1 => self.store(memory, i, data),
                 n => {
                     let (width, height) = (self.surfaces[i].width, self.surfaces[i].height);
@@ -6863,78 +7009,96 @@ impl Hardware {
         Ok(())
     }
 
+    /// by how much the image a surface comes back through is bigger than it
+    /// is. one with no image at the console's resolution, a depth buffer on a
+    /// GPU that can't blit them, comes back at its scaled size and is scaled
+    /// down on the host. only whole scales come without a native depth image,
+    /// set_scale keeps half off then.
+    fn readback_factor(&self, s: &Surface) -> u32 {
+        let scale = self.scale2 / 2;
+        if scale > 1 && s.native.is_none() && matches!(s.kind, Kind::Depth(_)) { scale } else { 1 }
+    }
+
+    /// the room a surface comes back in, colors as RGBA, depth as a word and
+    /// stencil as a byte per sample.
+    fn readback_size(&self, s: &Surface) -> u64 {
+        let n = self.readback_factor(s);
+        let pixels = (s.width * s.height * n * n) as u64;
+        match s.kind {
+            Kind::Color(_) => pixels * 4,
+            Kind::Depth(_) => pixels * 5,
+        }
+    }
+
+    /// records copying surfaces into a host buffer big enough for them, one
+    /// after another, and gives where each goes.
+    fn record_readback(&mut self, dirty: &[usize], readback: vk::Buffer) -> Vec<u64> {
+        let mut offsets = Vec::with_capacity(dirty.len());
+        self.barrier();
+        if self.scale2 != 2 {
+            for &i in dirty {
+                self.blit(i, false);
+            }
+            self.barrier();
+        }
+        let mut offset = 0;
+        self.unfenced = true;
+        for &i in dirty {
+            let s = &self.surfaces[i];
+            let n = self.readback_factor(s);
+            let extent = vk::Extent3D { width: s.width * n, height: s.height * n, depth: 1 };
+            let region = |at: u64, aspect: vk::ImageAspectFlags| {
+                vk::BufferImageCopy::default()
+                    .buffer_offset(at)
+                    .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
+                    .image_extent(extent)
+            };
+            let pixels = (s.width * s.height * n * n) as u64;
+            let regions: Vec<_> = match s.kind {
+                Kind::Color(_) => vec![region(offset, vk::ImageAspectFlags::COLOR)],
+                Kind::Depth(_) => vec![
+                    region(offset, vk::ImageAspectFlags::DEPTH),
+                    region(offset + pixels * 4, vk::ImageAspectFlags::STENCIL),
+                ],
+            };
+            let image = s.native.as_ref().unwrap_or(&s.image).image;
+            // SAFETY: recording, outside rendering, into a buffer big enough
+            // for every region
+            unsafe { self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, readback, &regions) };
+            offsets.push(offset);
+            offset += self.readback_size(s);
+        }
+        let to_host = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        // SAFETY: recording
+        unsafe { self.device.cmd_pipeline_barrier2(self.commands, &vk::DependencyInfo::default().memory_barriers(&to_host)) };
+
+        offsets
+    }
+
     /// writes what the GPU read back of a surface to guest memory.
     fn store<M: GpuMemory>(&mut self, memory: &mut M, index: usize, data: &[u8]) {
         // the drawing goes over some rows of a shadow a pixel stood in for
         self.surfaces[index].shadow();
         let s = &self.surfaces[index];
         let (width, height, kind, tiled) = (s.width, s.height, s.kind, s.tiled);
-        let pixels = (width * height) as usize;
         // only the rows drawn, the others can be another buffer's by now
         let (first, last) = s.dirty.unwrap_or((0, height));
-        let mut bytes = vec![0u8; pixels * kind.bytes() as usize];
-        match kind {
-            Kind::Color(format) => {
-                let bpp = format.bytes_per_pixel();
-                for y in first..last {
-                    for x in 0..width {
-                        let at = (((height - 1 - y) * width + x) * 4) as usize;
-                        let rgba = [data[at], data[at + 1], data[at + 2], data[at + 3]];
-                        let out = pixel_offset(tiled, x, y, width, bpp as u32);
-                        format.encode(rgba, &mut bytes[out..out + bpp]);
-                    }
-                }
-            }
-            Kind::Depth(sample) => {
-                let (depths, stencils) = data.split_at(pixels * 4);
-                let floats = self.depth_format == FLOAT_DEPTH_FORMAT;
-                for y in first..last {
-                    for x in 0..width {
-                        let i = ((height - 1 - y) * width + x) as usize;
-                        let word = u32::from_le_bytes(depths[i * 4..i * 4 + 4].try_into().unwrap());
-                        let d24 = if floats { d24_from_float(f32::from_bits(word)) } else { word & 0xFF_FFFF };
-                        let out = morton_offset(x, y, width, sample) as usize;
-                        match sample {
-                            2 => {
-                                let d16 = ((d24 as u64 * 0xFFFF + 0x7F_FFFF) / 0xFF_FFFF) as u16;
-                                bytes[out..out + 2].copy_from_slice(&d16.to_le_bytes());
-                            }
-                            3 => bytes[out..out + 3].copy_from_slice(&d24.to_le_bytes()[..3]),
-                            _ => {
-                                let word = d24 | (stencils[i] as u32) << 24;
-                                bytes[out..out + 4].copy_from_slice(&word.to_le_bytes());
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let floats = self.depth_format == FLOAT_DEPTH_FORMAT;
+        let mut bytes = encode(floats, kind, tiled, width, height, (first, last), data);
         let row = s.row_bytes() as usize;
         let addr = s.addr;
         let rows = first as usize * row..last as usize * row;
         let drawn = bytes[rows.clone()].to_vec();
-        // what was written over the buffer since the image last matched it
-        // came after the drawing and stays, the console's GPU had put its
-        // pixels in memory first. the CPU's writes and the files services
-        // read have them written back first, see guard_writes, this keeps
-        // what anything else wrote, but for bytes it left as they were
-        if s.shadow.len() == bytes.len() {
+        let was = (s.shadow.len() == bytes.len()).then(|| &s.shadow[rows.clone()]);
+        let stale = stale_in(s.stale, &rows);
+        if was.is_some() || stale.is_some() {
             let mut now = vec![0u8; rows.len()];
             memory.read(addr + rows.start as u32, &mut now);
-            for ((out, &held), &was) in bytes[rows.clone()].iter_mut().zip(&now).zip(&s.shadow[rows.clone()]) {
-                if held != was {
-                    *out = held;
-                }
-            }
-        }
-        // and the bytes a fill wrote over since are memory's whatever they hold
-        if let Some((from, to)) = s.stale {
-            let (from, to) = ((from as usize).max(rows.start), (to as usize).min(rows.end));
-            if from < to {
-                let mut now = vec![0u8; to - from];
-                memory.read(addr + from as u32, &mut now);
-                bytes[from..to].copy_from_slice(&now);
-            }
+            merge(&mut bytes[rows.clone()], &now, was, stale);
         }
         memory.write(addr + rows.start as u32, &bytes[rows.clone()]);
         let surface = &mut self.surfaces[index];
@@ -6961,6 +7125,109 @@ impl Hardware {
             surface.checked = false;
         }
     }
+}
+
+/// the guest's bytes of a surface's rows as the GPU drew them, from its
+/// pixels as they came back, bottom row first. the other rows are zero.
+fn encode(floats: bool, kind: Kind, tiled: bool, width: u32, height: u32, (first, last): (u32, u32), data: &[u8]) -> Vec<u8> {
+    let pixels = (width * height) as usize;
+    let mut bytes = vec![0u8; pixels * kind.bytes() as usize];
+    match kind {
+        Kind::Color(format) => {
+            let bpp = format.bytes_per_pixel();
+            for y in first..last {
+                for x in 0..width {
+                    let at = (((height - 1 - y) * width + x) * 4) as usize;
+                    let rgba = [data[at], data[at + 1], data[at + 2], data[at + 3]];
+                    let out = pixel_offset(tiled, x, y, width, bpp as u32);
+                    format.encode(rgba, &mut bytes[out..out + bpp]);
+                }
+            }
+        }
+        Kind::Depth(sample) => {
+            let (depths, stencils) = data.split_at(pixels * 4);
+            for y in first..last {
+                for x in 0..width {
+                    let i = ((height - 1 - y) * width + x) as usize;
+                    let word = u32::from_le_bytes(depths[i * 4..i * 4 + 4].try_into().unwrap());
+                    let d24 = if floats { d24_from_float(f32::from_bits(word)) } else { word & 0xFF_FFFF };
+                    let out = morton_offset(x, y, width, sample) as usize;
+                    match sample {
+                        2 => {
+                            let d16 = ((d24 as u64 * 0xFFFF + 0x7F_FFFF) / 0xFF_FFFF) as u16;
+                            bytes[out..out + 2].copy_from_slice(&d16.to_le_bytes());
+                        }
+                        3 => bytes[out..out + 3].copy_from_slice(&d24.to_le_bytes()[..3]),
+                        _ => {
+                            let word = d24 | (stencils[i] as u32) << 24;
+                            bytes[out..out + 4].copy_from_slice(&word.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bytes
+}
+
+/// the part of the rows drawn a fill wrote over since, from where they start.
+fn stale_in(stale: Option<(u32, u32)>, rows: &std::ops::Range<usize>) -> Option<(usize, usize)> {
+    let (from, to) = stale?;
+    let (from, to) = ((from as usize).max(rows.start), (to as usize).min(rows.end));
+    (from < to).then(|| (from - rows.start, to - rows.start))
+}
+
+/// keeps in the rows drawn what memory has that came after the drawing. what
+/// was written over the buffer since the image last matched it stays, the
+/// console's GPU had put its pixels in memory first. the CPU's writes and the
+/// files services read have them written back first, see guard_writes, this
+/// keeps what anything else wrote, but for bytes it left as they were. the
+/// bytes a fill wrote over since are memory's whatever they hold.
+fn merge(drawn: &mut [u8], now: &[u8], was: Option<&[u8]>, stale: Option<(usize, usize)>) {
+    if let Some(was) = was {
+        for ((out, &held), &was) in drawn.iter_mut().zip(now).zip(was) {
+            if held != was {
+                *out = held;
+            }
+        }
+    }
+    if let Some((from, to)) = stale {
+        drawn[from..to].copy_from_slice(&now[from..to]);
+    }
+}
+
+/// what a write-back of the surfaces, one after another, would put in memory.
+fn read_drawn(staging: &Staging, floats: bool, drawn: Vec<Drawn>) -> Result<Vec<(u32, Vec<u8>)>, String> {
+    let data = staging.wait()?;
+    let mut written: Vec<(u32, Vec<u8>)> = Vec::with_capacity(drawn.len());
+    for mut s in drawn {
+        let row = (s.width * s.kind.bytes()) as usize;
+        let rows = s.rows.0 as usize * row..s.rows.1 as usize * row;
+        let start = s.addr + rows.start as u32;
+        // the surfaces before are in memory by the time this one reads it
+        for (addr, bytes) in &written {
+            let from = start.max(*addr);
+            let to = (start + s.now.len() as u32).min(addr + bytes.len() as u32);
+            if from < to {
+                s.now[(from - start) as usize..(to - start) as usize].copy_from_slice(&bytes[(from - addr) as usize..(to - addr) as usize]);
+            }
+        }
+        let data = &data[s.at..s.at + s.len];
+        let scaled;
+        let data = match s.factor {
+            1 => data,
+            n => {
+                scaled = scale_down_depth(data, s.width, s.height, n);
+                &scaled
+            }
+        };
+        let mut bytes = encode(floats, s.kind, s.tiled, s.width, s.height, s.rows, data);
+        bytes.truncate(rows.end);
+        bytes.drain(..rows.start);
+        merge(&mut bytes, &s.now, s.was.as_deref(), s.stale);
+        written.push((start, bytes));
+    }
+    Ok(written)
 }
 
 /// the range of memory to guard for the rows drawn, which joins the rows

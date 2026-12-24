@@ -20,6 +20,7 @@ pub mod shader;
 pub mod state;
 pub mod tev;
 pub mod texture;
+mod redraw;
 mod upscale;
 
 use format::ColorFormat;
@@ -58,6 +59,10 @@ impl Drop for Timed {
     }
 }
 
+/// what the GPU drew, on its way: waits for it, on any thread, and gives the
+/// bytes guest memory lacks, each at its address.
+pub type Drawn = Box<dyn FnOnce() -> Result<Vec<(u32, Vec<u8>)>, String> + Send>;
+
 /// how the GPU reaches guest memory.
 pub trait GpuMemory {
     fn read(&mut self, addr: u32, out: &mut [u8]);
@@ -67,6 +72,11 @@ pub trait GpuMemory {
     /// sit together there, to look at without copying them.
     fn slice(&mut self, _addr: u32, _len: usize) -> Option<&[u8]> {
         None
+    }
+
+    /// whether all of a range is there to read and write.
+    fn mapped(&mut self, _addr: u32, _len: u32) -> bool {
+        true
     }
 
     /// the same bytes to write in place, where slice finds them.
@@ -324,6 +334,18 @@ impl Gpu {
     }
 
     /// gsp::SetBufferSwap.
+    /// draws with this view of the 3D, none for the one raster's settings
+    /// ask for. a game reads depth back that was drawn, to tell whether the
+    /// sun is in sight, so the view reaches what it computes, and a clip
+    /// plays with the one it was recorded with.
+    pub fn set_view(&mut self, view: Option<raster::View>) {
+        self.resources.view = view;
+    }
+
+    pub fn view(&self) -> Option<raster::View> {
+        self.resources.view
+    }
+
     pub fn set_framebuffer(
         &mut self,
         screen: u32,
@@ -698,6 +720,7 @@ impl Gpu {
     fn scout<M: GpuMemory>(&mut self, memory: &mut M, paddr: u32, size: u32) {
         let mut scout = self.scout.take().unwrap_or_else(|| Box::new(Gpu { scouting: true, ..Gpu::new() }));
         scout.internal.copy_from_slice(&self.internal);
+        scout.set_view(self.view());
         scout.vertex_shader.clone_from(&self.vertex_shader);
         scout.geometry_shader.clone_from(&self.geometry_shader);
         scout.fixed_attributes = self.fixed_attributes;
@@ -736,6 +759,7 @@ impl Gpu {
         let name = format!("{} at {scale}x{shaded}{direct}", hardware.name());
         self.resources.hardware = Some(hardware);
         self.resources.textures.set_upscale(backend::renderer_options().map_or(TextureUpscale::Off, |options| options.texture_upscale));
+        self.resources.textures.set_redraw(backend::renderer_options().is_some_and(|options| options.redraw_text));
         Ok(name)
     }
 
@@ -1251,7 +1275,7 @@ impl Gpu {
             memory,
             &mut self.resources,
             indexed,
-            handed,
+            handed.zip(Some(&self.ahead)),
         );
         if let Some(mut between) = between {
             self.swap_uniforms(&mut between);

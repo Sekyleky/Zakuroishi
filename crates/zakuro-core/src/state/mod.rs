@@ -7,6 +7,7 @@ pub(crate) mod arrays;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -33,26 +34,14 @@ pub(crate) const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+mic1");
 /// everything else of any title.
 const MOST_STATE: usize = 256 << 20;
 
-/// everything but memory, as it is written.
-#[derive(Serialize)]
-struct SavedRef<'a> {
-    cpu: &'a zakuro_cpu::Cpu,
-    kernel: &'a Kernel,
-    services: &'a ServiceState,
-    files: Vec<(u32, SavedFile)>,
-    cro: &'a CroManager,
-    gpu: zakuro_gpu::state::GpuState,
-    map: MapState,
-    console: Console,
-}
-
-/// the same, as it is read back.
+/// everything but memory, as it is read back. write_console writes it a
+/// field at a time, in this order.
 #[derive(Deserialize)]
 struct Saved {
     cpu: zakuro_cpu::Cpu,
     kernel: Kernel,
     services: ServiceState,
-    files: Vec<(u32, SavedFile)>,
+    files: Vec<(u32, SavedFile<'static>)>,
     cro: CroManager,
     gpu: zakuro_gpu::state::GpuState,
     map: MapState,
@@ -117,12 +106,38 @@ impl System {
         Ok(state_file(self.kernel.program_id, &console, [&phys.fcram, &phys.vram, &phys.dsp_ram, &phys.axi_wram]))
     }
 
+    /// what the host's GPU drew, put in memory.
+    pub(crate) fn write_back_gpu(&mut self) {
+        let linear_base = self.kernel.linear_base;
+        self.gpu.write_back_all(&mut GuestMemory { memory: &mut self.memory, linear_base, writes: 0 });
+    }
+
+    /// as write_back_gpu, but where the host's GPU drew, giving back what
+    /// is left to do, for another thread. it gives physical addresses, and
+    /// memory stays as it is.
+    pub(crate) fn write_back_gpu_later(&mut self) -> Option<zakuro_gpu::Drawn> {
+        let linear_base = self.kernel.linear_base;
+        let drawn = self.gpu.write_back_later(&mut GuestMemory { memory: &mut self.memory, linear_base, writes: 0 })?;
+        Some(Box::new(move || {
+            let mut pieces = drawn()?;
+            for (addr, _) in &mut pieces {
+                *addr = crate::physical(linear_base, *addr).ok_or("the GPU drew outside of memory")?;
+            }
+            Ok(pieces)
+        }))
+    }
+
     /// everything but memory, which holds what the host's GPU drew after.
     pub(crate) fn write_console(&mut self) -> Result<Vec<u8>, String> {
         // what the host's GPU drew comes down first, so that memory holds
         // all of it
-        let linear_base = self.kernel.linear_base;
-        self.gpu.write_back_all(&mut GuestMemory { memory: &mut self.memory, linear_base, writes: 0 });
+        self.write_back_gpu();
+        self.write_console_as_is()
+    }
+
+    /// write_console leaving memory and what the host's GPU drew as they are.
+    pub(crate) fn write_console_as_is(&mut self) -> Result<Vec<u8>, String> {
+        let start = Instant::now();
         let (images, layers) = images(self);
         let mut files = Vec::with_capacity(self.services.fs.files.len());
         for (&handle, file) in &self.services.fs.files {
@@ -151,19 +166,28 @@ impl System {
                 .map(|cheat| (cheat.name.clone(), cheat.overwrote.clone()))
                 .collect(),
         };
-        let saved = SavedRef {
-            cpu: &self.cpu,
-            kernel: &self.kernel,
-            services: &self.services,
-            files,
-            cro: &self.cro,
-            gpu: self.gpu.save_state(),
-            map: self.memory.save_map(),
-            console,
-        };
-        let mut state = postcard::to_allocvec(&saved).map_err(|error| format!("the state could not be written, {error}"))?;
+        let listed = start.elapsed();
+        let unwritable = |error| format!("the state could not be written, {error}");
+        // room for as much as the last one took, so that it is not copied as
+        // it grows
+        let mut state = Vec::with_capacity(self.state_size + self.state_size / 16);
+        state = postcard::to_extend(&self.cpu, state).map_err(unwritable)?;
+        state = postcard::to_extend(&self.kernel, state).map_err(unwritable)?;
+        let before = start.elapsed();
+        state = postcard::to_extend(&self.services, state).map_err(unwritable)?;
+        let services = start.elapsed();
+        state = postcard::to_extend(&files, state).map_err(unwritable)?;
+        let written = start.elapsed();
+        state = postcard::to_extend(&self.cro, state).map_err(unwritable)?;
+        state = postcard::to_extend(&self.gpu.save_state(), state).map_err(unwritable)?;
+        let gpu = start.elapsed();
+        state = self.memory.write_map(state).map_err(unwritable)?;
+        let map = start.elapsed();
+        state = postcard::to_extend(&console, state).map_err(unwritable)?;
         // Download Play's client last, which a state from before it lacks
-        state.extend(postcard::to_allocvec(&self.services.dlp_client).map_err(|error| format!("the state could not be written, {error}"))?);
+        state = postcard::to_extend(&self.services.dlp_client, state).map_err(unwritable)?;
+        self.state_size = state.len();
+        self.state_parts = [services - before, listed + (written - services), map - gpu];
         Ok(state)
     }
 
@@ -368,6 +392,81 @@ mod tests {
     use crate::kernel::sync::ResetType;
     use crate::memory::{MemoryRegion, MemoryState, Permission};
     use crate::services::tests::system_with_thread;
+
+    /// a console filled as a busy game's, with one entry at most in each
+    /// hash map, so that two runs write the same bytes.
+    fn busy() -> crate::System {
+        use crate::services::fs::{FileBacking, OpenFile};
+        let (mut system, _) = system_with_thread();
+        for i in 0..32u32 {
+            let page = system.memory.phys.allocate(MemoryRegion::Application, 0x18_0000).unwrap();
+            system.memory.map(0x0800_0000 + i * 0x80_0000, page.addr, 0x18_0000, Permission::RW, MemoryState::Private);
+        }
+        let backing = FileBacking::Memory((0..4 << 20).map(|i: u32| (i * 7) as u8).collect());
+        system.services.fs.files.insert(1, OpenFile { path: "exefs:/.code".into(), backing });
+        system.services.dsp.fill_busy();
+        system.services.apt.capture_info = vec![9; 0x4000];
+        system.cro.modules = (0..20)
+            .map(|m| crate::cro::Module {
+                name: format!("module{m}"),
+                base: m << 20,
+                size: 1 << 20,
+                exports: [("an_exported_symbol".to_string(), 4)].into(),
+                indexed_exports: (0..2000).collect(),
+                segments: vec![0; 4],
+                auto_link: true,
+            })
+            .collect();
+        system.boot_clock = 1;
+        system.debug_output = "a line the game printed\n".repeat(2000);
+        system
+    }
+
+    /// what writing the state costs, part by part:
+    /// cargo test --release -p zakuro-core --lib write_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn write_bench() {
+        use std::time::Instant;
+        let mut system = busy();
+        fn best<T>(mut work: impl FnMut() -> T) -> (f64, T) {
+            let mut best = f64::MAX;
+            let mut out = None;
+            for _ in 0..30 {
+                let start = Instant::now();
+                let value = std::hint::black_box(work());
+                best = best.min(start.elapsed().as_secs_f64() * 1000.0);
+                out = Some(value);
+            }
+            (best, out.unwrap())
+        }
+        macro_rules! part {
+            ($name:literal, $value:expr) => {
+                let (ms, bytes) = best(|| postcard::to_allocvec($value).unwrap());
+                println!("{:12} {ms:7.3} ms {:9} bytes", $name, bytes.len());
+            };
+        }
+        part!("cpu", &system.cpu);
+        part!("kernel", &system.kernel);
+        part!("dsp", &system.services.dsp);
+        part!("services", &system.services);
+        part!("cro", &system.cro);
+        let (images, layers) = super::images(&system);
+        let (ms, bytes) = best(|| {
+            let files: Vec<_> = system.services.fs.files.iter().map(|(&h, f)| (h, f.save((&images, &layers)).unwrap())).collect();
+            postcard::to_allocvec(&files).unwrap()
+        });
+        println!("{:12} {ms:7.3} ms {:9} bytes", "files", bytes.len());
+        let (ms, bytes) = best(|| postcard::to_allocvec(&system.gpu.save_state()).unwrap());
+        println!("{:12} {ms:7.3} ms {:9} bytes", "gpu", bytes.len());
+        let (ms, bytes) = best(|| system.memory.write_map(Vec::new()).unwrap());
+        println!("{:12} {ms:7.3} ms {:9} bytes", "map", bytes.len());
+        let (ms, bytes) = best(|| system.write_console_as_is().unwrap());
+        println!("{:12} {ms:7.3} ms {:9} bytes", "all", bytes.len());
+        if let Ok(path) = std::env::var("STATE_OUT") {
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
 
     /// what changes after a state is saved goes back to how it was when it
     /// is loaded, registers, memory, the memory map and the kernel's objects.

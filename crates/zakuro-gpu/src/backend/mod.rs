@@ -39,8 +39,10 @@ pub struct RendererOptions {
     pub tile_passes: bool,
     /// The most samples anisotropic filtering takes, a power of two up to 16, 1 for none.
     pub anisotropy: u8,
-    /// Draw textures without an HD picture from one of twice their size.
+    /// Draw textures without an HD picture from one upscaled.
     pub texture_upscale: TextureUpscale,
+    /// Draw the letters of text textures from their outlines.
+    pub redraw_text: bool,
 }
 impl RendererOptions {
     fn encode(self) -> u32 {
@@ -55,7 +57,7 @@ impl RendererOptions {
             | ((self.warm_pipelines as u32) << 15) | ((self.shade_ahead as u32) << 16)
             | ((self.frame_generation as u32) << 17) | ((self.kept_arrays as u32) << 18)
             | ((self.tile_passes as u32) << 19) | (self.anisotropy.clamp(1, 16).ilog2() << 20)
-            | ((self.texture_upscale as u32) << 23)
+            | ((self.texture_upscale as u32) << 23) | ((self.redraw_text as u32) << 25)
     }
     fn decode(bits: u32) -> Option<Self> {
         if bits & (1 << 31) == 0 { return None; }
@@ -71,7 +73,8 @@ impl RendererOptions {
             warm_pipelines: bits & (1 << 15) != 0, shade_ahead: bits & (1 << 16) != 0,
             frame_generation: bits & (1 << 17) != 0, kept_arrays: bits & (1 << 18) != 0,
             tile_passes: bits & (1 << 19) != 0, anisotropy: 1 << (bits >> 20 & 7),
-            texture_upscale: match bits >> 23 & 3 { 1 => TextureUpscale::Smooth, 2 => TextureUpscale::Crisp, _ => TextureUpscale::Off },
+            texture_upscale: match bits >> 23 & 3 { 1 => TextureUpscale::Smooth, 2 => TextureUpscale::Crisp, 3 => TextureUpscale::Crisp4x, _ => TextureUpscale::Off },
+            redraw_text: bits & (1 << 25) != 0,
         })
     }
 }
@@ -716,7 +719,8 @@ mod tests {
                     warm_pipelines: flags & 8192 != 0, shade_ahead: flags & 16384 != 0,
                     frame_generation: flags & 32768 != 0, kept_arrays: flags & 65536 != 0,
                     tile_passes: flags & 131072 != 0, anisotropy: 1 << (flags % 5),
-                    texture_upscale: [TextureUpscale::Off, TextureUpscale::Smooth, TextureUpscale::Crisp][flags as usize % 3],
+                    texture_upscale: [TextureUpscale::Off, TextureUpscale::Smooth, TextureUpscale::Crisp, TextureUpscale::Crisp4x][flags as usize % 4],
+                    redraw_text: flags & 262144 != 0,
                 };
                 assert_eq!(RendererOptions::decode(options.encode()), Some(options));
             }

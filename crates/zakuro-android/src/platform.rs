@@ -306,6 +306,37 @@ pub fn start_performance_hints(app: &AndroidApp, target_nanos: i64) {
         log::warn!("performance hints: {error}");
     }
 }
+/// Keeps the calling thread and the vertex helpers off the slow cores: a light
+/// game's threads were put there now and then, where a frame takes several
+/// times as long. Android may forget this when the app leaves the screen, so
+/// call it again now and then, it costs one system call when nothing changed.
+pub fn avoid_slow_cores() {
+    type Cores = libc::cpu_set_t;
+    const SIZE: usize = std::mem::size_of::<Cores>();
+    static CORES: std::sync::OnceLock<Option<(Vec<usize>, Cores)>> = std::sync::OnceLock::new();
+    let cores = CORES.get_or_init(|| {
+        let capacity = |core| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{core}/cpu_capacity")).ok()?.trim().parse().ok();
+        let capacities: Vec<u32> = (0..libc::CPU_SETSIZE as usize).map_while(capacity).collect();
+        let slow = crate::pacing::slow_cores(&capacities);
+        // SAFETY: a zeroed set is an empty one.
+        let mut others: Cores = unsafe { std::mem::zeroed() };
+        (0..capacities.len()).filter(|core| !slow.contains(core)).for_each(|core| unsafe { libc::CPU_SET(core, &mut others) });
+        (!slow.is_empty()).then_some((slow, others))
+    });
+    let Some((slow, others)) = cores else { return };
+    // all of the others and not those allowed now, which lack any that sleep.
+    // SAFETY: both calls take a set of this size, of the calling thread.
+    let keep_off = move || unsafe { libc::sched_setaffinity(0, SIZE, others) == 0 };
+    let on_slow = unsafe {
+        let mut allowed: Cores = std::mem::zeroed();
+        libc::sched_getaffinity(0, SIZE, &mut allowed) >= 0 && slow.iter().any(|&core| libc::CPU_ISSET(core, &allowed))
+    };
+    if on_slow && keep_off() {
+        // each helper itself, one that only starts out so may lose it on its own
+        rayon::spawn_broadcast(move |_| _ = keep_off());
+        log::info!("the emulation keeps off the slow cores {slow:?}");
+    }
+}
 pub fn report_frame(app: &AndroidApp, nanos: i64) {
     let _ = with_activity(app, |env, activity| {
         env.call_method(activity, "reportFrame", "(J)V", &[JValue::Long(nanos)])

@@ -237,8 +237,8 @@ impl PhysicalMemory {
 
     /// which pages are allocated and how the regions split them, for a
     /// saved state.
-    pub fn allocation(&self) -> (Vec<bool>, [(u32, u32); 3]) {
-        (self.allocated.clone(), self.regions)
+    pub fn allocation(&self) -> (&[bool], [(u32, u32); 3]) {
+        (&self.allocated, self.regions)
     }
 
     /// the allocation a saved state had, false when it does not fit.

@@ -38,6 +38,7 @@ pub struct Parameter {
     pub sender: u32,
     pub destination: u32,
     pub signal: u32,
+    #[serde(serialize_with = "crate::state::arrays::bytes")]
     pub buffer: Vec<u8>,
     /// an object handed over along with it, the receiver gets a handle.
     pub object: Option<ObjectId>,
@@ -60,6 +61,7 @@ pub struct AptState {
     /// and its size, kept for the next applet.
     pub capture_block: Option<(ObjectId, u32)>,
     /// how the title laid out its last screen capture, as it sent it.
+    #[serde(serialize_with = "crate::state::arrays::bytes")]
     pub capture_info: Vec<u8>,
     /// the software keyboard, while a title waits on it.
     pub keyboard: Option<super::keyboard::Pending>,

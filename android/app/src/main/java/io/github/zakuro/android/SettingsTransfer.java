@@ -58,6 +58,7 @@ final class SettingsTransfer {
                 if (!known || setting.getKey().equals("custom_driver")) throw new IllegalArgumentException("Unknown setting " + setting.getKey());
                 changes.put(setting.getKey(), setting.getValue());
             }
+            if (game.containsKey("touch_bindings")) changes.put("touch_bindings", object(game.get("touch_bindings"), "touch_bindings"));
             DebugSettings.apply(s, changes);
             if (game.containsKey("controller_bindings")) {
                 Map<String, String> staged = new LinkedHashMap<>();
@@ -69,19 +70,6 @@ final class SettingsTransfer {
                     staged.put(code, (String) binding.getValue());
                 }
                 s.controllerBindings.clear(); s.controllerBindings.putAll(staged);
-            }
-            if (game.containsKey("touch_bindings")) {
-                Map<String, List<Integer>> staged = new LinkedHashMap<>();
-                for (Map.Entry<String, Object> spot : object(game.get("touch_bindings"), "touch_bindings").entrySet()) {
-                    Object at = spot.getValue();
-                    if (!GameSettings.validCode(spot.getKey()) || !(at instanceof List<?>) || ((List<?>) at).size() != 2
-                            || !(((List<?>) at).get(0) instanceof Number) || !(((List<?>) at).get(1) instanceof Number))
-                        throw new IllegalArgumentException("Invalid touch button " + spot.getKey());
-                    int x = ((Number) ((List<?>) at).get(0)).intValue(), y = ((Number) ((List<?>) at).get(1)).intValue();
-                    if (!GameSettings.validSpot(x, y)) throw new IllegalArgumentException("Invalid touch button " + spot.getKey());
-                    staged.put(spot.getKey(), Arrays.asList(x, y));
-                }
-                s.touchBindings.clear(); s.touchBindings.putAll(staged);
             }
             if (game.containsKey("enhancements")) {
                 if (!(game.get("enhancements") instanceof List<?>) || ((List<?>) game.get("enhancements")).size() > 32) throw new IllegalArgumentException("Invalid enhancements list");
@@ -135,7 +123,7 @@ final class SettingsTransfer {
         }
         return value instanceof Float ? Double.valueOf(Float.toString((Float) value)) : value;
     }
-    private static Object unwrap(Object value) throws JSONException {
+    static Object unwrap(Object value) throws JSONException {
         if (value instanceof JSONObject) {
             Map<String, Object> out = new LinkedHashMap<>(); JSONObject object = (JSONObject) value;
             for (Iterator<String> keys = object.keys(); keys.hasNext();) { String key = keys.next(); out.put(key, unwrap(object.get(key))); }

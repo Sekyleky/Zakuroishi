@@ -4682,6 +4682,7 @@ dependencies = [
  "ndk-sys",
  "png",
  "raw-window-handle",
+ "rayon",
  "recomp3ds",
  "ruzstd",
  "serde",
