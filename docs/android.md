@@ -292,8 +292,9 @@ native game code**. Either way it is kept beside the normal game code; neither r
 
 On a fresh install, a device that looks too slow for the normal mode (no Vulkan 1.3, little memory
 or a slow processor, by estimate) is offered this mode as the default for all games, with the
-look set to Simple. Both can be changed later: **Menu → Settings** and **Menu → Appearance → Look**
-(see [Appearance](#appearance)).
+**Low-performance interface** set to On (a fast device with only an old graphics driver keeps its menus
+as they were). Both can be changed later: **Menu → Settings** and
+**Menu → Appearance → Low-performance interface** (see [Appearance](#appearance)).
 On such devices in-app builds use fewer threads and less memory.
 
 **Games with an update or DLC.** Low-performance mode runs the base game without them, on the same saves,
@@ -373,14 +374,19 @@ normal mode it has **Device recommendation**, which offers the low-performance s
 
 ## Appearance
 
-**Menu → Appearance → Look** chooses **Glass**, with scenery, soft light and blur, or **Simple**, which is flat
-and light (a plain grey background), for low-performance devices.
+**Menu → Appearance → Look** chooses **Glass** (see-through, with soft light) or **Flat** (solid). It
+changes only panels and buttons; every background works with both.
 
 **Menu → Appearance → Background** offers **Galaxy** (the default), **Gems** (cut gems on a field of
-triangles), OLED black, white, or your own picture or looping video (chosen in the library). Simple has no
-scenery, so there Galaxy and Gems are one flat **Default**. On two screens **Bottom background** is Paired with
-the top one unless you set it separately. A video plays muted. **Video background** sets Auto, Play
-or Still; Auto plays it with the Glass look, but not on a weak device or with Low-performance mode.
+triangles), **Plain**, **OLED black** and **White**. **Choose picture or video…** (in the library) adds your
+own, listed as **Custom**. If you used the old Simple look with Galaxy or Gems, you keep the plain
+background. On two screens **Bottom background** is Paired with the top one unless you set it separately.
+
+**Low-performance interface** (Auto, On or Off; default Auto) makes the menus lighter: no blur or moving
+effects. Auto turns it on for slow devices. It is separate from the per-game **Low-performance mode**.
+
+A video plays muted. **Video background** sets Auto, Play or Still. Auto plays it unless the interface is in
+low performance, Play always plays it, and reduced motion shows its first picture.
 
 ## Settings and controls
 

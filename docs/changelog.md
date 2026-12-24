@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.1 — Glass on the bottom screen, lighter menus (2026-12-24)
+
+- Fixed a crash that could happen when the app started with the screens swapped.
+- **Look** is Glass or Flat (was Simple), changes only panels and buttons, and works with every background; swapped screens now get Glass on the bottom screen too.
+- **Low-performance interface** (Auto, On, Off) for the menus, separate from per-game Low-performance mode.
+- **Video background** set to Play now plays on slow devices; Auto no longer depends on the look or a game's setting.
+
 ## 0.9.0 — Low-performance mode, built-in mods and one full build (2026-12-24)
 
 Release notes: [0.9.0](releases/android-0.9.0.md). Installs over 0.8.3 and keeps games, settings and saves.
