@@ -8,9 +8,9 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -30,8 +30,8 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// closed at once, so silent ones cannot hold a thread each. too low lets a
 /// few silent connections keep real members out.
 const UNSEATED_LIMIT: usize = 64;
-/// how long the room waits on a member that takes nothing in before it
-/// lets the member go, so one member cannot hold up the others.
+/// how long the room gives a member to take a whole message in before it
+/// lets the member go.
 const STALL: Duration = Duration::from_secs(2);
 /// the longest nickname and game, in bytes, so the list of members a room
 /// sends stays well under LARGEST. the apps send at most 10 characters of a
@@ -40,6 +40,17 @@ const NICKNAME_LIMIT: usize = 40;
 const GAME_LIMIT: usize = 64;
 /// the most a console keeps of what came for it and it did not take yet.
 const INBOX_LIMIT: usize = 4 * 1024 * 1024;
+/// the most bytes of packets waiting in the room for one member, as much as
+/// its console keeps. past it a broadcast is dropped like a lost wireless
+/// frame, and a packet for that member alone waits.
+const QUEUE_LIMIT: usize = INBOX_LIMIT;
+/// bytes past QUEUE_LIMIT that only lists of members and the welcome use, so
+/// a burst of packets does not cost a member its place. with both, the
+/// apps' 16 members hold 68 MiB at most.
+const LIST_RESERVE: usize = 4 * LARGEST;
+/// what a waiting message costs past its bytes, so tiny ones cannot pile up
+/// without end.
+const OVERHEAD: usize = 64;
 
 /// someone in a room, and the game they play.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +76,8 @@ enum FromRoom {
     Packet { from: Mac, body: Vec<u8> },
 }
 
-fn write<T: Serialize>(stream: &mut impl Write, message: &T) -> std::io::Result<()> {
+/// a message as it goes over the wire, its length and then itself.
+fn frame<T: Serialize>(message: &T) -> std::io::Result<Vec<u8>> {
     let body = postcard::to_allocvec(message).map_err(std::io::Error::other)?;
     if body.len() > LARGEST {
         return Err(std::io::Error::other("a message too large for a room"));
@@ -73,7 +85,11 @@ fn write<T: Serialize>(stream: &mut impl Write, message: &T) -> std::io::Result<
     let mut framed = Vec::with_capacity(4 + body.len());
     framed.extend_from_slice(&(body.len() as u32).to_le_bytes());
     framed.extend_from_slice(&body);
-    stream.write_all(&framed)
+    Ok(framed)
+}
+
+fn write<T: Serialize>(stream: &mut impl Write, message: &T) -> std::io::Result<()> {
+    stream.write_all(&frame(message)?)
 }
 
 fn read<T: DeserializeOwned>(stream: &mut impl Read) -> std::io::Result<T> {
@@ -99,22 +115,64 @@ struct Seats {
     name: String,
     password: String,
     most: usize,
-    /// the members, and the stream each is written to through.
-    taken: Vec<(Member, Arc<Mutex<TcpStream>>)>,
+    taken: Vec<Seat>,
     /// the last part of the next MAC address handed out.
     next: u32,
 }
 
+/// a member in the room and the way to it. nothing here waits on the
+/// network, so it is safe to use while the seats are locked.
+struct Seat {
+    member: Member,
+    /// what the member's writing thread sends, in order.
+    queue: Sender<Arc<[u8]>>,
+    /// what the queue holds, in bytes.
+    waiting: Arc<AtomicUsize>,
+    stream: TcpStream,
+}
+
+impl Seat {
+    /// queues a framed message, false when the queue would pass limit. the
+    /// seats are locked, so nothing else adds in between.
+    fn give(&self, framed: &Arc<[u8]>, limit: usize) -> bool {
+        let cost = framed.len() + OVERHEAD;
+        if self.waiting.load(Ordering::Relaxed) + cost > limit {
+            return false;
+        }
+        self.waiting.fetch_add(cost, Ordering::Relaxed);
+        self.queue.send(framed.clone()).is_ok()
+    }
+}
+
+/// a seat given up shuts the socket, which ends both of the member's
+/// threads.
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
 impl Seats {
     fn members(&self) -> Vec<Member> {
-        self.taken.iter().map(|(member, _)| member.clone()).collect()
+        self.taken.iter().map(|seat| seat.member.clone()).collect()
+    }
+
+    /// lets go of the seats that are gone, and tells the others.
+    fn remove(&mut self, gone: impl Fn(&Seat) -> bool) {
+        let before = self.taken.len();
+        self.taken.retain(|seat| !gone(seat));
+        if self.taken.len() < before {
+            self.announce();
+        }
     }
 
     /// tells everyone who is in the room, and again if someone had to go.
     fn announce(&mut self) {
-        let members = FromRoom::Members(self.members());
+        let Ok(framed) = frame(&FromRoom::Members(self.members())) else { return };
+        let framed: Arc<[u8]> = framed.into();
         let before = self.taken.len();
-        self.taken.retain(|(_, stream)| give(stream, &members));
+        // a list must not get lost, a member with no room for it goes
+        self.taken.retain(|seat| seat.give(&framed, QUEUE_LIMIT + LIST_RESERVE));
         if self.taken.len() < before {
             self.announce();
         }
@@ -130,15 +188,32 @@ impl Drop for Unseated {
     }
 }
 
-/// writes message to a member, false when the member cannot take it in,
-/// its socket then shut and the caller lets it go.
-fn give(stream: &Mutex<TcpStream>, message: &FromRoom) -> bool {
-    let Ok(mut stream) = stream.lock() else { return false };
-    if write(&mut *stream, message).is_err() {
-        let _ = stream.shutdown(Shutdown::Both);
-        return false;
+/// a member's writing thread, the only one that writes to a seated member.
+fn send(mut stream: TcpStream, queue: Receiver<Arc<[u8]>>, waiting: Arc<AtomicUsize>, seats: Arc<Mutex<Seats>>) {
+    for framed in queue {
+        waiting.fetch_sub(framed.len() + OVERHEAD, Ordering::Relaxed);
+        // one deadline for the whole message: the socket's timeout starts
+        // again after every part taken, so a trickle would last for good
+        let deadline = Instant::now() + STALL;
+        let mut left = &framed[..];
+        while !left.is_empty() && Instant::now() < deadline {
+            match stream.write(left) {
+                Ok(0) => break,
+                Ok(written) => left = &left[written..],
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        if !left.is_empty() {
+            // the seat goes from here: on Windows the shutdown does not
+            // wake the member's read
+            let _ = stream.shutdown(Shutdown::Both);
+            if let Ok(mut room) = seats.lock() {
+                room.remove(|seat| Arc::ptr_eq(&seat.waiting, &waiting));
+            }
+            break;
+        }
     }
-    true
 }
 
 /// a game as the room shows it, without control characters and cut to
@@ -206,18 +281,14 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Ok(seats) = self.seats.lock() {
-            for (_, stream) in &seats.taken {
-                if let Ok(stream) = stream.lock() {
-                    let _ = stream.shutdown(Shutdown::Both);
-                }
-            }
+        if let Ok(mut seats) = self.seats.lock() {
+            seats.taken.clear();
         }
     }
 }
 
 /// a member's time in the room, from its hello to its leaving.
-fn seat(mut stream: TcpStream, address: String, seats: &Mutex<Seats>, stop: &AtomicBool, unseated: Unseated) {
+fn seat(mut stream: TcpStream, address: String, seats: &Arc<Mutex<Seats>>, stop: &AtomicBool, unseated: Unseated) {
     // on Windows a stream takes the listener's not blocking, and the member
     // would be gone at the first read with nothing to read yet
     let _ = stream.set_nonblocking(false);
@@ -227,8 +298,14 @@ fn seat(mut stream: TcpStream, address: String, seats: &Mutex<Seats>, stop: &Ato
     drop(unseated);
     let _ = stream.set_read_timeout(None);
     let _ = stream.set_write_timeout(Some(STALL));
-    let Ok(writer) = stream.try_clone() else { return };
-    let writer = Arc::new(Mutex::new(writer));
+    let (Ok(writer), Ok(seated)) = (stream.try_clone(), stream.try_clone()) else { return };
+    let (queue, outgoing) = channel();
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let (queued, room) = (waiting.clone(), seats.clone());
+    // ends once the queue's sender is gone, here or with the seat
+    if std::thread::Builder::new().name("room writing".into()).spawn(move || send(writer, outgoing, queued, room)).is_err() {
+        return;
+    }
     let mac = {
         let Ok(mut room) = seats.lock() else { return };
         let refusal = if version != VERSION {
@@ -239,12 +316,13 @@ fn seat(mut stream: TcpStream, address: String, seats: &Mutex<Seats>, stop: &Ato
             Some("the password is wrong".to_owned())
         } else if room.taken.len() >= room.most {
             Some("the room is full".to_owned())
-        } else if room.taken.iter().any(|(member, _)| member.nickname == nickname) {
+        } else if room.taken.iter().any(|seat| seat.member.nickname == nickname) {
             Some("someone in the room has that nickname".to_owned())
         } else {
             None
         };
         if let Some(reason) = refusal {
+            drop(room);
             let _ = write(&mut stream, &FromRoom::Refused(reason));
             return;
         }
@@ -252,34 +330,55 @@ fn seat(mut stream: TcpStream, address: String, seats: &Mutex<Seats>, stop: &Ato
         let number = room.next;
         room.next += 1;
         let mac = [0x02, 0x5A, 0x4B, (number >> 16) as u8, (number >> 8) as u8, number as u8];
-        let welcome = FromRoom::Welcome { mac, name: room.name.clone() };
-        if write(&mut stream, &welcome).is_err() {
+        let Ok(welcome) = frame(&FromRoom::Welcome { mac, name: room.name.clone() }) else { return };
+        let seat = Seat { member: Member { nickname: nickname.clone(), mac, game: String::new() }, queue, waiting, stream: seated };
+        // the queue is new and empty, so the welcome goes first
+        if !seat.give(&welcome.into(), QUEUE_LIMIT) {
             return;
         }
-        room.taken.push((Member { nickname: nickname.clone(), mac, game: String::new() }, writer));
+        room.taken.push(seat);
         room.announce();
         mac
     };
     log::info!("{nickname} joined the room from {address}");
-    while !stop.load(Ordering::Relaxed) {
+    'member: while !stop.load(Ordering::Relaxed) {
         let Ok(message) = read::<ToRoom>(&mut stream) else { break };
         let Ok(mut room) = seats.lock() else { break };
         // a member the room let go is done
-        if !room.taken.iter().any(|(member, _)| member.mac == mac) {
+        if !room.taken.iter().any(|seat| seat.member.mac == mac) {
             break;
         }
         match message {
             ToRoom::Packet { to, body } => {
-                let packet = FromRoom::Packet { from: mac, body };
-                let before = room.taken.len();
-                room.taken.retain(|(member, stream)| member.mac == mac || (to != BROADCAST && member.mac != to) || give(stream, &packet));
-                if room.taken.len() < before {
-                    room.announce();
+                // framed once, however many it is for
+                let Ok(packet) = frame(&FromRoom::Packet { from: mac, body }) else { break };
+                let packet: Arc<[u8]> = packet.into();
+                if to == BROADCAST {
+                    for seat in room.taken.iter().filter(|seat| seat.member.mac != mac) {
+                        seat.give(&packet, QUEUE_LIMIT);
+                    }
+                    continue;
+                }
+                // a packet for one member waits for space in its queue, the
+                // seats unlocked, and the sender is held back meanwhile:
+                // Download Play does not send a lost piece again. a member
+                // that takes nothing is removed by its writer, ending this
+                while to != mac && room.taken.iter().find(|seat| seat.member.mac == to).is_some_and(|seat| !seat.give(&packet, QUEUE_LIMIT)) {
+                    drop(room);
+                    std::thread::sleep(Duration::from_millis(5));
+                    room = match seats.lock() {
+                        Ok(room) => room,
+                        Err(_) => break 'member,
+                    };
+                    // the server stopped, or the sender was let go
+                    if stop.load(Ordering::Relaxed) || !room.taken.iter().any(|seat| seat.member.mac == mac) {
+                        break 'member;
+                    }
                 }
             }
             ToRoom::Playing(game) => {
-                if let Some((member, _)) = room.taken.iter_mut().find(|(member, _)| member.mac == mac) {
-                    member.game = tidy(&game);
+                if let Some(seat) = room.taken.iter_mut().find(|seat| seat.member.mac == mac) {
+                    seat.member.game = tidy(&game);
                 }
                 room.announce();
             }
@@ -287,8 +386,7 @@ fn seat(mut stream: TcpStream, address: String, seats: &Mutex<Seats>, stop: &Ato
         }
     }
     if let Ok(mut room) = seats.lock() {
-        room.taken.retain(|(member, _)| member.mac != mac);
-        room.announce();
+        room.remove(|seat| seat.member.mac == mac);
     }
     log::info!("{nickname} left the room");
 }
@@ -593,6 +691,110 @@ mod tests {
         assert!(third.is_ok(), "{:?}", third.err());
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(until(|| server.members().iter().all(|member| member.nickname != "stuck")));
+    }
+
+    /// a member that takes a little now and then does not hold up others.
+    #[test]
+    fn a_member_that_reads_slowly_does_not_hold_up_the_room() {
+        let server = Server::start(0, "test", "", 4).unwrap();
+        let address = format!("127.0.0.1:{}", server.port());
+        let mut slow = raw_member(&address, "slow");
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = done.clone();
+        let reading = std::thread::spawn(move || {
+            let mut some = [0u8; 64];
+            while !stop.load(Ordering::Relaxed) && slow.read(&mut some).is_ok_and(|read| read > 0) {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+        let sender = Connection::join(&address, "sender", "").unwrap();
+        let link = sender.link();
+        for _ in 0..400 {
+            link.send(BROADCAST, vec![0; 60_000]);
+        }
+        // long enough for the room to be writing to the slow member
+        std::thread::sleep(Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        let third = Connection::join(&address, "third", "");
+        assert!(third.is_ok(), "{:?}", third.err());
+        assert!(started.elapsed() < STALL / 2, "joining took {:?}", started.elapsed());
+        let third = third.unwrap();
+        let third = third.link();
+        assert!(until(|| {
+            link.send(third.mac(), b"after".to_vec());
+            third.receive().iter().any(|(from, body)| *from == link.mac() && body == b"after")
+        }));
+        done.store(true, Ordering::Relaxed);
+        reading.join().unwrap();
+    }
+
+    /// a burst of small packets, as games send them, is all kept for a
+    /// member that reads.
+    #[test]
+    fn a_burst_of_small_packets_all_arrives() {
+        let server = Server::start(0, "test", "", 4).unwrap();
+        let address = format!("127.0.0.1:{}", server.port());
+        let receiver = Connection::join(&address, "receiver", "").unwrap();
+        let sender = Connection::join(&address, "sender", "").unwrap();
+        let link = sender.link();
+        let packet = |number: u16| number.to_le_bytes().repeat(700);
+        for number in 0..2000 {
+            link.send(receiver.mac(), packet(number));
+        }
+        let inbox = &receiver.shared.inbox;
+        assert!(until(|| inbox.lock().unwrap().len() >= 2000), "{}", inbox.lock().unwrap().len());
+        assert!(inbox.lock().unwrap().iter().map(|(_, body)| body.clone()).eq((0..2000).map(packet)));
+    }
+
+    /// more than the room queues for one member, as a Download Play child
+    /// is, reaches a slow but steady reader whole and in order.
+    #[test]
+    fn a_large_transfer_to_a_slow_member_arrives_whole() {
+        let server = Server::start(0, "test", "", 4).unwrap();
+        let address = format!("127.0.0.1:{}", server.port());
+        let mut slow = raw_member(&address, "slow");
+        let sender = Connection::join(&address, "sender", "").unwrap();
+        let link = sender.link();
+        let to = server.members()[0].mac;
+        let pieces = (3 * QUEUE_LIMIT / (32 * 1024) + 1) as u32;
+        for number in 0..pieces {
+            link.send(to, number.to_le_bytes().repeat(8 * 1024));
+        }
+        let mut next = 0;
+        while next < pieces {
+            if let FromRoom::Packet { body, .. } = read(&mut slow).unwrap() {
+                assert!(body == next.to_le_bytes().repeat(8 * 1024), "piece {next} is not the one due");
+                next += 1;
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        }
+    }
+
+    /// a sender waiting on a full member holds up nobody else.
+    #[test]
+    fn a_waiting_sender_does_not_hold_up_the_room() {
+        let server = Server::start(0, "test", "", 4).unwrap();
+        let address = format!("127.0.0.1:{}", server.port());
+        let _full = raw_member(&address, "full");
+        let to = server.members()[0].mac;
+        let sender = Connection::join(&address, "sender", "").unwrap();
+        let other = Connection::join(&address, "other", "").unwrap();
+        let (link, to_other) = (sender.link(), other.link());
+        for _ in 0..400 {
+            link.send(to, vec![0; 60_000]);
+        }
+        // long enough for the sender to be waiting
+        std::thread::sleep(Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        let third = Connection::join(&address, "third", "").unwrap();
+        let to_third = third.link();
+        to_other.send(to_third.mac(), b"talk".to_vec());
+        assert!(until(|| to_third.receive().iter().any(|(_, body)| body == b"talk")));
+        assert!(started.elapsed() < STALL / 2, "took {:?}", started.elapsed());
+        assert!(server.members().iter().any(|member| member.nickname == "full"), "nothing was waited on");
+        // the wait ends with the full member, and the sender is heard again
+        link.send(to_other.mac(), b"after".to_vec());
+        assert!(until(|| to_other.receive().iter().any(|(_, body)| body == b"after")));
     }
 
     /// connections that never say hello are capped at UNSEATED_LIMIT, the

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A player with a stalled connection no longer blocks others from joining or playing in a local wireless room.
+- Game titles no longer have a striped shadow over bright background pictures, and the side panel's title is fully bright.
+
 ## 0.9.1 — Glass on the bottom screen, lighter menus (2026-12-24)
 
 - Fixed a crash that could happen when the app started with the screens swapped.
