@@ -25,8 +25,8 @@ do not count enum choices, defaults, or generated title options as additional ke
 
 | Reference | Exact inventory |
 |---|---|
-| PN [settings.rs](../../pocket-native-src/frontend/src/settings.rs) | `Settings`: **31**; `GameSettings`: **4**; `Advanced`: **32**. Total **67 field declarations**, including the `advanced` container. |
-| PN [menu.rs](../../pocket-native-src/frontend/src/menu.rs) | **42** `Field` variants, **31** boolean Advanced toggles plus numeric `FrameSkip`; **7** `Action` variants. `Option(usize)` is dynamic, not a fixed option count. |
+| PN [settings.rs](https://github.com/whovian64/pocket-native/blob/master/frontend/src/settings.rs) | `Settings`: **31**; `GameSettings`: **4**; `Advanced`: **32**. Total **67 field declarations**, including the `advanced` container. |
+| PN [menu.rs](https://github.com/whovian64/pocket-native/blob/master/frontend/src/menu.rs) | **42** `Field` variants, **31** boolean Advanced toggles plus numeric `FrameSkip`; **7** `Action` variants. `Option(usize)` is dynamic, not a fixed option count. |
 | PN Java `Launcher.showDevice` | **22** controls: **20** choice rows (including five motion-inversion rows generated in a loop) and **2** import buttons. The `orientation` preference and `oneScreen()` marker are additional device state outside Rust `Settings`. |
 | Zakuro [settings.rs](../crates/zakuro/src/settings.rs) | `Settings`: **31**; nested `Keys`: **22**, `PadButtons`: **14**. **65 leaf fields** when the two binding containers are expanded. |
 | Zakuro [menus.rs](../crates/zakuro/src/menus.rs) | **28** `Action` variants, inventoried below. |
@@ -181,9 +181,9 @@ it is not a local PN-added key or a claim of full FIRM fidelity.
 ## Every Pocket Native global and game key
 
 Reference mechanisms: PN `Settings`, `GameSettings`, `menu::sections/change`,
-[frontend lib](../../pocket-native-src/frontend/src/lib.rs),
-[layout](../../pocket-native-src/frontend/src/layout.rs), and Android launcher
-[Device settings](../../pocket-native-src/scripts/android/java/io/github/pocketnative/Launcher.java).
+[frontend lib](https://github.com/whovian64/pocket-native/blob/master/frontend/src/lib.rs),
+[layout](https://github.com/whovian64/pocket-native/blob/master/frontend/src/layout.rs), and Android launcher
+Device settings (`Launcher.java`).
 
 | PN key | Android key / method and CodeSupport |
 |---|---|
@@ -225,7 +225,7 @@ Reference mechanisms: PN `Settings`, `GameSettings`, `menu::sections/change`,
 
 ## Every Pocket Native Advanced key
 
-PN [Advanced::export](../../pocket-native-src/frontend/src/settings.rs) establishes
+PN [Advanced::export](https://github.com/whovian64/pocket-native/blob/master/frontend/src/settings.rs) establishes
 the environment contract below; PN `lib::apply_options` and frame loop handle
 the live options. **Unsupported** means no Android preference-to-mechanism route,
 even if the upstream engine contains a related internal optimization.

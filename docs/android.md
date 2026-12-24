@@ -16,14 +16,14 @@ custom-player configuration and direct-launch contract.
 
 ## Install or update
 
-Download the latest `Zakuro-Android-*.apk` from the
+Download the latest `Zakuroishi-*.apk` from the
 [GitHub releases page](https://github.com/Sekyleky/Zakuroishi/releases/latest)
 and open it on the handheld. Allow installation from that browser or file manager
 when Android asks. `SHA256SUMS.txt` is provided to verify the download. GitHub's
 automatic source archives are for developers, not installable apps.
 See the [testing notes](testing.md) for test details.
 Update the existing app with the same signer (all published APKs share one certificate,
-see the [README](../README.md#verify-the-signing-certificate); an APK you build yourself is
+see the [security notes](../SECURITY.md#verify-the-signing-certificate); an APK you build yourself is
 signed differently and will not update over them); do not uninstall to repair a game,
 as uninstalling can delete saves. This app has its own package
 `io.github.zakuro.android` and does not replace Pocket Native.

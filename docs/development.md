@@ -36,6 +36,10 @@ the short pointer operation. Copy stays off the UI thread.
 
 ## Windows build
 
+Both build scripts below make the emulator APK, not a game's `title.so` (see
+[native library](native-library.md)). They install nothing on a device and publish nothing. The
+source here has the last open interface (0.7.0); the interface in the published APKs is closed source.
+
 ```powershell
 ./android/scripts/build-windows.ps1
 ```
@@ -66,7 +70,7 @@ log and per-run packaging work directory. The ACL-private signing directory has
 its own local development key. Existing privacy is verified without resetting
 ACLs or requiring SeSecurityPrivilege on every run. Keep that key for updates: the
 published APKs are signed with it (certificate `CN=Zakuro Android Windows Test`, SHA-256
-in the [README](../README.md#verify-the-signing-certificate)).
+in the [security notes](../SECURITY.md#verify-the-signing-certificate)).
 
 The official Windows r27c archive is 781511249 bytes, published SHA1
 `ac5f7762764b1f15341094e148ad4f847d050c38`; the verified workspace download SHA256
@@ -135,7 +139,7 @@ APK hashes and certificate digests for comparisons.
 ## Release key
 
 Releases after 0.3.1 are signed with a dedicated release key, whose fingerprint is in the
-[README](../README.md#verify-the-signing-certificate). A plain key change would break updates, because
+[security notes](../SECURITY.md#verify-the-signing-certificate). A plain key change would break updates, because
 Android refuses an update signed by another key and uninstalling loses saves. So
 `android/signing/lineage.bin`, made once with `apksigner rotate` from the old key to the new
 one, proves the new key descends from the old. It is public, and holds no private key. Signing

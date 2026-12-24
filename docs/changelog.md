@@ -120,7 +120,7 @@ and saves. Items marked "host-checked, not run on device" were checked on a PC o
 - **Play time survives a crash (checked on the AYN Thor):** it is saved every minute while a game plays, so a game that is killed loses at most a minute instead of the whole session.
 - **Camera picture (loading checked on the AYN Thor; a game scanning it not run on device):** Game files → Camera picture… chooses a picture, such as a QR code, that the game's cameras see instead of black. See [android](android.md#camera-picture).
 - **Cheat log:** when cheats change a game's code, the log names the first cheat or enhancement and the address it wrote, and the enhancements a game's settings switch on are logged. On the AYN Thor this showed that Ultra Moon's "1 functions run in the interpreter" line came from its No Outlines enhancement patching code, as it should, not from a player's cheat.
-- **Local wireless (nightly build only; on the AYN Thor with a PC test client, not yet with two consoles in a game):** a game can join or host a room in Settings → Advanced → Local wireless, to play with another Zakuroishi or the Zakuro PC build. A hosted room can be given a name, and the pause menu can leave the room or join it again. A room that cannot be opened or joined says what to change. See [android](android.md#local-wireless-nightly-build-only).
+- **Local wireless (nightly build only; on the AYN Thor with a PC test client, not yet with two consoles in a game):** a game can join or host a room in Settings → Advanced → Local wireless, to play with another Zakuroishi or the Zakuro PC build. A hosted room can be given a name, and the pause menu can leave the room or join it again. A room that cannot be opened or joined says what to change. See [android](android.md#local-wireless).
 - **Cheats in a running game (checked on the AYN Thor):** pause menu → Settings… → Cheats… switches the imported cheats, and a switch applies at once instead of at the next start. See [android](android.md#cheats).
 - **Add cheat… (checked on the AYN Thor):** type a cheat's name and codes in Game files or the Cheats… list; it is added switched on.
 - **Stick directions on buttons (checked on the AYN Thor):** Button mapping can bind a button to a Circle Pad or C-stick direction.
@@ -148,7 +148,7 @@ longer load.
   `SHA256SUMS` and the app's own package name and signing key, and offers Install / Later.
   Check for updates when the app opens (on by default) does this at most once a day and stays
   silent on failure. Nothing older is offered. Install is refused while a game is running.
-  See [android](android.md#updates-from-inside-the-app-nightly-build-only).
+  See [android](android.md#updates-from-inside-the-app).
 - **Nightly builds contact GitHub (nightly build only):** the nightly APK now has `INTERNET`,
   `REQUEST_INSTALL_PACKAGES` and `UPDATE_PACKAGES_WITHOUT_USER_ACTION`; the stable APK still
   has no permissions. `build-windows.ps1` adds them only when the version name contains

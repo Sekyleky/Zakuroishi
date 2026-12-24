@@ -72,13 +72,31 @@ After that, the app keeps the 3 newest backups as `user.backup-<ms>`, shown read
 ## Check a build
 
 - **APK.** Compare the download with `SHA256SUMS.txt` from the release. Check the signer
-  with `apksigner verify --print-certs`. The published fingerprint is in the
-  [README](README.md#verify-the-signing-certificate).
+  with `apksigner verify --print-certs`, against the fingerprints [below](#verify-the-signing-certificate).
 - **Native code and drivers.** The app shows a SHA-256 when you add a game, replace native
   code or import a driver (from the next release). Compare it with the hash of the file you
   built or downloaded, for example `Get-FileHash` or `sha256sum`.
 - **Build it yourself.** [Development](docs/development.md) has the steps. A self-built APK
   has a different signing key and will not update over a published one.
+
+## Verify the signing certificate
+
+APKs published up to 0.3.1 are signed with a development certificate, `CN=Zakuro Android Windows Test`:
+
+```text
+5821ce1e0d2c1aa009bc1d269ae3865d50ce1448854d067203ce406dea967228
+```
+
+Releases after 0.3.1 are signed with the release certificate, `CN=Zakuroishi Release, O=Zakuroishi`:
+
+```text
+56d7615f627991436670380ccbb8b061b7bca717044d209607a98d44e4a82b0e
+```
+
+Check it with `apksigner verify --print-certs APK`. Android only updates an installed app from an
+APK whose certificate matches or descends from the installed one. New APKs carry a signed lineage
+from the old certificate to the new one (`android/signing/lineage.bin`), so they install over the
+old ones and keep your data. See [Development](docs/development.md#release-key).
 
 ## Report a problem
 

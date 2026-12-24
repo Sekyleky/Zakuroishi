@@ -127,7 +127,7 @@ Entries that name an older version describe the build tested at the time.
 - **Per-app CPU profiles:** a tuner may have been active during the last test, so speeds
   may not match a stock device.
 - **Signing:** APKs published up to 0.3.1 use a development certificate; later ones use the release
-  certificate with a lineage from the old one. See the [README](../README.md#verify-the-signing-certificate).
+  certificate with a lineage from the old one. See the [security notes](../SECURITY.md#verify-the-signing-certificate).
 - **Games without native code:** a game can be imported without native code. It then runs in the
   interpreter and is slower
   (interpreter only, one scene each, one device: New Super Mario Bros. 2 100%, Super Mario 3D Land
