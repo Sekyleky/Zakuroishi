@@ -8651,9 +8651,11 @@ mod tests {
                 let screen = scene.hardware().screen(Occluded::OUTPUT, (240, 400), 240, Rgba8, &[]).unwrap();
                 let image = scene.hardware().screen_image(screen).unwrap().unwrap();
                 filmed.extend(scene.hardware().film(at, [Ok(image), Err(cpu.clone())]).unwrap());
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                // a readback waits for the GPU, so the next call has this
+                // one: film itself never waits, a busy machine loses pictures
+                scene.hardware().upright_pixels(screen, false).unwrap();
             }
-            assert!(filmed.len() >= 9, "{} at {scale}x", filmed.len());
+            assert_eq!(filmed.len(), 11, "at {scale}x");
             for (expected, (at, [top, bottom])) in filmed.into_iter().enumerate() {
                 assert_eq!((at, &bottom), (expected as u64, &cpu));
                 assert_eq!((top.1, top.2), if scale == 1 { (400, 240) } else { (800, 480) });

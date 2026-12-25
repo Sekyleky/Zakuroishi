@@ -673,15 +673,23 @@ impl Gpu {
             return;
         }
 
-        let mut remaining = size;
-        let chunk = input_width.min(output_width);
-        let mut buffer = vec![0u8; chunk as usize];
-        while remaining >= chunk && chunk > 0 {
+        // each side has its own lines and gaps, and either can end inside a
+        // line of the other
+        let (mut input_left, mut output_left, mut remaining) = (input_width, output_width, size);
+        let mut buffer = Vec::new();
+        while remaining > 0 {
+            let run = input_left.min(output_left).min(remaining);
+            buffer.resize(run as usize, 0);
             memory.read(src, &mut buffer);
             memory.write(dst, &buffer);
-            src += input_width + input_skip;
-            dst += output_width + output_skip;
-            remaining -= chunk;
+            (src, dst, remaining) = (src + run, dst + run, remaining - run);
+            (input_left, output_left) = (input_left - run, output_left - run);
+            if input_left == 0 {
+                (input_left, src) = (input_width, src + input_skip);
+            }
+            if output_left == 0 {
+                (output_left, dst) = (output_width, dst + output_skip);
+            }
         }
         self.transfers += 1;
     }
@@ -1616,6 +1624,34 @@ mod tests {
             let start = addr as usize;
             self.0[start..start + data.len()].copy_from_slice(data);
         }
+    }
+
+    /// lines of 16 bytes into lines of 48: the output goes on along its own
+    /// line, it does not skip on after each line of the input.
+    #[test]
+    fn a_texture_copy_keeps_each_sides_lines() {
+        let before: Vec<u8> = (0..1024).map(|i| if i < 192 { i as u8 } else { 0xEE }).collect();
+        let mut memory = FlatMemory(before.clone());
+        // line and gap in units of 16 bytes: 1 and 1 read, 3 and 1 written
+        Gpu::new().texture_copy(&mut memory, 0, 256, 96, 1 << 16 | 1, 1 << 16 | 3);
+        let mut expected = before;
+        for (run, from) in (0..6).map(|run| (run, run * 32)) {
+            let to = 256 + run * 16 + run / 3 * 16;
+            expected.copy_within(from..from + 16, to);
+        }
+        assert_eq!(memory.0, expected);
+    }
+
+    /// as Mario Kart 7 sends it on Luigi Raceway: 128 KiB, read in lines of
+    /// 4 KiB, written as one line, neither with a gap.
+    #[test]
+    fn a_texture_copy_into_one_long_line_stays_in_it() {
+        let before: Vec<u8> = (0..0x44_0000).map(|i| (i % 251) as u8).collect();
+        let mut memory = FlatMemory(before.clone());
+        Gpu::new().texture_copy(&mut memory, 0, 0x2_0000, 0x2_0000, 0x100, 0x2000);
+        let mut expected = before;
+        expected.copy_within(0..0x2_0000, 0x2_0000);
+        assert!(memory.0 == expected);
     }
 
     /// the inverse of [shader::isa::decode_float24], for normal values.
