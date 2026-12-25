@@ -303,6 +303,8 @@ final class GameImport {
                 if (mods) {
                     try {
                         Os.rename(new File(workspace, "mods.so").getAbsolutePath(), new File(version, "code/mods.so").getAbsolutePath());
+                        try { Files.write(new File(version, "code/" + GameSettings.MODS_BUILT).toPath(), settings.modsToBuild(DeviceSpecs.slow(context)).getBytes(java.nio.charset.StandardCharsets.UTF_8)); }
+                        catch (IOException ignored) { new File(version, "code/" + GameSettings.MODS_BUILT).delete(); } // unknown, never stale
                     } catch (android.system.ErrnoException e) {
                         if (modsOnly) throw e;
                         return "Game code installed. Could not install mod code.";
@@ -393,6 +395,34 @@ final class GameImport {
         DocumentsSource source = new DocumentsSource(context.getContentResolver(), tree);
         ImportPlan plan = ImportPlan.romfsMod(source, DocumentsContract.getTreeDocumentId(tree), folder, id);
         return installMod(context, id, version, source, plan, progress, add);
+    }
+    /**
+     * The entry point for one mod from a ZIP (the picker now, a downloader later): unpacks it into its own folder of the
+     * game's mods and returns that folder's name. origin's size and MD5, when given, are checked first, and its source and
+     * version are kept with the mod. A failure installs nothing; in is read to its end, not closed.
+     */
+    static String installModArchive(android.content.Context context, String id, InputStream in, String displayName, ModArchive.Origin origin) throws Exception {
+        validId(id); File version = active(context, id);
+        File parent = new File(context.getFilesDir(), "component-imports"), stage = new File(parent, UUID.randomUUID().toString());
+        mkdir(parent); Files.createDirectory(stage.toPath());
+        try {
+            File archive = new File(stage, "mod.zip");
+            ModArchive.receive(in, archive, Math.min(ModArchive.MAX_TOTAL, stage.getUsableSpace() - ModArchive.MARGIN), origin);
+            File installed = ModArchive.install(archive, stage, modsDir(version, id), id, displayName, origin, stage.getUsableSpace());
+            if (!active(context, id).equals(version)) { remove(installed); throw new IOException("The game changed while installing. Add the mod again."); }
+            return installed.getName();
+        } finally { remove(stage); }
+    }
+    /** installModArchive for a file picked with the system picker. */
+    static String installModArchive(android.content.Context context, String id, Uri uri) throws Exception {
+        ContentResolver resolver = context.getContentResolver(); String picked = "";
+        try (Cursor cursor = resolver.query(uri, new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) picked = cursor.getString(0);
+        } catch (Exception ignored) { }
+        try (InputStream in = resolver.openInputStream(uri)) {
+            if (in == null) throw new IOException("Cannot read the selected file.");
+            return installModArchive(context, id, in, picked, ModArchive.Origin.NONE);
+        }
     }
     /** What Game files → Mods… calls each part of a game's mods. */
     static String modPartLabel(String part) {

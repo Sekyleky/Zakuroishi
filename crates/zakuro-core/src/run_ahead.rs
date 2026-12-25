@@ -96,7 +96,9 @@ impl System {
     /// picture was already presented. Only its committed audio is consumed.
     pub fn advance_frame(&mut self, input: InputState) -> Result<(FrameOutcome, u64), String> {
         if self.clip.is_some() {
-            return Ok(self.advance_clip(input));
+            let advanced = self.advance_clip(input);
+            self.saving_after_frame();
+            return Ok(advanced);
         }
         if self.prediction.as_ref().is_some_and(|p| p.input == input) {
             let prediction = self.prediction.take().unwrap();
@@ -107,6 +109,7 @@ impl System {
                     hints.save();
                 }
             }
+            self.saving_after_frame();
             return Ok((
                 FrameOutcome::Completed,
                 self.cpu.cycles.saturating_sub(prediction.cpu.cycles),
@@ -121,6 +124,7 @@ impl System {
         if let Some(started) = started {
             self.after_rewindable(started.elapsed());
         }
+        self.saving_after_frame();
         Ok((outcome, self.cpu.cycles.saturating_sub(before)))
     }
 

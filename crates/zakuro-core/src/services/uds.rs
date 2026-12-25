@@ -28,7 +28,7 @@ const ESTABLISHED: u32 = 1;
 const LOST: u32 = 4;
 
 const NETWORK_SIZE: usize = 0x108;
-const NODE_SIZE: usize = 0x28;
+pub(super) const NODE_SIZE: usize = 0x28;
 const MAX_NODES: usize = 16;
 const BROADCAST_NODE: u16 = 0xFFFF;
 const HOST_NODE: u16 = 1;
@@ -853,7 +853,15 @@ fn mac_text(mac: &Mac) -> String {
 
 /// what came through the room, the beacon due, and a join that took too long.
 pub fn tick(system: &mut System) {
-    let Some(room) = system.room.clone() else { return };
+    // a room closed, or already taken from the console, is a lost network
+    if system.services.uds.initialized && system.services.uds.status.status != NOT_CONNECTED && system.room.as_ref().is_none_or(|room| !room.open()) {
+        log::info!("uds: the room is gone, and the network with it");
+        end(system, NOT_CONNECTED, LOST);
+    }
+    let Some(room) = system.room.clone().filter(|room| room.open()) else {
+        crate::services::dlp::keep(system, &[]);
+        return;
+    };
     for (from, body) in room.receive() {
         match postcard::from_bytes::<Wireless>(&body) {
             Ok(message) if message.download_play() => crate::services::dlp::take(system, from, message),
@@ -862,12 +870,13 @@ pub fn tick(system: &mut System) {
             Err(error) => log::warn!("uds: {} sent something unreadable, {error}", mac_text(&from)),
         }
     }
-    if !system.services.uds.initialized {
-        return;
+    // who crashed or exited said no goodbye, the room's list still drops them
+    let here = room.members();
+    if !here.is_empty() {
+        crate::services::dlp::keep(system, &here);
+        keep(system, &here);
     }
-    if !room.open() && system.services.uds.status.status != NOT_CONNECTED {
-        log::info!("uds: the room is gone, and the network with it");
-        end(system, NOT_CONNECTED, LOST);
+    if !system.services.uds.initialized {
         return;
     }
     let now = system.cpu.cycles;
@@ -882,6 +891,25 @@ pub fn tick(system: &mut System) {
     if system.services.uds.joining.as_ref().is_some_and(|joining| joining.until <= now) {
         log::info!("uds: the host never answered");
         end(system, NOT_CONNECTED, system.services.uds.status.reason);
+    }
+}
+
+/// drops from the network and the scan whoever is no longer in the room.
+fn keep(system: &mut System, here: &[Mac]) {
+    let uds = &mut system.services.uds;
+    uds.beacons.retain(|beacon| here.contains(&beacon.mac));
+    match uds.status.status {
+        HOST => {
+            let gone: Vec<Mac> = uds.peers.iter().filter(|peer| peer.node_id != HOST_NODE && !here.contains(&peer.mac)).map(|peer| peer.mac).collect();
+            for mac in gone {
+                drop_peer(system, mac);
+            }
+        }
+        CLIENT | SPECTATOR | CONNECTING if uds.host.is_some_and(|host| !here.contains(&host)) => {
+            log::info!("uds: the host is gone from the room, and the network with it");
+            end(system, NOT_CONNECTED, LOST);
+        }
+        _ => {}
     }
 }
 
@@ -980,7 +1008,7 @@ fn take(system: &mut System, from: Mac, message: Wireless) {
         }
         Wireless::Peers(peers) => {
             let uds = &mut system.services.uds;
-            if !matches!(status, CLIENT | SPECTATOR) || uds.host != Some(from) {
+            if !matches!(status, CLIENT | SPECTATOR) || uds.host != Some(from) || peers.len() > MAX_NODES {
                 return;
             }
             uds.peers = peers;
@@ -997,6 +1025,10 @@ fn take(system: &mut System, from: Mac, message: Wireless) {
             _ => {}
         },
         Wireless::Data { network_id, channel, from: node, to, payload } => {
+            // no console sends more; kept, it would wedge its bind for good
+            if payload.len() > MAX_SEND as usize {
+                return;
+            }
             let uds = &mut system.services.uds;
             // networks may share an id, the sender has to be one of this one's
             let ours = uds.peers.iter().any(|peer| peer.mac == from) || uds.host == Some(from);
@@ -1221,6 +1253,82 @@ mod tests {
         client.services.uds.network = short;
         assert_eq!(request(&mut client, &client_buffer, &[0x0011_0040, 0x100]), 0);
         drop(first);
+    }
+
+    /// puts a network up on host and lets client in with the passphrase.
+    fn meet(host: &mut System, host_buffer: &CommandBuffer, client: &mut System, client_buffer: &CommandBuffer) {
+        initialize(host, host_buffer, 'H');
+        initialize(client, client_buffer, 'C');
+        let mut network = vec![0u8; NETWORK_SIZE];
+        network[0x1D] = 4;
+        let host_mac = host.room.as_ref().unwrap().mac();
+        for (system, mac) in [(&mut *host, [0; 6]), (&mut *client, host_mac)] {
+            network[0..6].copy_from_slice(&mac);
+            system.memory.write_bytes(0x0800_0000, &network);
+            system.memory.write_bytes(0x0800_0200, b"password");
+        }
+        let (text, place) = (Descriptor::static_buffer(8, 0), Descriptor::static_buffer(0x108, 1));
+        assert_eq!(request(host, host_buffer, &[0x001D_0044, 8, place, 0x0800_0000, text, 0x0800_0200]), 0);
+        request(client, client_buffer, &[0x001E_0084, 1, 8, place, 0x0800_0000, text, 0x0800_0200]);
+        settle(&mut [host, client]);
+        assert_eq!(client.services.uds.status.status, CLIENT);
+        assert_eq!(host.services.uds.status.total, 2);
+    }
+
+    /// a room the console is no longer in is a lost network to the title.
+    #[test]
+    fn a_lost_room_reaches_the_title() {
+        let (first, second) = Link::pair();
+        let (mut host, host_buffer) = console(first);
+        let (mut client, client_buffer) = console(second);
+        meet(&mut host, &host_buffer, &mut client, &client_buffer);
+        client.services.uds.status.changed = 0;
+        client.room = None;
+        tick(&mut client);
+        assert_eq!((client.services.uds.status.status, client.services.uds.status.reason), (NOT_CONNECTED, LOST));
+    }
+
+    /// a member that left the room without a word leaves the network too.
+    #[test]
+    fn a_member_gone_from_the_room_leaves_the_network() {
+        use crate::room::{Connection, Server};
+        use std::net::Ipv4Addr;
+        for host_goes in [false, true] {
+            let server = Server::start_on(Ipv4Addr::LOCALHOST, 0, "test", "", 4).unwrap();
+            let address = format!("127.0.0.1:{}", server.port());
+            let first = Connection::join(&address, "first", "").unwrap();
+            let second = Connection::join(&address, "second", "").unwrap();
+            let (mut host, host_buffer) = console(first.link());
+            let (mut client, client_buffer) = console(second.link());
+            meet(&mut host, &host_buffer, &mut client, &client_buffer);
+            if host_goes {
+                drop(first);
+                settle(&mut [&mut client]);
+                assert_eq!((client.services.uds.status.status, client.services.uds.status.reason), (NOT_CONNECTED, LOST));
+            } else {
+                drop(second);
+                settle(&mut [&mut host]);
+                assert_eq!(host.services.uds.status.total, 1);
+            }
+        }
+    }
+
+    /// data no console could have sent is dropped, and what follows arrives.
+    #[test]
+    fn oversized_data_is_dropped() {
+        let (first, second) = Link::pair();
+        let (mut host, host_buffer) = console(first);
+        let (mut client, client_buffer) = console(second);
+        meet(&mut host, &host_buffer, &mut client, &client_buffer);
+        assert_eq!(request(&mut host, &host_buffer, &[0x0012_0100, 1, 0x5F4, 1, BROADCAST_NODE as u32]), 0);
+        let mac = host.room.as_ref().unwrap().mac();
+        let network_id = client.services.uds.network_id();
+        for payload in [vec![7; MAX_SEND as usize + 1], b"next".to_vec()] {
+            send(&client, mac, &Wireless::Data { network_id, channel: 1, from: 2, to: HOST_NODE, payload });
+        }
+        settle(&mut [&mut host]);
+        assert_eq!(request(&mut host, &host_buffer, &[0x0014_00C0, 1, 0x172, 0x5C8]), 0);
+        assert_eq!(host_buffer.get(&mut host.memory, 2), 4, "the frame after it");
     }
 
     /// with no room, wireless is off as it was.

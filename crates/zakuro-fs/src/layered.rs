@@ -64,16 +64,24 @@ impl Layered {
     /// romfs, a RomFS in image, with the mod in dir over it. None when the
     /// mod changes nothing in it.
     pub fn new(romfs: &RomFs, image: &[u8], dir: &Path) -> Result<Option<Layered>, FsError> {
+        Layered::over(romfs, image, &[dir.to_path_buf()])
+    }
+
+    /// romfs with the mods in dirs over it in turn, a later one's files over
+    /// an earlier one's and its patches over what is there by then.
+    pub fn over(romfs: &RomFs, image: &[u8], dirs: &[PathBuf]) -> Result<Option<Layered>, FsError> {
         let mut tree = Tree::read(romfs)?;
         let content = tree.content();
         let mut changes = Changes::default();
-        let files = dir.join("romfs");
-        if files.is_dir() {
-            tree.lay(&files, content, &mut changes)?;
-        }
-        let patches = dir.join("romfs_ext");
-        if patches.is_dir() {
-            tree.patch(&patches, content, (romfs, image), &mut changes)?;
+        for dir in dirs {
+            let files = dir.join("romfs");
+            if files.is_dir() {
+                tree.lay(&files, content, &mut changes)?;
+            }
+            let patches = dir.join("romfs_ext");
+            if patches.is_dir() {
+                tree.patch(&patches, content, (romfs, image), &mut changes)?;
+            }
         }
         if !changes.any() {
             return Ok(None);
@@ -477,6 +485,23 @@ mod tests {
         assert_eq!(file(&layered_image, "Sound/bgm.bin").unwrap(), b"music");
         assert_eq!(file(&layered_image, "top.bin").unwrap(), b"top");
         std::fs::remove_dir_all(mods).unwrap();
+    }
+
+    #[test]
+    fn later_mods_go_over_earlier_ones() {
+        let image = game(&[("a.bin", b"game"), ("b.bin", b"game")]);
+        let romfs = RomFs::parse_level3(&image, 0).unwrap();
+        let (first, second) = (folder("first"), folder("second"));
+        put(&first, "romfs/a.bin", b"first");
+        put(&first, "romfs/b.bin", b"first");
+        put(&second, "romfs/a.bin", b"second");
+        let layered = Layered::over(&romfs, &image, &[first.clone(), second.clone()]).unwrap().unwrap();
+        let layered_image = whole(&layered, &image);
+        assert_eq!(file(&layered_image, "a.bin").unwrap(), b"second");
+        assert_eq!(file(&layered_image, "b.bin").unwrap(), b"first");
+        assert!(Layered::over(&romfs, &image, &[]).unwrap().is_none());
+        std::fs::remove_dir_all(first).unwrap();
+        std::fs::remove_dir_all(second).unwrap();
     }
 
     /// reads that start and end anywhere get the same bytes as reading the

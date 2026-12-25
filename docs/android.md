@@ -181,9 +181,25 @@ shared. Back up your saves before testing.
 The APK bundles patch data from [Azahar RF](https://github.com/rfandango/azahar-rf/tree/c6b535df8e9e157a91fa0f82ff7ab5872749cd73/src/android/app/src/main/assets/bundled_mods).
 The data, its GPLv3 license and attribution are in `assets/mods/`.
 
+### Adding mods from ZIP files
+
+**Game files → Add mod…** takes a `.zip` with one mod and unpacks it into its own
+folder, never over another one. It accepts `romfs/` and `romfs_ext/`, `code.bin`,
+`code.ips` or `code.bps` (also in `exefs/`), `exheader.bin` and a texture pack,
+with or without a wrapper folder, a title-ID folder or `luma/titles/`. 7z and rar
+files are not read; extract them and zip the contents. Anything else is refused and
+nothing is installed. ZIPs compressed with Deflate64 cannot be read.
+
+Each added mod has an on/off switch and can be deleted. Mods apply in name order,
+after the imported mod folders, and where two change the same thing the later one
+wins. Changes apply at the next start. Low-performance mode reads the added mods'
+`romfs/`, not their textures, `romfs_ext/` or `exheader.bin`; their code patches work
+there only with game code built with them. Adding the game again does not carry mods
+over. Not run on a device.
+
 ### Importing your own mods
 
-Open a game's **Settings → Game files** and choose **Import mod…**, then select the mod's
+Open a game's **Settings → Game files** and choose **Import mod folder…**, then select the mod's
 folder. The importer finds the mod whichever level you pick: the folder that holds
 `romfs/`, `exefs/` or the code patches, a folder above it (`luma/titles/`,
 `load/mods/` or a wrapper from an extracted ZIP, where the folder named for the
@@ -193,15 +209,14 @@ Names such as `RomFS`, `ExeFS` and `Code.IPS` are accepted in any case. Its `rom
 `romfs_ext/` (`.ips`, `.bps` patches and `.stub` removals), `code.bin`/`code.ips`/`code.bps`
 (in the folder or its `exefs/`, IPS and IPS32) and `exheader.bin` are copied to the game's
 mods folder and laid over the game the next time it starts. `exefs/banner.bin`,
-`icon.bin` and `logo` files are ignored. A ZIP has to be extracted first (the importer
-reads folders, and says so when it finds only a ZIP).
+`icon.bin` and `logo` files are ignored. It reads folders only; for a ZIP use **Add mod…**.
 
 When the game already has mods, you choose **Add to current mods** or **Replace
 current mods**. Adding lays the new files over the current ones (the newer mod
 wins where they overlap) and, like replacing, changes nothing if anything fails.
 Only one mod can change the game's code: if the current mods and the new one both
-carry `code.*` or `exheader.bin`, adding is refused; replace instead. **Mods…** lists
-what the game's mods change (game data `romfs`, extra data, a code patch, replaced code,
+carry `code.*` or `exheader.bin`, adding is refused; replace instead. **Mod folder parts…** lists
+what the imported folders change (game data `romfs`, extra data, a code patch, replaced code,
 the exheader) with their size; remove one part, such as a code patch, or **Remove all
 mods**. The texture pack, ROM and saves stay (the list checked on the AYN Thor; removing not run on device). Adding the
 game again also removes them. A folder named for a different title id is refused.
@@ -407,6 +422,9 @@ cap, shader warm-up, custom driver), Controls, Button mapping, Motion,
 Audio, System, and Advanced (renderer, shader, HD-texture and driver
 troubleshooting switches, and switches kept for testing). Save
 applies changes; Cancel discards them. Runtime-affecting changes need a restart.
+**System → Console language** defaults to *Device*: at each start the game gets the
+device's language if its region offers it, else English (Japanese for Japanese
+games). A chosen language stays; low-performance mode has its own and ignores this.
 
 **Performance → Run-ahead (1 frame)** predicts the next picture using the current
 input. If input changes, the game replays that frame before advancing. Sound stays
@@ -418,7 +436,7 @@ Lowering rendering resolution can help.
 
 **Advanced → Compile built-in mods** (Auto, On or Off; default Auto) turns the code changed by
 built-in mods into native code. Auto skips slower devices; Off runs the changed code in the
-interpreter. After changing mods, use **Settings → Game files → Native code → Build mod code…**.
+interpreter. After changing mods, use **Settings → Mods → Build mod code…** (also under **Files**). The Mods tab says when the code is not built, and the game says it once if a mod is running without it.
 Not used in Low-performance mode. In Super Mario 3D Land (World 1-1, 1x, AYN Thor)
 it lowered CPU time per frame from 14.8 to 11.0 ms.
 This code is built from the base game. With a game update installed it may not be used; the mod then
@@ -427,6 +445,8 @@ runs as before, without the speed-up (safe, just slower).
 Some 120 FPS mods can also run at 60. With such a mod, if the game stays below 95% speed for four
 seconds at the 100% speed setting, it goes on at 60 FPS and says so; 120 FPS returns at the next
 start. Tried on an AYN Thor with Super Mario 3D Land.
+
+**Display → Screen refresh rate** (Auto, 60 or 120; default Auto) asks the screen for that mode from the next game start. At 120 each picture of a 60 FPS game is held for two refreshes; a screen without 120 Hz is left as it is, and 144 Hz is never asked for. Host-checked, not run on device.
 
 **Display → Delay second display by one frame** (off by default) lets the second display show the
 previous frame, to wait less for the GPU. It helped in Rhythm Paradise Megamix at 3x
@@ -536,8 +556,8 @@ sound/tap latching (Audio/Controls):
     Game settings → Performance → **Import your Lossless.dll…** and choose it. It is checked,
     translated in the app's private storage and the app's copy deleted; you can delete yours from
     the device too. A file that isn't a usable DLL is refused and shaders already imported stay.
-    Lossless.dll 3.2.2.0 is the version tested; another may not fit, and frame generation then
-    says so and stays off. No file is ever downloaded.
+    Lossless.dll 3.2.2.0 and 3.3.0.0 are the versions tested; another may not fit, and the import
+    then refuses it and keeps the shaders you had. No file is ever downloaded.
   - **On and off, per game:** the **Frame generation** switch, applied at the next launch.
     Turning it on turns off Frame interpolation in the same page, and the other way around.
     If it is on with nothing imported, the game starts normally without it and says so.
@@ -588,12 +608,18 @@ sound/tap latching (Audio/Controls):
   (allocated session, Game usage); on the Thor a global software equalizer denies FAST.
 - **Never miss a quick tap** (`latch_short_presses`), on: a button or touch pressed and
   released between two frames counts as pressed for one frame (on-screen buttons excepted).
+- **Raised thread priority** (`raised_thread_priority`), off: nice -8 for the emulation thread and
+  the frame's helper threads. Not measured; what Android granted is logged once.
 - **Vsync: fewer frames waiting** (`short_vsync_queue`), off: 3 swapchain images instead
   of 4 under FIFO; Turnip shows frames 57 → 40 ms after they are ready, the stock driver
   is unchanged (16 ms) with a few more late frames. Worth turning on with Turnip.
 - **Service requests wait for the reply even when idle** (`request_wait_idle`), off: a
   request to a system service is answered at once when no other game thread could run;
   on brings back the old wait on every request, to compare. Not measured on a device yet.
+- **Performance hints: helper threads** (`performance_hints_helpers`), off: adds the vertex helpers to the
+  Android 12+ hint session, which has only the emulation thread otherwise; also no reports at unlimited speed. Not measured on a device yet.
+- **Performance hints: keep cores fast** (`performance_hints_tight`), off: the session's target is a quarter
+  of the frame time, so cores do not idle between frames; more heat and battery use. Not measured yet.
 
 Scripted A/B on a device: `android/scripts/device-test.sh` (see its header).
 
@@ -626,6 +652,8 @@ System Qualcomm remains the option for the observed Turnip corner artifact:
 if a small black rectangle appears, disable the custom driver and restart.
 These measurements do not rank every driver release, game or device; see
 [the verification record](testing.md).
+
+**Frozen-game log:** when a running game shows no new picture for 10 s, the app log (tag `Zakuro`, lines starting `freeze`) says what each emulated thread was doing: numbers and names only, at most three times a run.
 
 ## Two displays and custom drivers
 
@@ -725,6 +753,10 @@ In 0.4.0 and 0.5.0 the library header has a **Tools** menu; from 0.6.0 the same 
   its quick states. It refuses while a game or an import runs.
 - **Export diagnostics** writes app, device and log details to a text file. Picker
   addresses are removed; file paths remain, so read it before sharing.
+- **Crash reports**: when a panic in the emulator ends a game, a text file is written to the app's
+  `files/reports` (newest 5: version, title id, a few settings, the error), and the library offers
+  to share it once. Nothing is sent by itself. Native crashes (signals) and Low-performance mode
+  write none.
 - **Export settings** / **Import settings** use a JSON file of per-game settings,
   controller mappings and enhancements. No drivers, saves or ROMs. Import refuses the
   whole file if any value is invalid.

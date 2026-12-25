@@ -512,7 +512,9 @@ pub(crate) struct Recorder {
 impl Drop for Recorder {
     /// a game that ends, however it does, has its clip whole.
     fn drop(&mut self) {
-        let _ = self.writer.finish(self.frame);
+        if let Err(error) = self.writer.finish(self.frame) {
+            log::warn!("clip: {error}");
+        }
     }
 }
 
@@ -549,6 +551,15 @@ impl System {
 
     pub fn plays_clip(&self) -> bool {
         matches!(self.clip.as_deref(), Some(Session::Playing(_)))
+    }
+
+    /// where the player is: the console, and while a clip plays, the one from
+    /// before it, which is what the player comes back to.
+    pub fn resume_state(&mut self) -> Result<Vec<u8>, String> {
+        match self.clip.as_deref() {
+            Some(Session::Playing(player)) => Ok(player.before.clone()),
+            _ => self.save_state(),
+        }
     }
 
     /// why the clip being recorded or played went as far as it goes, once it
@@ -1087,7 +1098,11 @@ pub(crate) mod tests {
         }
         assert!(sorted(&folder).iter().all(|(name, _)| !name.starts_with("extdata/") && !name.ends_with("main")));
         assert_eq!(sorted(&user), real);
+        // where the player is stays what it was before the clip
+        assert!(system.save_state().is_err());
+        let kept = system.resume_state().unwrap();
         system.stop_clip().unwrap();
+        assert!(kept == system.resume_state().unwrap());
         assert_eq!(sorted(&user), real);
         assert!(!folder.exists());
         // one a killed run left goes at the next start, a playing clip's stays

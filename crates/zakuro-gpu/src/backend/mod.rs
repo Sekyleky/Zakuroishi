@@ -675,6 +675,12 @@ pub trait Presenter {
         overlay: &Overlay,
     ) -> Result<(), PresentError>;
 
+    /// the times, ns, the display showed the pictures since the last call, and its
+    /// refresh interval, ns, none where the device does not say.
+    fn take_present_times(&mut self) -> (Vec<u64>, Option<u64>) {
+        (Vec::new(), None)
+    }
+
     /// the window changed size.
     fn resize(&mut self, width: u32, height: u32);
 

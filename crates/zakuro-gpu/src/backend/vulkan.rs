@@ -126,6 +126,10 @@ pub struct VulkanPresenter {
     queue: vk::Queue,
 
     swapchain_device: ash::khr::swapchain::Device,
+    /// when the display really showed each picture, where the device says.
+    timing: Option<ash::google::display_timing::Device>,
+    present_id: u32,
+    shown_at: Vec<u64>,
     swapchain: vk::SwapchainKHR,
     surface_format: vk::SurfaceFormatKHR,
     extent: vk::Extent2D,
@@ -360,6 +364,7 @@ impl VulkanPresenter {
                     .queue_priorities(&priorities)];
                 let mut extensions = swapchain_extension.to_vec();
                 extensions.extend(crate::instance::portability_subset(&instance, physical_device).map(CStr::as_ptr));
+                extensions.extend(crate::instance::display_timing(&instance, physical_device).map(CStr::as_ptr));
                 let device_info = vk::DeviceCreateInfo::default()
                     .queue_create_infos(&queue_info)
                     .enabled_extension_names(&extensions);
@@ -372,6 +377,7 @@ impl VulkanPresenter {
         log::info!("Vulkan on {}{sharing}", name.to_string_lossy());
 
         let swapchain_device = ash::khr::swapchain::Device::new(&instance, &device);
+        let timing = crate::instance::display_timing(&instance, physical_device).map(|_| ash::google::display_timing::Device::new(&instance, &device));
         let surface_format = choose_format(&surface_instance, physical_device, surface)?;
         let render_pass = create_render_pass(&device, surface_format.format)?;
 
@@ -530,6 +536,9 @@ impl VulkanPresenter {
             queue_family,
             queue,
             swapchain_device,
+            timing,
+            present_id: 0,
+            shown_at: Vec::new(),
             swapchain: vk::SwapchainKHR::null(),
             surface_format,
             extent: vk::Extent2D {
@@ -1266,13 +1275,28 @@ impl VulkanPresenter {
 
         let swapchains = [self.swapchain];
         let indices = [image_index];
-        let present = vk::PresentInfoKHR::default()
+        let mut present = vk::PresentInfoKHR::default()
             .wait_semaphores(&signal)
             .swapchains(&swapchains)
             .image_indices(&indices);
+        self.present_id = self.present_id.wrapping_add(1);
+        let times = [vk::PresentTimeGOOGLE { present_id: self.present_id, desired_present_time: 0 }];
+        let mut timed = vk::PresentTimesInfoGOOGLE::default().times(&times);
+        if self.timing.is_some() {
+            present = present.push_next(&mut timed);
+        }
         let result = unsafe { self.swapchain_device.queue_present(self.queue, &present) };
 
         self.frame = (self.frame + 1) % FRAMES_IN_FLIGHT;
+        if let Some(timing) = &self.timing {
+            // SAFETY: the swapchain in use
+            let past = unsafe { timing.get_past_presentation_timing(self.swapchain) }.unwrap_or_default();
+            // the second window's are never taken, keep them few
+            if self.shown_at.len() > 4096 {
+                self.shown_at.clear();
+            }
+            self.shown_at.extend(past.iter().map(|shown| shown.actual_present_time));
+        }
 
         match result {
             Ok(late) if !((late || suboptimal) && !self.rotated) => Ok(()),
@@ -1321,6 +1345,12 @@ impl Presenter for VulkanPresenter {
             }
         }
         Ok(())
+    }
+
+    fn take_present_times(&mut self) -> (Vec<u64>, Option<u64>) {
+        // SAFETY: the swapchain in use
+        let refresh = self.timing.as_ref().and_then(|timing| unsafe { timing.get_refresh_cycle_duration(self.swapchain) }.ok());
+        (std::mem::take(&mut self.shown_at), refresh.map(|refresh| refresh.refresh_duration))
     }
 
     fn resize(&mut self, width: u32, height: u32) {

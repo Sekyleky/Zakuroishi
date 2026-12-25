@@ -162,6 +162,17 @@ impl Pack {
         Some(Pack { hashing: config.hashing, materials, sizes })
     }
 
+    /// this pack with a later one over it, whose pictures win. how textures
+    /// are hashed stays this one's, find tries the other too.
+    pub fn under(mut self, later: Pack) -> Pack {
+        self.materials.extend(later.materials);
+        self.sizes = self.sizes.zip(later.sizes).map(|(mut sizes, more)| {
+            sizes.extend(more);
+            sizes
+        });
+        self
+    }
+
     /// the picture replacing a texture of these bytes, format and size,
     /// with rows where the texture is laid out for the hash when the pack
     /// hashes them as Citra did. the hash pack.json does not ask for is
@@ -1009,6 +1020,23 @@ mod tests {
             let data: Vec<u8> = (0..64 * 48 * format.bits_per_pixel() as usize / 8).map(|_| next_byte(&mut state)).collect();
             assert_eq!(hash(Hashing::Rows, &data, format, 64, 48, &mut rows), Some(before), "64x48 {format:?}");
         }
+    }
+
+    #[test]
+    fn a_later_pack_wins() {
+        let top = std::env::temp_dir().join(format!("zakuro-pack-over-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        for (dir, names) in [("a", &[1u64, 2][..]), ("b", &[2, 3])] {
+            std::fs::create_dir_all(top.join(dir)).unwrap();
+            for name in names {
+                write_png(&top.join(dir).join(format!("tex1_8x8_{name:016X}_12.png")), 1, 1, &[1, 2, 3, 255]);
+            }
+        }
+        let pack = Pack::open(&top.join("a")).unwrap().under(Pack::open(&top.join("b")).unwrap());
+        assert_eq!(pack.materials.len(), 3);
+        assert!(pack.materials[&2].path.starts_with(top.join("b")));
+        assert!(pack.materials[&1].path.starts_with(top.join("a")));
+        std::fs::remove_dir_all(top).unwrap();
     }
 
     /// how long a lookup takes, in a pack of ETC1 pictures at 256 and 512

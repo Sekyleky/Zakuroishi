@@ -64,7 +64,7 @@ final class SettingsTransfer {
                 Map<String, String> staged = new LinkedHashMap<>();
                 for (Map.Entry<String, Object> binding : object(game.get("controller_bindings"), "controller_bindings").entrySet()) {
                     String code = binding.getKey();
-                    if (!code.matches("[0-9]{1,4}") || Integer.parseInt(code) > 1024 || !(binding.getValue() instanceof String)
+                    if (!ButtonChord.valid(code) || !(binding.getValue() instanceof String)
                             || !Arrays.asList(GameSettings.BINDING_TARGETS).contains(binding.getValue()))
                         throw new IllegalArgumentException("Invalid controller mapping " + code);
                     staged.put(code, (String) binding.getValue());

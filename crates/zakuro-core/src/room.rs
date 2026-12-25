@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -231,7 +231,13 @@ fn tidy(game: &str) -> String {
 impl Server {
     /// opens a room on port, 0 for any free one, for up to most members.
     pub fn start(port: u16, name: &str, password: &str, most: usize) -> std::io::Result<Server> {
-        let listener = TcpListener::bind(("0.0.0.0", port))?;
+        Server::start_on(Ipv4Addr::UNSPECIFIED, port, name, password, most)
+    }
+
+    /// start on one address only. tests use the loopback one, which no
+    /// firewall asks about.
+    pub fn start_on(ip: Ipv4Addr, port: u16, name: &str, password: &str, most: usize) -> std::io::Result<Server> {
+        let listener = TcpListener::bind((ip, port))?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -287,14 +293,33 @@ impl Drop for Server {
     }
 }
 
+/// a stream read with one deadline for all of it: a read timeout alone starts
+/// again with every byte that comes.
+struct Until<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Read for Until<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        let mut stream = self.stream;
+        stream.read(buffer)
+    }
+}
+
 /// a member's time in the room, from its hello to its leaving.
 fn seat(mut stream: TcpStream, address: String, seats: &Arc<Mutex<Seats>>, stop: &AtomicBool, unseated: Unseated) {
     // on Windows a stream takes the listener's not blocking, and the member
     // would be gone at the first read with nothing to read yet
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(PATIENCE));
-    let Ok(ToRoom::Hello { version, nickname, password }) = read(&mut stream) else { return };
+    let hello = read(&mut Until { stream: &stream, deadline: Instant::now() + PATIENCE });
+    let Ok(ToRoom::Hello { version, nickname, password }) = hello else { return };
     drop(unseated);
     let _ = stream.set_read_timeout(None);
     let _ = stream.set_write_timeout(Some(STALL));
@@ -547,6 +572,11 @@ impl Link {
         let _ = self.outbox.send(ToRoom::Packet { to, body });
     }
 
+    /// who is in the room, none before its first list came.
+    pub fn members(&self) -> Vec<Mac> {
+        self.shared.members.lock().map(|members| members.iter().map(|member| member.mac).collect()).unwrap_or_default()
+    }
+
     /// what came since the last call, and from whom.
     pub fn receive(&self) -> Vec<(Mac, Vec<u8>)> {
         self.shared.inbox.lock().map(|mut inbox| inbox.drain(..).collect()).unwrap_or_default()
@@ -594,7 +624,7 @@ mod tests {
     /// what one sends to the other or to everyone reaches the other only.
     #[test]
     fn a_room_passes_packets_between_members() {
-        let server = Server::start(0, "test", "", 4).unwrap();
+        let server = Server::start_on(Ipv4Addr::LOCALHOST, 0, "test", "", 4).unwrap();
         let address = format!("127.0.0.1:{}", server.port());
         let first = Connection::join(&address, "first", "").unwrap();
         let second = Connection::join(&address, "second", "").unwrap();
@@ -657,7 +687,7 @@ mod tests {
     /// members still reaches everyone.
     #[test]
     fn long_names_do_not_break_the_room() {
-        let server = Server::start(0, "test", "", 4).unwrap();
+        let server = Server::start_on(Ipv4Addr::LOCALHOST, 0, "test", "", 4).unwrap();
         let address = format!("127.0.0.1:{}", server.port());
         assert!(Connection::join(&address, &"n".repeat(NICKNAME_LIMIT + 1), "").is_err());
         assert!(Connection::join(&address, "bell\u{7}", "").is_err());
@@ -676,7 +706,7 @@ mod tests {
     /// a member that never reads is let go, and the room keeps taking others.
     #[test]
     fn a_member_that_never_reads_does_not_freeze_the_room() {
-        let server = Server::start(0, "test", "", 4).unwrap();
+        let server = Server::start_on(Ipv4Addr::LOCALHOST, 0, "test", "", 4).unwrap();
         let address = format!("127.0.0.1:{}", server.port());
         let _stuck = raw_member(&address, "stuck");
         let sender = Connection::join(&address, "sender", "").unwrap();
@@ -696,7 +726,7 @@ mod tests {
     /// a member that takes a little now and then does not hold up others.
     #[test]
     fn a_member_that_reads_slowly_does_not_hold_up_the_room() {
-        let server = Server::start(0, "test", "", 4).unwrap();
+        let server = Server::start_on(Ipv4Addr::LOCALHOST, 0, "test", "", 4).unwrap();
         let address = format!("127.0.0.1:{}", server.port());
         let mut slow = raw_member(&address, "slow");
         let done = Arc::new(AtomicBool::new(false));
@@ -732,7 +762,7 @@ mod tests {
     /// member that reads.
     #[test]
     fn a_burst_of_small_packets_all_arrives() {
-        let server = Server::start(0, "test", "", 4).unwrap();
+        let server = Server::start_on(Ipv4Addr::LOCALHOST, 0, "test", "", 4).unwrap();
         let address = format!("127.0.0.1:{}", server.port());
         let receiver = Connection::join(&address, "receiver", "").unwrap();
         let sender = Connection::join(&address, "sender", "").unwrap();
@@ -750,7 +780,7 @@ mod tests {
     /// is, reaches a slow but steady reader whole and in order.
     #[test]
     fn a_large_transfer_to_a_slow_member_arrives_whole() {
-        let server = Server::start(0, "test", "", 4).unwrap();
+        let server = Server::start_on(Ipv4Addr::LOCALHOST, 0, "test", "", 4).unwrap();
         let address = format!("127.0.0.1:{}", server.port());
         let mut slow = raw_member(&address, "slow");
         let sender = Connection::join(&address, "sender", "").unwrap();
@@ -773,7 +803,7 @@ mod tests {
     /// a sender waiting on a full member holds up nobody else.
     #[test]
     fn a_waiting_sender_does_not_hold_up_the_room() {
-        let server = Server::start(0, "test", "", 4).unwrap();
+        let server = Server::start_on(Ipv4Addr::LOCALHOST, 0, "test", "", 4).unwrap();
         let address = format!("127.0.0.1:{}", server.port());
         let _full = raw_member(&address, "full");
         let to = server.members()[0].mac;
@@ -801,7 +831,7 @@ mod tests {
     /// rest closed at once, and a member gets in once they are gone.
     #[test]
     fn silent_connections_are_capped() {
-        let server = Server::start(0, "test", "", 4).unwrap();
+        let server = Server::start_on(Ipv4Addr::LOCALHOST, 0, "test", "", 4).unwrap();
         let address = format!("127.0.0.1:{}", server.port());
         let started = std::time::Instant::now();
         let silent: Vec<TcpStream> = (0..80).map(|_| TcpStream::connect(&address).unwrap()).collect();
@@ -821,10 +851,37 @@ mod tests {
         assert!(until(|| Connection::join(&address, "member", "").is_ok()));
     }
 
+    /// a hello sent a byte at a time has one deadline, so that such
+    /// connections cannot hold the places of those still joining.
+    #[test]
+    fn trickled_hellos_do_not_keep_others_out() {
+        let server = Server::start_on(Ipv4Addr::LOCALHOST, 0, "test", "", 4).unwrap();
+        let address = format!("127.0.0.1:{}", server.port());
+        let mut slow: Vec<TcpStream> = (0..UNSEATED_LIMIT).map(|_| TcpStream::connect(&address).unwrap()).collect();
+        for stream in &mut slow {
+            stream.write_all(&1000u32.to_le_bytes()).unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let trickle = std::thread::spawn(move || {
+            while !stopping.load(Ordering::Relaxed) {
+                for stream in &mut slow {
+                    let _ = stream.write_all(&[0]);
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+        std::thread::sleep(PATIENCE + Duration::from_secs(1));
+        let joined = Connection::join(&address, "member", "");
+        stop.store(true, Ordering::Relaxed);
+        trickle.join().unwrap();
+        assert!(joined.is_ok(), "{:?}", joined.err());
+    }
+
     /// what a console does not take is kept up to INBOX_LIMIT, the newest.
     #[test]
     fn the_inbox_is_capped_by_size() {
-        let server = Server::start(0, "test", "", 4).unwrap();
+        let server = Server::start_on(Ipv4Addr::LOCALHOST, 0, "test", "", 4).unwrap();
         let address = format!("127.0.0.1:{}", server.port());
         let receiver = Connection::join(&address, "receiver", "").unwrap();
         let sender = Connection::join(&address, "sender", "").unwrap();

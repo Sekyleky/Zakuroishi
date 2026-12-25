@@ -32,8 +32,8 @@ pub enum Command {
     /// Clips: 0 starts or stops recording, 1 saves the last moments, 2 stops playback, 3 is its next speed,
     /// 4 starts or stops recording a video, 5 stops saving a clip as one.
     Clip(u8),
-    /// one step back.
-    Rewind,
+    /// zero is one immediate step; otherwise the quick menu's chosen seconds.
+    Rewind(u32),
 }
 use crate::input::VirtualInput;
 use crate::settings::TouchBindings;
@@ -57,6 +57,10 @@ struct State {
     clip: Option<String>,
     /// the clip picked to save as a video.
     export: Option<String>,
+    /// the quick menu's normal speed, applied by the running emulation loop.
+    speed_limit: Option<u32>,
+    /// changed live settings as JSON, in the order Java sent them.
+    live_settings: Vec<String>,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     commands: VecDeque::new(),
@@ -79,6 +83,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     touch_bindings: None,
     clip: None,
     export: None,
+    speed_limit: None,
+    live_settings: Vec::new(),
 });
 
 pub struct Session;
@@ -92,6 +98,8 @@ impl Session {
         state.touch_bindings = None;
         state.clip = None;
         state.export = None;
+        state.speed_limit = None;
+        state.live_settings.clear();
         Self
     }
 }
@@ -105,6 +113,7 @@ impl Drop for Session {
         state.console = None;
         state.input = VirtualInput::default();
         state.commands.clear();
+        state.speed_limit = None;
     }
 }
 pub fn pending() -> Vec<Command> {
@@ -227,6 +236,19 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeTouchBindings(mu
         STATE.lock().unwrap_or_else(|e| e.into_inner()).touch_bindings = Some(bindings);
     }
 }
+pub fn live_settings() -> Vec<String> {
+    std::mem::take(&mut STATE.lock().unwrap_or_else(|e| e.into_inner()).live_settings)
+}
+/// The GameSettings.LIVE keys that changed, for the running game, see Advanced::apply_live.
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativeLiveSettings(mut env: JNIEnv<'_>, _: JObject<'_>, json: JString<'_>) {
+    let json: String = env.get_string(&json).map(Into::into).unwrap_or_default();
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.live_settings.push(json);
+    if let Some(waker) = &state.waker {
+        waker.wake();
+    }
+}
 pub fn clip_picked() -> Option<String> {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).clip.take()
 }
@@ -270,20 +292,12 @@ fn decode(command: i32) -> Option<Command> {
         11 => Command::CycleLayout,
         12 => Command::Screenshot,
         13 if slot <= 5 => Command::Clip(slot),
-        14 => Command::Rewind,
+        14 => Command::Rewind(0),
         15 if slot == 0 => Command::SaveResume,
         _ => return None,
     })
 }
-#[no_mangle]
-pub extern "system" fn Java_io_github_zakuro_android_Game_nativeCommand(
-    _: JNIEnv<'_>,
-    _: JObject<'_>,
-    command: jint,
-) {
-    let Some(command) = decode(command) else {
-        return;
-    };
+fn push(command: Command) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if state.commands.len() >= 32 {
         state.commands.pop_front();
@@ -292,6 +306,39 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeCommand(
     if let Some(waker) = &state.waker {
         waker.wake();
     }
+}
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativeCommand(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    command: jint,
+) {
+    if let Some(command) = decode(command) {
+        push(command);
+    }
+}
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativeRewind(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    seconds: jint,
+) {
+    push(Command::Rewind(seconds.clamp(1, 60) as u32));
+}
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativeSpeedLimit(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    percent: jint,
+) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.speed_limit = Some(percent.clamp(0, 400) as u32);
+    if let Some(waker) = &state.waker {
+        waker.wake();
+    }
+}
+pub fn speed_limit() -> Option<u32> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).speed_limit.take()
 }
 #[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_Game_nativeTouch(
@@ -418,7 +465,7 @@ mod tests {
         assert!(matches!(decode(2 | 9 << 4), Some(Command::Load(9))));
         assert!(decode(1 | 10 << 4).is_none() && decode(15 | 1 << 4).is_none() && matches!(decode(15), Some(Command::SaveResume)) && decode(-1).is_none());
         assert!(matches!(decode(13), Some(Command::Clip(0))) && matches!(decode(13 | 3 << 4), Some(Command::Clip(3))));
-        assert!(matches!(decode(13 | 4 << 4), Some(Command::Clip(4))) && matches!(decode(13 | 5 << 4), Some(Command::Clip(5))) && decode(13 | 6 << 4).is_none() && matches!(decode(14), Some(Command::Rewind)));
+        assert!(matches!(decode(13 | 4 << 4), Some(Command::Clip(4))) && matches!(decode(13 | 5 << 4), Some(Command::Clip(5))) && decode(13 | 6 << 4).is_none() && matches!(decode(14), Some(Command::Rewind(0))));
         assert!(matches!(decode(11), Some(Command::CycleLayout)));
         assert!(matches!(decode(12), Some(Command::Screenshot)));
         assert!(matches!(decode(8), Some(Command::LeaveRoom)) && matches!(decode(9), Some(Command::JoinRoom)));

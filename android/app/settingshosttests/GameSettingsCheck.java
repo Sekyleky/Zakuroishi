@@ -33,6 +33,12 @@ public final class GameSettingsCheck {
                 });
         }
     }
+    private static File shaderSet(File folder, int count, int bytes) throws java.io.IOException {
+        File set = new File(folder, "new/spv" + bytes);
+        require(set.mkdirs());
+        for (int i = 0; i < count; i++) Files.write(new File(set, "s" + i + ".spv").toPath(), new byte[bytes]);
+        return set;
+    }
     public static void main(String[] args) throws Exception {
         // rows that only matter under another choice, each rule both ways; values are never touched
         Map<String,Object> shown=new HashMap<>(); shown.put("layout","custom"); shown.put("background","custom"); shown.put("picture_effect","scanlines");
@@ -48,6 +54,15 @@ public final class GameSettingsCheck {
         byte[] pe = new byte[128]; pe[0] = 'M'; pe[1] = 'Z'; pe[60] = 64; pe[64] = 'P'; pe[65] = 'E';
         require(LosslessImport.looksLikePe(pe, pe.length) && !LosslessImport.looksLikePe(pe, 66) && !LosslessImport.looksLikePe(new byte[128], 128));
         pe[60] = -1; pe[63] = -1; require(!LosslessImport.looksLikePe(pe, pe.length));
+        File appFiles = Files.createTempDirectory("lsfg").toFile(), lsfg = new File(appFiles, "lsfg"), spv = new File(lsfg, "spv");
+        require(lsfg.mkdir());
+        LosslessImport.replace(lsfg, shaderSet(lsfg, 26, 1));
+        LosslessImport.replace(lsfg, shaderSet(lsfg, 26, 2));
+        require(spv.list().length == 26 && new File(spv, "s0.spv").length() == 2 && !new File(lsfg, "spv.old").exists());
+        try { LosslessImport.replace(lsfg, shaderSet(lsfg, 25, 3)); throw new AssertionError("a short set was accepted"); } catch (java.io.IOException expected) {}
+        require(spv.list().length == 26 && new File(spv, "s0.spv").length() == 2);
+        require(spv.renameTo(new File(lsfg, "spv.old"))); LosslessImport.clean(appFiles); // a crash between the two renames
+        require(spv.list().length == 26 && new File(spv, "s0.spv").length() == 2);
         String id = "0004000000123400";
         Map<String,Object> prefs = new HashMap<>();
         prefs.put(id + ".name", "Existing title");
@@ -69,6 +84,9 @@ public final class GameSettingsCheck {
         modBuild.values.put("late_screens", true);
         require(modBuild.modsToBuild(true).equals("freecam+fps120") && modBuild.json(true, true).contains("\"native_mods\":true"));
         require(modBuild.json(true, true).contains("\"late_screens\":true") && modBuild.json(false, false).contains("\"native_mods\":false"));
+        require(GameSettings.modCodeMissing("fps60", true, false, null) && GameSettings.modCodeMissing("fps120", true, true, "fps60"));
+        require(!GameSettings.modCodeMissing("fps120+freecam", true, true, "freecam+fps120\n") && !GameSettings.modCodeMissing("fps60", true, true, null));
+        require(!GameSettings.modCodeMissing("", true, false, null) && !GameSettings.modCodeMissing("fps60", false, false, null));
         modBuild.values.put("low_power", true);
         require(modBuild.modsToBuild(false).isEmpty());
         modBuild.values.put("low_power", false);
@@ -102,6 +120,20 @@ public final class GameSettingsCheck {
         GameSettings hotkey=original.copy();
         hotkey.controllerBindings.put("107","fast_forward");
         require(hotkey.json().contains("\"107\":\"fast_forward\""));
+        require(ButtonChord.valid("96") && ButtonChord.valid("0096") && ButtonChord.valid("96+97") && !ButtonChord.valid("97+96"));
+        require(!ButtonChord.valid("96+96") && !ButtonChord.valid("96+") && !ButtonChord.valid("96+2048") && !ButtonChord.valid(""));
+        ButtonChord.Capture capture = new ButtonChord.Capture();
+        require(capture.event(97, false) == null && capture.event(96, false) == null);
+        require(capture.current().equals("97") && capture.event(96, true) == null);
+        Set<Integer> drain = capture.held();
+        require(drain.equals(Set.of(97))); // cancellation drains this release before navigation resumes
+        drain.remove(97); require(drain.isEmpty());
+        require(capture.event(97, true).equals("97")); // one button only: the first pressed
+        capture = new ButtonChord.Capture();
+        require(capture.event(96, false) == null && capture.event(96, false) == null && capture.event(96, true).equals("96"));
+        require(capture.event(96, true) == null); // an unmatched release never completes a capture
+        hotkey.controllerBindings.put("96+97", "quick_save");
+        require(hotkey.json().contains("\"96+97\":\"quick_save\""));
         GameSettings.Setting speedLimit = null;
         for (GameSettings.Setting setting : GameSettings.ALL) if (setting.key.equals("speed_limit")) speedLimit = setting;
         require(speedLimit != null && speedLimit.group.equals("Performance") && speedLimit.initial.equals(100));
@@ -147,8 +179,18 @@ public final class GameSettingsCheck {
         save.delete(); save.getParentFile().delete(); saves.delete(); state.delete(); root.delete();
         require(!fresh.flag("resume_state") && GameSettings.visible("resume_state", fresh.values) && !GameSettings.visible("resume_state", Collections.singletonMap("low_power", true)));
         require(GameSettings.visible("ambient_occlusion", fresh.values) && GameSettings.visible("field_of_view", fresh.values));
+        for (String key : new String[]{"stereo", "slider_3d", "stereo_swap"}) require(GameSettings.visible(key, fresh.values) && !GameSettings.visible(key, Collections.singletonMap("low_power", true)));
+        Map<String,Object> eyes = new HashMap<>(); eyes.put("stereo", "side_by_side"); eyes.put("slider_3d", 0f);
+        require(GameSettings.stereoDepth(eyes, false) && eyes.get("slider_3d").equals(.5f));
+        eyes.put("stereo", "off"); require(!GameSettings.stereoDepth(eyes, true) && eyes.get("slider_3d").equals(0f));
+        eyes.put("stereo", "anaglyph"); eyes.put("slider_3d", .8f); require(!GameSettings.stereoDepth(eyes, false) && eyes.get("slider_3d").equals(.8f));
+        eyes.put("stereo", "off"); require(!GameSettings.stereoDepth(eyes, false) && eyes.get("slider_3d").equals(.8f));
         for (String off : new String[]{"low_power", "hardware_renderer"}) { Map<String,Object> other = new HashMap<>(onValues); other.put(off, off.equals("low_power"));
             require(!GameSettings.visible("ambient_occlusion", other) && !GameSettings.visible("occlusion_strength", other) && GameSettings.visible("field_of_view", other) == off.equals("hardware_renderer")); }
+        for (String key : new String[]{"inset_corner", "inset_size", "inset_opacity", "texture_upscale", "redraw_text", "anisotropy", "rewind", "rewind_seconds", "slow_motion_speed",
+                "room_mode", "room_address", "room_nickname", "room_name", "room_password"}) {
+            Map<String,Object> on = new HashMap<>(onValues); on.put("layout", "inset"); on.put("rewind", true); on.put("low_power", false);
+            require(GameSettings.visible(key, on)); on.put("low_power", true); require(!GameSettings.visible(key, on)); }
         persisted = kept;
         // clips: only files with the 20-byte first line are listed; length, rename and delete take the picture along
         File clips = Files.createTempDirectory("clips").toFile();
@@ -194,8 +236,8 @@ public final class GameSettingsCheck {
         require(roundtrip.controllerBindings.get("96").equals("b"));
         require(roundtrip.json().contains("\"controller_bindings\":{\"96\":\"b\"}"));
         Map<String,Object> hotkeys=new HashMap<>(persisted); // every hotkey target survives a reload, an unknown one is dropped
-        hotkeys.put(id+".advanced.controller_bindings",new HashSet<>(Arrays.asList("1=quick_save","2=quick_load","3=swap_screens","4=screenshot","5=pause_menu","6=teleport")));
-        require(GameSettings.from(hotkeys,id).controllerBindings.keySet().equals(new HashSet<>(Arrays.asList("1","2","3","4","5"))));
+        hotkeys.put(id+".advanced.controller_bindings",new HashSet<>(Arrays.asList("1=quick_save","2=quick_load","3=swap_screens","4=screenshot","5=pause_menu","6=teleport","96+97=quick_save","97+96=quick_load")));
+        require(GameSettings.from(hotkeys,id).controllerBindings.keySet().equals(new HashSet<>(Arrays.asList("1","2","3","4","5","96+97"))));
         commitOK=false;
         try { original.save(context); throw new AssertionError("Failed commit accepted"); }
         catch(IllegalStateException expected) {}

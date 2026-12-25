@@ -3,7 +3,7 @@ use crate::{
     bridge::{self, Command},
     geometry,
     input::Input,
-    pacing::{may_add_pictures, SlowWatch, emulation_rates, held_at_60, next_deadline, outruns_60, PACE_WINDOW},
+    pacing::{cadence, choose_refresh, may_add_pictures, presents_per_tick, SlowWatch, emulation_rates, held_at_60, next_deadline, outruns_60, PACE_WINDOW},
     presentation::cpu_pixels,
     platform,
     sensors::Sensors,
@@ -347,7 +347,7 @@ impl Input {
                     }
                     match key.action() {
                         // a hotkey held through a pause would otherwise fire again on its repeats
-                        KeyAction::Down if key.repeat_count() > 0 && settings.binding(code).is_some_and(|b| b.hotkey().is_some()) => {}
+                        KeyAction::Down if key.repeat_count() > 0 && settings.possible_hotkey(code) => {}
                         KeyAction::Down => {
                             self.keys.insert(code);
                             self.latched.insert(code);
@@ -590,7 +590,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     // what Game was told of clips, the step of a playback's speed, and where the clips of all games lie
     let (mut clip_told, mut clip_speed) = (0, 0);
     // the last moments being written, and their seconds
-    let mut moment: Option<(std::thread::JoinHandle<Result<std::path::PathBuf, String>>, f32)> = None;
+    let mut moment = crate::clips::Moment::default();
     let files = app.internal_data_path().ok_or("the app has no folder of its own")?;
     // the video being made, and what Game was told of it
     let (mut video, mut video_told): (Option<Filming>, _) = (None, (0, 0));
@@ -638,6 +638,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut next_present = Instant::now();
     let mut next_secondary = next_present;
     let mut panel_hz = 60.0;
+    // the panel rate the player chose and it offers, and the presents each tick made last
+    let (mut chosen_hz, mut per_tick) = (None::<f32>, 1);
     let mut stats_start = Instant::now();
     let mut stats_frames = 0u32;
     let mut predicted_frames = 0u32;
@@ -646,6 +648,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut stats_cycles = 0u64;
     // a 120 FPS patch that also runs right at 60, and the slow seconds in a row so far
     let (mut adaptive_120, mut dropped_from_120) = (false, false);
+    // a mod runs without its built code: told once, when the interpreter is seen doing the work
+    let mut mod_code_missing = false;
     let mut slow_watch = SlowWatch::default();
     let mut window_compiles = (0, 0);
     let mut next_frame = Instant::now();
@@ -678,10 +682,16 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     });
     // Benchmark window baselines: game pictures, distinct pictures, interpolation counts (between, rough, off beat).
     let (mut bench_game, mut bench_distinct, mut bench_counts) = (hud_game, hud_distinct, (0u64, 0u64, 0u64));
-    let hint_target = if emulation_interval.is_zero() { frame_time / 4 } else { emulation_interval };
-    platform::start_performance_hints(app, hint_target.as_nanos() as i64);
+    let mut bench_instructions = (0u64, 0u64);
+    platform::start_performance_hints(app, &settings, emulation_interval, frame_time);
+    if settings.raised_thread_priority {
+        platform::raise_thread_priority();
+    }
+    let mut freeze = crate::freeze::Watch::new();
     loop {
-        let active = resumed && focused && !paused && surface.is_some();
+        let filming_now = video.as_ref().is_some_and(|film| film.clip.is_some() && film.recorder.runs());
+        freeze.look(resumed && (focused || room.is_some()) && !paused && surface.is_some() && hold.is_none() && !keyboard_shown && !filming_now, system.as_ref(), &settings, launch.resolution);
+        let active = resumed && (focused || room.is_some()) && !paused && surface.is_some();
         if !active {
             slow_watch.ignore_until(Instant::now() + Duration::from_secs(5));
         }
@@ -804,9 +814,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 _ => {}
             }
             if let Some(sensors) = &mut sensors {
-                sensors.set_active(resumed && focused && !paused && settings.motion_enabled && surface.is_some());
+                sensors.set_active(resumed && (focused || room.is_some()) && !paused && settings.motion_enabled && surface.is_some());
             }
-            if !(resumed && focused && !paused && surface.is_some()) {
+            if !(resumed && (focused || room.is_some()) && !paused && surface.is_some()) {
                 benchmark_frames = 0;
                 benchmark_cycles = 0;
                 benchmark_presented = 0;
@@ -848,13 +858,18 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             }
             platform::message(app, "Left the room: it closed or the connection was lost. The game runs without local wireless.");
         }
+        freeze.at(crate::freeze::Stage::Commands);
         for command in bridge::pending() {
+            if room.is_some() && matches!(command, Command::Load(_)) {
+                platform::message(app, "Leave the room first to load a state.");
+                continue;
+            }
             if let Some(system) = &mut system {
                 system.discard_prediction()?;
                 if system.plays_clip() {
                     match command {
                         Command::Restart => stop_clip(app, system, None)?,
-                        Command::Save(_) | Command::Load(_) | Command::ReloadCheats | Command::JoinRoom | Command::Rewind | Command::Clip(0 | 1 | 4) => {
+                        Command::Save(_) | Command::Load(_) | Command::ReloadCheats | Command::JoinRoom | Command::Rewind(_) | Command::Clip(0 | 1 | 4) => {
                             platform::message(app, "Stop the clip first.");
                             continue;
                         }
@@ -893,7 +908,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                             }
                         }
                         1 if !settings.rewind => platform::message(app, "Turn on Rewind in this game's settings to save the last moments."),
-                        1 if moment.is_some() => platform::message(app, "The last moments are still being saved."),
+                        1 if moment.0.is_some() => platform::message(app, "The last moments are still being saved."),
                         1 => {
                             let id = system.title.as_ref().map_or(0, |title| title.program_id());
                             let path = crate::clips::free_name(&crate::clips::folder(&files, id), "Moment");
@@ -908,7 +923,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                                         Ok(path)
                                     };
                                     match std::thread::Builder::new().name("moment".into()).spawn(write) {
-                                        Ok(thread) => moment = Some((thread, seconds)),
+                                        Ok(thread) => moment.0 = Some((thread, seconds)),
                                         Err(error) => platform::message(app, &format!("Not saved: {error}.")),
                                     }
                                 }
@@ -941,13 +956,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     next_frame = Instant::now();
                     slow_watch.ignore_until(next_frame + Duration::from_secs(5));
                 }
-                Command::Rewind if !settings.rewind => platform::message(app, "Turn on Rewind in this game's settings."),
-                Command::Rewind => {
+                Command::Rewind(_) if !settings.rewind => platform::message(app, "Turn on Rewind in this game's settings."),
+                Command::Rewind(seconds) => {
                     let Some(system) = &mut system else {
                         platform::message(app, "Game has not started yet");
                         continue;
                     };
-                    match system.rewind() {
+                    let result = if seconds == 0 { system.rewind() } else { system.rewind_by(seconds) };
+                    match result {
                         Ok(seconds) => platform::message(app, &format!("Back {seconds:.0} s.")),
                         Err(error) => platform::message(app, &format!("Not rewound: {error}.")),
                     }
@@ -957,7 +973,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     slow_watch.ignore_until(next_frame + Duration::from_secs(5));
                 }
                 Command::Pause => {
-                    paused = true;
+                    // a local wireless room runs on under the menu: pausing would stall the others
+                    paused = room.is_none();
                     audio = None;
                     input = Input::default();
                     bridge::clear_input();
@@ -1069,10 +1086,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     if let Some(system) = system.as_mut().filter(|_| !resume) {
                         let id = system.title.as_ref().map(|title| title.program_id()).unwrap_or(0);
                         let path = crate::storage::resume_path(&launch.data, id, &state_key);
-                        let clip_playing = system.plays_clip();
                         let in_room = room.is_some() || joining.is_some();
-                        if let Err(error) = crate::storage::save_resume(&mut writer, &path, clip_playing, in_room, drawn, || system.save_state()) {
+                        if let Err(error) = crate::storage::save_resume(&mut writer, &path, in_room, drawn, || system.resume_state()) {
                             platform::message(app, &format!("Where you left off not saved: {error}"));
+                            if resumed {
+                                crate::storage::take_lost(&path);
+                            }
                         }
                         next_frame = Instant::now();
                         slow_watch.ignore_until(next_frame + Duration::from_secs(5));
@@ -1110,8 +1129,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
             }
         }
+        freeze.at(crate::freeze::Stage::Between);
         if let Some(error) = writer.error() {
             platform::message(app, &format!("Where you left off not saved: {error}"));
+            // told while the game is on the screen; otherwise the next start tells
+            if let Some(system) = system.as_ref().filter(|_| resumed) {
+                let id = system.title.as_ref().map_or(0, |title| title.program_id());
+                crate::storage::take_lost(&crate::storage::resume_path(&launch.data, id, &state_key));
+            }
         }
         if zakuro_core::services::host_archive::storage_full() {
             platform::message(app, "No space left: the game could not save. Free some storage and save again.");
@@ -1218,7 +1243,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             video_told = video_now;
             platform::video_state(app, video_now.0, video_now.1, "");
         }
-        if let Some((thread, seconds)) = moment.take_if(|(thread, _)| thread.is_finished()) {
+        if let Some((thread, seconds)) = moment.0.take_if(|(thread, _)| thread.is_finished()) {
             match thread.join().unwrap_or_else(|_| Err("it stopped halfway".into())) {
                 Ok(path) => {
                     let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -1298,7 +1323,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         if let Some(sensors) = &mut sensors {
             sensors.set_active(
-                resumed && focused && !paused && settings.motion_enabled && surface.is_some(),
+                resumed && (focused || room.is_some()) && !paused && settings.motion_enabled && surface.is_some(),
             );
         }
         if let Some(error) = failure.take() {
@@ -1307,7 +1332,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         if destroy {
             break;
         }
-        if !(resumed && focused && !paused && surface.is_some()) {
+        if !(resumed && (focused || room.is_some()) && !paused && surface.is_some()) {
             continue;
         }
         let s = surface.as_mut().unwrap();
@@ -1336,7 +1361,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 recompiled: settings.aot.then(|| launch.code.clone()),
                 require_recompiled: settings.aot,
                 new3ds: settings.new_3ds,
-                language: settings.language as u8,
+                // -1, the device's, is set below once the region is known
+                language: u8::try_from(settings.language).unwrap_or(zakuro_core::services::cfg::LANGUAGE_ENGLISH),
                 slider_3d: settings.slider_3d,
                 skip_idle_loops: settings.skip_idle_loops,
                 request_wait_idle: settings.request_wait_idle,
@@ -1371,14 +1397,19 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             }).map_err(|e| e.to_string())?;
             loaded.forget_clip_saves();
             if let Some(title) = &loaded.title {
-                crate::clips::forget_parts(&crate::clips::folder(&files, title.program_id()));
+                if crate::clips::forget_parts(&crate::clips::folder(&files, title.program_id())) {
+                    platform::message(app, "The last moments were not saved: the game was closed too soon.");
+                }
             }
-            if settings.aot && settings.native_mods && !active.state_key.is_empty() {
-                loaded.load_native_mods(&launch.code.with_file_name("mods.so"));
-            }
+            mod_code_missing = settings.aot && settings.native_mods && !active.state_key.is_empty()
+                && !loaded.load_native_mods(&launch.code.with_file_name("mods.so"));
             // Snapshots include guest code and timing. Never restore one into another patch set.
             state_key = active.state_key;
             platform::state_key(app, &state_key);
+            let id = loaded.title.as_ref().map_or(0, |title| title.program_id());
+            if crate::storage::take_lost(&crate::storage::resume_path(&launch.data, id, &state_key)) {
+                platform::message(app, "Where you left off could not be saved last time.");
+            }
             (adaptive_120, dropped_from_120) = (active.high_refresh && active.adaptive_step, false);
             slow_watch = SlowWatch::default();
             if active.high_refresh {
@@ -1401,6 +1432,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             }
             if settings.region >= 0 {
                 loaded.config.region = settings.region as u8;
+            }
+            if settings.language < 0 {
+                loaded.config.language = zakuro_core::services::cfg::language_for(&settings.device_language, loaded.config.region);
             }
             if settings.rewind {
                 log::info!("rewind on, up to {} s back", settings.rewind_seconds);
@@ -1499,8 +1533,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 settings.presentation_interval()
             };
             s.set_rate(guest_rate as f32);
-            let target = if emulation_interval.is_zero() { frame_time / 4 } else { emulation_interval };
-            platform::start_performance_hints(app, target.as_nanos() as i64);
+            let offered = platform::refresh_rates(app);
+            let needed = if settings.frame_generation && settings.frame_generation_multiplier >= 4 { 120 } else { guest_rate };
+            chosen_hz = choose_refresh(&offered, settings.wanted_refresh(), needed);
+            if let Some(hz) = chosen_hz {
+                platform::prefer_refresh(app, hz);
+            }
+            log::info!("display: rates offered {offered:?}, asked {:?}, chosen {chosen_hz:?}, now {:.2} Hz", settings.wanted_refresh(), platform::refresh_hz(app));
+            platform::start_performance_hints(app, &settings, emulation_interval, frame_time);
             // Built here, not at the first picture: the build takes ~0.5 s on the presenting thread.
             // A top picture of another size rebuilds it there.
             // ponytail: stereo 3D is not known at load time, so a 3D game may still prebuild a graph it never uses.
@@ -1554,6 +1594,32 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         if system.gpu.interpolates() != interpolate {
             system.set_interpolation(interpolate);
         }
+        for json in bridge::live_settings() {
+            if !settings.apply_live(&json) {
+                continue;
+            }
+            display_paced = system.guest_refresh_rate() == 60 && effective_speed == 100 && settings.frame_cap == 60;
+            present_interval = if system.guest_refresh_rate() == 120 && settings.frame_cap == 60 {
+                Duration::from_secs_f64(1.0 / 120.0)
+            } else {
+                settings.presentation_interval()
+            };
+            next_present = Instant::now();
+            next_secondary = next_present;
+            let shader = json.contains("\"picture_effect\"") || json.contains("\"custom_shader\"");
+            s.configure(&main_view(&settings, second.is_some()));
+            if shader {
+                s.load_picture_shader(app);
+            }
+            if let Some(external) = &mut second {
+                external.configure(&geometry::display(&settings, true, true));
+                if shader {
+                    external.load_picture_shader(app);
+                }
+            }
+            input.state.touch = None;
+            input.finger = None;
+        }
         if let Some(bindings) = bridge::touch_bindings() {
             input.set_touch_bindings(&mut settings.touch_bindings, bindings);
         }
@@ -1563,11 +1629,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             platform::hotkey(app, hotkey);
         }
         if let Some(on) = input.toggle_fast_forward(&settings, &virtual_input).filter(|_| !system.plays_clip()) {
-            platform::message(app, if on { "Fast-forward on" } else { "Fast-forward off" });
+            platform::message(app, if room.is_some() { "Speed stays 100% in a local wireless room." } else if on { "Fast-forward on" } else { "Fast-forward off" });
         }
         // the clip a video is made of plays as fast as it can and without sound
         let filming = video.as_ref().is_some_and(|film| film.clip.is_some() && film.recorder.runs());
-        let speed = if filming { 0 } else if system.plays_clip() { crate::clips::SPEEDS[clip_speed] } else { input.speed(&settings, &virtual_input) };
+        if let Some(speed) = bridge::speed_limit() {
+            settings.speed_limit = speed as i32;
+        }
+        let speed = if filming { 0 } else if system.plays_clip() { crate::clips::SPEEDS[clip_speed] } else if room.is_some() { 100 } else { input.speed(&settings, &virtual_input) };
         if speed != effective_speed {
             effective_speed = speed;
             slow_watch.ignore_until(Instant::now());
@@ -1576,8 +1645,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             emulation_interval = paced.emulation_interval(frame_time);
             display_paced = system.guest_refresh_rate() == 60 && speed == 100 && settings.frame_cap == 60;
             next_frame = Instant::now();
-            let target = if emulation_interval.is_zero() { frame_time / 4 } else { emulation_interval };
-            platform::start_performance_hints(app, target.as_nanos() as i64);
+            platform::start_performance_hints(app, &settings, emulation_interval, frame_time);
             log::info!("Fast-forward speed changed: {}%", speed);
         }
         // with two displays each shows its screen, nothing to enlarge
@@ -1602,11 +1670,13 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             predicted_frames = 0;
             if option_env!("ZAKURO_QA_TRACE").is_some() { qa_prediction_counts = [0; 4]; }
             benchmark_start = Instant::now();
+            bench_instructions = system.instruction_counts();
         }
         let core_start = Instant::now();
         for part in &zakuro_gpu::FRAME_NS {
             part.store(0, std::sync::atomic::Ordering::Relaxed);
         }
+        freeze.at(crate::freeze::Stage::Emulating);
         let (outcome, cycles) = system.advance_frame(configured)?;
         let sound = system.take_audio();
         if let Some(film) = &mut video {
@@ -1647,7 +1717,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         core_time += work;
         // Emulation work only: under FIFO the present below includes the vsync wait,
         // which would read as a full 16.7 ms frame and over-boost the clocks.
-        platform::report_frame(app, work.as_nanos() as i64);
+        platform::report_frame(app, &settings, emulation_interval, work.as_nanos() as i64);
         worst_core = worst_core.max(core_start.elapsed());
         if audio.as_ref().is_some_and(Audio::disconnected) {
             audio = None;
@@ -1687,7 +1757,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             drawn = true;
             platform::game_drawn(app);
         }
-        if resume && drawn {
+        // a game that writes its save as it boots keeps the spot waiting
+        if resume && drawn && !system.saving() {
             resume = false;
             let id = system.title.as_ref().map(|title| title.program_id()).unwrap_or(0);
             let path = crate::storage::resume_path(&launch.data, id, &state_key);
@@ -1709,7 +1780,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let generating = settings.frame_generation && !dropped_from_120 && !failed && display_paced && s.shared && settings.frame_cap == 60;
         let generation = frame_generation.as_ref().filter(|_| generating);
         s.presenter.set_frame_generation(generation);
-        s.set_rate(generation.map_or(system.guest_refresh_rate() as f32, |options| options.per_tick() as f32 * 60.0));
+        s.set_rate(generation.map_or(system.guest_refresh_rate() as f32, |options| options.per_tick() as f32 * 60.0).max(chosen_hz.unwrap_or(0.0)));
         s.presenter.set_vsync((settings.vsync_pacing || generating) && display_paced);
         s.presenter.set_short_queue(settings.short_vsync_queue);
         let vsync = s.presenter.waits_for_display() && display_paced;
@@ -1720,18 +1791,22 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         } else {
             present_interval
         };
+        freeze.at(crate::freeze::Stage::Presenting);
         if vsync || present_start >= next_present {
-            match s.present(
-                system,
-                (settings.right_stick == RightStick::Cursor).then_some(input.cursor),
-            ) {
-                Ok(()) => {
-                    let extra = framegen::EXTRA_PRESENTS.swap(0, std::sync::atomic::Ordering::Relaxed) as u32;
-                    stats_frames += 1 + extra;
-                    benchmark_presented += 1 + extra;
-                },
-                Err(PresentError::OutOfDate) => {}
-                Err(e) => return Err(e.to_string()),
+            per_tick = presents_per_tick(chosen_hz, panel_hz, system.guest_refresh_rate(), vsync, generating);
+            for _ in 0..per_tick {
+                match s.present(
+                    system,
+                    (settings.right_stick == RightStick::Cursor).then_some(input.cursor),
+                ) {
+                    Ok(()) => {
+                        let extra = framegen::EXTRA_PRESENTS.swap(0, std::sync::atomic::Ordering::Relaxed) as u32;
+                        stats_frames += 1 + extra;
+                        benchmark_presented += 1 + extra;
+                    },
+                    Err(PresentError::OutOfDate) => {}
+                    Err(e) => return Err(e.to_string()),
+                }
             }
             // A slower touch display must not cap the main screen at 60 Hz.
             let limit_second = system.guest_refresh_rate() == 120
@@ -1785,7 +1860,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         benchmark_frames += 1;
         if stats_start.elapsed() >= Duration::from_secs(1) {
             platform::avoid_slow_cores();
-            if system.guest_refresh_rate() == 120 {
+            if system.guest_refresh_rate() == 120 || chosen_hz.is_some() {
                 panel_hz = f64::from(platform::refresh_hz(app));
             }
             let (window_start, elapsed) = (stats_start, stats_start.elapsed());
@@ -1798,19 +1873,17 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             let distinct = pictures_shown();
             let distinct_fps = distinct.wrapping_sub(hud_distinct) as f64 / elapsed.as_secs_f64();
             hud_distinct = distinct;
-            if settings.show_fps {
-                let now = compiles();
-                let new = now.0.wrapping_sub(hud_compiles.0) + now.1.wrapping_sub(hud_compiles.1);
-                hud_compiles = now;
-                platform::stats(
-                    app,
-                    &format!(
-                        "{:.1} FPS ({:.0}%) | {:.0} game | {:.0} distinct | {:.1} shown\nemu {:.1} ms | worst {:.1} ms | {} slow | {} compiles",
-                        fps, speed, game_fps, distinct_fps, f64::from(stats_frames) / elapsed.as_secs_f64(),
-                        hud_work.as_secs_f64() * 1000.0 / f64::from(hud_frames.max(1)), hud_worst.as_secs_f64() * 1000.0, hud_slow, new
-                    ),
-                );
-            }
+            let now = compiles();
+            let new = now.0.wrapping_sub(hud_compiles.0) + now.1.wrapping_sub(hud_compiles.1);
+            hud_compiles = now;
+            platform::stats(
+                app,
+                &format!(
+                    "{:.1} FPS ({:.0}%) | {:.0} game | {:.0} distinct | {:.1} shown\nemu {:.1} ms | worst {:.1} ms | {} slow | {} compiles",
+                    fps, speed, game_fps, distinct_fps, f64::from(stats_frames) / elapsed.as_secs_f64(),
+                    hud_work.as_secs_f64() * 1000.0 / f64::from(hud_frames.max(1)), hud_worst.as_secs_f64() * 1000.0, hud_slow, new
+                ),
+            );
             (hud_work, hud_worst, hud_frames, hud_slow) = (Duration::ZERO, Duration::ZERO, 0, 0);
             stats_frames = 0;
             stats_cycles = 0;
@@ -1828,8 +1901,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 display_paced = effective_speed == 100 && settings.frame_cap == 60;
                 present_interval = settings.presentation_interval();
                 next_frame = Instant::now();
-                let target = if emulation_interval.is_zero() { frame_time / 4 } else { emulation_interval };
-                platform::start_performance_hints(app, target.as_nanos() as i64);
+                platform::start_performance_hints(app, &settings, emulation_interval, frame_time);
                 platform::message(app, "Running at 60 FPS to keep full speed. 120 FPS returns at the next start.");
                 log::info!("120 FPS dropped to 60 at speed_percent={speed:.1}");
             }
@@ -1856,8 +1928,17 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             let bench_game_fps = game_now.wrapping_sub(bench_game) as f64 / elapsed;
             let bench_distinct_fps = distinct_now.wrapping_sub(bench_distinct) as f64 / elapsed;
             let counts = system.interpolation_counts();
+            let (shown_at, refresh_ns) = s.presenter.take_present_times();
+            let refresh_ms = refresh_ns.map_or(1000.0 / panel_hz, |ns| ns as f64 / 1e6);
+            let ticks = frame_time.as_secs_f64() * 1000.0;
+            let held = cadence(&shown_at, refresh_ms, ticks * 300.0 / f64::from(benchmark_presented.max(1)));
             let fg = framegen::take_stats();
-            log::info!("benchmark frames=300 fps={:.2} speed_percent={:.1} presented_fps={:.2} speed_limit={} core_ms={:.3} present_ms={:.3} worst_core_ms={:.1} worst_frame_ms={:.1} slow={} vsync={} cpu_top={} cpu_bottom={} resolution={} textures={} shared={} gpu_waits={:.2} gpu_wait_ms={:.3} readbacks={:.2} readback_ms={:.3} wb[sync={} fill={} rows={} read={} flush={} pic={} room={}] audio_queue_ms={:.0} audio_underruns={} short_presses={} game_fps={:.2} distinct_fps={:.2} between={} rough={} off_beat={} fg_gpu_ms={:.2} fg_cpu_ms={:.2} fg_passes={}",
+            let interpreted_pct = zakuro_core::interpreted_percent(bench_instructions, system.instruction_counts());
+            if crate::pacing::mod_code_note(mod_code_missing, interpreted_pct) {
+                mod_code_missing = false;
+                platform::message(app, "This mod runs slowly until its code is built. Exit the game, then: Settings > Mods > Build mod code.");
+            }
+            log::info!("benchmark frames=300 fps={:.2} speed_percent={:.1} presented_fps={:.2} speed_limit={} core_ms={:.3} present_ms={:.3} worst_core_ms={:.1} worst_frame_ms={:.1} slow={} vsync={} cpu_top={} cpu_bottom={} resolution={} textures={} shared={} gpu_waits={:.2} gpu_wait_ms={:.3} readbacks={:.2} readback_ms={:.3} wb[sync={} fill={} rows={} read={} flush={} pic={} room={}] audio_queue_ms={:.0} audio_underruns={} short_presses={} game_fps={:.2} distinct_fps={:.2} between={} rough={} off_beat={} fg_gpu_ms={:.2} fg_cpu_ms={:.2} fg_passes={} interpreted_pct={:.2} refresh_ms={:.3} held_p50_ms={:.2} held_p95_ms={:.2} held_max_ms={:.2} on_time_pct={:.1}",
                 fps, speed,
                 f64::from(benchmark_presented) / elapsed, effective_speed,
                 core_time.as_secs_f64() * 1000.0 / 300.0,
@@ -1865,7 +1946,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 slow_frames, vsync, CPU_SCREENS[0].swap(0, std::sync::atomic::Ordering::Relaxed), CPU_SCREENS[1].swap(0, std::sync::atomic::Ordering::Relaxed), launch.resolution, launch.texture_packs, s.shared,
                 waits.0 as f64 / 300.0, waits.1.as_secs_f64() * 1000.0 / 300.0, waits.2 as f64 / 300.0, waits.3.as_secs_f64() * 1000.0 / 300.0,
                 ms(0), ms(1), ms(2), ms(3), ms(4), ms(5), ms(6), audio_ms, underruns, short_presses,
-                bench_game_fps, bench_distinct_fps, counts.0.saturating_sub(bench_counts.0), counts.1.saturating_sub(bench_counts.1), counts.2.saturating_sub(bench_counts.2), fg.0, fg.1, fg.2);
+                bench_game_fps, bench_distinct_fps, counts.0.saturating_sub(bench_counts.0), counts.1.saturating_sub(bench_counts.1), counts.2.saturating_sub(bench_counts.2), fg.0, fg.1, fg.2, interpreted_pct, refresh_ms, held.0, held.1, held.2, held.3);
             (bench_game, bench_distinct, bench_counts) = (game_now, distinct_now, counts);
             (worst_core, worst_frame, slow_frames) = (Duration::ZERO, Duration::ZERO, 0);
             benchmark_frames = 0;
@@ -1881,6 +1962,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             pace_frames += 1;
             if pace_frames == PACE_WINDOW {
                 panel_outruns_60 |= outruns_60(pace_frames, pace_since.elapsed());
+                // two presents a tick on a panel that in fact runs at 60 would halve the game
+                if per_tick > 1 && held_at_60(pace_frames, pace_since.elapsed()) {
+                    chosen_hz = None;
+                    log::info!("display: the panel does not keep 120 Hz, one present a tick");
+                }
                 if settings.frame_generation && held_at_60(pace_frames, pace_since.elapsed()) {
                     if let Some(options) = frame_generation.as_mut().filter(|options| options.multiplier == 4) {
                         options.multiplier = 2;
@@ -1892,7 +1978,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         } else {
             (pace_since, pace_frames, panel_outruns_60) = (Instant::now(), 0, false);
         }
-        let step = if !vsync { emulation_interval } else { Duration::from_secs_f64(1.0 / if panel_outruns_60 { 60.0 } else { 61.0 }) };
+        // with two presents a tick FIFO paces, the timer stays a ceiling above it
+        let step = if !vsync { emulation_interval } else { Duration::from_secs_f64(1.0 / if panel_outruns_60 && per_tick == 1 { 60.0 } else { 61.0 }) };
         next_frame = next_deadline(next_frame, Instant::now(), step);
     }
     Ok(())

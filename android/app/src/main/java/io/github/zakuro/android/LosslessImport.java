@@ -22,8 +22,34 @@ final class LosslessImport {
         String[] shaders = new File(files, "lsfg/spv").list((folder, name) -> name.endsWith(".spv"));
         return shaders != null && shaders.length == SHADERS;
     }
-    /** A crash during translation can leave the copy behind; the next launch removes it. */
-    static void clean(File files) { new File(files, "lsfg/Lossless.dll").delete(); }
+    /** A crash during an import can leave the copy behind, or the old shaders moved aside; the next launch puts that right. */
+    static void clean(File files) {
+        new File(files, "lsfg/Lossless.dll").delete();
+        File spv = new File(files, "lsfg/spv");
+        if (!spv.exists()) new File(files, "lsfg/spv.old").renameTo(spv);
+    }
+
+    /** Swaps a whole new set of shaders in. Anything less than a whole set leaves the old one alone. */
+    static void replace(File folder, File fresh) throws IOException {
+        File spv = new File(folder, "spv"), old = new File(folder, "spv.old");
+        File[] shaders = fresh.listFiles((in, name) -> name.endsWith(".spv"));
+        int whole = 0;
+        if (shaders != null) for (File shader : shaders) if (shader.length() > 0) whole++;
+        if (whole != SHADERS) throw new IOException("Only " + whole + " of " + SHADERS + " shaders were translated. Shaders already imported are unchanged.");
+        if (!spv.exists()) old.renameTo(spv);
+        delete(old);
+        if (spv.exists() && !spv.renameTo(old)) throw new IOException("Cannot store the new shaders. Shaders already imported are unchanged.");
+        if (!fresh.renameTo(spv)) {
+            old.renameTo(spv);
+            throw new IOException("Cannot store the new shaders. Shaders already imported are unchanged.");
+        }
+        delete(old);
+    }
+    private static void delete(File file) {
+        File[] inside = file.listFiles();
+        if (inside != null) for (File child : inside) delete(child);
+        file.delete();
+    }
 
     /** DOS header and PE signature; the bridge then looks for the shader resources. */
     static boolean looksLikePe(byte[] head, int length) {
@@ -33,7 +59,7 @@ final class LosslessImport {
     }
 
     static void install(Context context, Uri uri) throws IOException {
-        File folder = new File(context.getFilesDir(), "lsfg"), dll = new File(folder, "Lossless.dll");
+        File folder = new File(context.getFilesDir(), "lsfg"), dll = new File(folder, "Lossless.dll"), fresh = new File(folder, "new");
         if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("Cannot create the app's folder for shaders.");
         try {
             try (InputStream input = context.getContentResolver().openInputStream(uri); FileOutputStream output = new FileOutputStream(dll)) {
@@ -50,10 +76,12 @@ final class LosslessImport {
             String failure;
             try {
                 System.loadLibrary("lsfg_bridge");
-                failure = translate(dll.getPath(), folder.getPath());
+                delete(fresh);
+                failure = translate(dll.getPath(), fresh.getPath());
             } catch (UnsatisfiedLinkError e) { throw new IOException("This build of the app has no frame generation.", e); }
             if (failure != null) throw new IOException("This file has no usable Lossless Scaling shaders (" + failure + "). " + NOT_IT);
-        } finally { dll.delete(); }
+            replace(folder, new File(fresh, "spv"));
+        } finally { dll.delete(); delete(fresh); }
     }
     /** Returns null, or why the shaders could not be translated. See android/third_party/lsfg/bridge.cpp. */
     private static native String translate(String dll, String folder);

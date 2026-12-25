@@ -19,6 +19,8 @@ mod game_mods;
 #[cfg(any(target_os = "android", test))]
 mod driver;
 #[cfg(any(target_os = "android", test))]
+mod freeze;
+#[cfg(any(target_os = "android", test))]
 mod geometry;
 #[cfg(any(target_os = "android", test))]
 mod input;
@@ -64,6 +66,7 @@ pub fn android_main(app: android_activity::AndroidApp) {
             }
         }
         Err(payload) => {
+            platform::save_crash_report(&app);
             let detail = payload
                 .downcast_ref::<String>()
                 .map(String::as_str)

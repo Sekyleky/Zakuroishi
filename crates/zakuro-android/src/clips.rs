@@ -14,13 +14,46 @@ pub fn free_name(folder: &Path, what: &str) -> PathBuf {
     (1u32..).map(|number| folder.join(format!("{what} {number}.clip"))).find(|path| !path.exists()).unwrap_or_default()
 }
 
-/// Drops what a moment still being written left when the app was closed.
-pub fn forget_parts(folder: &Path) {
+/// Drops what a moment still being written left when the app was closed, and says whether there
+/// was any.
+pub fn forget_parts(folder: &Path) -> bool {
+    let mut any = false;
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         if entry.path().extension().is_some_and(|extension| extension == "part") {
-            let _ = std::fs::remove_file(entry.path());
+            any |= std::fs::remove_file(entry.path()).is_ok();
         }
     }
+    any
+}
+
+/// The last moments being written and their seconds. Leaving the game waits a while for them.
+#[derive(Default)]
+pub struct Moment(pub Option<(std::thread::JoinHandle<Result<PathBuf, String>>, f32)>);
+
+impl Drop for Moment {
+    fn drop(&mut self) {
+        if let Some((thread, _)) = self.0.take() {
+            // ponytail: short enough for Android not to give up on the app; the .part left behind
+            // says at the next start that it was not enough
+            match finish_within(thread, std::time::Duration::from_secs(4)) {
+                Some(Ok(path)) => log::info!("clip: {path:?} saved while leaving"),
+                Some(Err(error)) => log::warn!("clip: the last moments were not saved: {error}"),
+                None => log::warn!("clip: the last moments were still being written"),
+            }
+        }
+    }
+}
+
+/// What a thread gave, if it ends in time.
+fn finish_within(thread: std::thread::JoinHandle<Result<PathBuf, String>>, limit: std::time::Duration) -> Option<Result<PathBuf, String>> {
+    let start = std::time::Instant::now();
+    while !thread.is_finished() {
+        if start.elapsed() >= limit {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Some(thread.join().unwrap_or_else(|_| Err("it stopped halfway".into())))
 }
 
 /// The clip a path names, only when it lies in the game's folder itself; a link out of there does not.
@@ -80,6 +113,20 @@ mod tests {
         forget_parts(&mine);
         assert!(!mine.join("Moment 1.part").exists() && mine.join("Clip 1.clip").exists());
         std::fs::remove_dir_all(files).unwrap();
+    }
+
+    #[test]
+    fn leaving_waits_for_the_last_moments_but_not_for_ever() {
+        use std::time::Duration;
+        let done = std::thread::spawn(|| Ok(PathBuf::from("a")));
+        assert_eq!(finish_within(done, Duration::from_secs(5)), Some(Ok(PathBuf::from("a"))));
+        let (send, wait) = std::sync::mpsc::channel::<()>();
+        let stuck = std::thread::spawn(move || {
+            let _ = wait.recv();
+            Err(String::new())
+        });
+        assert_eq!(finish_within(stuck, Duration::from_millis(50)), None);
+        drop(send);
     }
 
     #[test]

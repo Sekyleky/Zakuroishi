@@ -1,10 +1,16 @@
 //! What the room settings mean and what a failed room says, apart from the sockets in
 //! zakuro_core::room so the host tests reach it.
+use std::net::Ipv4Addr;
+
 use crate::settings::{Advanced, RoomMode};
 use zakuro_core::room::{Connection, Server, DEFAULT_PORT};
 
 /// a room joined (and opened here when hosting), with what to tell the player.
 pub type Joined = (Option<Server>, Connection, String);
+
+/// where a hosted room listens: every interface, in tests only the loopback
+/// one, which no firewall asks about.
+const BIND: Ipv4Addr = if cfg!(test) { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
 
 /// opens and joins the room the settings ask for, as the desktop's host_room and join_room do.
 /// Blocks up to the core's connect and answer timeouts (and the address lookup), so the runtime
@@ -17,7 +23,7 @@ pub fn open(settings: &Advanced) -> Result<Joined, String> {
         RoomMode::Join => (None, join_address(settings)?),
         RoomMode::Host => {
             let port = host_port(settings)?;
-            let server = Server::start(port, &name(settings), &settings.room_password, 16).map_err(|error| host_error(port, &error))?;
+            let server = Server::start_on(BIND, port, &name(settings), &settings.room_password, 16).map_err(|error| host_error(port, &error))?;
             let local = format!("127.0.0.1:{}", server.port());
             (Some(server), local)
         }
@@ -26,7 +32,7 @@ pub fn open(settings: &Advanced) -> Result<Joined, String> {
     let said = match &server {
         Some(server) => {
             // connecting a UDP socket sends nothing; it only picks the interface the LAN route uses
-            let ip = std::net::UdpSocket::bind("0.0.0.0:0")
+            let ip = std::net::UdpSocket::bind((BIND, 0))
                 .and_then(|socket| socket.connect("192.0.2.1:9").and_then(|_| socket.local_addr()))
                 .map_or_else(|_| "this device's address".to_owned(), |local| local.ip().to_string());
             format!("Hosting room on {ip}:{}", server.port())
@@ -181,7 +187,7 @@ mod tests {
     /// open() hosts on a free port and joins its own room, and joins another one by address
     #[test]
     fn open_hosts_and_joins_a_real_room() {
-        let free = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+        let free = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
         let host = with(&format!(r#"{{"room_mode":"host","room_address":"{free}","room_name":"Den","room_nickname":"Thor"}}"#));
         let (server, connection, said) = open(&host).unwrap();
         let server = server.unwrap();
@@ -198,7 +204,7 @@ mod tests {
     #[test]
     fn a_wrong_password_reads_as_a_hint() {
         use zakuro_core::room::{Connection, Server};
-        let server = Server::start(0, "test", "secret", 4).unwrap();
+        let server = Server::start_on(Ipv4Addr::LOCALHOST, 0, "test", "secret", 4).unwrap();
         let address = format!("127.0.0.1:{}", server.port());
         let refused = Connection::join(&address, "Thor", "nope").err().unwrap();
         assert!(join_error(&refused).contains("Check Room password"), "{refused}");

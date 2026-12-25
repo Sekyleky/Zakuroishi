@@ -27,6 +27,44 @@ pub fn region_for_product_code(product_code: &str) -> u8 {
     }
 }
 
+/// the language a console of `region` would run in on a device set to
+/// `device_tag` (a BCP 47 tag): the device's where the region offers it, else
+/// English, else the region's own.
+pub fn language_for(device_tag: &str, region: u8) -> u8 {
+    let mut parts = device_tag.split(['-', '_']);
+    let primary = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let wanted = match primary.as_str() {
+        "ja" => 0,
+        "fr" => 2,
+        "de" => 3,
+        "it" => 4,
+        "es" => 5,
+        // by the script where the tag names one, else by the country
+        "zh" => {
+            let rest: Vec<String> = parts.map(str::to_ascii_lowercase).collect();
+            let has = |part: &str| rest.iter().any(|p| p == part);
+            if has("hant") || !has("hans") && (has("tw") || has("hk") || has("mo")) { 11 } else { 6 }
+        }
+        "ko" => 7,
+        "nl" => 8,
+        "pt" => 9,
+        "ru" => 10,
+        _ => LANGUAGE_ENGLISH,
+    };
+    // the first is the region's own, for a language it does not offer
+    let offered: &[u8] = match region {
+        REGION_JAPAN => &[0],
+        REGION_USA => &[1, 2, 5, 9],
+        // Europe, and Australia which shares its consoles
+        REGION_EUROPE | 3 => &[1, 2, 3, 4, 5, 8, 9, 10],
+        4 => &[6],
+        5 => &[7],
+        6 => &[11],
+        _ => &[1],
+    };
+    if offered.contains(&wanted) { wanted } else { offered[0] }
+}
+
 /// what GenHashConsoleUnique answers for every salt, this console's hash.
 pub const CONSOLE_HASH: u64 = 0x0000_5255_3341_5A55;
 
@@ -204,6 +242,19 @@ mod tests {
     use super::*;
     use crate::kernel::ipc::Header;
     use crate::services::{handle_request, tests::system_with_thread, Target};
+
+    #[test]
+    fn the_device_language_within_the_region() {
+        for (tag, region, language) in [
+            ("fr-FR", REGION_EUROPE, 2), ("fr-CA", REGION_USA, 2), ("de-DE", REGION_USA, 1), ("de-DE", REGION_EUROPE, 3),
+            ("pt-BR", REGION_USA, 9), ("it", REGION_EUROPE, 4), ("es-ES", REGION_EUROPE, 5), ("nl-NL", REGION_EUROPE, 8),
+            ("ru-RU", 3, 10), ("ja-JP", REGION_EUROPE, 1), ("en-US", REGION_JAPAN, 0), ("zh-TW", 6, 11), ("zh-Hant-HK", 4, 6),
+            ("zh-CN", 4, 6), ("zh-Hans-TW", 4, 6), ("zh-CN", 6, 11), ("zh-TW", REGION_USA, 1), ("ko-KR", 5, 7),
+            ("ko-KR", REGION_USA, 1), ("tlh", REGION_EUROPE, 1), ("und", REGION_USA, 1), ("", REGION_EUROPE, 1), ("", REGION_JAPAN, 0),
+        ] {
+            assert_eq!(language_for(tag, region), language, "{tag:?} in region {region}");
+        }
+    }
 
     #[test]
     fn the_product_code_gives_the_region() {

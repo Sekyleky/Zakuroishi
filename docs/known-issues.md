@@ -88,7 +88,7 @@ Entries that name an older version describe the build tested at the time.
 - **A Link Between Worlds**, not installed here, so upstream's cecd change has not been run.
 - **Touch on wide layouts**, beyond one tap.
 - Other devices (only one is available for testing), other games (Ultra Moon is the main one), a Mali GPU, a panel that cannot
-  reach 120 Hz, and any `Lossless.dll` other than 3.2.2.0.
+  reach 120 Hz, and any `Lossless.dll` other than 3.2.2.0 and 3.3.0.0.
 - Code mods: only the Ocarina of Time 3D free camera was run, and not its L + R overlay.
 
 ## Known problems

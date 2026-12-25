@@ -9,19 +9,24 @@
 #include <dxbc/dxbc_reader.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <unordered_map>
 
 namespace {
 
-const std::vector<std::pair<const char*, uint32_t>> table = {
-    { "p_mipmaps", 255 }, { "p_generate", 256 },
-    { "p_alpha[0]", 290 }, { "p_alpha[1]", 291 }, { "p_alpha[2]", 292 }, { "p_alpha[3]", 293 },
-    { "p_beta[0]", 298 }, { "p_beta[1]", 299 }, { "p_beta[2]", 300 }, { "p_beta[3]", 301 }, { "p_beta[4]", 302 },
-    { "p_gamma[0]", 280 }, { "p_gamma[1]", 282 }, { "p_gamma[2]", 283 }, { "p_gamma[3]", 284 }, { "p_gamma[4]", 285 },
-    { "p_delta[0]", 280 }, { "p_delta[1]", 286 }, { "p_delta[2]", 287 }, { "p_delta[3]", 288 }, { "p_delta[4]", 289 },
-    { "p_delta[5]", 281 }, { "p_delta[6]", 294 }, { "p_delta[7]", 295 }, { "p_delta[8]", 296 }, { "p_delta[9]", 297 },
+// name, resource id, and what the graph binds to it: constant buffers, samplers, textures, storage
+// images (framegen/v3.1p_src/shaders). a DLL whose shader declares something else is refused.
+struct Entry { const char* name; uint32_t id; std::array<int, 4> layout; };
+const std::vector<Entry> table = {
+    { "p_mipmaps", 255, { 1, 1, 1, 7 } }, { "p_generate", 256, { 1, 2, 5, 1 } },
+    { "p_alpha[0]", 290, { 0, 1, 1, 1 } }, { "p_alpha[1]", 291, { 0, 1, 1, 1 } }, { "p_alpha[2]", 292, { 0, 1, 1, 2 } }, { "p_alpha[3]", 293, { 0, 1, 2, 2 } },
+    { "p_beta[0]", 298, { 0, 1, 6, 2 } }, { "p_beta[1]", 299, { 0, 1, 2, 2 } }, { "p_beta[2]", 300, { 0, 1, 2, 2 } }, { "p_beta[3]", 301, { 0, 1, 2, 2 } }, { "p_beta[4]", 302, { 1, 1, 2, 6 } },
+    { "p_gamma[0]", 280, { 1, 2, 5, 3 } }, { "p_gamma[1]", 282, { 0, 1, 3, 2 } }, { "p_gamma[2]", 283, { 0, 1, 2, 2 } }, { "p_gamma[3]", 284, { 0, 1, 2, 2 } }, { "p_gamma[4]", 285, { 1, 2, 4, 1 } },
+    { "p_delta[0]", 280, { 1, 2, 5, 3 } }, { "p_delta[1]", 286, { 0, 1, 3, 2 } }, { "p_delta[2]", 287, { 0, 1, 2, 2 } }, { "p_delta[3]", 288, { 0, 1, 2, 2 } }, { "p_delta[4]", 289, { 1, 2, 4, 1 } },
+    { "p_delta[5]", 281, { 1, 2, 6, 1 } }, { "p_delta[6]", 294, { 0, 1, 1, 1 } }, { "p_delta[7]", 295, { 0, 1, 1, 1 } }, { "p_delta[8]", 296, { 0, 1, 1, 1 } }, { "p_delta[9]", 297, { 1, 2, 2, 1 } },
 };
 
 int onResource(void* out, const peparse::resource& res) {
@@ -33,6 +38,33 @@ int onResource(void* out, const peparse::resource& res) {
 }
 
 struct Binding { uint32_t index{}; uint32_t offset{}; };
+
+// counts the declarations in a DXBC shader's code chunk. every read is bounded: the file is the user's.
+std::array<int, 4> declared(const std::vector<uint8_t>& dxbc) {
+    const auto word = [&](size_t at) {
+        uint32_t value = 0;
+        if (at + 4 <= dxbc.size()) std::memcpy(&value, dxbc.data() + at, 4);
+        return value;
+    };
+    std::array<int, 4> count{};
+    for (uint32_t i = 0; i < std::min(word(28), 64u); i++) {
+        const size_t chunk = word(32 + 4 * i);
+        if (word(chunk) != 0x58454853u && word(chunk) != 0x52444853u) // "SHEX", "SHDR"
+            continue;
+        const size_t end = std::min<size_t>(chunk + 8 + word(chunk + 4), dxbc.size());
+        for (size_t at = chunk + 16; at + 4 <= end;) {
+            const uint32_t op = word(at) & 0x7ff;
+            const uint32_t length = op == 0x35 ? word(at + 4) : (word(at) >> 24) & 0x7f; // 0x35: custom data
+            if (op == 0x59) count[0]++;
+            else if (op == 0x5a) count[1]++;
+            else if (op == 0x58 || op == 0xa1 || op == 0xa2) count[2]++;
+            else if (op >= 0x9c && op <= 0x9e) count[3]++;
+            if (length == 0) break;
+            at += size_t(4) * length;
+        }
+    }
+    return count;
+}
 
 std::vector<uint8_t> translate(const std::vector<uint8_t>& bytecode) {
     dxvk::DxbcReader reader(reinterpret_cast<const char*>(bytecode.data()), bytecode.size());
@@ -73,10 +105,12 @@ std::map<std::string, std::vector<uint8_t>> zlsfg::translateDll(const std::strin
     peparse::DestructParsedPE(dll);
 
     std::map<std::string, std::vector<uint8_t>> out;
-    for (const auto& [name, id] : table) {
+    for (const auto& [name, id, layout] : table) {
         auto found = resources.find(id);
         if (found == resources.end())
             throw std::runtime_error(std::string("shader not found: ") + name);
+        if (declared(found->second) != layout)
+            throw std::runtime_error(std::string(name) + " does not fit the graph");
         try {
             out[name] = translate(found->second);
         } catch (const dxvk::DxvkError& e) { // not a std::exception

@@ -12,6 +12,35 @@ fn spots(value: serde_json::Value) -> TouchBindings {
     }).take(64).collect()
 }
 
+fn chord_codes(chord: &str) -> Option<Vec<i32>> {
+    if chord.is_empty() || chord.len() > 39 {
+        return None;
+    }
+    let mut codes = Vec::new();
+    for part in chord.split('+') {
+        if part.is_empty() || part.len() > 4 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let code = part.parse::<i32>().ok().filter(|code| (0..=1024).contains(code))?;
+        if codes.contains(&code) || codes.len() == 8 {
+            return None;
+        }
+        codes.push(code);
+    }
+    if codes.len() > 1 {
+        codes.sort_unstable();
+        let canonical = codes.iter().map(i32::to_string).collect::<Vec<_>>().join("+");
+        if canonical != chord {
+            return None;
+        }
+    }
+    Some(codes)
+}
+
+fn valid_chord(chord: &str) -> bool {
+    chord_codes(chord).is_some()
+}
+
 /// Game.nativeTouchBindings' JSON, None when it is too long or not an object.
 pub fn parse_touch_bindings(json: &str) -> Option<TouchBindings> {
     if json.len() > 8 * 1024 {
@@ -33,6 +62,7 @@ macro_rules! choice {
         impl Default for $name { fn default() -> Self { Self::$default } }
     };
 }
+choice!(DisplayRefresh, Auto, Auto, #[serde(rename = "60")] Hz60, #[serde(rename = "120")] Hz120);
 choice!(Layout, Stacked, Stacked, SideBySide, TopOnly, BottomOnly, LargeTop, Hybrid, Custom, Inset);
 choice!(InsetCorner, TopRight, TopRight, TopLeft, BottomRight, BottomLeft);
 choice!(Filter, Smooth, Smooth, Sharp, Pixels);
@@ -170,6 +200,17 @@ impl Binding {
     }
 }
 
+pub struct ChordMatch {
+    name: String,
+    codes: Vec<i32>,
+    binding: Binding,
+}
+impl ChordMatch {
+    pub fn dispatches(&self, code: i32) -> bool {
+        self.codes.first() == Some(&code)
+    }
+}
+
 /// Highest rendering resolution, times the console's; GameSettings.MAX_RESOLUTION in Java.
 pub const MAX_RESOLUTION: u32 = 5;
 
@@ -232,6 +273,10 @@ pub struct Advanced {
     pub hardware_renderer: bool,
     pub gpu_readback: bool,
     pub late_screens: bool,
+    /// Adds the vertex helpers to Android's performance hint session.
+    pub performance_hints_helpers: bool,
+    /// Gives that session a quarter of the frame time as its target.
+    pub performance_hints_tight: bool,
     pub shader_mode: ShaderMode,
     pub shader_execution: ShaderExecution,
     pub cpu_shader_jit: bool,
@@ -252,8 +297,8 @@ pub struct Advanced {
     pub reverse_tilt_x: bool,
     pub reverse_tilt_y: bool,
     pub button_mapping: ButtonMapping,
-    /// Android keycode -> guest button; explicit bindings override the face preset.
-    pub controller_bindings: std::collections::BTreeMap<i32, Binding>,
+    /// Android keycode or canonical + joined chord -> guest button; explicit bindings override the face preset.
+    pub controller_bindings: std::collections::BTreeMap<String, Binding>,
     /// keys that touch a spot of the bottom screen while held, instead of anything else they do.
     #[serde(deserialize_with = "touch_spots")]
     pub touch_bindings: TouchBindings,
@@ -268,7 +313,10 @@ pub struct Advanced {
     pub show_fps: bool,
     /// -1 retains the loader's automatic title region.
     pub region: i32,
+    /// -1 follows device_language, see cfg::language_for.
     pub language: i32,
+    /// the device's language tag, sent with each launch; never a setting.
+    pub device_language: String,
     pub new_3ds: bool,
     pub skip_idle_loops: bool,
     #[serde(alias = "recompiled")]
@@ -292,6 +340,8 @@ pub struct Advanced {
     pub stereo: StereoMode,
     pub stereo_swap: bool,
     pub interpolate: bool,
+    /// the panel's refresh rate to ask for, Auto leaves it to Android.
+    pub display_refresh: DisplayRefresh,
     /// Pictures generated between the game's own by lsfg-vk from the user's Lossless.dll.
     pub frame_generation: bool,
     /// Pictures shown per game picture: 4 needs 120 Hz, 2 stays at 60 Hz.
@@ -340,6 +390,8 @@ pub struct Advanced {
     pub low_latency_audio: bool,
     /// a press and release between two frames still counts as pressed for one frame.
     pub latch_short_presses: bool,
+    /// nice -8 for the emulation thread and rayon's workers.
+    pub raised_thread_priority: bool,
     /// under vsync, the surface's minimum swapchain images instead of one more. Off: Turnip
     /// shows frames 57 -> 40 ms sooner, but the stock driver gains nothing and hitches more.
     pub short_vsync_queue: bool,
@@ -397,6 +449,8 @@ impl Default for Advanced {
             hardware_renderer: true,
             gpu_readback: false,
             late_screens: false,
+            performance_hints_helpers: false, // not measured on a device yet
+            performance_hints_tight: false,
             shader_mode: ShaderMode::Auto,
             shader_execution: ShaderExecution::Compiled,
             cpu_shader_jit: true,
@@ -428,7 +482,8 @@ impl Default for Advanced {
             mute: false,
             show_fps: false,
             region: -1,
-            language: 1,
+            language: -1,
+            device_language: String::new(),
             new_3ds: false,
             skip_idle_loops: true,
             low_power: false,
@@ -446,6 +501,7 @@ impl Default for Advanced {
             stereo: StereoMode::Off,
             stereo_swap: false,
             interpolate: false,
+            display_refresh: DisplayRefresh::Auto,
             frame_generation: false,
             frame_generation_multiplier: 4,
             frame_generation_flow: 100,
@@ -472,6 +528,7 @@ impl Default for Advanced {
             audio_queue_managed: true,
             low_latency_audio: false,
             latch_short_presses: true,
+            raised_thread_priority: false,
             short_vsync_queue: false,
             request_wait_idle: false,
             microphone: MicrophoneSource::Off,
@@ -529,6 +586,14 @@ impl Advanced {
             AmbientOcclusion::Off => 0,
             AmbientOcclusion::Low => 6,
             AmbientOcclusion::High => 12,
+        }
+    }
+    /// the refresh rate the player chose, none for Auto.
+    pub fn wanted_refresh(&self) -> Option<f32> {
+        match self.display_refresh {
+            DisplayRefresh::Auto => None,
+            DisplayRefresh::Hz60 => Some(60.0),
+            DisplayRefresh::Hz120 => Some(120.0),
         }
     }
     pub fn interpolate_on_main(&self, split: bool) -> bool {
@@ -599,7 +664,7 @@ impl Advanced {
         self.volume = bounded(self.volume, 0.0, 1.0, 1.0);
         self.slider_3d = bounded(self.slider_3d, 0.0, 1.0, 0.0);
         self.region = self.region.clamp(-1, 6);
-        self.language = self.language.clamp(0, 11);
+        self.language = self.language.clamp(-1, 11);
         self.speed_limit = self.speed_limit.clamp(0, 400);
         self.fast_forward_speed = self.fast_forward_speed.clamp(0, 400);
         self.frame_cap = self.frame_cap.clamp(0, 240);
@@ -608,14 +673,19 @@ impl Advanced {
         self.enhancements.truncate(64);
         self.enhancements
             .retain(|s| !s.is_empty() && s.len() <= 128);
+        // Button combinations are off: a stored one is not set here; the file keeps it.
         self.controller_bindings
-            .retain(|code, _| (0..=1024).contains(code));
+            .retain(|chord, _| !chord.contains('+') && valid_chord(chord));
     }
     pub fn binding(&self, code: i32) -> Option<Binding> {
         if self.touch_bindings.contains_key(&code) {
             return Option::None;
         }
-        if let Some(binding) = self.controller_bindings.get(&code) {
+        if let Some(binding) = self.controller_bindings.get(&code.to_string()) {
+            return Some(*binding);
+        }
+        // Older saves may have padded a single code with zeroes.
+        if let Some((_, binding)) = self.controller_bindings.iter().find(|(chord, _)| !chord.contains('+') && chord.parse::<i32>() == Ok(code)) {
             return Some(*binding);
         }
         use Binding::*;
@@ -649,6 +719,60 @@ impl Advanced {
             binding
         })
     }
+    /// Resolves independent chords, longest first. An active overlap survives partial release until all its keys are up.
+    pub fn resolve_chords(&self, down: &std::collections::BTreeSet<i32>, active: &mut std::collections::BTreeSet<String>) -> Vec<ChordMatch> {
+        active.retain(|chord| chord_codes(chord).is_some_and(|codes| codes.iter().any(|code| down.contains(code))));
+        let mut complete: Vec<(String, Vec<i32>, Binding)> = self.controller_bindings.iter().filter_map(|(chord, binding)| {
+            let codes = chord_codes(chord)?;
+            (codes.len() > 1 && codes.iter().all(|code| down.contains(code))).then(|| (chord.clone(), codes, *binding))
+        }).collect();
+        complete.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+        for (chord, codes, _) in complete {
+            let overlaps: Vec<String> = active.iter().filter(|current| chord_codes(current).is_some_and(|old| old.iter().any(|code| codes.contains(code)))).cloned().collect();
+            let upgrade = !overlaps.is_empty() && overlaps.iter().all(|current| chord_codes(current).is_some_and(|old|
+                old.len() < codes.len() && old.iter().all(|code| codes.contains(code))));
+            if overlaps.is_empty() || upgrade {
+                for old in overlaps { active.remove(&old); }
+                active.insert(chord);
+            }
+        }
+        active.iter().filter_map(|chord| {
+            let codes = chord_codes(chord)?;
+            let binding = *self.controller_bindings.get(chord)?;
+            codes.iter().all(|code| down.contains(code)).then(|| ChordMatch { name: chord.clone(), codes, binding })
+        }).collect()
+    }
+    /// Pending or shadowed chord constituents never fall through to their single/default bindings.
+    pub fn binding_resolved(&self, code: i32, resolved: &[ChordMatch]) -> Option<Binding> {
+        if self.touch_bindings.contains_key(&code) {
+            return None;
+        }
+        for chord in resolved {
+            if chord.codes.contains(&code) {
+                return chord.dispatches(code).then_some(chord.binding);
+            }
+        }
+        if self.uses_chord(code) { None } else { self.binding(code) }
+    }
+    /// Stable press-edge identity: nested chords do not share an edge merely because they share a key.
+    pub fn binding_token(&self, code: i32, resolved: &[ChordMatch]) -> Option<String> {
+        for chord in resolved {
+            if chord.dispatches(code) { return Some(chord.name.clone()); }
+        }
+        if self.uses_chord(code) || self.touch_bindings.contains_key(&code) { None } else { Some(code.to_string()) }
+    }
+    /// Constituents must reach Input even before their whole chord is down.
+    pub fn uses_chord(&self, code: i32) -> bool {
+        self.controller_bindings.keys().any(|chord| chord.contains('+') && chord_codes(chord).is_some_and(|codes| codes.contains(&code)))
+    }
+    pub fn possible_hotkey(&self, code: i32) -> bool {
+        self.binding(code).is_some_and(|b| b.hotkey().is_some()) || self.controller_bindings.iter().any(|(chord, binding)|
+            binding.hotkey().is_some() && chord.contains('+') && chord_codes(chord).is_some_and(|codes| codes.contains(&code)))
+    }
+    pub fn custom_motion_gate(&self, code: i32, down: &std::collections::BTreeSet<i32>) -> bool {
+        self.controller_bindings.iter().any(|(chord, binding)| *binding == Binding::MotionGate && chord_codes(chord).is_some_and(|codes|
+            codes.contains(&code) && (codes.len() == 1 || codes.iter().all(|key| down.contains(key)))))
+    }
     pub fn emulation_interval(&self, base: std::time::Duration) -> std::time::Duration {
         if self.speed_limit == 0 {
             std::time::Duration::ZERO
@@ -678,8 +802,48 @@ impl Advanced {
     }
 }
 
+/// What a running game takes without a restart; GameSettings.LIVE in Java, less JAVA_LIVE.
+macro_rules! live_settings {
+    ($($key:ident),* $(,)?) => {
+        impl Advanced {
+            /// Copies the listed keys the JSON object names; the rest of it, and of the running settings, stays.
+            pub fn apply_live(&mut self, json: &str) -> bool {
+                let Ok(named) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json) else { return false };
+                let Ok(new) = Self::parse(json) else { return false };
+                $(if named.contains_key(stringify!($key)) {
+                    self.$key = new.$key.clone();
+                })*
+                true
+            }
+        }
+    };
+}
+live_settings!(
+    volume, mute, vsync_pacing, short_vsync_queue, speed_limit, fast_forward_speed, slow_motion_speed, frame_cap, show_fps,
+    layout, swap_screens, inset_corner, inset_size, inset_opacity, external_stretch, late_screens, screen_rotation,
+    filter, integer_scale, stretch, screen_gap, small_screen, background, background_hex,
+    top_x, top_y, top_size, bottom_x, bottom_y, bottom_size, picture_effect, effect_strength, custom_shader,
+    stereo, stereo_swap,
+);
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn language_follows_the_device_unless_chosen() {
+        assert_eq!(Advanced::parse("{}").unwrap().language, -1);
+        assert_eq!(Advanced::parse(r#"{"language":-9}"#).unwrap().language, -1);
+        assert_eq!(Advanced::parse(r#"{"language":99}"#).unwrap().language, 11);
+        let sent = Advanced::parse(r#"{"language":1,"device_language":"fr-FR"}"#).unwrap();
+        assert_eq!((sent.language, sent.device_language.as_str()), (1, "fr-FR"));
+    }
+    #[test]
+    fn live_settings_copy_only_the_listed_keys_named() {
+        let mut running = Advanced::parse(r#"{"volume":0.5,"mute":true,"top_width":500,"run_ahead":false}"#).unwrap();
+        assert!(running.apply_live(r#"{"volume":0.25,"frame_cap":999,"top_width":400,"run_ahead":true}"#));
+        assert_eq!((running.volume, running.mute, running.frame_cap), (0.25, true, 240));
+        assert_eq!((running.top_width, running.run_ahead), (500.0, false));
+        assert!(!running.apply_live("[]"));
+    }
     use super::*;
     #[test]
     fn cycle_layout_visits_all_eight_and_wraps() {
@@ -785,6 +949,9 @@ mod tests {
         assert!(!settings.late_screens && !settings.native_mods);
         let enabled = Advanced::parse(r#"{"late_screens":true,"native_mods":true}"#).unwrap();
         assert!(enabled.late_screens && enabled.native_mods);
+        assert!(!settings.performance_hints_helpers && !settings.performance_hints_tight);
+        let hints = Advanced::parse(r#"{"performance_hints_helpers":true,"performance_hints_tight":true}"#).unwrap();
+        assert!(hints.performance_hints_helpers && hints.performance_hints_tight);
         assert!(settings.vsync_pacing && settings.safe_gpu_shaders && !settings.turnip_sysmem);
         let off = Advanced::parse(r#"{"vsync_pacing":false,"safe_gpu_shaders":false,"turnip_sysmem":true}"#).unwrap();
         assert!(!off.vsync_pacing && !off.safe_gpu_shaders && off.turnip_sysmem);
@@ -792,6 +959,8 @@ mod tests {
         assert!(Advanced::parse(r#"{"low_latency_audio":true}"#).unwrap().low_latency_audio);
         assert!(settings.latch_short_presses);
         assert!(!Advanced::parse(r#"{"latch_short_presses":false}"#).unwrap().latch_short_presses);
+        assert!(!settings.raised_thread_priority);
+        assert!(Advanced::parse(r#"{"raised_thread_priority":true}"#).unwrap().raised_thread_priority);
         assert!(!settings.frame_generation && settings.frame_generation_multiplier == 4 && settings.frame_generation_flow == 100);
         assert!(Advanced::parse(r#"{"frame_generation":true}"#).unwrap().renderer_options().frame_generation);
         assert!(settings.frame_generation_rest && !Advanced::parse(r#"{"frame_generation_rest":false}"#).unwrap().frame_generation_rest);
@@ -1025,11 +1194,24 @@ mod tests {
         assert_eq!((held.binding(1), held.binding(2)), (Some(Binding::Turbo), Some(Binding::Blow)));
         assert_eq!((Binding::Turbo.bits(), Binding::Blow.hotkey()), (0, None));
         assert_eq!(Advanced::default().binding(96), Some(Binding::A));
+        let chords = Advanced::parse(r#"{"controller_bindings":{"96+97":"quick_save","97+96":"a","96+96":"b","96+":"x","2048+1":"y"}}"#).unwrap();
+        // combinations are off: nothing of one is left, and no button loses its own action
+        assert!(chords.controller_bindings.is_empty());
+        assert_eq!((chords.binding(96), chords.binding(97)), (Some(Binding::A), Some(Binding::B)));
         assert_eq!(
             Advanced::default().presentation_interval(),
             std::time::Duration::from_secs_f64(1.0 / 60.0)
         );
     }
+    #[test]
+    fn the_screen_refresh_is_auto_unless_chosen() {
+        assert_eq!(Advanced::default().wanted_refresh(), None);
+        for (json, hz) in [("auto", None), ("60", Some(60.0)), ("120", Some(120.0))] {
+            let parsed = Advanced::parse(&format!(r#"{{"display_refresh":"{json}"}}"#)).unwrap();
+            assert_eq!(parsed.wanted_refresh(), hz, "{json}");
+        }
+    }
+
     #[test]
     fn interpolation_requires_hardware_images_on_the_main_display() {
         let mut settings = Advanced {

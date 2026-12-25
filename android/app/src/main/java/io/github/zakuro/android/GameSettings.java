@@ -90,13 +90,16 @@ final class GameSettings {
         flag("Display", "stereo_swap", "Swap 3D eyes", false, "Exchange left and right eye images."),
         number("Performance", "speed_limit", "Game speed limit (%)", 100, 0, 400, "100% runs at the game's intended speed. Higher values allow faster emulation; 0 removes the limit. Actual speed depends on the device and game."),
         number("Performance", "fast_forward_speed", "Fast-forward speed (hold button, %)", 150, 0, 400, "Hold your mapped Fast-forward button for this speed. Release it to restore the normal speed setting. 0 is unlimited."),
+        choice("Display", "display_refresh", "Screen refresh rate", "auto", "auto|60|120", "Auto leaves it to Android. 120 asks a 120 Hz screen for that mode and holds each picture of a 60 FPS game for two refreshes. Requires restart."),
         number("Performance", "frame_cap", "Frame rate cap", 60, 0, 240, "Limits pictures presented per second. Zero is unlimited. This does not speed up the game's clock."),
         flag("Performance", "run_ahead", "Run-ahead (1 frame)", false, "Experimental. Predicts one frame to reduce input delay at normal speed. Costs CPU and GPU time. Unavailable with Rewind, 120 FPS mods, frame generation, interpolation or texture dumping. Restart to apply."),
         flag("Advanced", "rewind", "Rewind", false, "Adds Rewind to the game menu, using up to 256 MB and turning run-ahead off. Rewinding does not undo an in-game save."),
         number("Advanced", "rewind_seconds", "Rewind length (seconds)", 30, 10, 60, "How far back you can go; longer uses more memory."),
-        flag("Advanced", "vsync_pacing", "Pace to display refresh (vsync)", true, "At normal speed and the 60 FPS cap, present on each display refresh for even frame times; fast-forward still presents freely. Turn off to present without waiting, as before. Takes effect immediately."),
+        flag("Advanced", "vsync_pacing", "Pace to display refresh (vsync)", true, "At normal speed and the 60 FPS cap, present on each display refresh for even frame times; fast-forward still presents freely. Turn off to present without waiting, as before. Applies without a restart."),
+        flag("Advanced", "performance_hints_helpers", "Performance hints: helper threads", false, "Android is already told how long the main emulation thread's frames take, so it can set processor speed. This adds the threads that help draw, and sends no frame times at unlimited speed. May give steadier frame times; may add heat. Android 12 or newer. Requires restart."),
+        flag("Advanced", "performance_hints_tight", "Performance hints: keep cores fast", false, "Asks Android for frames four times faster than needed, so processor cores stay awake and fast between frames. May give fewer slow frames; adds heat and uses more battery. Android 12 or newer. Requires restart."),
         flag("Advanced", "request_wait_idle", "Service requests wait for the reply even when idle", false, "Off: a request to a system service is answered at once when no other game thread could run, so the core no longer waits on the GPU for every request. On brings back the old wait, to compare. Requires restart."),
-        flag("Advanced", "short_vsync_queue", "Vsync: show frames sooner", false, "With vsync pacing, keep fewer finished frames queued for the display. On a custom Turnip driver the picture shows about 17 ms sooner; the system driver gains nothing and stutters slightly more. Takes effect immediately."),
+        flag("Advanced", "short_vsync_queue", "Vsync: show frames sooner", false, "With vsync pacing, keep fewer finished frames queued for the display. On a custom Turnip driver the picture shows about 17 ms sooner; the system driver gains nothing and stutters slightly more. Applies without a restart."),
         flag("Performance", "low_power", "Low-performance mode", false, "For handhelds too slow for the normal mode, and for GPUs without Vulkan 1.3. Runs the game with Pocket Native's engine: an OpenGL ES 3.1 renderer tuned for Mali GPUs (Vulkan with a custom driver) and game code written as ARM64. It needs its own game code: Build on device while this is on, or import a title.so built for it. Saves are shared; save states, updates and DLC are not, and it has its own in-game menu, so most settings here do not apply."),
         flag("Performance", "interpolate", "Frame interpolation", false, "Draws a picture in between for games that run at 30 fps, so motion looks like 60 at normal game speed. Use a Turnip driver: on the stock driver games can slow down. Adds a little input delay. Needs hardware rendering; off while GPU readback is forced or the top screen is on the second display. May show artifacts. Turning this on turns off Frame generation."),
         flag("Performance", "frame_generation", "Frame generation (Lossless Scaling)", false, "Experimental. Shows pictures made between the game's own, so a 30 fps game looks much smoother. Needs a Turnip driver and your own copy of Lossless Scaling, a paid app that is not included: import its Lossless.dll below. Adds input delay, and text and menus can smear. Top screen only. Turning this on turns off Frame interpolation."),
@@ -117,6 +120,7 @@ final class GameSettings {
         number("Controls", "cursor_speed", "Touch cursor speed", 1f, 0.1f, 5, "Speed of the right-stick touch cursor."),
         number("Controls", "slow_motion_speed", "Slow motion speed (%)", 50, 25, 90, "Game speed while Slow motion is on."),
         flag("Advanced", "latch_short_presses", "Never miss a quick tap", true, "A button or touch pressed and released within one frame still reaches the game for that frame. Turn off only to compare. Requires restart."),
+        flag("Advanced", "raised_thread_priority", "Raised thread priority", false, "Experimental. Ask Android to run the emulation and the threads that help with each frame ahead of ordinary work. May even out frame times when something else is busy; may cost battery or sound smoothness. Not measured yet. Requires restart."),
         flag("Controls", "touch_controls", "On-screen console", true, "For phones and foldables: draws a handheld around the game with both screens, a Circle Pad, D-pad, C-stick and buttons. It fits itself to the device and how you hold it; Screen layout and Display orientation count only while it is hidden."),
         choice("Controls", "console_style", "Console style", "zakuroishi", "zakuroishi|classic|new|simple", "Zakuroishi: jewel buttons in your theme colour. Classic: like the first 3DS, without C-stick, ZL and ZR. New: like the New 3DS, with coloured buttons. Simple: only see-through buttons and bigger screens."),
         flag("Controls", "touch_auto_hide", "Hide it with a gamepad", true, "Hide the on-screen console while a gamepad or joystick is connected or built in."),
@@ -138,7 +142,7 @@ final class GameSettings {
         flag("Advanced", "audio_queue_managed", "Keep sound in step with the picture", true, "Hold about 125 ms of sound, adjust playback a fraction of a percent to stay there, and stretch the sound instead of cutting out when the game falls behind. Off restores the older queue, which drifts up to 250 ms behind. Requires restart."),
         flag("Audio", "low_latency_audio", "Low-latency sound output", false, "Ask Android for its fast audio path, which plays sound sooner after the game makes it. On the AYN Thor a system equalizer blocks that path, so this changes nothing there. Requires restart."),
         number("System", "region", "Console region", -1, -1, 6, "Automatic uses the game's own region."),
-        number("System", "language", "Console language", 1, 0, 11, "Games only provide languages included in their release."),
+        number("System", "language", "Console language", -1, -1, 11, "Device follows this device's language where the game's region has it. Games only provide languages included in their release. Applies at the next start."),
         flag("System", "new_3ds", "Emulate New Nintendo 3DS", false, "Changes the emulated console model and extra controls. Requires a restart."),
         flag("Advanced", "hardware_renderer", "Hardware 3D renderer", true, "Use GPU rendering. Disable for the upstream software 3D renderer. Vulkan still presents the screens; HD textures, resolution scaling and interpolation require hardware rendering."),
         flag("Advanced", "aot", "Use compiled native game code", true, "Recommended. Turn off to use the interpreter for troubleshooting; it can be considerably slower."),
@@ -171,6 +175,33 @@ final class GameSettings {
         text("Advanced", "room_name", "Room name", "Host only: the name the room shows. Empty is \"<nickname>'s room\"."),
         text("Advanced", "room_password", "Room password", "Empty for none. Host and guests use the same one."),
     };
+    /** Keys a running game takes without a restart: settings.rs live_settings! plus JAVA_LIVE (SettingsBridgeCheck compares them). Every other key restarts. */
+    static final Set<String> LIVE = new LinkedHashSet<>(Arrays.asList(
+        "volume", "mute", "vsync_pacing", "short_vsync_queue", "speed_limit", "fast_forward_speed", "slow_motion_speed", "frame_cap", "show_fps",
+        "layout", "swap_screens", "inset_corner", "inset_size", "inset_opacity", "external_stretch", "late_screens", "screen_rotation",
+        "filter", "integer_scale", "stretch", "screen_gap", "small_screen", "background", "background_hex",
+        "top_x", "top_y", "top_size", "bottom_x", "bottom_y", "bottom_size", "picture_effect", "effect_strength", "custom_shader",
+        "stereo", "stereo_swap", "show_clock", "show_battery", "resume_state"));
+    /** The LIVE keys only Java reads. */
+    static final Set<String> JAVA_LIVE = new LinkedHashSet<>(Arrays.asList("show_clock", "show_battery", "resume_state"));
+    /** The LIVE keys that differ in stored, as nativeLiveSettings takes them ("{}" for none); null when anything else differs, so the game must restart. */
+    String liveChanges(GameSettings stored) {
+        GameSettings same = copy();
+        for (String key : LIVE) same.values.put(key, stored.values.get(key));
+        if (!same.json().equals(stored.json()) || resolution != stored.resolution || textures != stored.textures || !driver.equals(stored.driver)) return null;
+        return changedLive(stored);
+    }
+    String changedLive(GameSettings stored) {
+        StringBuilder out = new StringBuilder("{");
+        for (Setting setting : ALL) {
+            Object value = setting.normalize(stored.values.get(setting.key));
+            if (!LIVE.contains(setting.key) || value.equals(setting.normalize(values.get(setting.key)))) continue;
+            if (out.length() > 1) out.append(',');
+            quote(out, setting.key); out.append(':');
+            if (value instanceof String) quote(out, (String) value); else out.append(value);
+        }
+        return out.append('}').toString();
+    }
     /** The everyday keys on the first settings page; the rest are under All settings. */
     static final Set<String> SIMPLE = new LinkedHashSet<>(Arrays.asList("dual_display", "layout", "swap_screens", "show_fps", "show_battery",
         "speed_limit", "interpolate", "button_mapping", "right_stick", "motion_enabled", "volume", "language"));
@@ -272,7 +303,7 @@ final class GameSettings {
         else for (Object item : (Set<?>) bindings) {
             if (!(item instanceof String)) continue;
             String[] parts = ((String)item).split("=", 2);
-            if (parts.length == 2 && parts[0].matches("[0-9]{1,4}") && Integer.parseInt(parts[0]) <= 1024 && Arrays.asList(BINDING_TARGETS).contains(parts[1]))
+            if (parts.length == 2 && ButtonChord.valid(parts[0]) && Arrays.asList(BINDING_TARGETS).contains(parts[1]))
                 settings.controllerBindings.put(parts[0],parts[1]);
         }
         Object spots = prefs.get(id + ".advanced.touch_bindings");
@@ -298,7 +329,8 @@ final class GameSettings {
             // A stored resolution stays: 1× may be a choice (battery), and following All games would silently make an old game heavier.
             if (rest.equals(".advanced.controller_bindings") && value instanceof Set<?> && ((Set<?>) value).isEmpty()) keys.add(key);
             else for (Setting setting : ALL)
-                if (rest.equals(".advanced." + setting.key) && value != null && setting.normalize(value).equals(setting.initial)) keys.add(key);
+                // saves from before defaults wrote every value: English (1) was the language's initial then
+                if (rest.equals(".advanced." + setting.key) && value != null && setting.normalize(value).equals(setting.key.equals("language") ? Integer.valueOf(1) : setting.initial)) keys.add(key);
         }
         return keys;
     }
@@ -355,7 +387,9 @@ final class GameSettings {
     /** For an action that reads the stored settings: saves the draft first, so it gets what the dialog shows. A failed save runs nothing. */
     void saveThen(Context context, Runnable then) { save(context); then.run(); }
     static boolean hasTextures(File version, String id) {
-        return version != null && new File(version, "data/mods/" + id + "/textures").isDirectory();
+        if (version == null) return false;
+        File mods = new File(version, "data/mods/" + id);
+        return new File(mods, "textures").isDirectory() || ModArchive.textured(mods);
     }
     boolean nativeMods(boolean weak) {
         Object mode = values.get("native_mods");
@@ -363,6 +397,20 @@ final class GameSettings {
     }
     String modsToBuild(boolean weak) {
         return !flag("low_power") && flag("aot") && nativeMods(weak) ? String.join("+", gameMods) : "";
+    }
+    /** What code/mods.so was built from, written beside it. */
+    static final String MODS_BUILT = "mods.txt";
+    /** True only when known: no mods.so, or one built from another selection. An older mods.so has no note of it. */
+    static boolean modCodeMissing(String wanted, boolean hasCode, boolean hasModCode, String built) {
+        if (wanted.isEmpty() || !hasCode) return false;
+        return !hasModCode || built != null && !new HashSet<>(Arrays.asList(built.trim().split("\\+"))).equals(new HashSet<>(Arrays.asList(wanted.split("\\+"))));
+    }
+    boolean modCodeMissing(File version, boolean weak) {
+        if (version == null) return false;
+        String built = null;
+        try { built = new String(java.nio.file.Files.readAllBytes(new File(version, "code/" + MODS_BUILT).toPath()), java.nio.charset.StandardCharsets.UTF_8); }
+        catch (java.io.IOException ignored) { } // built before the note was kept
+        return modCodeMissing(modsToBuild(weak), hasNativeCode(version), new File(version, "code/mods.so").isFile(), built);
     }
     void apply(Context context, Intent intent, File version) {
         intent.putExtra("weak_device", DeviceSpecs.slow(context));
@@ -393,7 +441,12 @@ final class GameSettings {
         return String.format(Locale.ROOT, "#%02X%02X%02X", Math.max(0, Math.min(255, r)), Math.max(0, Math.min(255, g)), Math.max(0, Math.min(255, b)));
     }
     /** Whether a setting's row shows: one that only matters under another choice hides without losing its value. */
+    /** Low-performance mode's engine reads none of these (nor the button bindings). */
+    private static final List<String> LOW_POWER_IGNORES = Arrays.asList("inset_corner", "inset_size", "inset_opacity",
+            "texture_upscale", "redraw_text", "anisotropy", "rewind", "rewind_seconds", "slow_motion_speed",
+            "performance_hints_helpers", "performance_hints_tight");
     static boolean visible(String key, Map<String, Object> values) {
+        if (Boolean.TRUE.equals(values.get("low_power")) && (LOW_POWER_IGNORES.contains(key) || key.startsWith("room_"))) return false; // no local wireless there either
         switch (key) {
             case "top_x": case "top_y": case "top_size": case "bottom_x": case "bottom_y": case "bottom_size": return "custom".equals(values.get("layout"));
             case "background_hex": return "custom".equals(values.get("background"));
@@ -404,10 +457,18 @@ final class GameSettings {
             case "field_of_view": return !Boolean.TRUE.equals(values.get("low_power"));
             case "ambient_occlusion": return !Boolean.TRUE.equals(values.get("low_power")) && !Boolean.FALSE.equals(values.get("hardware_renderer"));
             case "occlusion_strength": return visible("ambient_occlusion", values) && !"off".equals(values.get("ambient_occlusion"));
-            case "resume_state": return !Boolean.TRUE.equals(values.get("low_power")); // another engine
+            case "resume_state": case "display_refresh": case "stereo": case "slider_3d": case "stereo_swap": return !Boolean.TRUE.equals(values.get("low_power")); // another engine
             case "rewind_seconds": return Boolean.TRUE.equals(values.get("rewind"));
             default: return true;
         }
+    }
+    /** A 3D mode picked at depth 0 would look flat: gives 50%, taken back on Off if untouched. Returns whether the depth is still the one given. */
+    static boolean stereoDepth(Map<String, Object> values, boolean given) {
+        float depth = ((Number) values.get("slider_3d")).floatValue();
+        boolean off = "off".equals(values.get("stereo"));
+        if (!off && depth == 0f) { values.put("slider_3d", .5f); return true; }
+        if (off && given && depth == .5f) { values.put("slider_3d", 0f); return false; }
+        return given;
     }
     /** A ROM-only import has no title.so; such a game runs in the interpreter whatever the aot switch says. */
     static boolean hasNativeCode(File version) { return version != null && new File(version, "code/title.so").isFile(); }
@@ -441,6 +502,8 @@ final class GameSettings {
             if (weak != null && setting.key.equals("native_mods")) value = nativeCode && nativeMods(weak);
             if (value instanceof String) quote(out, (String) value); else out.append(value);
         }
+        // only a launch names the device: the settings draft and exports do not
+        if (weak != null) { out.append(",\"device_language\":"); quote(out, Locale.getDefault().toLanguageTag()); }
         out.append(",\"game_mods\":"); quote(out, String.join("+", gameMods));
         out.append(",\"controller_bindings\":{"); boolean bindingFirst = true;
         for (Map.Entry<String,String> binding : controllerBindings.entrySet()) {

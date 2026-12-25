@@ -11,7 +11,7 @@ pub struct Client {
     only: Mac,
     order: usize,
     found: Vec<(Mac, Offer, u64)>,
-    host: Option<Mac>,
+    pub(super) host: Option<Mac>,
     state: u32,
     node: u16,
     passphrase: Vec<u8>,

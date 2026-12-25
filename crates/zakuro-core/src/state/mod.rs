@@ -197,6 +197,9 @@ impl System {
         if self.clip.is_some() {
             return Err("a clip is being recorded or played".into());
         }
+        if self.saving() {
+            return Err(crate::rewind::SAVING.into());
+        }
         self.read_state(bytes, None)
     }
 

@@ -397,9 +397,21 @@ public final class Game extends NativeActivity {
             catch(java.io.IOException e) { file.delete(); }
         },"state-thumbnail").start();
     }
+    /** The mod set native loaded (platform.rs state_key): it keeps its own states. Empty without one. */
+    private volatile String stateKey="";
+    /** Called from native before any state is saved or loaded; GameLaunch reads the stored key to offer resume. */
+    private void setModStateKey(String key) {
+        stateKey=key;
+        getSharedPreferences("played",MODE_MULTI_PROCESS).edit().putString(getIntent().getStringExtra("game_id")+".stateKey",key).apply();
+    }
+    /** The folder storage.rs state_path writes to. A key is a SHA-256 in hex; anything else never becomes a path. */
+    static java.io.File stateDir(String data,String id,String key) {
+        java.io.File dir=new java.io.File(data,"states/"+id);
+        return key.matches("[a-f0-9]{64}") ? new java.io.File(dir,key) : dir;
+    }
     /** Slot files sit beside the quick state (slot 0), named <n>.state; the native side builds the same path. */
     private java.io.File stateFile(int slot) {
-        return new java.io.File(getIntent().getStringExtra("data"),"states/"+getIntent().getStringExtra("game_id")+"/"+slot+".state");
+        return new java.io.File(stateDir(getIntent().getStringExtra("data"),getIntent().getStringExtra("game_id"),stateKey),slot+".state");
     }
     /** Quick slot (0) then slots 1-9 with their save time (load: only filled ones). A picks, B goes back to the pause menu. Overwrite and load ask first. */
     private void slotMenu(boolean save) {

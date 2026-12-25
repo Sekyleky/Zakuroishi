@@ -13,6 +13,7 @@ public final class SettingsBridgeCheck {
         String platform=Files.readString(root.resolve("crates/zakuro-android/src/platform.rs"));
         String settings=Files.readString(root.resolve("crates/zakuro-android/src/settings.rs"));
         String runtime=Files.readString(root.resolve("crates/zakuro-android/src/runtime.rs"));
+        boolean closed=Files.exists(root.resolve("android/app/src/main/java/io/github/zakuro/android/Sheet.java")); // the public UI ends at command 12: no clips, rewind or resume
         if(Files.readString(root.resolve("android/app/src/main/AndroidManifest.xml")).contains("android.intent.category.BROWSABLE"))
             throw new AssertionError("A web page could start a game: zakuro://game must not be BROWSABLE");
         String hardware=Files.readString(root.resolve("crates/zakuro-gpu/src/raster/hardware.rs"));
@@ -24,10 +25,36 @@ public final class SettingsBridgeCheck {
                 if(late.find()) throw new AssertionError(source.getFileName()+" calls an API 33 stream method: "+late.group());
             }
         }
+        // the settings a running game takes without a restart: one list per language, the same keys
+        Matcher live=Pattern.compile("(?s)\nlive_settings!\\((.*?)\\);").matcher(settings);
+        if(!live.find()) throw new AssertionError("settings.rs has no live_settings! list");
+        Set<String> rustLive=new TreeSet<>(Arrays.asList(live.group(1).trim().split("\\s*,\\s*")));
+        Set<String> javaLive=new TreeSet<>(GameSettings.LIVE); javaLive.removeAll(GameSettings.JAVA_LIVE);
+        if(!rustLive.equals(javaLive)) throw new AssertionError("Live keys differ: Rust "+rustLive+", Java "+javaLive);
+        for(String key:GameSettings.LIVE) if(Arrays.stream(GameSettings.ALL).noneMatch(s -> s.key.equals(key))) throw new AssertionError("Unknown live key "+key);
+        GameSettings running=GameSettings.from(Map.of(),"0004000000175E00"), changed=running.copy();
+        if(!"{}".equals(running.liveChanges(changed))) throw new AssertionError("No change must need nothing");
+        changed.values.put("volume",0.5f); changed.values.put("layout","inset"); changed.values.put("show_clock",false);
+        String sent=running.liveChanges(changed);
+        if(sent==null || !sent.contains("\"volume\":0.5") || !sent.contains("\"layout\":\"inset\"")) throw new AssertionError("Live changes not sent: "+sent);
+        changed.values.put("anisotropy",4);
+        if(running.liveChanges(changed)!=null) throw new AssertionError("A restart-only change was taken live");
+        if(!runtime.contains("settings.apply_live(&json)")) throw new AssertionError("Runtime does not apply live settings");
+        // the console language follows the device unless chosen
+        for(GameSettings.Setting setting:GameSettings.ALL) if(setting.key.equals("language") && (!Integer.valueOf(-1).equals(setting.initial) || setting.min!=-1 || setting.max!=11))
+            throw new AssertionError("language's default or range differs from Rust");
+        if(!settings.contains("language: -1,") || !settings.contains("self.language.clamp(-1, 11)") || !settings.contains("pub device_language: String,")
+                || !runtime.contains("language_for(&settings.device_language, loaded.config.region)")
+                || !GameSettings.from(Map.of(),"0004000000175E00").json(true,false).contains("\"device_language\":\""))
+            throw new AssertionError("The device's language is not sent, parsed or given to the console");
+        if(GameSettings.stale(Map.of("0004000000175E00.advanced.language",1)).size()!=1 || !GameSettings.stale(Map.of("0004000000175E00.advanced.language",2)).isEmpty())
+            throw new AssertionError("Migration must drop only the old English initial");
         if(!runtime.contains("set_renderer_options(settings.renderer_options())"))
             throw new AssertionError("Runtime does not install advanced renderer options");
         if(!runtime.contains("request_wait_idle: settings.request_wait_idle"))
             throw new AssertionError("Runtime does not pass request_wait_idle to the core config");
+        if(!runtime.contains("if settings.raised_thread_priority {"))
+            throw new AssertionError("Runtime does not apply raised_thread_priority");
         if(!runtime.contains("filter(|_| settings.dump_textures)") || !runtime.contains("zakuro_gpu::pack::set_dump_folder(dump);"))
             throw new AssertionError("Runtime does not give dump_textures' folder to the texture dump");
         if(!runtime.contains("geometry::spacing(settings)") || !settings.contains("self.screen_gap.clamp(0, 40)") || !settings.contains("self.small_screen.clamp(25, 100)"))
@@ -41,6 +68,13 @@ public final class SettingsBridgeCheck {
         if(!settings.contains("*place = (*place).clamp(0, 100);") || !settings.contains("self.top_size = self.top_size.clamp(10, 100);") || !settings.contains("self.bottom_size = self.bottom_size.clamp(10, 100);")
                 || !Files.readString(root.resolve("crates/zakuro-android/src/geometry.rs")).contains("custom: settings.console.unwrap_or([[settings.top_x, settings.top_y, settings.top_size], [settings.bottom_x, settings.bottom_y, settings.bottom_size]]"))
             throw new AssertionError("Custom layout places are not clamped like the Java ranges or not given to the presenter");
+        // screen refresh: the Java choices are the Rust DisplayRefresh, the mode is asked of Game
+        for(GameSettings.Setting setting:GameSettings.ALL) if(setting.key.equals("display_refresh") && !String.join("|",setting.choices).equals("auto|60|120"))
+            throw new AssertionError("display_refresh choices differ from Rust DisplayRefresh");
+        if(!settings.contains("choice!(DisplayRefresh, Auto, Auto, #[serde(rename = \"60\")] Hz60, #[serde(rename = \"120\")] Hz120);")
+                || (closed && !java.contains("float[] refreshRates()")) || !platform.contains("\"refreshRates\", \"()[F\"")
+                || (closed && !java.contains("void preferRefresh(float hz)")) || !platform.contains("\"preferRefresh\", \"(F)V\""))
+            throw new AssertionError("display_refresh is not wired: DisplayRefresh or Game's mode methods");
         // screen rotation: the Java choices are the Rust ScreenRotation, given to the presenter, the touch and the cursor
         for(GameSettings.Setting setting:GameSettings.ALL) if(setting.key.equals("screen_rotation") && !String.join("|",setting.choices).equals("normal|clockwise|counterclockwise|upside_down"))
             throw new AssertionError("screen_rotation choices differ from Rust ScreenRotation");
@@ -122,7 +156,6 @@ public final class SettingsBridgeCheck {
         }
         String[] commands={"Pause","Save","Load","Restart","Recalibrate","Swap","Resume","Exit","LeaveRoom","JoinRoom","ReloadCheats","CycleLayout","Screenshot","Clip","Rewind","SaveResume"};
         String[] constants={"PAUSE","SAVE","LOAD","RESTART","RECALIBRATE","SWAP","RESUME","EXIT","LEAVEROOM","JOINROOM","RELOADCHEATS","CYCLELAYOUT","SCREENSHOT","CLIP","REWIND","KEEP_RESUME"};
-        boolean closed=Files.exists(root.resolve("android/app/src/main/java/io/github/zakuro/android/Sheet.java")); // the public UI ends at command 12: no clips, rewind or resume
         for(int i=0;i<(closed?commands.length:13);i++) {
             if(!Pattern.compile("\\b"+constants[i]+"\\s*=\\s*"+i+"\\b").matcher(java).find()
                     || !Pattern.compile("\\b"+i+"(?:\\s+if\\s+slot\\s*(?:<=|==)\\s*[0-9](?:\\s*\\|\\|\\s*slot\\s*==\\s*[0-9])?)?\\s*=>\\s*Command::"+commands[i]+"\\b").matcher(rust).find())
@@ -139,6 +172,10 @@ public final class SettingsBridgeCheck {
         if (!java.contains("void startPerformanceHints(int[] tids, long targetNanos)")
                 || !platform.contains("\"([IJ)V\"") || !platform.contains("JValue::Long(target_nanos)"))
             throw new AssertionError("Performance hint target signature mismatch");
+        if (!runtime.contains("if let Some(speed) = bridge::speed_limit()") || !runtime.contains("settings.speed_limit = speed as i32;"))
+            throw new AssertionError("Quick-menu speed must update the setting used by input.speed() before retiming");
+        if (!runtime.contains("system.rewind_by(seconds)"))
+            throw new AssertionError("The rewind duration does not reach the snapshot history");
         for(GameSettings.Setting setting:GameSettings.ALL) {
             if(setting.key.equals("show_clock") || Arrays.asList("touch_controls","console_style","touch_auto_hide","show_battery","show_pause_button","orientation").contains(setting.key)) continue; // Java overlay settings.
             if(!Pattern.compile("pub\\s+"+setting.key+"\\s*:").matcher(settings).find())
@@ -154,8 +191,8 @@ public final class SettingsBridgeCheck {
         Matcher hotkey=Pattern.compile("=> Some\\(\"([a-z_]+)\"\\)").matcher(settings); int hotkeys=0;
         while(hotkey.find()) { hotkeys++; if((closed || !Arrays.asList("rewind","record_clip","save_moment").contains(hotkey.group(1))) && !java.contains("case \""+hotkey.group(1)+"\":")) throw new AssertionError("Game.runHotkey does not handle "+hotkey.group(1)); }
         if(hotkeys!=9) throw new AssertionError("Expected nine hotkeys, found "+hotkeys);
-        for(String method:new String[]{"nativeCommand","nativeTouch","nativeStick","nativeButton","nativeSecondSurface","nativeSecondTouch","nativeKeyboard","nativeClip","nativeTouchBindings","nativeExport"})
-            if((closed || !Arrays.asList("nativeClip","nativeTouchBindings","nativeExport").contains(method)) && (!java.contains("void "+method+"(") || !rust.contains("Game_"+method+"(")))
+        for(String method:new String[]{"nativeCommand","nativeSpeedLimit","nativeRewind","nativeTouch","nativeStick","nativeButton","nativeSecondSurface","nativeSecondTouch","nativeKeyboard","nativeClip","nativeTouchBindings","nativeExport","nativeLiveSettings"})
+            if((closed || !Arrays.asList("nativeLiveSettings","nativeSpeedLimit","nativeRewind","nativeClip","nativeTouchBindings","nativeExport").contains(method)) && (!java.contains("void "+method+"(") || !rust.contains("Game_"+method+"(")))
                 throw new AssertionError("Missing JNI export: "+method);
         if(!java.contains("native String nativeRoomStatus(") || !rust.contains("Game_nativeRoomStatus("))
             throw new AssertionError("Missing JNI export: nativeRoomStatus");

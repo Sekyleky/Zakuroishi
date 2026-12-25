@@ -42,7 +42,21 @@ impl log::Log for AndroidLog {
 pub fn init_log() {
     let _ = log::set_logger(&LOG);
     log::set_max_level(log::LevelFilter::Info);
-    std::panic::set_hook(Box::new(|info| log::error!("{info}")));
+    std::panic::set_hook(Box::new(|info| {
+        log::error!("{info}");
+        // for the crash report, if this panic is the one that ends the game
+        let _ = LAST_PANIC.try_with(|last| *last.borrow_mut() = info.to_string());
+    }));
+}
+
+thread_local! {
+    static LAST_PANIC: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Has Game write the report of this thread's last panic, the one that ended the game.
+pub fn save_crash_report(app: &AndroidApp) {
+    let panic = LAST_PANIC.with(|last| last.borrow().clone());
+    java_text(app, "saveCrashReport", &panic);
 }
 
 fn with_activity<T>(
@@ -286,14 +300,21 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
 pub fn stats(app: &AndroidApp, text: &str) {
     java_text(app, "updateNativeStats", text);
 }
-/// ADPF hint session for the calling thread (must be the emulation thread).
-pub fn start_performance_hints(app: &AndroidApp, target_nanos: i64) {
+/// ADPF hint session for the calling thread (must be the emulation thread), with the vertex
+/// helpers too under `performance_hints_helpers`. Call again when the pacing changes.
+pub fn start_performance_hints(app: &AndroidApp, settings: &crate::settings::Advanced, interval: std::time::Duration, frame_time: std::time::Duration) {
+    let target_nanos = crate::pacing::hint_target(interval, frame_time, settings.performance_hints_tight).as_nanos() as i64;
+    // asked for once: Java takes the threads only when it makes the session
+    static HELPERS: std::sync::OnceLock<Vec<i32>> = std::sync::OnceLock::new();
+    // SAFETY: gettid takes nothing and cannot fail.
+    let helpers: &[i32] = if settings.performance_hints_helpers { HELPERS.get_or_init(|| rayon::broadcast(|_| unsafe { libc::gettid() })) } else { &[] };
     let result = with_activity(app, |env, activity| {
         let tid = env
             .call_static_method("android/os/Process", "myTid", "()I", &[])?
             .i()?;
-        let tids = env.new_int_array(1)?;
-        env.set_int_array_region(&tids, 0, &[tid])?;
+        let all: Vec<i32> = std::iter::once(tid).chain(helpers.iter().copied()).collect();
+        let tids = env.new_int_array(all.len() as i32)?;
+        env.set_int_array_region(&tids, 0, &all)?;
         env.call_method(
             activity,
             "startPerformanceHints",
@@ -337,7 +358,36 @@ pub fn avoid_slow_cores() {
         log::info!("the emulation keeps off the slow cores {slow:?}");
     }
 }
-pub fn report_frame(app: &AndroidApp, nanos: i64) {
+/// Nice -8 (Android's "urgent display") for the calling thread and rayon's workers, which help with
+/// each frame. An app may ask this of its own threads; no real-time policy.
+pub fn raise_thread_priority() {
+    const NICE: libc::c_int = -8;
+    fn raise() -> (bool, libc::c_int) {
+        // Linux's SCHED_RESET_ON_FORK: a thread started from a raised one (shader compiling,
+        // storage) begins at the ordinary priority instead of inheriting this one.
+        const RESET_ON_FORK: libc::c_int = 0x4000_0000;
+        // SAFETY: plain calls on the calling thread; a zeroed sched_param is priority 0.
+        unsafe {
+            let param: libc::sched_param = std::mem::zeroed();
+            libc::sched_setscheduler(0, libc::SCHED_NORMAL | RESET_ON_FORK, &param);
+            let set = libc::setpriority(libc::PRIO_PROCESS, 0, NICE) == 0;
+            (set, libc::getpriority(libc::PRIO_PROCESS, 0))
+        }
+    }
+    // first, so that a pool only now built does not start from the raised thread
+    rayon::spawn_broadcast(|context| {
+        let (set, nice) = raise();
+        if context.index() == 0 {
+            log::info!("thread priority, helpers: asked nice {NICE}, set: {set}, now {nice}");
+        }
+    });
+    let (set, nice) = raise();
+    log::info!("thread priority, emulation: asked nice {NICE}, set: {set}, now {nice}");
+}
+pub fn report_frame(app: &AndroidApp, settings: &crate::settings::Advanced, interval: std::time::Duration, nanos: i64) {
+    if !crate::pacing::hint_reports(interval, settings.performance_hints_helpers) {
+        return;
+    }
     let _ = with_activity(app, |env, activity| {
         env.call_method(activity, "reportFrame", "(J)V", &[JValue::Long(nanos)])
             .map(|_| ())
@@ -445,6 +495,20 @@ pub fn report_error(app: &AndroidApp, error: &str) -> bool {
         .map(|_| ())
     })
     .is_ok()
+}
+
+/// the refresh rates the display offers at its current size.
+pub fn refresh_rates(app: &AndroidApp) -> Vec<f32> {
+    with_activity(app, |env, activity| {
+        let rates = jni::objects::JFloatArray::from(env.call_method(activity, "refreshRates", "()[F", &[])?.l()?);
+        let mut hz = vec![0.0; env.get_array_length(&rates)?.clamp(0, 64) as usize];
+        env.get_float_array_region(&rates, 0, &mut hz)?;
+        Ok(hz)
+    }).unwrap_or_default()
+}
+/// asks for the display mode of this refresh rate.
+pub fn prefer_refresh(app: &AndroidApp, hz: f32) {
+    let _ = with_activity(app, |env, activity| env.call_method(activity, "preferRefresh", "(F)V", &[JValue::Float(hz)]).map(|_| ()));
 }
 
 pub fn refresh_hz(app: &AndroidApp) -> f32 {

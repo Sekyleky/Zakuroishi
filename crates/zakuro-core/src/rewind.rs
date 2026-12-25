@@ -139,10 +139,8 @@ pub(crate) struct Rewind {
     pretend: Option<zakuro_gpu::Drawn>,
     /// the bytes of what is being packed and of what comes out of it.
     packing: Arc<AtomicUsize>,
-    /// the frame the next point is due at, and the one until which the game
-    /// counts as saving.
+    /// the frame the next point is due at.
     next: u64,
-    saving: u64,
     /// the writes to save data, and the frames a clip could not repeat.
     saves: u64,
     odd: u64,
@@ -157,12 +155,48 @@ pub(crate) struct Rewind {
     slow: u32,
 }
 
+pub(crate) const SAVING: &str = "the game is saving, try again in a moment";
+
+/// a game counts as saving while it writes to its save data and for a second
+/// of its frames after. rewind and loading a state both wait that out.
+pub(crate) struct Saving {
+    writes: u64,
+    left: u32,
+}
+
+impl Saving {
+    pub(crate) fn new(writes: u64) -> Saving {
+        Saving { writes, left: 0 }
+    }
+
+    /// takes the count of writes so far, after a frame or between two.
+    fn look(&mut self, writes: u64, refresh_rate: u32, frame_ran: bool) -> bool {
+        if self.writes != writes {
+            (self.writes, self.left) = (writes, refresh_rate);
+        } else if frame_ran {
+            self.left = self.left.saturating_sub(1);
+        }
+        self.left > 0
+    }
+}
+
 impl System {
+    /// whether the game is saving, a state loaded now would cut the save in two.
+    pub fn saving(&mut self) -> bool {
+        self.save_window.look(host_archive::writes(), self.guest_refresh_rate, false)
+    }
+
+    pub(crate) fn saving_after_frame(&mut self) {
+        self.save_window.look(host_archive::writes(), self.guest_refresh_rate, true);
+    }
+
     /// notes points down from the next frame on, for going back as many
     /// seconds. nothing does while no one asked for it.
     pub fn start_rewind(&mut self, seconds: u32) -> Result<(), String> {
         self.discard_prediction()?;
         self.forget_points();
+        // nothing has run since what was written before, the points start here
+        self.save_window = Saving::new(host_archive::writes());
         self.rewind = Some(Box::new(Rewind {
             seconds: seconds.into(),
             spacing: SPACING,
@@ -176,7 +210,6 @@ impl System {
             usual: None,
             packing: Arc::default(),
             next: 0,
-            saving: 0,
             saves: host_archive::writes(),
             odd: 0,
             refresh_rate: self.guest_refresh_rate,
@@ -215,10 +248,11 @@ impl System {
             }
         }
         let Some(mut rewind) = self.rewind.take() else { return };
-        rewind.look_at_saves(self.frames);
+        let saving = self.saving();
+        rewind.saves = host_archive::writes();
         rewind.odd += u64::from(odd);
         self.make_room(&mut rewind);
-        if self.frames >= rewind.next && self.frames >= rewind.saving {
+        if self.frames >= rewind.next && !saving {
             if let Err(error) = self.take_point(&mut rewind) {
                 log::warn!("rewind: no point taken, {error}");
                 rewind.points.clear();
@@ -354,6 +388,11 @@ impl System {
     /// goes back about five seconds, and further each time it is asked again
     /// soon after. gives how many seconds it went back.
     pub fn rewind(&mut self) -> Result<f32, String> {
+        self.rewind_by(STEP as u32)
+    }
+
+    /// goes back to the newest kept point at least this many seconds old.
+    pub fn rewind_by(&mut self, seconds: u32) -> Result<f32, String> {
         if self.clip.is_some() {
             return Err("a clip is being recorded or played".into());
         }
@@ -361,18 +400,18 @@ impl System {
             return Err("leave the room first".into());
         }
         let Some(mut rewind) = self.rewind.take() else { return Err("Rewind is off".into()) };
-        let result = self.rewind_to(&mut rewind);
+        let result = self.rewind_to(&mut rewind, seconds);
         self.rewind = Some(rewind);
         result
     }
 
-    fn rewind_to(&mut self, rewind: &mut Rewind) -> Result<f32, String> {
-        rewind.look_at_saves(self.frames);
-        if self.frames < rewind.saving {
-            return Err("the game is saving, try again in a moment".into());
+    fn rewind_to(&mut self, rewind: &mut Rewind, seconds: u32) -> Result<f32, String> {
+        rewind.saves = host_archive::writes();
+        if self.saving() {
+            return Err(SAVING.into());
         }
         let now = self.frames;
-        let index = rewind.points.iter().rposition(|point| now - point.frame >= STEP * u64::from(rewind.refresh_rate)).unwrap_or(0);
+        let index = rewind.points.iter().rposition(|point| now - point.frame >= u64::from(seconds) * u64::from(rewind.refresh_rate)).unwrap_or(0);
         match rewind.points.get(index) {
             None => return Err("there is nothing to go back to yet".into()),
             Some(point) if point.frame == now => return Err("this is as far back as it goes".into()),
@@ -407,7 +446,6 @@ impl System {
         let (frame, input) = (point.frame, point.input);
         (rewind.input, rewind.view) = (input, point.view);
         rewind.next = frame + rewind.spacing * u64::from(rewind.refresh_rate);
-        rewind.saving = 0;
         rewind.cost = Cost::default();
         rewind.records.truncate(rewind.record_of(frame) + 1);
         Ok((now - frame) as f32 / rewind.refresh_rate as f32)
@@ -424,7 +462,7 @@ impl System {
         let now = self.frames;
         let head = self.clip_head(mods, 0);
         let Some(rewind) = &mut self.rewind else { return Err("Rewind is off".into()) };
-        rewind.look_at_saves(now);
+        rewind.saves = host_archive::writes();
         let first = rewind.points.iter().position(|point| point.saves == rewind.saves && point.odd == rewind.odd && point.frame < now);
         let Some(first) = first else {
             return Err("there is nothing yet since the game last saved or used what a clip cannot have, try again in a few seconds".into());
@@ -468,14 +506,6 @@ impl System {
 }
 
 impl Rewind {
-    fn look_at_saves(&mut self, frame: u64) {
-        let saves = host_archive::writes();
-        if self.saves != saves {
-            self.saves = saves;
-            self.saving = frame + u64::from(self.refresh_rate);
-        }
-    }
-
     /// where the point at a frame is among the records, what came in before
     /// it is in the point.
     fn record_of(&self, frame: u64) -> usize {
@@ -607,6 +637,88 @@ mod tests {
         assert!(points(&system).is_empty() && system.memory.undo_size() == 0);
         frame(&mut system);
         assert_eq!(points(&system), [2500]);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn rewind_goes_back_the_chosen_seconds() {
+        let (mut system, data, _) = quiet_game("duration", 200);
+        system.start_rewind(30).unwrap();
+        let hashes = run(&mut system, 1200, 200, 40);
+        let from = system.frames;
+        let point = points(&system).into_iter().filter(|&point| from - point >= 600).last().unwrap();
+        assert_eq!(system.rewind_by(10).unwrap(), (from - point) as f32 / 60.0);
+        assert_eq!((system.frames, everything(&system)), (point, hashes[&point]));
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn rewind_uses_the_oldest_point_when_the_requested_age_is_not_there() {
+        let (mut system, data, _) = quiet_game("oldest", 200);
+        system.start_rewind(30).unwrap();
+        let hashes = run(&mut system, 600, 200, 40);
+        assert_eq!(system.rewind_by(60).unwrap(), 10.0);
+        assert_eq!((system.frames, everything(&system)), (0, hashes[&0]));
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn chosen_duration_rejects_empty_history() {
+        let (mut system, data, _) = quiet_game("empty", 200);
+        system.start_rewind(30).unwrap();
+        assert!(system.rewind_by(10).unwrap_err().contains("nothing"));
+        assert!(points(&system).is_empty());
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn zero_duration_command_keeps_the_legacy_step() {
+        // Command::Rewind(0) calls rewind(), not rewind_by(0), in runtime.
+        let (mut system, data, _) = quiet_game("legacy", 200);
+        system.start_rewind(30).unwrap();
+        let hashes = run(&mut system, 600, 200, 40);
+        let point = points(&system).into_iter().filter(|&point| 600 - point >= STEP * 60).last().unwrap();
+        assert_eq!(system.rewind().unwrap(), (600 - point) as f32 / 60.0);
+        assert_eq!((system.frames, everything(&system)), (point, hashes[&point]));
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn chosen_duration_includes_a_point_at_the_exact_age() {
+        let (mut system, data, _) = quiet_game("boundary", 200);
+        system.start_rewind(30).unwrap();
+        let hashes = run(&mut system, 1200, 200, 40);
+        assert_eq!(system.rewind_by(5).unwrap(), 5.0);
+        assert_eq!((system.frames, everything(&system)), (900, hashes[&900]));
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn saving_lasts_a_second_of_frames_after_the_last_write() {
+        let mut saving = Saving::new(5);
+        assert!(!saving.look(5, 60, true));
+        assert!(saving.look(6, 60, false));
+        assert!((0..59).all(|_| saving.look(6, 60, true)));
+        // looking again without a frame, as under a menu, changes nothing
+        assert!(saving.look(6, 60, false));
+        assert!(!saving.look(6, 60, true));
+    }
+
+    #[test]
+    fn a_state_is_not_loaded_while_the_game_saves() {
+        let (mut system, data, file) = quiet_game("loading", 10);
+        let state = system.save_state().unwrap();
+        // past the setup's own writes
+        run(&mut system, 70, 10, 1);
+        system.load_state(&state).unwrap();
+        save_to(&mut system, file);
+        run(&mut system, 10, 10, 1);
+        assert!(system.load_state(&state).unwrap_err().contains("saving"));
+        save_to(&mut system, 0);
+        run(&mut system, 60, 10, 1);
+        assert!(system.load_state(&state).unwrap_err().contains("saving"));
+        run(&mut system, 80, 10, 1);
+        system.load_state(&state).unwrap();
         let _ = std::fs::remove_dir_all(data);
     }
 

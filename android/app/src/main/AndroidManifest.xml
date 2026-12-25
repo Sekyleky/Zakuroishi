@@ -1,4 +1,4 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.zakuro.android" android:versionCode="26" android:versionName="0.10.0">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.zakuro.android" android:versionCode="27" android:versionName="0.10.1">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35" />
     <!-- asked for only when a game's Microphone setting is the handheld's -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -41,7 +41,7 @@
         <activity android:name=".Game" android:exported="false" android:launchMode="singleTask" android:process=":game" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density" >
             <meta-data android:name="android.app.lib_name" android:value="zakuro_android" />
         </activity>
-        <activity android:name=".LowPowerGame" android:exported="false" android:launchMode="singleTask" android:process=":lowpower" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density" >
+        <activity android:name=".LowPowerGame" android:theme="@android:style/Theme.Material.NoActionBar" android:exported="false" android:launchMode="singleTask" android:process=":lowpower" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density" >
             <meta-data android:name="android.app.lib_name" android:value="zakuro_lowpower" />
         </activity>
     </application>

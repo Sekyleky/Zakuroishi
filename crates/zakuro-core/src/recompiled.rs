@@ -102,16 +102,25 @@ impl ModCode {
 
 impl System {
     /// Optional, built locally beside the title library, after the boot patch.
-    pub fn load_native_mods(&mut self, path: &Path) {
-        let Some(library) = &mut self.recompiled else { return };
-        let Ok(code) = recomp_abi::Library::open(path) else { return };
+    /// false when the mods' changed code is left to the interpreter.
+    pub fn load_native_mods(&mut self, path: &Path) -> bool {
+        let Some(library) = &mut self.recompiled else { return true };
+        let code = match recomp_abi::Library::open(path) {
+            Ok(code) => code,
+            Err(_) => {
+                let why = if path.is_file() { "the file cannot be opened" } else { "none has been built" };
+                log::warn!("native mod code: not loaded, {why}");
+                return false;
+            }
+        };
         let Some(mods) = ModCode::checked(code, &self.memory) else {
-            log::warn!("native mod code does not match the game, skipping it");
-            return;
+            log::warn!("native mod code: not loaded, built for another mod selection or game version");
+            return false;
         };
         log::info!("native mod code: {}", mods.code.describe());
         library.found = Library::nothing_found();
         library.mods = Some(Box::new(mods));
+        true
     }
 }
 

@@ -32,7 +32,7 @@ pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
 pub use device::SharedDevice;
 pub use upscale::TextureUpscale;
 #[cfg(feature = "vulkan")]
-pub use raster::hardware::{take_caller_stats, take_wait_stats};
+pub use raster::hardware::{take_caller_stats, take_wait_stats, GPU_WAITING};
 
 /// shader work since start, GPU pipelines and CPU vertex programs compiled;
 /// the hitch line and the HUD each report the change since they last looked.

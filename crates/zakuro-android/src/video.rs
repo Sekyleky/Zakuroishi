@@ -771,17 +771,21 @@ mod tests {
         pictures: Vec<u64>,
         sound: usize,
         finished: bool,
+        /// The first picture waits here until the sender is gone.
+        gate: Option<std::sync::mpsc::Receiver<()>>,
     }
     struct Fake {
         log: Arc<Mutex<Log>>,
         file: std::fs::File,
         fails_at: usize,
-        slow: std::time::Duration,
     }
     impl Encoder for Fake {
         fn picture(&mut self, _: &Canvas, us: u64) -> Result<(), String> {
             use std::io::Write;
-            std::thread::sleep(self.slow);
+            let gate = self.log.lock().unwrap().gate.take();
+            if let Some(gate) = gate {
+                let _ = gate.recv_timeout(std::time::Duration::from_secs(10));
+            }
             let mut log = self.log.lock().unwrap();
             log.pictures.push(us);
             if log.pictures.len() == self.fails_at {
@@ -806,12 +810,12 @@ mod tests {
         recorder: Option<Recorder>,
     }
     impl Scene {
-        fn new(name: &str, waits: bool, fails_at: usize, slow: u64, free: impl Fn() -> u64 + Send + 'static) -> Scene {
+        fn new(name: &str, waits: bool, fails_at: usize, free: impl Fn() -> u64 + Send + 'static) -> Scene {
             let files = std::env::temp_dir().join(format!("zakuro-video-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&files);
             let (path, log) = (free_name(&files, "A game: 2"), Arc::new(Mutex::new(Log::default())));
             let given = log.clone();
-            let open = move |file| Ok(Fake { log: given, file, fails_at, slow: std::time::Duration::from_millis(slow) });
+            let open = move |file| Ok(Fake { log: given, file, fails_at });
             let recorder = Recorder::start(path.clone(), waits, free, open).ok();
             Scene { files, path, log, recorder }
         }
@@ -844,7 +848,7 @@ mod tests {
 
     #[test]
     fn a_finished_video_has_every_picture_at_its_time() {
-        let mut scene = Scene::new("whole", true, 0, 0, || u64::MAX / 2);
+        let mut scene = Scene::new("whole", true, 0, || u64::MAX / 2);
         scene.add(120, 60);
         assert!((scene.recorder.as_ref().unwrap().seconds() - 2.0057).abs() < 0.001);
         scene.recorder.as_mut().unwrap().end(true);
@@ -859,7 +863,7 @@ mod tests {
 
     #[test]
     fn a_120_fps_game_gives_every_second_picture_and_all_sound() {
-        let mut scene = Scene::new("fast", true, 0, 0, || u64::MAX / 2);
+        let mut scene = Scene::new("fast", true, 0, || u64::MAX / 2);
         scene.add(240, 120);
         scene.recorder.as_mut().unwrap().end(true);
         scene.done().unwrap();
@@ -870,28 +874,28 @@ mod tests {
 
     #[test]
     fn cancelled_failed_or_empty_leaves_no_file() {
-        let mut scene = Scene::new("cancel", true, 0, 0, || u64::MAX / 2);
+        let mut scene = Scene::new("cancel", true, 0, || u64::MAX / 2);
         scene.add(10, 60);
         scene.recorder.as_mut().unwrap().end(false);
         assert_eq!((scene.done(), scene.left().len()), (Ok(None), 0));
 
-        let mut scene = Scene::new("fail", true, 5, 0, || u64::MAX / 2);
+        let mut scene = Scene::new("fail", true, 5, || u64::MAX / 2);
         // the game goes on past the failure
         scene.add(30, 60);
         assert_eq!((scene.done(), scene.left().len()), (Err("No space left on device".into()), 0));
 
-        let mut scene = Scene::new("empty", true, 0, 0, || u64::MAX / 2);
+        let mut scene = Scene::new("empty", true, 0, || u64::MAX / 2);
         scene.recorder.as_mut().unwrap().end(true);
         assert_eq!((scene.done(), scene.left().len()), (Err("nothing was recorded".into()), 0));
 
-        let mut scene = Scene::new("full", true, 0, 0, || LEAVE_FREE - 1);
+        let mut scene = Scene::new("full", true, 0, || LEAVE_FREE - 1);
         assert_eq!((scene.done(), scene.left().len()), (Err("the storage is nearly full".into()), 0));
     }
 
     #[test]
     fn a_storage_filling_up_ends_the_video_with_what_it_has() {
         let asked = std::sync::atomic::AtomicU64::new(0);
-        let mut scene = Scene::new("filling", true, 0, 0, move || if asked.fetch_add(1, Ordering::Relaxed) < 2 { u64::MAX / 2 } else { LEAVE_FREE });
+        let mut scene = Scene::new("filling", true, 0, move || if asked.fetch_add(1, Ordering::Relaxed) < 2 { u64::MAX / 2 } else { LEAVE_FREE });
         scene.add(300, 60);
         assert_eq!(scene.done(), Ok(Some(Video { path: scene.path.clone(), why: Some("the storage is nearly full") })));
         assert_eq!(scene.log.lock().unwrap().pictures.len(), 120);
@@ -902,24 +906,30 @@ mod tests {
 
     #[test]
     fn a_recording_never_waits_and_keeps_all_sound() {
-        let mut scene = Scene::new("live", false, 0, 20, || u64::MAX / 2);
+        let mut scene = Scene::new("live", false, 0, || u64::MAX / 2);
+        // the encoder sits on the first picture until go is dropped
+        let (go, gate) = std::sync::mpsc::channel();
+        scene.log.lock().unwrap().gate = Some(gate);
         let since = std::time::Instant::now();
         scene.add(50, 60);
-        assert!(since.elapsed() < std::time::Duration::from_millis(500), "it waited for the encoder");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(since.elapsed() < std::time::Duration::from_secs(5), "it waited for the encoder");
+        drop(go);
+        // one more that waits for room, so that the last one is sure to get in
+        scene.recorder.as_mut().unwrap().waits = true;
         scene.add(1, 60);
+        scene.recorder.as_mut().unwrap().waits = false;
         // leaving the game finishes it
         scene.recorder = None;
         assert_eq!(scene.left(), ["A game  2.mp4"]);
         let log = scene.log.lock().unwrap();
-        assert!(log.finished && log.pictures.len() < 20);
+        assert!(log.finished && log.pictures.len() <= 4);
         assert_eq!(*log.pictures.last().unwrap(), 50 * 4_481_136 * 1_000_000 / CPU_HZ);
         assert!(log.sound.abs_diff(51 * 802) < 300, "{}", log.sound);
     }
 
     #[test]
     fn a_picture_that_comes_late_keeps_its_time() {
-        let mut scene = Scene::new("late", true, 0, 0, || u64::MAX / 2);
+        let mut scene = Scene::new("late", true, 0, || u64::MAX / 2);
         let mut ready = std::collections::VecDeque::new();
         for _ in 0..30 {
             let late = |at| {
@@ -937,11 +947,11 @@ mod tests {
 
     #[test]
     fn leaving_the_game_drops_half_a_clip_but_not_a_whole_one() {
-        let mut scene = Scene::new("left", true, 0, 0, || u64::MAX / 2);
+        let mut scene = Scene::new("left", true, 0, || u64::MAX / 2);
         scene.add(10, 60);
         scene.recorder = None;
         assert_eq!(scene.left().len(), 0);
-        let mut scene = Scene::new("ended", true, 0, 0, || u64::MAX / 2);
+        let mut scene = Scene::new("ended", true, 0, || u64::MAX / 2);
         scene.add(10, 60);
         scene.recorder.as_mut().unwrap().end(true);
         scene.recorder = None;

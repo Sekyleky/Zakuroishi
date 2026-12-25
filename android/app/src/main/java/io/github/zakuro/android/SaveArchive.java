@@ -547,7 +547,11 @@ final class SaveArchive {
         if (name.equals(MANIFEST)) return;
         if (!name.startsWith("user/") || name.length() > 4096 || name.indexOf('\\') >= 0)
             throw new IOException("Not a Zakuro save path: " + name + ". The ZIP must contain save-manifest.txt and the user folder from an exported backup.");
-        String bare = name.endsWith("/") ? name.substring(0, name.length() - 1) : name;
+        validateParts(name.endsWith("/") ? name.substring(0, name.length() - 1) : name);
+    }
+
+    /** The rules every ZIP path from outside passes, saves and mods alike: no empty, "..", absolute, drive or device names. */
+    static void validateParts(String bare) throws IOException {
         String[] parts = bare.split("/", -1);
         if (parts.length > MAX_DEPTH + 1) throw new IOException("ZIP path too deep");
         for (String part : parts) {
@@ -570,12 +574,12 @@ final class SaveArchive {
         return count;
     }
 
-    private static final class CentralEntry {
+    static final class CentralEntry {
         String raw, name; long size, crc, offset; int type; boolean skip;
     }
 
     // ZipInputStream alone accepts missing central directories and hides Unix symlink attributes.
-    private static List<CentralEntry> centralDirectory(Path archive) throws IOException {
+    static List<CentralEntry> entries(Path archive, int maxEntries, long maxEntry, long maxTotal) throws IOException {
         try (RandomAccessFile file = new RandomAccessFile(archive.toFile(), "r")) {
             long length = file.length(), end = -1;
             for (long p = length - 22; p >= Math.max(0, length - 65557); p--) {
@@ -589,7 +593,7 @@ final class SaveArchive {
             file.seek(end + 4);
             if (u16(file) != 0 || u16(file) != 0) throw new IOException("Split ZIP unsupported");
             int count = u16(file);
-            if (count != u16(file) || count == 0 || count > MAX_ENTRIES) throw new IOException("Invalid ZIP count");
+            if (count != u16(file) || count == 0 || count > maxEntries) throw new IOException("Invalid ZIP count");
             long size = u32(file), start = u32(file);
             if (start + size != end) throw new IOException("Invalid ZIP directory");
             file.seek(start);
@@ -599,6 +603,7 @@ final class SaveArchive {
                 if (u32(file) != 0x02014b50L) throw new IOException("Invalid ZIP entry");
                 u16(file); u16(file);
                 int flags = u16(file), method = u16(file);
+                if (method == 9) throw new IOException("This ZIP uses Deflate64, which cannot be read. Extract it and zip it again with normal compression.");
                 if ((flags & ~0x808) != 0 || (method != 0 && method != 8)) throw new IOException("Unsupported ZIP encoding");
                 u32(file);
                 CentralEntry entry = new CentralEntry(); entry.crc = u32(file);
@@ -608,7 +613,7 @@ final class SaveArchive {
                 u16(file); long attributes = u32(file); entry.offset = u32(file);
                 int type = (int)(attributes >>> 16) & 0170000;
                 if (type != 0 && type != 0100000 && type != 0040000) throw new IOException("Non-regular ZIP entry");
-                if (nameLength == 0 || nameLength > 4096 || compressed > MAX_ZIP_BYTES || entry.size > MAX_BYTES
+                if (nameLength == 0 || nameLength > 4096 || compressed > maxTotal + 16 * 1024 * 1024 || entry.size > maxEntry
                         || entry.offset >= start || (i == 0 && entry.offset != 0)
                         || (i > 0 && entry.offset <= entries.get(i - 1).offset)) throw new IOException("Invalid ZIP bounds");
                 byte[] name = new byte[nameLength]; file.readFully(name);
@@ -617,12 +622,18 @@ final class SaveArchive {
                 // Windows PowerShell's Compress-Archive writes backslash separators.
                 entry.name = entry.raw.replace('\\', '/'); entry.type = type;
                 bytes += entry.size;
-                if (bytes > MAX_BYTES) throw new IOException("ZIP too large");
+                if (bytes > maxTotal) throw new IOException("ZIP too large");
                 file.seek(file.getFilePointer() + extra + comment);
                 if (file.getFilePointer() > end) throw new IOException("Truncated ZIP directory");
                 entries.add(entry);
             }
             if (file.getFilePointer() != end) throw new IOException("Invalid ZIP directory size");
+            return entries;
+        }
+    }
+    private static List<CentralEntry> centralDirectory(Path archive) throws IOException {
+            List<CentralEntry> entries = entries(archive, MAX_ENTRIES, MAX_BYTES, MAX_BYTES);
+            Set<String> names = new HashSet<>();
             // Re-zipping the extracted folder itself adds one wrapper folder; strip it.
             String wrapper = "";
             boolean topManifest = false;
@@ -644,7 +655,6 @@ final class SaveArchive {
                 if (entry.name.equals(MANIFEST) && entry.size > 128) throw new IOException("ZIP too large");
             }
             return entries;
-        }
     }
     private static int u16(RandomAccessFile f) throws IOException { return f.readUnsignedByte() | (f.readUnsignedByte() << 8); }
     private static long u32(RandomAccessFile f) throws IOException { return u16(f) | ((long)u16(f) << 16); }
@@ -652,7 +662,6 @@ final class SaveArchive {
     private static void extract(Path archive, Path staged, String title, List<CentralEntry> entries) throws IOException {
         boolean manifestSeen = false, meaningful = false;
         try (ZipInputStream zip = new ZipInputStream(Files.newInputStream(archive))) {
-            byte[] buffer = new byte[32768];
             for (CentralEntry expected : entries) {
                 ZipEntry entry = zip.getNextEntry();
                 if (entry == null || !entry.getName().equals(expected.raw)) throw new IOException("ZIP headers disagree");
@@ -671,17 +680,8 @@ final class SaveArchive {
                         output = new FileOutputStream(target.toFile());
                     }
                 }
-                CRC32 crc = new CRC32(); long bytes = 0;
                 try {
-                    int n;
-                    while ((n = zip.read(buffer)) != -1) {
-                        bytes += n;
-                        if (bytes > expected.size) throw new IOException("ZIP size mismatch");
-                        crc.update(buffer, 0, n);
-                        if (metadata != null) metadata.write(buffer, 0, n);
-                        if (output != null) output.write(buffer, 0, n);
-                    }
-                    if (bytes != expected.size || crc.getValue() != expected.crc) throw new IOException("ZIP checksum mismatch");
+                    long bytes = inflate(zip, expected, metadata != null ? metadata : output);
                     if (output != null) { output.getFD().sync(); if (bytes > 0) meaningful = true; }
                 } finally { if (output != null) output.close(); }
                 if (isManifest) {
@@ -699,10 +699,23 @@ final class SaveArchive {
         }
     }
 
+    /** Copies the open entry to out (null for a folder), never past its listed size, and checks size and checksum. */
+    static long inflate(InputStream zip, CentralEntry expected, OutputStream out) throws IOException {
+        byte[] buffer = new byte[32768]; CRC32 crc = new CRC32(); long bytes = 0; int n;
+        while ((n = zip.read(buffer)) != -1) {
+            bytes += n;
+            if (bytes > expected.size) throw new IOException("ZIP size mismatch");
+            crc.update(buffer, 0, n);
+            if (out != null) out.write(buffer, 0, n);
+        }
+        if (bytes != expected.size || crc.getValue() != expected.crc) throw new IOException("ZIP checksum mismatch");
+        return bytes;
+    }
+
     private static void cleanup(Path path) {
         try { deleteTree(path); } catch (IOException ignored) { /* Retain remnants if cleanup cannot finish. */ }
     }
-    private static void deleteTree(Path path) throws IOException {
+    static void deleteTree(Path path) throws IOException {
         if (Files.isDirectory(path, NOFOLLOW)) {
             try (DirectoryStream<Path> children = Files.newDirectoryStream(path)) {
                 for (Path child : children) deleteTree(child);

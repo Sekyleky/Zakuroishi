@@ -10,7 +10,7 @@ use zakuro_core::services::hid::{InputState, MotionSample, PadState};
 /// Whether a key is the emulator's to take; any other falls back to Android. `binding` is None
 /// for a key with a touch spot, so that is asked too.
 pub fn accepts(settings: &Advanced, code: i32) -> bool {
-    settings.touch_bindings.contains_key(&code) || settings.binding(code).is_some() || settings.tilt_button.keycode() == Some(code)
+    settings.touch_bindings.contains_key(&code) || settings.binding(code).is_some() || settings.uses_chord(code) || settings.tilt_button.keycode() == Some(code)
 }
 
 /// With the Turbo key held, A, B, X and Y pulse 2 frames down, 2 up: 15 presses a second at 60 fps.
@@ -231,6 +231,16 @@ mod tests {
         assert_eq!(input.hotkeys(&settings,&none),["screenshot"]);
         assert!(input.configured(&settings,&none,None).buttons.is_empty());
         assert!(input.hotkeys(&settings,&none).is_empty());
+    }
+    #[test]
+    fn a_stored_combination_does_nothing_and_takes_no_action_away() {
+        let settings = Advanced::parse(r#"{"controller_bindings":{"96+97":"quick_save","1+2":"screenshot"}}"#).unwrap();
+        let none = VirtualInput::default();
+        let mut input = Input::default();
+        assert!(!accepts(&settings, 1));
+        input.keys.extend([1, 2, 96, 97]);
+        assert!(input.hotkeys(&settings, &none).is_empty());
+        assert_eq!(input.configured(&settings, &none, None).buttons, PadState::A | PadState::B);
     }
     #[test]
     fn a_press_released_before_the_frame_still_counts_for_that_frame() {
@@ -726,12 +736,14 @@ pub struct Input {
     lasted: BTreeMap<i32, Duration>,
     /// Presses that went down and up between two frames, for the benchmark line.
     pub short_presses: u32,
-    /// Hotkeys down at the last `hotkeys` call, so holding one does not repeat it.
-    held_hotkeys: BTreeSet<i32>,
-    /// Fast-forward toggle keys down at the last `toggle_fast_forward` call.
-    held_toggles: BTreeSet<i32>,
+    /// Hotkey binding identities down at the last `hotkeys` call, so holding one does not repeat it.
+    held_hotkeys: BTreeSet<String>,
+    /// Fast-forward toggle binding identities down at the last `toggle_fast_forward` call.
+    held_toggles: BTreeSet<String>,
     /// Fast-forward switched on by the toggle binding.
     toggled: bool,
+    /// Complete overlapping chords stay selected until all their keys are released.
+    active_chords: BTreeSet<String>,
     pen: Pen,
     /// keys of touch_bindings down, the last pressed at the end.
     spots: Vec<i32>,
@@ -762,6 +774,7 @@ impl Default for Input {
             held_hotkeys: BTreeSet::new(),
             held_toggles: BTreeSet::new(),
             toggled: false,
+            active_chords: BTreeSet::new(),
             pen: Pen::Up,
             spots: Vec::new(),
             let_go: BTreeSet::new(),
@@ -777,12 +790,12 @@ impl Default for Input {
 }
 impl Input {
     /// Fast-forward is on while its key is held or after the toggle key was pressed an odd number of times.
-    pub fn fast_forward(&self, settings: &Advanced, virtual_input: &VirtualInput) -> bool {
+    pub fn fast_forward(&mut self, settings: &Advanced, virtual_input: &VirtualInput) -> bool {
         self.toggled || self.held(settings, virtual_input, Binding::FastForward)
     }
     /// The speed to run at, percent, 0 unlimited: fast-forward, else slow motion while its key is held
     /// and never faster than the speed limit, else the speed limit.
-    pub fn speed(&self, settings: &Advanced, virtual_input: &VirtualInput) -> i32 {
+    pub fn speed(&mut self, settings: &Advanced, virtual_input: &VirtualInput) -> i32 {
         if self.fast_forward(settings, virtual_input) {
             settings.fast_forward_speed
         } else if !self.held(settings, virtual_input, Binding::SlowMotion) {
@@ -796,10 +809,14 @@ impl Input {
     /// Flips the fast-forward toggle once per press of its key, however long held; call once a frame
     /// before `configured`. Returns the new state when it changed.
     pub fn toggle_fast_forward(&mut self, settings: &Advanced, virtual_input: &VirtualInput) -> Option<bool> {
-        let held: BTreeSet<i32> = self.keys.union(&virtual_input.keys).chain(&self.axes)
-            .filter(|code| settings.binding(**code) == Some(Binding::FastForwardToggle)).copied().collect();
-        let pressed = held.iter().chain(&self.latched)
-            .any(|code| settings.binding(*code) == Some(Binding::FastForwardToggle) && !self.held_toggles.contains(code));
+        let down: BTreeSet<i32> = self.keys.union(&virtual_input.keys).chain(&self.axes).copied().collect();
+        let resolved = settings.resolve_chords(&down, &mut self.active_chords);
+        let held: BTreeSet<String> = down.iter().filter(|code| settings.binding_resolved(**code, &resolved) == Some(Binding::FastForwardToggle))
+            .filter_map(|code| settings.binding_token(*code, &resolved)).collect();
+        let active: BTreeSet<i32> = down.union(&self.latched).copied().collect();
+        let resolved = settings.resolve_chords(&active, &mut self.active_chords);
+        let pressed = active.iter().any(|code| settings.binding_resolved(*code, &resolved) == Some(Binding::FastForwardToggle)
+            && settings.binding_token(*code, &resolved).is_some_and(|token| !self.held_toggles.contains(&token)));
         self.held_toggles = held;
         if pressed { self.toggled = !self.toggled; Some(self.toggled) } else { None }
     }
@@ -807,7 +824,9 @@ impl Input {
     /// to the next; call once a frame before `configured`.
     pub fn enlarge(&mut self, settings: &Advanced, virtual_input: &VirtualInput, now: Instant) -> bool {
         // the key's own time down when Android gave it: a slow frame must not make a tap a hold
-        let lasted = self.lasted.iter().find(|(code, _)| settings.binding(**code) == Some(Binding::EnlargeScreen)).map(|(_, held)| *held);
+        let down: BTreeSet<i32> = self.keys.union(&virtual_input.keys).chain(&self.axes).chain(self.lasted.keys()).chain(&self.latched).copied().collect();
+        let resolved = settings.resolve_chords(&down, &mut self.active_chords);
+        let lasted = self.lasted.iter().find(|(code, _)| settings.binding_resolved(**code, &resolved) == Some(Binding::EnlargeScreen)).map(|(_, held)| *held);
         if self.held(settings, virtual_input, Binding::EnlargeScreen) {
             if self.enlarge_since.is_none() {
                 self.enlarge_since = Some(now);
@@ -817,7 +836,7 @@ impl Input {
             if lasted.unwrap_or_else(|| now.saturating_duration_since(since)) >= TAP {
                 self.enlarged = !self.enlarged;
             }
-        } else if self.latched.iter().any(|code| settings.binding(*code) == Some(Binding::EnlargeScreen)) {
+        } else if self.latched.iter().any(|code| settings.binding_resolved(*code, &resolved) == Some(Binding::EnlargeScreen)) {
             // down and up between two frames; a hold that short of a frame is over already
             if lasted.is_none_or(|held| held < TAP) {
                 self.enlarged = !self.enlarged;
@@ -854,19 +873,29 @@ impl Input {
         }
     }
     /// Whether a key bound to `binding` is down.
-    pub fn held(&self, settings: &Advanced, virtual_input: &VirtualInput, binding: Binding) -> bool {
-        self.keys.union(&virtual_input.keys).chain(&self.axes)
-            .any(|code| settings.binding(*code) == Some(binding))
+    pub fn held(&mut self, settings: &Advanced, virtual_input: &VirtualInput, binding: Binding) -> bool {
+        let down: BTreeSet<i32> = self.keys.union(&virtual_input.keys).chain(&self.axes).copied().collect();
+        let resolved = settings.resolve_chords(&down, &mut self.active_chords);
+        down.iter().any(|code| settings.binding_resolved(*code, &resolved) == Some(binding))
     }
     /// Hotkeys that went down since the last call, each once per press however long it is held;
     /// call before `configured`, which forgets the presses already released.
     pub fn hotkeys(&mut self, settings: &Advanced, virtual_input: &VirtualInput) -> Vec<&'static str> {
-        let held: BTreeSet<i32> = self.keys.union(&virtual_input.keys).chain(&self.axes)
-            .filter(|code| settings.binding(**code).is_some_and(|b| b.hotkey().is_some())).copied().collect();
-        let fired = held.iter().chain(&self.latched).filter(|code| !self.held_hotkeys.contains(code))
-            .filter_map(|code| settings.binding(*code)?.hotkey()).collect::<BTreeSet<_>>().into_iter().collect();
+        let down: BTreeSet<i32> = self.keys.union(&virtual_input.keys).chain(&self.axes).copied().collect();
+        let resolved = settings.resolve_chords(&down, &mut self.active_chords);
+        let held: BTreeSet<String> = down.iter().filter(|code| settings.binding_resolved(**code, &resolved).is_some_and(|b| b.hotkey().is_some()))
+            .filter_map(|code| settings.binding_token(*code, &resolved)).collect();
+        let active: BTreeSet<i32> = down.union(&self.latched).copied().collect();
+        let resolved = settings.resolve_chords(&active, &mut self.active_chords);
+        let mut fired = BTreeSet::new();
+        for code in active {
+            let Some(token) = settings.binding_token(code, &resolved) else { continue };
+            if !self.held_hotkeys.contains(&token) {
+                if let Some(hotkey) = settings.binding_resolved(code, &resolved).and_then(Binding::hotkey) { fired.insert(hotkey); }
+            }
+        }
         self.held_hotkeys = held;
-        fired
+        fired.into_iter().collect()
     }
 
     pub fn configured(
@@ -893,6 +922,7 @@ impl Input {
         // keys bound to a stick direction, summed per stick; opposite keys cancel
         let mut pushed = [[0.0f32; 2]; 2];
         let down: BTreeSet<i32> = self.keys.union(&virtual_input.keys).chain(&self.axes).chain(&short).copied().collect();
+        let resolved = settings.resolve_chords(&down, &mut self.active_chords);
         self.let_go.retain(|code| down.contains(code));
         self.spots.retain(|code| down.contains(code));
         for code in &down {
@@ -906,15 +936,19 @@ impl Input {
             if settings.touch_bindings.contains_key(code) || self.let_go.contains(code) {
                 continue;
             }
-            let gate_key = settings.binding(*code).is_none_or(|b| !matches!(b, Binding::FastForward | Binding::FastForwardToggle | Binding::Turbo | Binding::Blow | Binding::EnlargeScreen | Binding::HoldStylus | Binding::SlowMotion) && b.hotkey().is_none())
-                && (selected_gate == Some(*code)
-                    || settings.controller_bindings.get(code) == Some(&Binding::MotionGate));
+            let binding = settings.binding_resolved(*code, &resolved);
+            let gate_key = if settings.uses_chord(*code) {
+                binding == Some(Binding::MotionGate)
+            } else {
+                binding.is_none_or(|b| !matches!(b, Binding::FastForward | Binding::FastForwardToggle | Binding::Turbo | Binding::Blow | Binding::EnlargeScreen | Binding::HoldStylus | Binding::SlowMotion) && b.hotkey().is_none())
+                    && (selected_gate == Some(*code) || settings.custom_motion_gate(*code, &down))
+            };
             motion_gate |= gate_key;
-            if let Some((stick, x, y)) = settings.binding(*code).and_then(Binding::stick_push) {
+            if let Some((stick, x, y)) = settings.binding_resolved(*code, &resolved).and_then(Binding::stick_push) {
                 pushed[stick][0] += x;
                 pushed[stick][1] += y;
             }
-            if let Some(binding) = settings.binding(*code) {
+            if let Some(binding) = settings.binding_resolved(*code, &resolved) {
                 if !(gated && gate_key) {
                     input.buttons |= PadState::from_bits_truncate(binding.bits());
                 }

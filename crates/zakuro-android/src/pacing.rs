@@ -48,6 +48,31 @@ fn run_ahead_recovers_after_sustained_overload() {
     assert!(budget.ready());
 }
 
+/// How long Android is told a frame may take: the pacing interval, or a quarter of the game's
+/// frame without a speed limit. `tight` asks for a quarter of the interval, so the cores stay
+/// fast instead of idling between frames; unlimited speed is that tight already.
+pub(crate) fn hint_target(interval: Duration, frame_time: Duration, tight: bool) -> Duration {
+    if interval.is_zero() { frame_time / 4 } else if tight { interval / 4 } else { interval }
+}
+
+/// Whether a frame's time is reported. With the helpers in the session it is not without a
+/// speed limit (fast-forward, filming): there is no frame time to aim for then.
+pub(crate) fn hint_reports(interval: Duration, helpers: bool) -> bool {
+    !(helpers && interval.is_zero())
+}
+
+#[test]
+fn hint_target_follows_the_pacing() {
+    let frame = Duration::from_micros(16_000);
+    assert_eq!(hint_target(frame, frame, false), frame);
+    assert_eq!(hint_target(frame / 2, frame, false), frame / 2); // 120 FPS or 200% speed
+    assert_eq!(hint_target(frame, frame, true), frame / 4);
+    assert_eq!(hint_target(Duration::ZERO, frame, false), frame / 4);
+    assert_eq!(hint_target(Duration::ZERO, frame, true), frame / 4);
+    assert!(hint_reports(Duration::ZERO, false) && hint_reports(frame, true));
+    assert!(!hint_reports(Duration::ZERO, true));
+}
+
 /// Guest cycles measure game-clock progress even when presentation skips or repeats pictures.
 pub(crate) fn emulation_rates(cycles: u64, elapsed: Duration, frame_cycles: u64) -> (f64, f64) {
     if elapsed.is_zero() { return (0.0, 0.0); }
@@ -89,6 +114,34 @@ pub(crate) fn next_deadline(deadline: Instant, now: Instant, step: Duration) -> 
     (deadline + step).max(now.checked_sub(step).unwrap_or(now))
 }
 
+/// the panel rate to ask for: the player's choice where the panel offers it. none for Auto, for a
+/// panel without it, and for a choice below what the game needs (a 120 FPS patch under 60).
+pub(crate) fn choose_refresh(offered: &[f32], wanted: Option<f32>, needed: u32) -> Option<f32> {
+    let wanted = wanted.filter(|&hz| hz + 2.0 >= needed as f32)?;
+    offered.iter().copied().filter(|&hz| (hz - wanted).abs() < 2.0).min_by(|a, b| (a - wanted).abs().total_cmp(&(b - wanted).abs()))
+}
+
+/// how often each tick's picture is presented: twice for a 60 Hz game on a panel the player put at
+/// 120 Hz, so it holds exactly two refreshes. frame generation presents on its own.
+pub(crate) fn presents_per_tick(chosen: Option<f32>, panel_hz: f64, guest_rate: u32, vsync: bool, generating: bool) -> u32 {
+    let doubled = chosen.is_some_and(|hz| hz > 100.0) && (panel_hz - 120.0).abs() < 2.5 && guest_rate == 60 && vsync && !generating;
+    if doubled { 2 } else { 1 }
+}
+
+/// what the display did with a benchmark window's pictures: the median, 95th percentile and longest
+/// time one stayed up, ms, and the percent that stayed within half a refresh of `expected_ms`.
+pub(crate) fn cadence(shown_at_ns: &[u64], refresh_ms: f64, expected_ms: f64) -> (f64, f64, f64, f64) {
+    // a pause, a menu or a rebuilt swapchain is no frame interval
+    let mut held: Vec<f64> = shown_at_ns.windows(2).map(|pair| pair[1].saturating_sub(pair[0]) as f64 / 1e6).filter(|&ms| ms > 0.0 && ms < 500.0).collect();
+    if held.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    held.sort_by(f64::total_cmp);
+    let at = |percent: usize| held[(held.len() - 1) * percent / 100];
+    let on_time = held.iter().filter(|&&ms| (ms - expected_ms).abs() <= refresh_ms / 2.0).count();
+    (at(50), at(95), at(100), on_time as f64 * 100.0 / held.len() as f64)
+}
+
 /// frames between looks at how fast vsync pacing runs, 2 s on a 60 Hz panel.
 pub(crate) const PACE_WINDOW: u32 = 120;
 
@@ -104,6 +157,12 @@ pub(crate) fn held_at_60(frames: u32, elapsed: Duration) -> bool {
     (29.0..31.0).contains(&fps)
 }
 
+/// whether to tell the player that a mod's code is not built: only when it really is not loaded and
+/// the interpreter is seen doing a part of the work that costs speed. an unmodded game measures 0.02%.
+pub(crate) fn mod_code_note(missing: bool, interpreted_pct: f64) -> bool {
+    missing && interpreted_pct >= 5.0
+}
+
 /// The cores less than half as fast as the fastest, by each one's capacity.
 /// None unless four others are left, for the emulation and its three helpers.
 pub(crate) fn slow_cores(capacities: &[u32]) -> Vec<usize> {
@@ -115,6 +174,45 @@ pub(crate) fn slow_cores(capacities: &[u32]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mod_code_note_needs_missing_code_and_a_measured_share() {
+        assert!(mod_code_note(true, 21.0));
+        assert!(!mod_code_note(true, 0.02));
+        assert!(!mod_code_note(false, 21.0));
+    }
+
+    #[test]
+    fn the_refresh_asked_for_is_the_choice_the_panel_has() {
+        let panel = [60.000004, 120.00001];
+        assert_eq!(choose_refresh(&panel, None, 60), None);
+        assert_eq!(choose_refresh(&panel, Some(120.0), 60), Some(120.00001));
+        assert_eq!(choose_refresh(&panel, Some(60.0), 60), Some(60.000004));
+        assert_eq!(choose_refresh(&panel, Some(60.0), 120), None, "a 120 FPS game is not held at 60");
+        assert_eq!(choose_refresh(&[60.0, 144.0], Some(120.0), 60), None, "never 144 for 60 FPS");
+        assert_eq!(choose_refresh(&[60.0], Some(120.0), 60), None);
+    }
+
+    #[test]
+    fn a_60_hz_game_holds_two_refreshes_only_on_a_panel_at_120() {
+        let chosen = Some(120.0);
+        assert_eq!(presents_per_tick(chosen, 120.0, 60, true, false), 2);
+        assert_eq!(presents_per_tick(chosen, 119.88, 60, true, false), 2);
+        for (chosen, panel, guest, vsync, generating) in [(None, 120.0, 60, true, false), (Some(60.0), 120.0, 60, true, false),
+            (chosen, 60.0, 60, true, false), (chosen, 144.0, 60, true, false), (chosen, 120.0, 120, true, false),
+            (chosen, 120.0, 60, false, false), (chosen, 120.0, 60, true, true)] {
+            assert_eq!(presents_per_tick(chosen, panel, guest, vsync, generating), 1);
+        }
+    }
+
+    #[test]
+    fn cadence_counts_pictures_that_stayed_their_time() {
+        let at = |ms: &[f64]| ms.iter().map(|&ms| (ms * 1e6) as u64).collect::<Vec<_>>();
+        let (p50, p95, worst, on_time) = cadence(&at(&[0.0, 8.33, 16.67, 25.0, 50.0, 58.33, 2000.0]), 8.333, 8.333);
+        assert!((p50 - 8.33).abs() < 0.02 && (p95 - 8.33).abs() < 0.02 && (worst - 25.0).abs() < 0.02, "{p50} {p95} {worst}");
+        assert_eq!(on_time, 80.0);
+        assert_eq!(cadence(&[5], 8.3, 8.3), (0.0, 0.0, 0.0, 0.0));
+    }
 
     #[test]
     fn slow_cores_are_left_only_where_four_fast_ones_remain() {

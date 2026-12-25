@@ -33,14 +33,15 @@ final class GameLaunch {
         settings.apply(context,intent,version);
         return intent;
     }
-    /** Asks "Continue where you left off?" when there is something to continue, then starts: true = load resume.state. */
-    static void askResume(android.app.Activity a, String id, java.util.function.Consumer<Boolean> start) {
+    /** Asks "Continue where you left off?" when there is something to continue, then starts: true = load resume.state.
+     *  Closing the question without a choice (B, Back, Close, a tap outside) runs cancel and starts nothing. */
+    static void askResume(android.app.Activity a, String id, java.util.function.Consumer<Boolean> start, Runnable cancel) {
         if (!canResume(a, id)) { start.accept(false); return; }
-        boolean[] resume = {false};
+        Boolean[] resume = {null};
         new android.app.AlertDialog.Builder(a).setTitle("Continue where you left off?")
                 .setMessage("Start normally starts the game as usual; the kept state stays until you leave again.")
-                .setPositiveButton("Continue", (d, w) -> resume[0] = true).setNegativeButton("Start normally", null)
-                .setOnDismissListener(d -> start.accept(resume[0])).show();
+                .setPositiveButton("Continue", (d, w) -> resume[0] = true).setNegativeButton("Start normally", (d, w) -> resume[0] = false)
+                .setOnDismissListener(d -> { if (resume[0] != null) start.accept(resume[0]); else cancel.run(); }).show();
     }
     private static boolean canResume(Context context, String id) {
         try {

@@ -114,6 +114,12 @@ impl Guest {
             self.take(from, message);
         }
         self.heard.retain(|heard| heard.at.elapsed() < FORGET);
+        let here = self.link.members();
+        if let Some(session) = &mut self.session {
+            if !here.is_empty() && !here.contains(&session.host) && !matches!(session.phase, Phase::Begun { .. }) {
+                session.phase = Phase::Failed("the host left the room".into());
+            }
+        }
         if !self.link.open() {
             if let Some(session) = &mut self.session {
                 if !matches!(session.phase, Phase::Begun { .. }) {

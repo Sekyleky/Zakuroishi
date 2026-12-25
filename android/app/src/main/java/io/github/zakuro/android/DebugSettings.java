@@ -91,8 +91,8 @@ public final class DebugSettings extends BroadcastReceiver {
                 case "controller_bindings": // replaces the whole set, like the Button mapping page's Save
                     if (!(value instanceof Map)) throw new IllegalArgumentException("controller_bindings must be an object of key code to target");
                     for (Map.Entry<?, ?> binding : ((Map<?, ?>) value).entrySet())
-                        if (!String.valueOf(binding.getKey()).matches("[0-9]{1,4}") || !Arrays.asList(GameSettings.BINDING_TARGETS).contains(binding.getValue()))
-                            throw new IllegalArgumentException("controller_bindings maps a key code to one of " + String.join("|", GameSettings.BINDING_TARGETS));
+                        if (!ButtonChord.valid(String.valueOf(binding.getKey())) || !Arrays.asList(GameSettings.BINDING_TARGETS).contains(binding.getValue()))
+                            throw new IllegalArgumentException("controller_bindings maps a key code or + joined chord to one of " + String.join("|", GameSettings.BINDING_TARGETS));
                     staged.put(key, value); break;
                 case "touch_bindings": { // {"<Android key code>":[x,y]}, the whole set; SettingsTransfer imports through here too
                     if (!(value instanceof Map)) throw new IllegalArgumentException("touch_bindings must be an object");

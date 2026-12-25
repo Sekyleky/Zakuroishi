@@ -35,6 +35,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 // (count, nanoseconds). readbacks include the fence waits inside them
 static FENCE_WAITS: (AtomicU32, AtomicU64) = (AtomicU32::new(0), AtomicU64::new(0));
 static READBACKS: (AtomicU32, AtomicU64) = (AtomicU32::new(0), AtomicU64::new(0));
+/// set while the host sits in the wait for a batch, for the freeze log.
+pub static GPU_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 enum Caller {
@@ -6874,7 +6876,9 @@ impl Hardware {
         // reset only once the GPU is done with it
         unsafe {
             let start = std::time::Instant::now();
+            GPU_WAITING.store(true, Ordering::Relaxed);
             let waited = self.device.wait_for_fences(&[frame.fence], true, u64::MAX);
+            GPU_WAITING.store(false, Ordering::Relaxed);
             note_wait(&FENCE_WAITS, start);
             waited.map_err(vk_error("wait for the GPU"))?;
             self.device.reset_fences(&[frame.fence]).map_err(vk_error("reset a fence"))?;
@@ -7540,6 +7544,7 @@ pub(crate) fn render_device(
     let mut extensions = vec![ash::khr::push_descriptor::NAME.as_ptr()];
     extensions.extend_from_slice(extra);
     extensions.extend(crate::instance::portability_subset(instance, physical).map(std::ffi::CStr::as_ptr));
+    extensions.extend(crate::instance::display_timing(instance, physical).map(std::ffi::CStr::as_ptr));
     // SAFETY: the physical device came from this instance
     let supported = unsafe { instance.get_physical_device_features(physical) };
     let logic_ops = supported.logic_op == vk::TRUE;

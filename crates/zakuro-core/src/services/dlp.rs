@@ -362,7 +362,8 @@ pub(crate) fn take(system: &mut System, from: Mac, message: Wireless) {
         return;
     }
     match message {
-        Wireless::DlpJoin { node } => {
+        Wireless::DlpJoin { mut node } => {
+            node.truncate(super::uds::NODE_SIZE);
             if let Some(guest) = dlp.guests.iter().find(|guest| guest.mac == from) {
                 let node_id = guest.node_id;
                 send(system, from, &Wireless::DlpTaken { node_id });
@@ -406,6 +407,19 @@ pub(crate) fn take(system: &mut System, from: Mac, message: Wireless) {
             settle(system);
         }
         _ => {}
+    }
+}
+
+/// forgets the host and the guests no longer in the room.
+pub(crate) fn keep(system: &mut System, here: &[Mac]) {
+    if let Some(host) = system.services.dlp_client.host.filter(|host| !here.contains(host)) {
+        super::dlp_client::take(system, host, &Wireless::DlpLeave);
+    }
+    let guests = &mut system.services.dlp.guests;
+    let before = guests.len();
+    guests.retain(|guest| here.contains(&guest.mac));
+    if guests.len() < before {
+        settle(system);
     }
 }
 
@@ -531,6 +545,17 @@ mod tests {
         }
         assert_eq!(request(&mut host, &buffer, &[0x0003_0000]).1[0], COMPLETE as u32);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// a guest that vanished does not hold up the distribution.
+    #[test]
+    fn a_guest_gone_from_the_room_is_forgotten() {
+        let (mut system, _) = system_with_thread();
+        system.services.dlp.state = DISTRIBUTING;
+        system.services.dlp.guests.push(Guest { node_id: 2, mac: [1; 6], node: Vec::new(), stage: Stage::NeedsContent, sent: 0 });
+        keep(&mut system, &[[2; 6]]);
+        assert!(system.services.dlp.guests.is_empty());
+        assert_eq!(system.services.dlp.state, NEED_TO_SEND_PASSPHRASE);
     }
 
     /// with no room, wireless is off, as local wireless has it.

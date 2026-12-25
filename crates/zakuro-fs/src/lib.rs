@@ -337,13 +337,13 @@ impl Title {
         &self.image.data()[start..start + ExHeader::HASHED_SIZE]
     }
 
-    /// lays the mod in dir over the RomFS. what it changed, when it changed
+    /// lays the mods in dirs over the RomFS, in turn. what it changed, when it changed
     /// anything.
-    pub fn lay_mods(&mut self, dir: &Path) -> Result<Option<layered::Changes>, FsError> {
+    pub fn lay_mods(&mut self, dirs: &[std::path::PathBuf]) -> Result<Option<layered::Changes>, FsError> {
         let Some(romfs) = &self.romfs else {
             return Ok(None);
         };
-        let layered = layered::Layered::new(romfs, self.image.data(), dir)?;
+        let layered = layered::Layered::over(romfs, self.image.data(), dirs)?;
         let changes = layered.as_ref().map(|layered| layered.changes);
         self.layered = layered.map(std::sync::Arc::new);
         Ok(changes)

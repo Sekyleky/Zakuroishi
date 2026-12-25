@@ -246,6 +246,8 @@ pub struct System {
     clip: Option<Box<clip::Session>>,
     /// the points to go back to, see rewind.
     rewind: Option<Box<rewind::Rewind>>,
+    /// whether the game wrote to its save data just now, see rewind::Saving.
+    save_window: rewind::Saving,
     prediction: Option<Box<run_ahead::Prediction>>,
     prediction_aborted: bool,
     /// cycle count at which the DSP next finishes an audio frame.
@@ -358,6 +360,7 @@ impl System {
             guest_refresh_rate: 60,
             clip: None,
             rewind: None,
+            save_window: rewind::Saving::new(services::host_archive::writes()),
             prediction: None,
             prediction_aborted: false,
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
@@ -1586,6 +1589,13 @@ impl System {
     }
 
     /// a one-line summary for the window title and the log.
+    /// instructions interpreted, and all that ran, since the console started.
+    /// the fallbacks ran inside recompiled code, which counted them.
+    pub fn instruction_counts(&self) -> (u64, u64) {
+        let fallbacks = self.recompiled.as_ref().map_or(0, |library| library.fallbacks());
+        (self.interpreted_instructions + fallbacks, self.interpreted_instructions + self.recompiled_instructions)
+    }
+
     pub fn status_line(&self) -> String {
         let mut line = format!(
             "frame {} | {} threads | {} modules | {} draws | {} transfers | {} fills | gpu {:.1?}",
@@ -1600,11 +1610,8 @@ impl System {
         if self.gpu.interpolates() {
             line += &format!(" | in between {}", self.pacing.shown);
         }
-        if let Some(library) = &self.recompiled {
-            // the fallbacks ran inside recompiled code, which counted them
-            let interpreted = self.interpreted_instructions + library.fallbacks();
-            let total = (self.interpreted_instructions + self.recompiled_instructions).max(1);
-            line += &format!(" | interpreted {:.2}%", interpreted as f64 * 100.0 / total as f64);
+        if self.recompiled.is_some() {
+            line += &format!(" | interpreted {:.2}%", interpreted_percent((0, 0), self.instruction_counts()));
         }
         line
     }
@@ -3385,5 +3392,23 @@ mod tests {
         arbitrate(&mut system, signaller, 0);
         assert_eq!(system.kernel.thread(ended).status, ThreadStatus::Dead);
         assert_eq!(system.kernel.thread(parked).status, ThreadStatus::Ready);
+    }
+}
+
+/// the interpreted share, in percent, of what ran between two readings of
+/// System::instruction_counts. zero when a loaded state took the counts back.
+pub fn interpreted_percent(before: (u64, u64), now: (u64, u64)) -> f64 {
+    let total = now.1.saturating_sub(before.1);
+    now.0.saturating_sub(before.0).min(total) as f64 * 100.0 / total.max(1) as f64
+}
+
+#[cfg(test)]
+mod interpreted_share_tests {
+    #[test]
+    fn the_share_is_of_the_window_and_counts_going_back_give_zero() {
+        use super::interpreted_percent;
+        assert_eq!(interpreted_percent((100, 1000), (310, 2000)), 21.0);
+        assert_eq!(interpreted_percent((310, 2000), (310, 2000)), 0.0);
+        assert_eq!(interpreted_percent((310, 2000), (100, 1000)), 0.0);
     }
 }
