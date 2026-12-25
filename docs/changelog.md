@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.10.1 — Safer saves, a quick menu and fixes (2026-12-25)
+
+Release notes: [0.10.1](releases/android-0.10.1.md). Installs over 0.10.0 and keeps games, settings and saves.
+
+- Fixed stretched polygons in some games when a texture copy uses different line widths.
+- **Quick menu:** in a game, set the game speed in percent and switch the frame counter, clock, battery and on-screen controls.
+- **Rewind:** choose how many seconds to go back.
+- Loading or rewinding is refused while the game is saving, and your resume spot is kept when you leave during clip playback. If a resume spot is lost, you are told once.
+- Saving the last moments says when it could not be saved because the game closed too soon, and waits up to 4 seconds when you exit while a clip is being saved.
+- Closing **Continue where you left off?** now starts nothing.
+- Opening the menu no longer pauses a local wireless room, and members who drop out are removed from it.
+- **Mods:** add mods from ZIP files, switch each on or off, and see when a mod's code is not built.
+- A failed frame-generation file import keeps the previous shaders, and Lossless.dll 3.3.0.0 is accepted.
+- **Screen refresh rate:** Auto, 60 or 120 Hz, with Auto as the default.
+- **Console language** can follow the device, which is now the default.
+- Experimental, off by default: performance hints for helper threads and fast cores, and raised thread priority.
+- **Frozen-game log:** after a game has been frozen for 10 seconds, the app logs what it was doing.
+- **Crash report:** after a crash, a report file is saved, and you can share it.
+- **Button mapping** shows each row's default button.
+- Interface fixes: the picture picker works with the D-pad or stick, the stray square on some focused settings rows is gone, and a focused game in the library keeps its glass plate.
+
 ## 0.10.0 — Rewind, clips, videos and sharper pictures (2026-12-24)
 
 Release notes: [0.10.0](releases/android-0.10.0.md). Installs over 0.9.1 and keeps games, settings and saves.
