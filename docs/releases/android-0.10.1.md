@@ -4,7 +4,7 @@ Zakuroishi 0.10.1 fixes stretched shapes in some games, keeps saves safer and ad
 - **Saves:** no loading or rewinding while the game is saving, and your resume spot is kept when you leave during a clip.
 - Fixed: opening the menu no longer pauses a local wireless room.
 - **Mods:** add a mod straight from a ZIP file and switch it on or off.
-- Fixed: a failed frame-generation file import keeps what you had; Lossless.dll 3.3.0.0 now works.
+- Fixed: a failed frame-generation file import keeps what you had.
 - **Menus:** a quick menu in games, a choice of how far to rewind, and interface fixes.
 - **Screen and language:** pick a 60 or 120 Hz refresh rate; the console language can follow your device.
 - **Crash report:** after a crash you can share a report.

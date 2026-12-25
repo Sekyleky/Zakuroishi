@@ -12,7 +12,7 @@ Release notes: [0.10.1](releases/android-0.10.1.md). Installs over 0.10.0 and ke
 - Closing **Continue where you left off?** now starts nothing.
 - Opening the menu no longer pauses a local wireless room, and members who drop out are removed from it.
 - **Mods:** add mods from ZIP files, switch each on or off, and see when a mod's code is not built.
-- A failed frame-generation file import keeps the previous shaders, and Lossless.dll 3.3.0.0 is accepted.
+- A failed frame-generation file import keeps the previous shaders.
 - **Screen refresh rate:** Auto, 60 or 120 Hz, with Auto as the default.
 - **Console language** can follow the device, which is now the default.
 - Experimental, off by default: performance hints for helper threads and fast cores, and raised thread priority.
