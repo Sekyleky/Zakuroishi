@@ -150,9 +150,6 @@ release-key APK, an old-key APK won't install over it.
 - `build-windows.ps1` uses `private-signing/release.p12` when it is there, with its password in
   `release.password.dpapi`, encrypted for that Windows user; without it, the test key.
 - `build.ps1 -Keystore FILE.p12` applies the lineage too.
-- `android-release.yml` needs secrets `ANDROID_KEYSTORE_BASE64` and `ANDROID_KEYSTORE_PASSWORD`
-  and variable `ANDROID_CERT_SHA256` set to the release fingerprint. At 0.4.0 it refused to build because the secrets were not set yet, and 0.4.0 was
-  built locally with `build-windows.ps1`, the APK that was tested on the Thor.
 
 ## Generator pin
 
@@ -175,8 +172,8 @@ libraries the app may reject or run slowly. The current pin and what each pin pr
 5. Check [known issues](known-issues.md) and [benchmark](benchmark.md) still say what is
    true; update what was newly tested.
 6. Build and test the APK on the device; keep the benchmark lines with the results.
-7. Tag `android-vX.Y.Z` and let `android-release.yml` build a draft (it needs the secrets
-   and variable named in the workflow header), or build locally with `build.ps1 -Keystore` or `build-windows.ps1`.
+7. Tag `android-vX.Y.Z`, build locally with `build.ps1 -Keystore` or `build-windows.ps1`, and make a draft
+   release with those files.
 8. Review the draft, check the certificate fingerprint and `SHA256SUMS.txt`, then publish by hand.
 9. Keep the release notes in `docs/releases/` and the GitHub release body in step.
 10. Push the verified work; nothing is released unless asked.
