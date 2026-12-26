@@ -1,4 +1,15 @@
-# Zakuroishi
+<p align="center">
+  <img src="docs/zakuroishi.svg" width="96" alt="Zakuroishi logo" />
+</p>
+
+<h1 align="center">Zakuroishi</h1>
+
+<p align="center">
+  <a href="https://github.com/Sekyleky/Zakuroishi/releases/latest"><img src="https://img.shields.io/github/v/release/Sekyleky/Zakuroishi" alt="Latest release" /></a>
+  <a href="https://github.com/Sekyleky/Zakuroishi/releases"><img src="https://img.shields.io/github/downloads/Sekyleky/Zakuroishi/total" alt="Downloads" /></a>
+  <a href="https://github.com/Sekyleky/Zakuroishi/actions/workflows/android-ci.yml"><img src="https://github.com/Sekyleky/Zakuroishi/actions/workflows/android-ci.yml/badge.svg?branch=android-handheld" alt="Android CI status" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/code-MIT-lightgrey" alt="Code licence: MIT" /></a>
+</p>
 
 An open-source Nintendo 3DS emulator for Android phones, tablets and handhelds. It runs your own games as native ARM64 code, on one screen or two.
 
@@ -63,5 +74,3 @@ Only the interface is closed source, because it isn't what this project is about
 ### Name, icon and artwork
 
 The MIT licence covers the code. The Zakuroishi name, icon, logo and interface artwork are not part of it: they are for official releases and for forks the maintainer has approved. A fork should use its own name and icon; to ask for approval, open an [issue](https://github.com/Sekyleky/Zakuroishi/issues). The files are listed in [branding](branding/README.md#what-the-code-licence-does-not-cover).
-
-Zakuroishi is free, and you can support it on [Ko-fi](https://ko-fi.com/sekyleky), which never buys features or support.
