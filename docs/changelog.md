@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.2 — Home screen fix (2026-12-26)
+
+Release notes: [0.10.2](releases/android-0.10.2.md). Installs over 0.10.1 and keeps games, settings and saves.
+
+- The focused game on the home screen no longer loses its glass backing each time its sway passes through the middle.
+
 ## 0.10.1 — Safer saves, a quick menu and fixes (2026-12-25)
 
 Release notes: [0.10.1](releases/android-0.10.1.md). Installs over 0.10.0 and keeps games, settings and saves.
