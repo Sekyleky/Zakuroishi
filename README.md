@@ -60,4 +60,8 @@ Only the interface is closed source, because it isn't what this project is about
 
 [MIT licence](LICENSE). Zakuroishi is an unofficial community fork of [Zakuro](https://github.com/fearkov/zakuro), not a release from the Zakuro developers. Low-performance mode comes from [Pocket Native](https://github.com/whovian64/pocket-native), with its authors listed in [credits](lowpower/CREDITS.md). Thanks also to the 3dsrecomp, libadrenotools, lsfg-vk, DXVK, pe-parse and volk projects. Sources are in the [feature matrix](docs/feature-parity.md#sources-and-counting). Desktop game reports from upstream are in [COMPATIBILITY.md](COMPATIBILITY.md); they are not Android test results.
 
+### Name, icon and artwork
+
+The MIT licence covers the code. The Zakuroishi name, icon, logo and interface artwork are not part of it: they are for official releases and for forks the maintainer has approved. A fork should use its own name and icon; to ask for approval, open an [issue](https://github.com/Sekyleky/Zakuroishi/issues). The files are listed in [branding](branding/README.md#what-the-code-licence-does-not-cover).
+
 Zakuroishi is free, and you can support it on [Ko-fi](https://ko-fi.com/sekyleky), which never buys features or support.

@@ -12,3 +12,16 @@ The visible app name is Zakuroishi. Package `io.github.zakuro.android`, JNI name
 deep links, frontend reference identifiers, backup formats and existing export
 folder names stay stable so upgrades retain installed games and saves. Credits
 to the upstream Zakuro project retain its original name.
+
+## What the code licence does not cover
+
+The MIT [licence](../LICENSE) does not extend to these files from this notice on:
+
+- `branding/`
+- `docs/zakuroishi.svg`
+- `android/app/src/main/res/drawable/brand_foreground.xml`
+- `android/app/src/main/res/drawable/brand_logo.xml`
+- `android/app/src/main/res/drawable/ic_launcher_foreground.xml`
+
+Use them only in official releases or in forks the maintainer has approved.
+Zakuro's name and its artwork in `packaging/` belong to the upstream project and are not claimed here.
