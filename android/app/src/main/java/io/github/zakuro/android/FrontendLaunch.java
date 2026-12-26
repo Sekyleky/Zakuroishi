@@ -58,6 +58,7 @@ public final class FrontendLaunch extends Activity {
         boolean[] handPlaced=new boolean[1];
         java.io.File files=getFilesDir(), addons=GameImport.addonsDir(this,id);
         backingUp(id,()->{
+            SaveExport.waitAside(id);
             try(SaveArchive.Guard guard=SaveArchive.lock(files,id)) {
                 handPlaced[0]=!SaveArchive.userDir(files,id).equals(files.toPath().toRealPath().resolve("savedata/"+id+"/user"));
                 return SaveArchive.lowModeCheck(files,id,SaveArchive.addonsUsed(addons));
@@ -74,6 +75,7 @@ public final class FrontendLaunch extends Activity {
                 + (handPlaced ? "\n\nThis game keeps its saves inside its imported files: to restore the backup, add the game again first." : ""))
             .setNegativeButton("Cancel",(d,w)->finish()).setOnCancelListener(d->finish())
             .setPositiveButton("Play anyway",(d,w)->backingUp(id,()->{
+                SaveExport.waitAside(id);
                 try(SaveArchive.Guard guard=SaveArchive.lock(files,id)) { return SaveArchive.confirmLowMode(files,id,save); }
             },confirmed->start(id))).create(); // start asks again if the save changed meanwhile
         question.show();

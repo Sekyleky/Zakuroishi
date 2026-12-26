@@ -48,6 +48,21 @@ public final class GameSettingsCheck {
         require(!GameSettings.visible("custom_shader",hidden) && !GameSettings.visible("custom_shader",Collections.singletonMap("picture_effect","sharpen")));
         shown.put("picture_effect","custom"); require(GameSettings.visible("custom_shader",shown) && GameSettings.visible("effect_strength",shown));
         require(GameSettings.visible("layout",hidden) && GameSettings.visible("filter",hidden) && GameSettings.visible("unknown",hidden));
+        // the in-game save button names a restart only while the draft needs one
+        GameSettings played = GameSettings.from(Map.of(), "0004000000175E00"), edited = played.copy();
+        require("Save".equals(GameSettings.saveLabel(played, edited)));
+        edited.values.put("volume", .5f); require("Save".equals(GameSettings.saveLabel(played, edited)));
+        Object before = edited.values.get("anisotropy");
+        edited.values.put("anisotropy", 4); require("Save & restart".equals(GameSettings.saveLabel(played, edited)));
+        edited.values.put("anisotropy", before); require("Save".equals(GameSettings.saveLabel(played, edited)));
+        require("Save & restart".equals(GameSettings.saveLabel(null, edited)));
+        // a rebound button applies live, clearing the last one too; the right stick's use still restarts
+        GameSettings bound = GameSettings.from(Map.of(), "0004000000175E00"), rebound = bound.copy();
+        rebound.controllerBindings.put("96", "b"); rebound.values.put("deadzone", .3f);
+        require("Save".equals(GameSettings.saveLabel(bound, rebound)));
+        require(bound.liveChanges(rebound).contains("\"controller_bindings\":{\"96\":\"b\"}") && bound.liveChanges(rebound).contains("\"deadzone\":0.3"));
+        require(rebound.liveChanges(bound).contains("\"controller_bindings\":{}")); // back again: the empty map clears it
+        rebound.values.put("right_stick", "cursor"); require("Save & restart".equals(GameSettings.saveLabel(bound, rebound)));
         require(Arrays.equals(GameSettings.hexRgb("#203040"), new int[]{32, 48, 64}) && GameSettings.rgbHex(32, 48, 64).equals("#203040"));
         require(GameSettings.rgbHex(255, 0, 171).equals("#FF00AB") && Arrays.equals(GameSettings.hexRgb("#ff00ab"), new int[]{255, 0, 171}));
         for (String bad : new String[]{null, "", "203040", "#20304", "#2030400", "#20304g", " #203040", "#+20304"}) require(Arrays.equals(GameSettings.hexRgb(bad), new int[]{0, 0, 0}));

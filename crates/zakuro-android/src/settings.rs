@@ -818,16 +818,33 @@ macro_rules! live_settings {
         }
     };
 }
+/// Whether changed live settings may put the bottom screen elsewhere, so a finger on it must come down again.
+/// Only what surely has nothing to do with the picture's place is left out.
+#[cfg(any(test, target_os = "android"))]
+pub fn moves_touch(json: &str) -> bool {
+    const STILL: [&str; 6] = ["volume", "mute", "speed_limit", "show_fps", "show_clock", "show_battery"];
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json).map_or(true, |named| named.keys().any(|key| !STILL.contains(&key.as_str())))
+}
+// The controls among them: input.rs reads them each frame, and the menu that changes them starts input afresh.
 live_settings!(
     volume, mute, vsync_pacing, short_vsync_queue, speed_limit, fast_forward_speed, slow_motion_speed, frame_cap, show_fps,
     layout, swap_screens, inset_corner, inset_size, inset_opacity, external_stretch, late_screens, screen_rotation,
     filter, integer_scale, stretch, screen_gap, small_screen, background, background_hex,
     top_x, top_y, top_size, bottom_x, bottom_y, bottom_size, picture_effect, effect_strength, custom_shader,
     stereo, stereo_swap,
+    controller_bindings, button_mapping, dpad_mode, left_stick, deadzone, cursor_speed, gyro_sensitivity,
+    gyro_invert_x, gyro_invert_y, gyro_invert_z, stick_motion, stick_motion_sensitivity, stick_motion_gate,
+    tilt_button, reverse_tilt_x, reverse_tilt_y,
 );
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_switches_away_from_the_picture_keep_a_finger_down() {
+        use super::moves_touch;
+        assert!(!moves_touch(r#"{"mute":true}"#) && !moves_touch(r#"{"show_fps":true,"show_clock":false}"#));
+        assert!(moves_touch(r#"{"layout":"inset"}"#) && moves_touch(r#"{"mute":true,"swap_screens":true}"#) && moves_touch("no json"));
+    }
     #[test]
     fn language_follows_the_device_unless_chosen() {
         assert_eq!(Advanced::parse("{}").unwrap().language, -1);
@@ -945,6 +962,10 @@ mod tests {
     }
     #[test]
     fn testing_toggles_default_to_the_measured_choices() {
+        let mut running = Advanced::parse(r#"{"controller_bindings":{"96":"b"}}"#).unwrap();
+        assert!(running.apply_live(r#"{"controller_bindings":{"97":"x"},"deadzone":0.3}"#));
+        assert_eq!((running.binding(96), running.binding(97), running.deadzone), (Some(Binding::A), Some(Binding::X), 0.3));
+        assert!(running.apply_live(r#"{"controller_bindings":{}}"#) && running.controller_bindings.is_empty());
         let settings = Advanced::parse("{}").unwrap();
         assert!(!settings.late_screens && !settings.native_mods);
         let enabled = Advanced::parse(r#"{"late_screens":true,"native_mods":true}"#).unwrap();

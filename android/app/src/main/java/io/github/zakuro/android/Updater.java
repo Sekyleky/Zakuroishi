@@ -184,7 +184,7 @@ public final class Updater extends BroadcastReceiver {
             if (BuildService.running()) throw new IOException("Wait for the native code build to finish, then install the update.");
             File[] saves = new File(context.getFilesDir(), "savedata").listFiles();
             if (saves != null) for (File dir : saves) if (dir.getName().matches("[0-9A-F]{16}"))
-                try (SaveArchive.Guard free = SaveArchive.lock(context.getFilesDir(), dir.getName())) { } // a running game holds this lock
+                if (!SaveExport.giveWay(dir.getName())) try (SaveArchive.Guard free = SaveArchive.lock(context.getFilesDir(), dir.getName())) { } // a running game holds this lock
             PackageInstaller installer = context.getPackageManager().getPackageInstaller();
             PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
             params.setAppPackageName(context.getPackageName());

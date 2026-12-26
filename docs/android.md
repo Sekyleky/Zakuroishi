@@ -421,7 +421,14 @@ display, scaling, on-screen info, 3D), Performance (speed and fast-forward, fram
 cap, shader warm-up, custom driver), Controls, Button mapping, Motion,
 Audio, System, and Advanced (renderer, shader, HD-texture and driver
 troubleshooting switches, and switches kept for testing). Save
-applies changes; Cancel discards them. Runtime-affecting changes need a restart.
+applies changes; Cancel discards them. Runtime-affecting changes need a restart:
+in a running game the button then says **Save & restart**. Display, sound, speed
+and most control settings apply without one.
+
+In a game, the **quick menu** sets speed and on-screen items. **Menu → Appearance**
+chooses its entries. A swipe from the left edge, off the game's touch screen, opens
+it without pausing; the swipe can be switched off, or set to pause the game.
+
 **System → Console language** defaults to *Device*: at each start the game gets the
 device's language if its region offers it, else English (Japanese for Japanese
 games). A chosen language stays; low-performance mode has its own and ignores this.
@@ -681,6 +688,12 @@ Press **X** on a game and choose **Saves**, or use **Settings → Manage saves**
 - **Restore ZIP…**: choose a Zakuro save backup for the same game and confirm
   replacement. The archive is checked before replacing the current saves. The
   previous saves are retained locally as a recovery copy.
+- **All games…** (also **Menu → Save exports**): choose a folder once, then the app
+  writes `TITLE_ID.zip`, the same ZIP as Export ZIP, after you close a game whose
+  saves changed. **Export all saves now** does it for every game. Off by default.
+  These are copies and are never read back: restore one with Restore ZIP. A ZIP of
+  that name already in the folder before the first export is kept as
+  `TITLE_ID.kept.zip`. Give each device that syncs its exports its own folder.
 
 **Save editors (file picker).** Zakuroishi appears as **Zakuroishi saves** in
 Android's file picker (Open from → scroll the side drawer), with one folder per game

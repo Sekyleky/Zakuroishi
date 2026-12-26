@@ -333,7 +333,7 @@ impl Input {
         let Ok(mut events) = app.input_events_iter() else {
             return;
         };
-        let mut menu = false;
+        let (mut menu, mut swiped) = (false, false);
         while events.next(|event| {
             match event {
                 InputEvent::KeyEvent(key) => {
@@ -402,10 +402,14 @@ impl Input {
                     {
                         match motion.action() {
                             MotionAction::Cancel | MotionAction::Up => {
+                                self.edge.up();
                                 self.finger = None;
                                 self.state.touch = None;
                             }
                             MotionAction::PointerUp => {
+                                if motion.pointer_index() < motion.pointer_count() && self.edge.holds(motion.pointer_at_index(motion.pointer_index()).pointer_id()) {
+                                    self.edge.up();
+                                }
                                 if motion.pointer_index() < motion.pointer_count()
                                     && Some(
                                         motion
@@ -418,7 +422,18 @@ impl Input {
                                 }
                             }
                             MotionAction::Down | MotionAction::PointerDown | MotionAction::Move => {
+                                if matches!(motion.action(), MotionAction::Down) && motion.pointer_count() > 0 {
+                                    let p = motion.pointer_at_index(0);
+                                    let on_screen = surface.map_or(true, |s| s.touch(p.x(), p.y()).is_some());
+                                    self.edge.down(bridge::edge_swipe(), p.pointer_id(), p.x(), p.y(), on_screen);
+                                }
                                 for p in motion.pointers() {
+                                    swiped |= self.edge.moved(p.pointer_id(), p.x(), p.y());
+                                }
+                                for p in motion.pointers() {
+                                    if self.edge.holds(p.pointer_id()) {
+                                        continue;
+                                    }
                                     let position = surface.and_then(|s| s.touch(p.x(), p.y()));
                                     if self.finger == Some(p.pointer_id())
                                         || (self.finger.is_none() && position.is_some())
@@ -442,6 +457,9 @@ impl Input {
         }) {}
         if menu {
             platform::pause_menu(app);
+        }
+        if swiped {
+            platform::hotkey(app, "quick_swipe");
         }
     }
 }
@@ -777,7 +795,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 MainEvent::LostFocus => {
                     focused = false;
                     audio = None;
-                    input = Input::default();
+                    input.let_go_all();
                     bridge::clear_input();
                 }
                 MainEvent::Pause | MainEvent::Stop => {
@@ -976,10 +994,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     // a local wireless room runs on under the menu: pausing would stall the others
                     paused = room.is_none();
                     audio = None;
-                    input = Input::default();
+                    input.let_go_all();
                     bridge::clear_input();
                 }
                 Command::Resume => {
+                    // a Resume for a game that runs must not take a tap it has yet to see
+                    if paused {
+                        input.unpaused();
+                    }
                     paused = false;
                     next_frame = Instant::now();
                 }
@@ -1617,8 +1639,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     external.load_picture_shader(app);
                 }
             }
-            input.state.touch = None;
-            input.finger = None;
+            if crate::settings::moves_touch(&json) {
+                input.state.touch = None;
+                input.finger = None;
+            }
         }
         if let Some(bindings) = bridge::touch_bindings() {
             input.set_touch_bindings(&mut settings.touch_bindings, bindings);

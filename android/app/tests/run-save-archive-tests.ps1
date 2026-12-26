@@ -8,10 +8,12 @@ $java = if ($JdkHome) { Join-Path $JdkHome "bin/java$exe" } else { 'java' }
 $classes = Join-Path ([IO.Path]::GetTempPath()) ('save-archive-tests-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $classes | Out-Null
 try {
-    & $javac --release 8 -d $classes (Join-Path $PSScriptRoot '../src/main/java/io/github/zakuro/android/SaveArchive.java') (Join-Path $PSScriptRoot 'SaveArchiveCheck.java')
+    & $javac --release 8 -d $classes (Join-Path $PSScriptRoot '../src/main/java/io/github/zakuro/android/SaveArchive.java') (Join-Path $PSScriptRoot 'SaveArchiveCheck.java') (Join-Path $PSScriptRoot '../src/main/java/io/github/zakuro/android/SaveExport.java') (Join-Path $PSScriptRoot 'SaveExportCheck.java')
     if ($LASTEXITCODE -ne 0) { throw 'SaveArchive test compilation failed' }
     & $java -cp $classes io.github.zakuro.android.SaveArchiveCheck
     if ($LASTEXITCODE -ne 0) { throw 'SaveArchive tests failed' }
+    & $java -cp $classes io.github.zakuro.android.SaveExportCheck
+    if ($LASTEXITCODE -ne 0) { throw 'SaveExport tests failed' }
 } finally {
     $resolved = [IO.Path]::GetFullPath($classes)
     $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd($sep) + $sep

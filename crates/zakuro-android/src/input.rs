@@ -28,6 +28,46 @@ const TAP: Duration = Duration::from_millis(300);
 /// How close to the bottom screen's edge a dragged stylus goes before it lifts and starts again.
 const EDGE: f32 = 10.0;
 
+/// The finger that may be swiping the quick menu in from the left edge. Only one that came down there, off the
+/// bottom screen, is followed; the Java side has the same rule for the on-screen console (QuickMenu.swipe).
+#[cfg(any(test, target_os = "android"))]
+#[derive(Default)]
+pub struct EdgeSwipe {
+    /// its pointer id, where it came down, how far it must go, and whether it has opened the menu.
+    finger: Option<(i32, f32, f32, f32, bool)>,
+}
+#[cfg(any(test, target_os = "android"))]
+impl EdgeSwipe {
+    /// The first finger came down. `edge` is how wide the zone is, 0 turns the swipe off; `on_screen` says the
+    /// finger is on the bottom screen, whose touches are always the game's.
+    pub fn down(&mut self, (edge, drag): (f32, f32), id: i32, x: f32, y: f32, on_screen: bool) {
+        self.finger = (edge > 0.0 && (0.0..edge).contains(&x) && !on_screen).then_some((id, x, y, drag, false));
+    }
+    /// Whether this move opens the menu. One that goes up or down instead is the game's from here on.
+    pub fn moved(&mut self, id: i32, x: f32, y: f32) -> bool {
+        let Some((finger, from_x, from_y, drag, opened)) = &mut self.finger else {
+            return false;
+        };
+        if *finger != id || *opened {
+            return false;
+        }
+        let (dx, dy) = (x - *from_x, (y - *from_y).abs());
+        *opened = dx >= *drag && dx >= 2.0 * dy;
+        let open = *opened;
+        if !open && 2.0 * dy > dx.max(*drag) {
+            self.finger = None;
+        }
+        open
+    }
+    /// Whether the finger is kept from the game: while it may still open the menu, and until it lifts once it has.
+    pub fn holds(&self, id: i32) -> bool {
+        self.finger.is_some_and(|finger| finger.0 == id)
+    }
+    pub fn up(&mut self) {
+        self.finger = None;
+    }
+}
+
 /// Who held the stylus down in the last frame.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Pen {
@@ -160,6 +200,66 @@ pub struct VirtualInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_edge_swipe_opens_only_on_a_clear_drag_from_the_edge_off_the_bottom_screen() {
+        const ON: (f32, f32) = (24.0, 48.0);
+        let mut swipe = EdgeSwipe::default();
+        swipe.down(ON, 7, 5.0, 100.0, false);
+        assert!(swipe.holds(7) && !swipe.holds(8));
+        assert!(!swipe.moved(7, 5.0, 100.0) && !swipe.moved(7, 52.0, 100.0) && !swipe.moved(8, 500.0, 100.0));
+        assert!(swipe.moved(7, 53.0, 124.0), "far enough and flat enough");
+        assert!(!swipe.moved(7, 200.0, 100.0), "once per swipe");
+        assert!(swipe.holds(7), "the rest of the swipe is no touch");
+        swipe.up();
+        assert!(!swipe.holds(7));
+        // on the bottom screen, off the edge, or turned off: never followed
+        for (limits, x, on_screen) in [(ON, 5.0, true), (ON, 24.0, false), ((0.0, 48.0), 0.0, false)] {
+            swipe.down(limits, 1, x, 100.0, on_screen);
+            assert!(!swipe.holds(1) && !swipe.moved(1, 500.0, 100.0));
+        }
+        // up or down: let go to the game, and too late to open afterwards
+        swipe.down(ON, 1, 5.0, 100.0, false);
+        assert!(!swipe.moved(1, 10.0, 130.0) && !swipe.holds(1) && !swipe.moved(1, 500.0, 130.0));
+        // a steep diagonal is no swipe either
+        swipe.down(ON, 1, 5.0, 100.0, false);
+        assert!(!swipe.moved(1, 65.0, 131.0) && !swipe.holds(1));
+    }
+    #[test]
+    fn a_pause_keeps_the_swipe_from_the_game_and_leaves_no_tap_for_the_resume() {
+        let settings = Advanced::default();
+        assert!(settings.latch_short_presses);
+        let mut input = Input::default();
+        input.edge.down((24.0, 48.0), 3, 5.0, 100.0, false);
+        assert!(input.edge.moved(3, 60.0, 100.0));
+        input.keys.insert(96);
+        input.latched_touch = Some((1, 1));
+        input.let_go_all();
+        assert!(input.edge.holds(3) && !input.edge.moved(3, 900.0, 100.0), "still swiping, and it opens nothing more");
+        assert!(input.keys.is_empty() && input.latched_touch.is_none());
+        input.edge.up();
+        assert!(!input.edge.holds(3));
+        // another finger tapped under the menu
+        input.latched_touch = Some((10, 20));
+        input.unpaused();
+        assert_eq!(input.configured(&settings, &VirtualInput::default(), None).touch, None);
+    }
+    #[test]
+    fn no_layout_opens_the_menu_from_its_bottom_screen() {
+        for layout in ["stacked", "side_by_side", "large_top", "hybrid", "inset", "top_only", "bottom_only"] {
+            for swapped in [false, true] {
+                let settings = Advanced::parse(&format!(r#"{{"layout":"{layout}","swap_screens":{swapped}}}"#)).unwrap();
+                for y in (0..1080).step_by(27) {
+                    for x in [0.0, 12.0, 23.0] {
+                        let y = y as f32;
+                        let on_screen = crate::geometry::touch(&settings, 1920, 1080, x, y).is_some();
+                        let mut swipe = EdgeSwipe::default();
+                        swipe.down((24.0, 48.0), 0, x, y, on_screen);
+                        assert_eq!(swipe.moved(0, x + 60.0, y), !on_screen, "{layout} {swapped} {x} {y}");
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn fast_forward_accepts_all_key_sources_releases_and_never_reaches_guest_or_motion() {
         let settings=Advanced::parse(r#"{"stick_motion":true,"controller_bindings":{"106":"fast_forward"}}"#).unwrap();
@@ -758,6 +858,8 @@ pub struct Input {
     frame: u32,
     #[cfg(target_os = "android")]
     pub finger: Option<i32>,
+    #[cfg(any(test, target_os = "android"))]
+    pub edge: EdgeSwipe,
     pub cursor: [f32; 2],
 }
 impl Default for Input {
@@ -784,11 +886,24 @@ impl Default for Input {
             frame: 0,
             #[cfg(target_os = "android")]
             finger: None,
+            #[cfg(any(test, target_os = "android"))]
+            edge: EdgeSwipe::default(),
             cursor: [160.0, 120.0],
         }
     }
 }
 impl Input {
+    /// Everything let go, as when the game pauses; only the finger that swiped the menu in stays no touch until it lifts.
+    #[cfg(any(test, target_os = "android"))]
+    pub fn let_go_all(&mut self) {
+        *self = Self { edge: std::mem::take(&mut self.edge), ..Self::default() };
+    }
+    /// The paused game goes on: a touch made and lifted under the menu was not for it. One from before the
+    /// pause is gone already, let_go_all took it.
+    #[cfg(any(test, target_os = "android"))]
+    pub fn unpaused(&mut self) {
+        self.latched_touch = None;
+    }
     /// Fast-forward is on while its key is held or after the toggle key was pressed an odd number of times.
     pub fn fast_forward(&mut self, settings: &Advanced, virtual_input: &VirtualInput) -> bool {
         self.toggled || self.held(settings, virtual_input, Binding::FastForward)

@@ -47,6 +47,8 @@ struct State {
     /// where the on-screen console shows the screens; it outlives a session's input, not the session.
     console: Option<[[f32; 3]; 2]>,
     console_changed: bool,
+    /// the quick menu's swipe: how wide the left edge zone is and how far to drag, window pixels; 0 wide is off.
+    edge_swipe: (f32, f32),
     /// the software keyboard's text and the button pressed, once typed.
     keyboard: Option<(String, usize)>,
     /// the amiibo dump picked in the pause menu, empty to take the one there off.
@@ -78,6 +80,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     second_touch: None,
     console: None,
     console_changed: false,
+    edge_swipe: (0.0, 0.0),
     keyboard: None,
     amiibo: None,
     touch_bindings: None,
@@ -171,6 +174,14 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeConsole(
             waker.wake();
         }
     }
+}
+/// The quick menu's swipe from the left edge, in window pixels. An interface that never calls this has none.
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativeEdgeSwipe(_: JNIEnv<'_>, _: JObject<'_>, edge: jfloat, drag: jfloat) {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).edge_swipe = if edge > 0.0 && drag > 0.0 { (edge, drag) } else { (0.0, 0.0) };
+}
+pub fn edge_swipe() -> (f32, f32) {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).edge_swipe
 }
 /// A finger on one of the on-screen console's screens, as a share of the main window; NaN once lifted.
 #[no_mangle]

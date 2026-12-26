@@ -9,6 +9,7 @@ import java.io.FileInputStream;
 final class GameLaunch {
     static Intent intent(Context context, String id) throws Exception {
         if (id == null || !id.matches("[0-9A-F]{16}")) throw new java.io.IOException("Invalid game ID");
+        SaveExport.giveWay(id); // the game needs the save lock next
         File version = GameImport.active(context,id);
         GameSettings settings = GameSettings.load(context,id);
         if (settings.flag("low_power")) return lowPower(context,id,version,settings);
@@ -50,7 +51,8 @@ final class GameLaunch {
             File states = new File(GameImport.active(context, id), "data/states/" + id);
             String key = context.getSharedPreferences("played", Context.MODE_MULTI_PROCESS).getString(id + ".stateKey", "");
             if (key.matches("[a-f0-9]{64}")) states = new File(states, key); // as Game.stateFile
-            try (SaveArchive.Guard guard = SaveArchive.lock(context.getFilesDir(), id)) { // held while the game runs: then nothing to ask
+            // an export that is reading the save holds the lock itself, and then no game does
+            try (SaveArchive.Guard guard = SaveExport.giveWay(id) ? null : SaveArchive.lock(context.getFilesDir(), id)) { // held while the game runs: then nothing to ask
                 return newer(new File(states, "resume.state"), SaveArchive.userDir(context.getFilesDir(), id));
             }
         } catch (Exception e) { return false; } // start normally

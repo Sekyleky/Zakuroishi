@@ -97,6 +97,7 @@ public final class SavesProvider extends DocumentsProvider {
             if (isBackup(id) || isOlder(id) || isCopy(id)) throw new FileNotFoundException("Backups and older saves are read-only");
             String title = title(id);
             File files = getContext().getFilesDir();
+            SaveExport.waitAside(title); // an export may be reading them for a moment
             SaveArchive.Guard guard = SaveArchive.lock(files, title);
             try {
                 Path file = saveFile(id); // under the lock: a re-import cannot move the saves from here on

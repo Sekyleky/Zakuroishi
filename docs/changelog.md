@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.3 — Save export, quick menu and settings (2026-12-26)
+
+Release notes: [0.10.3](releases/android-0.10.3.md). Installs over 0.10.2 and keeps games, settings and saves.
+
+- **Settings:** rows no longer carry a "restart" mark; in a game the button says **Save** unless a change needs a restart.
+- Most control settings, including button mapping and motion, now apply during a game.
+- **Quick menu:** choose its entries, and swipe it in from the left edge without pausing. The swipe can be switched off, or set to pause.
+- Rewind: the bound button and the quick menu entry now open the same "Seconds back" choice as the pause menu, instead of jumping back 5 seconds at once.
+- **Save exports:** optional automatic export to a folder you choose after a game's saves change (off by default), plus **Export all saves now**.
+
 ## 0.10.2 — Home screen fix (2026-12-26)
 
 Release notes: [0.10.2](releases/android-0.10.2.md). Installs over 0.10.1 and keeps games, settings and saves.

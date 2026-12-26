@@ -30,6 +30,7 @@ public final class SettingsBridgeCheck {
         if(!live.find()) throw new AssertionError("settings.rs has no live_settings! list");
         Set<String> rustLive=new TreeSet<>(Arrays.asList(live.group(1).trim().split("\\s*,\\s*")));
         Set<String> javaLive=new TreeSet<>(GameSettings.LIVE); javaLive.removeAll(GameSettings.JAVA_LIVE);
+        javaLive.add("controller_bindings"); // a map, not a Setting: liveChanges sends it by itself
         if(!rustLive.equals(javaLive)) throw new AssertionError("Live keys differ: Rust "+rustLive+", Java "+javaLive);
         for(String key:GameSettings.LIVE) if(Arrays.stream(GameSettings.ALL).noneMatch(s -> s.key.equals(key))) throw new AssertionError("Unknown live key "+key);
         GameSettings running=GameSettings.from(Map.of(),"0004000000175E00"), changed=running.copy();
@@ -196,6 +197,12 @@ public final class SettingsBridgeCheck {
                 throw new AssertionError("Missing JNI export: "+method);
         if(!java.contains("native String nativeRoomStatus(") || !rust.contains("Game_nativeRoomStatus("))
             throw new AssertionError("Missing JNI export: nativeRoomStatus");
+        // The quick menu's edge swipe: always exported, called only by an interface whose quick menu has it.
+        Path quick=root.resolve("android/app/src/main/java/io/github/zakuro/android/QuickMenu.java");
+        boolean swipes=Files.exists(quick) && Files.readString(quick).contains("K_SWIPE");
+        if(!Pattern.compile("Game_nativeEdgeSwipe\\([^)]*edge: jfloat, drag: jfloat\\)").matcher(rust).find() || !runtime.contains("\"quick_swipe\"")
+                || swipes!=java.contains("native void nativeEdgeSwipe(float edge, float drag);") || swipes!=java.contains("case \"quick_swipe\":"))
+            throw new AssertionError("The edge swipe differs between Java and native");
         // saves: wiring that only runs on a device, so held here by the source
         Path app=root.resolve("android/app/src/main/java/io/github/zakuro/android");
         String provider=Files.readString(app.resolve("SavesProvider.java")), low=Files.readString(app.resolve("LowPowerGame.java"));

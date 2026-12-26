@@ -181,15 +181,22 @@ final class GameSettings {
         "layout", "swap_screens", "inset_corner", "inset_size", "inset_opacity", "external_stretch", "late_screens", "screen_rotation",
         "filter", "integer_scale", "stretch", "screen_gap", "small_screen", "background", "background_hex",
         "top_x", "top_y", "top_size", "bottom_x", "bottom_y", "bottom_size", "picture_effect", "effect_strength", "custom_shader",
-        "stereo", "stereo_swap", "show_clock", "show_battery", "resume_state"));
+        "stereo", "stereo_swap", "show_clock", "show_battery", "resume_state",
+            "button_mapping", "dpad_mode", "left_stick", "deadzone", "cursor_speed", "gyro_sensitivity", "gyro_invert_x", "gyro_invert_y", "gyro_invert_z",
+            "stick_motion", "stick_motion_sensitivity", "stick_motion_gate", "tilt_button", "reverse_tilt_x", "reverse_tilt_y"));
     /** The LIVE keys only Java reads. */
     static final Set<String> JAVA_LIVE = new LinkedHashSet<>(Arrays.asList("show_clock", "show_battery", "resume_state"));
     /** The LIVE keys that differ in stored, as nativeLiveSettings takes them ("{}" for none); null when anything else differs, so the game must restart. */
     String liveChanges(GameSettings stored) {
         GameSettings same = copy();
         for (String key : LIVE) same.values.put(key, stored.values.get(key));
+        same.controllerBindings.clear(); same.controllerBindings.putAll(stored.controllerBindings); // live too
         if (!same.json().equals(stored.json()) || resolution != stored.resolution || textures != stored.textures || !driver.equals(stored.driver)) return null;
         return changedLive(stored);
+    }
+    /** The in-game page's save button: whether saving this draft over the running game's settings restarts it. */
+    static String saveLabel(GameSettings running, GameSettings draft) {
+        return running != null && running.liveChanges(draft) != null ? "Save" : "Save & restart";
     }
     String changedLive(GameSettings stored) {
         StringBuilder out = new StringBuilder("{");
@@ -199,6 +206,15 @@ final class GameSettings {
             if (out.length() > 1) out.append(',');
             quote(out, setting.key); out.append(':');
             if (value instanceof String) quote(out, (String) value); else out.append(value);
+        }
+        if (!controllerBindings.equals(stored.controllerBindings)) { // the whole map: an empty one clears
+            if (out.length() > 1) out.append(',');
+            out.append("\"controller_bindings\":{"); boolean first = true;
+            for (Map.Entry<String,String> binding : stored.controllerBindings.entrySet()) {
+                if (!first) out.append(','); first = false;
+                quote(out, binding.getKey()); out.append(':'); quote(out, binding.getValue());
+            }
+            out.append('}');
         }
         return out.append('}').toString();
     }

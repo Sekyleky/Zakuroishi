@@ -30,7 +30,7 @@ public final class LowPowerGame extends NativeActivity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // before super.onCreate, which starts the native side: it opens the save files
         try {
-            SaveArchive.hold(getFilesDir(), id); // until the process ends, which is how every game of this activity ends
+            SaveExport.forGame(getCacheDir(), () -> SaveArchive.hold(getFilesDir(), id)); // until the process ends, which is how every game of this activity ends
             SaveArchive.recover(getFilesDir(), id);
             SaveArchive.shareSaves(getFilesDir(), id, new java.io.File(getIntent().getStringExtra("root")),
                     new java.io.File(getIntent().getStringExtra("data")));
@@ -131,6 +131,7 @@ public final class LowPowerGame extends NativeActivity {
             if (code == 3) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("zakuro://game/" + getIntent().getStringExtra("game_id")), this, FrontendLaunch.class).putExtra("again", true));
             // the engine found the code is for another version of the game
             if (code == 4) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("zakuro://game/" + getIntent().getStringExtra("game_id")), this, FrontendLaunch.class).putExtra("stale", true));
+            if (code != 3 && code != 4) SaveAutoExport.gameEnded(this);
             finish();
             done.countDown();
         });
