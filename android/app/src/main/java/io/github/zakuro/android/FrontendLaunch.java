@@ -23,7 +23,11 @@ public final class FrontendLaunch extends Activity {
         Intent game=GameLaunch.intent(this,id);
         if(game.getBooleanExtra("stale",false)) { stale(id); return; }
         if(game.getComponent()!=null && FrontendLaunch.class.getName().equals(game.getComponent().getClassName())) ask(id);
-        else GameLaunch.askResume(this,id,resume -> { startActivity(game.putExtra("resume",(boolean)resume)); finish(); },this::finish);
+        else {
+            GameLaunch.askResume(this,id,resume -> { startActivity(GameLaunch.resume(game,resume)); finish(); },this::finish);
+            android.content.Context app=getApplicationContext();
+            new Thread(()->GameLaunch.tidySpots(app),"quick-resume").start(); // the library may never open; this game's spot is safe from it by now
+        }
     }
     /** The copy and the save's digest take a while for a large save, so they run here, one at a time, and finish even if left. */
     private static final java.util.concurrent.ExecutorService COPIES = java.util.concurrent.Executors.newSingleThreadExecutor();

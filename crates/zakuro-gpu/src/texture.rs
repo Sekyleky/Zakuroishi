@@ -170,13 +170,27 @@ fn tile_origin(tile: usize, width: usize) -> usize {
 
 /// the texels of BYTES-wide formats, texels cut off by short data left clear.
 fn decode_tiles<const BYTES: usize>(data: &[u8], width: u32, height: u32, decode: impl Fn(&[u8]) -> [u8; 4]) -> Vec<[u8; 4]> {
+    // a tile's memory order is a Z curve: where each of its rows starts, and
+    // where the row's four pairs of side by side texels are from there
+    const ROWS: [usize; 8] = [0, 2, 8, 10, 32, 34, 40, 42];
+    const PAIRS: [usize; 4] = [0, 4, 16, 20];
     let (w, h) = (width as usize, height as usize);
     let mut out = vec![[0u8; 4]; w * h];
-    let offsets = tile_offsets(w);
     for (tile, bytes) in data.chunks(64 * BYTES).take(w * h / 64).enumerate() {
         let origin = tile_origin(tile, w);
-        for (&offset, b) in offsets.iter().zip(bytes.chunks_exact(BYTES)) {
-            out[origin + offset] = decode(b);
+        if bytes.len() == 64 * BYTES {
+            for (y, first) in ROWS.into_iter().enumerate() {
+                let row: &mut [[u8; 4]; 8] = (&mut out[origin + y * w..][..8]).try_into().unwrap();
+                for (texels, at) in row.chunks_exact_mut(2).zip(PAIRS) {
+                    let pair = &bytes[(first + at) * BYTES..][..2 * BYTES];
+                    texels[0] = decode(&pair[..BYTES]);
+                    texels[1] = decode(&pair[BYTES..]);
+                }
+            }
+        } else {
+            for (&offset, b) in tile_offsets(w).iter().zip(bytes.chunks_exact(BYTES)) {
+                out[origin + offset] = decode(b);
+            }
         }
     }
     out
@@ -535,21 +549,37 @@ mod tests {
         assert!(decode_texture(&[0; 64], TextureFormat::Etc1, 8, 8).is_none());
     }
 
-    /// ms per whole 512x512 decode of each format, for comparing changes:
-    /// cargo test --release --lib -- --ignored --nocapture decode_speed
+    /// microseconds per whole decode of random bytes, best of 5, for comparing
+    /// changes: cargo test --release --lib -- --ignored --nocapture decode_speed
     #[test]
     #[ignore]
     fn decode_speed() {
-        let (width, height, runs) = (512u32, 512u32, 50);
-        for raw in 0..14 {
-            let format = TextureFormat::from_raw(raw);
-            let data: Vec<u8> = (0..width * height * format.bits_per_pixel() / 8).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
-            let start = std::time::Instant::now();
-            for _ in 0..runs {
-                let out = if raw >= 12 { decode_etc1_texture(&data, format, width, height) } else { decode_texture(&data, format, width, height) };
-                std::hint::black_box(out);
+        use TextureFormat::*;
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        for side in [256u32, 512] {
+            for format in [Etc1, Etc1A4, Rgba8, Rgb565, Rgba4, La8] {
+                let data: Vec<u8> = (0..side * side * format.bits_per_pixel() / 8)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        (seed >> 24) as u8
+                    })
+                    .collect();
+                let runs = 40;
+                let best = (0..5)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        for _ in 0..runs {
+                            let data = std::hint::black_box(&data[..]);
+                            let out = if matches!(format, Etc1 | Etc1A4) { decode_etc1_texture(data, format, side, side) } else { decode_texture(data, format, side, side) };
+                            std::hint::black_box(out);
+                        }
+                        start.elapsed().as_secs_f64() * 1e6 / runs as f64
+                    })
+                    .fold(f64::MAX, f64::min);
+                println!("{format:?} {side}: {best:.1} us");
             }
-            println!("{format:?}: {:.3} ms", start.elapsed().as_secs_f64() * 1000.0 / runs as f64);
         }
     }
 

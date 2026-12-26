@@ -1,5 +1,7 @@
 //! kernel objects and the per-process handle table.
 
+use std::sync::Arc;
+
 use zakuro_common::hash::IntMap;
 use zakuro_common::VAddr;
 
@@ -29,7 +31,7 @@ pub enum KObject {
     /// the client end of an IPC session.
     ClientSession(ClientSession),
     /// a named port a game can connect to, e.g. srv:.
-    ClientPort(String),
+    ClientPort(Arc<str>),
     Process,
     ResourceLimit,
 }
@@ -69,7 +71,7 @@ pub struct SharedMemory {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ClientSession {
     /// which HLE service handles requests on this session.
-    pub service: String,
+    pub service: Arc<str>,
     /// per-session state, used by services like FS that hand out sub-sessions.
     pub subhandle: u32,
 }
@@ -220,5 +222,43 @@ impl HandleTable {
 
     pub fn iter(&self) -> impl Iterator<Item = (Handle, ObjectId)> + '_ {
         self.entries.iter().map(|(&h, &id)| (h, id))
+    }
+}
+
+#[cfg(test)]
+mod saved_name_tests {
+    use super::*;
+
+    /// KObject as saved states were written when the names were Strings. postcard
+    /// writes a variant's place, so the ones before only need to keep theirs.
+    #[derive(serde::Serialize)]
+    #[allow(dead_code)]
+    enum Old {
+        Thread,
+        Event,
+        Mutex,
+        Semaphore,
+        Timer,
+        AddressArbiter,
+        SharedMemory,
+        ClientSession { service: String, subhandle: u32 },
+        ClientPort(String),
+    }
+
+    #[test]
+    fn names_saved_as_strings_load_and_save_the_same() {
+        for name in ["", "gsp::Gpu", "srv:", "pört\u{FFFD}"] {
+            let session = Old::ClientSession { service: name.into(), subhandle: 0x1234_5678 };
+            for old in [session, Old::ClientPort(name.into())] {
+                let bytes = postcard::to_allocvec(&old).unwrap();
+                let new: KObject = postcard::from_bytes(&bytes).unwrap();
+                match &new {
+                    KObject::ClientSession(s) => assert_eq!((&*s.service, s.subhandle), (name, 0x1234_5678)),
+                    KObject::ClientPort(port) => assert_eq!(&**port, name),
+                    other => panic!("loaded as {other:?}"),
+                }
+                assert_eq!(postcard::to_allocvec(&new).unwrap(), bytes);
+            }
+        }
     }
 }

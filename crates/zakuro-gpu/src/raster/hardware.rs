@@ -1094,6 +1094,39 @@ fn without((start, end): (u32, u32), (from, to): (u32, u32)) -> Option<(u32, u32
     }
 }
 
+/// a color buffer of guest memory as the RGBA rows its image takes, bottom
+/// row first, a loop for each format so the match leaves the pixels.
+fn decode_color(format: ColorFormat, tiled: bool, size: (u32, u32), bytes: &[u8], out: &mut [u8]) {
+    fn take<const BPP: usize>(tiled: bool, (width, height): (u32, u32), bytes: &[u8], out: &mut [u8], decode: impl Fn(&[u8]) -> [u8; 4]) {
+        // where the eight pixels of a tile's row are from its first, the
+        // same in every row
+        const TILE_ROW: [usize; 8] = [0, 1, 4, 5, 16, 17, 20, 21];
+        for y in 0..height {
+            let to = ((height - 1 - y) * width) as usize * 4;
+            let line = out[to..to + width as usize * 4].as_chunks_mut::<4>().0;
+            let whole = if tiled { line.len() / 8 } else { 0 };
+            for (tile, eight) in line.as_chunks_mut::<8>().0.iter_mut().take(whole).enumerate() {
+                let start = pixel_offset(true, tile as u32 * 8, y, width, BPP as u32);
+                let from = &bytes[start..start + 22 * BPP];
+                for (rgba, x) in eight.iter_mut().zip(TILE_ROW) {
+                    *rgba = decode(&from[x * BPP..(x + 1) * BPP]);
+                }
+            }
+            for (x, rgba) in line.iter_mut().enumerate().skip(whole * 8) {
+                let at = pixel_offset(tiled, x as u32, y, width, BPP as u32);
+                *rgba = decode(&bytes[at..at + BPP]);
+            }
+        }
+    }
+    match format {
+        ColorFormat::Rgba8 => take::<4>(tiled, size, bytes, out, |p| ColorFormat::Rgba8.decode(p)),
+        ColorFormat::Rgb8 => take::<3>(tiled, size, bytes, out, |p| ColorFormat::Rgb8.decode(p)),
+        ColorFormat::Rgb565 => take::<2>(tiled, size, bytes, out, |p| ColorFormat::Rgb565.decode(p)),
+        ColorFormat::Rgb5A1 => take::<2>(tiled, size, bytes, out, |p| ColorFormat::Rgb5A1.decode(p)),
+        ColorFormat::Rgba4 => take::<2>(tiled, size, bytes, out, |p| ColorFormat::Rgba4.decode(p)),
+    }
+}
+
 /// where a pixel's bytes are in a buffer of guest memory, from its start.
 fn pixel_offset(tiled: bool, x: u32, y: u32, width: u32, bpp: u32) -> usize {
     if tiled {
@@ -3527,16 +3560,7 @@ impl Hardware {
         match kind {
             Kind::Color(format) => {
                 let offset = self.stage(pixels * 4, 16)?;
-                let bpp = format.bytes_per_pixel();
-                let staging = self.ring(offset, pixels * 4);
-                for y in 0..height {
-                    for x in 0..width {
-                        let at = pixel_offset(tiled, x, y, width, bpp as u32);
-                        let rgba = format.decode(&bytes[at..at + bpp]);
-                        let out = (((height - 1 - y) * width + x) * 4) as usize;
-                        staging[out..out + 4].copy_from_slice(&rgba);
-                    }
-                }
+                decode_color(format, tiled, (width, height), bytes, self.ring(offset, pixels * 4));
                 let regions = [region(offset, vk::ImageAspectFlags::COLOR)];
                 // SAFETY: recording, and the regions lie inside the ring
                 unsafe {
@@ -3663,9 +3687,11 @@ impl Hardware {
     /// its sizes, or a texture pack's picture in its place once it has been
     /// read, with the smallest of the picture's sizes to draw with.
     fn texture(&mut self, bound: &BoundTexture) -> Result<(vk::ImageView, Option<u32>), String> {
-        let _timed = crate::timed(3);
         let size = (bound.width, bound.height);
-        let replacement = bound.replacement.as_ref().and_then(|material| self.replacement(material, size).or_else(|| self.outgrown(material, size)));
+        let replacement = bound.replacement.as_ref().and_then(|material| {
+            let _timed = crate::timed(3);
+            self.replacement(material, size).or_else(|| self.outgrown(material, size))
+        });
         if let Some((view, smallest)) = replacement {
             return Ok((view, Some(smallest)));
         }
@@ -3674,6 +3700,9 @@ impl Hardware {
             texture.used = self.batch;
             return Ok((texture.image.view, None));
         }
+        // only an upload is timed, most draws find their textures there and
+        // reading the clock twice took longer than finding them
+        let _timed = crate::timed(3);
         self.mark(Work::Upload, false);
         self.end_passes();
         let image = self.image_levels(
@@ -4935,13 +4964,16 @@ impl Hardware {
         let mut block = std::mem::take(&mut self.uniforms);
         let words = &mut block.words;
         words.clear();
-        for base in STAGE_REGISTERS {
-            words.extend([r[base], r[base + 1], r[base + 2], r[base + 3], r[base + 4], 0, 0, 0]);
+        // gathered in place and added at once, each addition to the block
+        // checks its room again
+        let mut head = [0u32; 68];
+        for (out, base) in head.as_chunks_mut::<8>().0.iter_mut().zip(STAGE_REGISTERS) {
+            out[..5].copy_from_slice(&r[base..base + 5]);
         }
         let texture_config = (r[REG_TEXTURE_CONFIG] & !7) | enabled;
-        words.extend([r[REG_UPDATE_BUFFER], r[REG_BUFFER_COLOR], r[REG_ALPHA_TEST], texture_config]);
-        for base in TEXTURE_UNIT_BASES {
-            words.extend([r[base + 2], r[base], 0, 0]);
+        head[48..52].copy_from_slice(&[r[REG_UPDATE_BUFFER], r[REG_BUFFER_COLOR], r[REG_ALPHA_TEST], texture_config]);
+        for (out, base) in head[52..64].as_chunks_mut::<4>().0.iter_mut().zip(TEXTURE_UNIT_BASES) {
+            *out = [r[base + 2], r[base], 0, 0];
         }
         let depth_flags = depth_map.w_buffer as u32 | (shaded.is_some() as u32) << 1;
         // the depth map goes through the viewport where it fits, and what
@@ -4956,7 +4988,8 @@ impl Hardware {
             Geometry::Shaded(_) if [mapped.0, mapped.1].iter().all(|d| (0.0..=1.0).contains(d)) => (false, mapped),
             Geometry::Shaded(_) => (true, (0.0, 1.0)),
         };
-        words.extend([depth_flags, draw.lighting.is_some() as u32, depth_map.scale.to_bits(), depth_map.offset.to_bits()]);
+        head[64..].copy_from_slice(&[depth_flags, draw.lighting.is_some() as u32, depth_map.scale.to_bits(), depth_map.offset.to_bits()]);
+        words.extend_from_slice(&head);
         match draw.lighting {
             Some(lighting) => lighting.pack(words),
             None => words.resize(UNIFORM_WORDS - PROCTEX_WORDS - FOG_WORDS, 0),
@@ -7137,17 +7170,7 @@ fn encode(floats: bool, kind: Kind, tiled: bool, width: u32, height: u32, (first
     let pixels = (width * height) as usize;
     let mut bytes = vec![0u8; pixels * kind.bytes() as usize];
     match kind {
-        Kind::Color(format) => {
-            let bpp = format.bytes_per_pixel();
-            for y in first..last {
-                for x in 0..width {
-                    let at = (((height - 1 - y) * width + x) * 4) as usize;
-                    let rgba = [data[at], data[at + 1], data[at + 2], data[at + 3]];
-                    let out = pixel_offset(tiled, x, y, width, bpp as u32);
-                    format.encode(rgba, &mut bytes[out..out + bpp]);
-                }
-            }
-        }
+        Kind::Color(format) => encode_color(format, tiled, (width, height), (first, last), data, &mut bytes),
         Kind::Depth(sample) => {
             let (depths, stencils) = data.split_at(pixels * 4);
             for y in first..last {
@@ -7172,6 +7195,39 @@ fn encode(floats: bool, kind: Kind, tiled: bool, width: u32, height: u32, (first
         }
     }
     bytes
+}
+
+/// encode's color rows, a loop for each format so the match leaves the
+/// pixels.
+fn encode_color(format: ColorFormat, tiled: bool, size: (u32, u32), rows: (u32, u32), data: &[u8], bytes: &mut [u8]) {
+    fn put<const BPP: usize>(tiled: bool, (width, height): (u32, u32), (first, last): (u32, u32), data: &[u8], bytes: &mut [u8], encode: impl Fn([u8; 4], &mut [u8])) {
+        // where the eight pixels of a tile's row are from its first, the
+        // same in every row
+        const TILE_ROW: [usize; 8] = [0, 1, 4, 5, 16, 17, 20, 21];
+        for y in first..last {
+            let from = ((height - 1 - y) * width) as usize * 4;
+            let line = data[from..from + width as usize * 4].as_chunks::<4>().0;
+            let whole = if tiled { line.len() / 8 } else { 0 };
+            for (tile, eight) in line.as_chunks::<8>().0.iter().take(whole).enumerate() {
+                let start = pixel_offset(true, tile as u32 * 8, y, width, BPP as u32);
+                let out = &mut bytes[start..start + 22 * BPP];
+                for (&rgba, x) in eight.iter().zip(TILE_ROW) {
+                    encode(rgba, &mut out[x * BPP..(x + 1) * BPP]);
+                }
+            }
+            for (x, &rgba) in line.iter().enumerate().skip(whole * 8) {
+                let out = pixel_offset(tiled, x as u32, y, width, BPP as u32);
+                encode(rgba, &mut bytes[out..out + BPP]);
+            }
+        }
+    }
+    match format {
+        ColorFormat::Rgba8 => put::<4>(tiled, size, rows, data, bytes, |p, o| ColorFormat::Rgba8.encode(p, o)),
+        ColorFormat::Rgb8 => put::<3>(tiled, size, rows, data, bytes, |p, o| ColorFormat::Rgb8.encode(p, o)),
+        ColorFormat::Rgb565 => put::<2>(tiled, size, rows, data, bytes, |p, o| ColorFormat::Rgb565.encode(p, o)),
+        ColorFormat::Rgb5A1 => put::<2>(tiled, size, rows, data, bytes, |p, o| ColorFormat::Rgb5A1.encode(p, o)),
+        ColorFormat::Rgba4 => put::<2>(tiled, size, rows, data, bytes, |p, o| ColorFormat::Rgba4.encode(p, o)),
+    }
 }
 
 /// the part of the rows drawn a fill wrote over since, from where they start.
@@ -7690,6 +7746,52 @@ mod tests {
 
     /// whole scales size everything as the integer code did, and half
     /// halves the screens, odd sizes rounding down.
+    /// reading a drawn color buffer back against a pixel at a time, then
+    /// timed: cargo test --release --features vulkan store_speed --
+    /// --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn store_speed() {
+        fn noise(len: usize) -> Vec<u8> {
+            (0..len as u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
+        }
+
+        const COLORS: [ColorFormat; 5] = [ColorFormat::Rgba8, ColorFormat::Rgb8, ColorFormat::Rgb565, ColorFormat::Rgb5A1, ColorFormat::Rgba4];
+
+        fn microseconds(mut work: impl FnMut()) -> f64 {
+            let start = std::time::Instant::now();
+            for _ in 0..200 {
+                work();
+            }
+            start.elapsed().as_secs_f64() * 1e6 / 200.0
+        }
+
+        let (width, height) = (240u32, 400u32);
+        let data = noise((width * height * 4) as usize);
+        for format in COLORS {
+            for tiled in [false, true] {
+                let bpp = format.bytes_per_pixel();
+                let plain = |format: ColorFormat, rows: (u32, u32)| {
+                    let mut bytes = vec![0u8; (width * height) as usize * bpp];
+                    for y in rows.0..rows.1 {
+                        for x in 0..width {
+                            let at = (((height - 1 - y) * width + x) * 4) as usize;
+                            let out = pixel_offset(tiled, x, y, width, bpp as u32);
+                            format.encode([data[at], data[at + 1], data[at + 2], data[at + 3]], &mut bytes[out..out + bpp]);
+                        }
+                    }
+                    bytes
+                };
+                let new = |rows| encode(false, Kind::Color(std::hint::black_box(format)), tiled, width, height, rows, &data);
+                assert_eq!(plain(format, (3, 77)), new((3, 77)), "{format:?} tiled {tiled}");
+                assert_eq!(plain(format, (0, height)), new((0, height)), "{format:?} tiled {tiled}");
+                let before = microseconds(|| drop(std::hint::black_box(plain(std::hint::black_box(format), (0, height)))));
+                let after = microseconds(|| drop(std::hint::black_box(new((0, height)))));
+                println!("store {format:?} tiled {tiled}: before {before:.1} us, after {after:.1} us");
+            }
+        }
+    }
+
     #[test]
     fn scaled_sizes_match_whole_scales_and_halve_at_half() {
         for scale in 1..=5u32 {
@@ -8064,5 +8166,253 @@ mod tests {
             let depth = f32::from_bits(bits);
             assert_eq!(shader(depth), d24_from_float(depth), "{depth:e}");
         }
+    }
+
+    /// writing a color buffer up to the GPU against a pixel at a time, then
+    /// timed.
+    #[test]
+    #[ignore]
+    fn upload_speed() {
+        fn noise(len: usize) -> Vec<u8> {
+            (0..len as u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
+        }
+
+        const COLORS: [ColorFormat; 5] = [ColorFormat::Rgba8, ColorFormat::Rgb8, ColorFormat::Rgb565, ColorFormat::Rgb5A1, ColorFormat::Rgba4];
+
+        fn microseconds(mut work: impl FnMut()) -> f64 {
+            let start = std::time::Instant::now();
+            for _ in 0..200 {
+                work();
+            }
+            start.elapsed().as_secs_f64() * 1e6 / 200.0
+        }
+
+        let (width, height) = (240u32, 400u32);
+        for format in COLORS {
+            for tiled in [false, true] {
+                let bpp = format.bytes_per_pixel();
+                let bytes = noise((width * height) as usize * bpp);
+                let mut old = vec![0u8; (width * height * 4) as usize];
+                let mut new = old.clone();
+                let plain = |format: ColorFormat, staging: &mut [u8]| {
+                    for y in 0..height {
+                        for x in 0..width {
+                            let at = pixel_offset(tiled, x, y, width, bpp as u32);
+                            let rgba = format.decode(&bytes[at..at + bpp]);
+                            let out = (((height - 1 - y) * width + x) * 4) as usize;
+                            staging[out..out + 4].copy_from_slice(&rgba);
+                        }
+                    }
+                };
+                plain(format, &mut old);
+                decode_color(format, tiled, (width, height), &bytes, &mut new);
+                assert_eq!(old, new, "{format:?} tiled {tiled}");
+                let before = microseconds(|| plain(std::hint::black_box(format), std::hint::black_box(&mut old)));
+                let after = microseconds(|| decode_color(std::hint::black_box(format), tiled, (width, height), &bytes, std::hint::black_box(&mut new)));
+                println!("upload {format:?} tiled {tiled}: before {before:.1} us, after {after:.1} us");
+            }
+        }
+    }
+
+    /// guest memory in one piece, watched a page at a time as the console's.
+    struct FlatMemory {
+        bytes: Vec<u8>,
+        watched: zakuro_common::hash::IntMap<u32, u64>,
+        watches: u64,
+    }
+
+    impl FlatMemory {
+        const START: u32 = 0x1800_0000;
+
+        fn pages(addr: u32, len: u32) -> std::ops::RangeInclusive<u32> {
+            addr >> 12..=(addr + len - 1) >> 12
+        }
+    }
+
+    impl GpuMemory for FlatMemory {
+        fn read(&mut self, addr: u32, out: &mut [u8]) {
+            out.copy_from_slice(self.slice(addr, out.len()).unwrap());
+        }
+
+        fn write(&mut self, addr: u32, data: &[u8]) {
+            for page in FlatMemory::pages(addr, data.len() as u32) {
+                self.watched.remove(&page);
+            }
+            let at = (addr - FlatMemory::START) as usize;
+            self.bytes[at..at + data.len()].copy_from_slice(data);
+        }
+
+        fn slice(&mut self, addr: u32, len: usize) -> Option<&[u8]> {
+            let at = addr.checked_sub(FlatMemory::START)? as usize;
+            self.bytes.get(at..at + len)
+        }
+
+        fn watch(&mut self, addr: u32, len: u32) -> Option<u64> {
+            self.watches += 1;
+            for page in FlatMemory::pages(addr, len) {
+                self.watched.entry(page).or_insert(self.watches);
+            }
+            Some(self.watches)
+        }
+
+        fn unchanged(&mut self, addr: u32, len: u32, watch: u64) -> bool {
+            FlatMemory::pages(addr, len).all(|page| self.watched.get(&page).is_some_and(|&since| since <= watch))
+        }
+    }
+
+    /// what a draw costs the emulation thread past its vertices, over frames
+    /// like a title's: 300 draws of 40 materials, 1 to 4 in a row of each,
+    /// with a matrix of its own every one, half of them lit. run with
+    /// --ignored --nocapture.
+    #[test]
+    #[ignore = "a measurement"]
+    fn draw_state_speed() {
+        use super::super::tests::target_registers;
+        const DRAWS: usize = 300;
+        const MATERIALS: usize = 40;
+        const ARRAYS: u32 = FlatMemory::START + 0x40_0000;
+        const FULL: u32 = 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
+        let Ok(mut hardware) = Hardware::new() else { return };
+        hardware.set_translates(true, true);
+        let mut memory = FlatMemory { bytes: vec![0; 0x80_0000], watched: Default::default(), watches: 0 };
+
+        let mut seed = 9u32;
+        let mut random = move |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % below
+        };
+        // position by a matrix, the color and the coordinates as they are
+        let units: Vec<ShaderUnit> = (0..6)
+            .map(|number| {
+                let op = |opcode: u32, to: u32, wide: u32, narrow: u32, descriptor: u32| opcode << 26 | to << 21 | wide << 12 | narrow << 7 | descriptor;
+                let mut unit = ShaderUnit::new();
+                for (row, mask) in [8, 4, 2, 1, 15].into_iter().enumerate() {
+                    unit.descriptors[row] = mask | FULL;
+                }
+                let mut program: Vec<u32> = (0..4).map(|row| op(0x02, 0, 0x20 + row, 0, row)).collect();
+                program.extend([op(0x08, 1, 0x24 + number, 1, 4), op(0x08, 2, 0x24, 2, 4), 0x22 << 26]);
+                unit.program[..program.len()].copy_from_slice(&program);
+                for (i, uniform) in unit.float_uniforms.iter_mut().enumerate() {
+                    *uniform = if i < 4 { std::array::from_fn(|k| (k == i) as u32 as f32) } else { [1.0; 4] };
+                }
+                unit.prepare();
+                unit
+            })
+            .collect();
+        struct Material {
+            registers: Vec<u32>,
+            lighting: Option<Lighting>,
+            textures: [Option<BoundTexture>; 3],
+            raw: RawInputs,
+            indices: Vec<u8>,
+        }
+        let materials: Vec<Material> = (0..MATERIALS as u32)
+            .map(|material| {
+                let mut registers = target_registers();
+                registers[REG_DEPTH_COLOR_MASK] = 0xF << 8 | 1 | 6 << 4 | 1 << 12;
+                registers[0x0C0] = 0x0003_0003 + random(3);
+                registers[0x0C2] = random(3);
+                registers[0x0C4] = 0;
+                registers[REG_TEXTURE_CONFIG] = 1 | (material & 1) << 1;
+                registers[REG_ALPHA_TEST] = random(2) | 6 << 4 | random(255) << 8;
+                if material % 4 == 0 {
+                    registers[REG_COLOR_OPERATION] = 0x100;
+                    registers[REG_BLEND_FUNC] = 0x7676_0000;
+                }
+                // two lights the scene shares, in the material's own colors
+                registers[crate::lighting::REG_ENABLE] = (material % 2 == 0) as u32;
+                for light in 0..2 {
+                    let at = 0x140 + light * 0x10;
+                    registers[at + 2] = random(1 << 28);
+                    registers[at + 3] = random(1 << 28);
+                    registers[at + 4] = 0x3C00_3800;
+                    registers[at + 5] = 0x3C00;
+                }
+                registers[0x1C2] = 1;
+                registers[0x1D9] = 0x10;
+                let lighting = Lighting::read(&registers);
+                let texture = |bytes: u8| BoundTexture {
+                    texels: vec![[bytes; 4]; 64 * 64].into(),
+                    drawn: None,
+                    linear: true,
+                    wrap_s: Wrap::Repeat,
+                    wrap_t: Wrap::Repeat,
+                    width: 64,
+                    height: 64,
+                    border: [0.0; 4],
+                    replacement: None,
+                    levels: 1,
+                    lod: Default::default(),
+                    lookup: false,
+                };
+                let textures = [Some(texture(material as u8)), (material & 1 != 0).then(|| texture(200)), None];
+                let vertices = 60 + random(400);
+                let field = |array, stride, offset, count| Some(RawField { array, stride, offset, ty: 3, count });
+                let mut raw = RawInputs { arrays: vec![(ARRAYS + material * 0x1_0000, vertices * 36)], ..Default::default() };
+                raw.fields[0] = field(0, 36, 0, 3);
+                raw.fields[1] = field(0, 36, 12, 4);
+                raw.fields[2] = field(0, 36, 28, 2);
+                raw.defaults = [[0.0, 0.0, 0.0, 1.0]; INPUT_REGISTERS];
+                let indices = (0..vertices).flat_map(|index| (index as u16).to_le_bytes()).collect();
+                Material { registers, lighting, textures, raw, indices }
+            })
+            .collect();
+        let mut order = Vec::new();
+        while order.len() < DRAWS {
+            let material = random(MATERIALS as u32) as usize;
+            order.extend(std::iter::repeat_n(material, 1 + random(4) as usize));
+        }
+        order.truncate(DRAWS);
+
+        let (tables, proctex_tables, fog_table) = (Tables::default(), proctex::Tables::default(), fog::Table::default());
+        let semantics = std::array::from_fn(|semantic| match semantic {
+            0..4 => semantic as u32,
+            8..12 => semantic as u32 - 4,
+            12..14 => semantic as u32 - 4,
+            _ => MISSING,
+        });
+        let mut units = units;
+        // the fastest each draw went, whatever else the machine is doing
+        let mut fastest = [u128::MAX; DRAWS];
+        for frame in 0..600u32 {
+            for (number, &at) in order.iter().enumerate() {
+                let material = &materials[at];
+                let unit = &mut units[at % 6];
+                unit.float_uniforms[0][3] = (number as u32 * 7 + frame) as f32 * 1e-4;
+                unit.float_uniforms[1][3] = number as f32 * 1e-4;
+                let shading = Shading {
+                    unit,
+                    inputs: Inputs::Raw(&material.raw),
+                    primitives: Primitives::Raw { strip: false, order: RawOrder::Indexed { bytes: &material.indices, short: true, first: 0 } },
+                    semantics,
+                    viewport: (0.0, 0.0, 240.0, 400.0),
+                    narrows: None,
+                    cull: 1,
+                };
+                let draw = Draw {
+                    registers: &material.registers,
+                    target: FlatMemory::START,
+                    format: ColorFormat::Rgba8,
+                    width: 240,
+                    height: 400,
+                    scissor: [0, 0, 240, 400],
+                    depth: Some((FlatMemory::START + 0x10_0000, 4)),
+                    depth_map: DepthMap { scale: -1.0, offset: 0.0, w_buffer: false },
+                    geometry: Geometry::Shaded(&shading),
+                    textures: &material.textures,
+                    lighting: material.lighting.as_ref(),
+                    tables: &tables,
+                    proctex: false,
+                    proctex_tables: &proctex_tables,
+                    fog: false,
+                    fog_table: &fog_table,
+                };
+                let began = std::time::Instant::now();
+                hardware.draw(&mut memory, &draw).unwrap();
+                fastest[number] = fastest[number].min(began.elapsed().as_nanos());
+            }
+            hardware.submit().unwrap();
+        }
+        eprintln!("{}: {} ns a draw", hardware.name(), fastest.iter().sum::<u128>() / DRAWS as u128);
     }
 }

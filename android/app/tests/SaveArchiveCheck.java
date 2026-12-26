@@ -376,6 +376,82 @@ public final class SaveArchiveCheck {
         fails(() -> restore(placed.toFile(), handCopy));
         require(savesOf(own).equals(hand));
     }
+    private static final String MODS = String.join("", Collections.nCopies(64, "a"));
+    private static Path spot(Path root, int game, String place, long time) throws IOException {
+        Path file = root.resolve(String.format("imports/%08d-0000-0000-0000-000000000000/data/states/%016X/%s", game, game, place));
+        Files.createDirectories(file.getParent()); Files.write(file, text("state"));
+        require(file.toFile().setLastModified(time)); return file;
+    }
+    private static byte[] header(String magic, int length, String rest) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        new DataOutputStream(bytes).writeInt(Integer.reverseBytes(length));
+        return (magic + new String(bytes.toByteArray(), StandardCharsets.ISO_8859_1) + rest).getBytes(StandardCharsets.ISO_8859_1);
+    }
+    private static String read(Path root, byte[] bytes) throws IOException {
+        Files.write(root.resolve("header"), bytes); return QuickResume.header(root.resolve("header").toFile());
+    }
+    /** Quick Resume: which kept spots go, and that nothing else does. */
+    private static void quickResume(Path root) throws Exception {
+        File files = root.toFile();
+        // the header the native side writes: magic, length, JSON, then the state
+        String json = "{\"app\":\"29\",\"code\":[0,0],\"saves\":\"\",\"identity\":\"\",\"mid_save\":false}";
+        byte[] whole = header("ZKRESUM1", json.length(), json + "ZAKUROST");
+        require(json.equals(read(root, whole)) && !QuickResume.midSave(json) && !QuickResume.midSave(null) && QuickResume.midSave(json.replace("false", "true")));
+        for (int cut = 0; cut < 12 + json.length(); cut++) require(read(root, Arrays.copyOf(whole, cut)) == null);
+        require(read(root, header("ZAKUROST", json.length(), json)) == null && read(root, header("ZKRESUM1", 0, json)) == null && read(root, header("ZKRESUM1", -1, json)) == null);
+        String most = String.join("", Collections.nCopies(4096, " "));
+        require(most.equals(read(root, header("ZKRESUM1", 4096, most))) && read(root, header("ZKRESUM1", 4097, most + " ")) == null);
+        Files.delete(root.resolve("header")); require(QuickResume.header(root.resolve("header").toFile()) == null);
+        // never used: nothing to drop, nothing made but the build note
+        require(!QuickResume.forBuild(files, "1")); QuickResume.prune(files, 3); QuickResume.drop(files, TITLE);
+        require(snapshot(root).keySet().stream().noneMatch(name -> name.contains("imports") || name.contains("savedata")));
+        // four games, the newest with two mod selections: it counts once, and the game left longest ago goes with all of its spots
+        Path[] spots = new Path[5];
+        for (int game = 1; game <= 4; game++) spots[game] = spot(root, game, "resume.state", 1_000_000_000_000L + game * 1_000_000L);
+        Path modded = spot(root, 4, MODS + "/resume.state", 1_000_000_000_000L), oldModded = spot(root, 1, MODS + "/resume.state", 1_000_000_000_000L);
+        Path slot = spot(root, 1, "1.state", 1_000_000_000_000L), quick = spot(root, 1, MODS + "/0.state", 1_000_000_000_000L);
+        Path save = root.resolve("savedata/0000000000000001/user/slot"); Files.createDirectories(save.getParent()); Files.write(save, text("save"));
+        QuickResume.prune(files, 4);
+        require(Files.exists(spots[1]) && Files.exists(oldModded));
+        QuickResume.starting("0000000000000001"); QuickResume.prune(files, 3); // asked about or starting: stays, and no other goes for it
+        require(Files.exists(spots[1]) && Files.exists(oldModded) && Files.exists(spots[2]));
+        QuickResume.starting(null); QuickResume.prune(files, 3);
+        require(!Files.exists(spots[1]) && !Files.exists(oldModded) && Files.exists(spots[2]) && Files.exists(spots[3]) && Files.exists(spots[4]) && Files.exists(modded));
+        // a consumed spot does not count as one: the leftovers of a game without a spot go before any spot
+        Path used = spot(root, 5, "resume.used", 3_000_000_000_000L), usedModded = spot(root, 2, MODS + "/resume.used", 1_000_000_000_000L);
+        QuickResume.prune(files, 3);
+        require(!Files.exists(used) && Files.exists(spots[2]) && Files.exists(spots[3]) && Files.exists(spots[4]) && Files.exists(usedModded));
+        // a running game writes its own files: its lock keeps every removal but the lock holder's away
+        try (SaveArchive.Guard playing = SaveArchive.lock(files, "0000000000000002")) {
+            QuickResume.prune(files, 0);
+            require(!QuickResume.removeAll(files) && !QuickResume.remove(files, "0000000000000002") && Files.exists(spots[2]) && Files.exists(usedModded) && !Files.exists(spots[3]));
+            boolean[] imported = new boolean[1]; // an import that must drop the spot first stops, with the reason
+            try { QuickResume.removeOrStop(files, "0000000000000002"); imported[0] = true; } catch (IOException e) { require(SaveArchive.IN_USE.equals(e.getMessage())); }
+            require(!imported[0] && Files.exists(spots[2]));
+        }
+        // turned off for a game: its spot goes, unless the game is just starting
+        Path off = spot(root, 7, "resume.state", 1_000_000_000_000L);
+        QuickResume.starting("0000000000000007"); QuickResume.dropOff(files, id -> !id.endsWith("7")); require(Files.exists(off));
+        QuickResume.starting(null); QuickResume.dropOff(files, id -> !id.endsWith("7")); require(!Files.exists(off) && Files.exists(spots[2]));
+        Path free = spot(root, 6, "resume.state", 1_000_000_000_000L); QuickResume.removeOrStop(files, "0000000000000006"); require(!Files.exists(free));
+        spots[3] = spot(root, 3, "resume.state", 1_000_000_000_000L); spots[4] = spot(root, 4, "resume.state", 1_000_000_000_000L); modded = spot(root, 4, MODS + "/resume.bad", 1_000_000_000_000L);
+        // the same build keeps them; another one, or none noted, drops all
+        require(!QuickResume.forBuild(files, "1") && Files.exists(spots[2]));
+        require(QuickResume.forBuild(files, "2") && !Files.exists(spots[2]) && !Files.exists(spots[3]) && !Files.exists(spots[4]) && !Files.exists(modded) && !Files.exists(usedModded));
+        require(Files.exists(slot) && Files.exists(quick) && read(save).equals("save"));
+        // a restore and an edit of the saves drop that game's spots only; a refused restore changes nothing
+        int title = 0xABCD; String id = String.format("%016X", title);
+        Path other = spot(root, 2, "resume.state", 1_000_000_000_000L);
+        for (int way = 0; way < 2; way++) {
+            Path kept = spot(root, title, "resume.state", 4_000_000_000_000L), keptModded = spot(root, title, MODS + "/resume.state", 4_000_000_000_000L);
+            if (way == 0) {
+                fails(() -> SaveArchive.restoreZip(files, id, new ByteArrayInputStream(archive(TITLE, "user/new.bin"))));
+                require(Files.exists(kept) && Files.exists(keptModded));
+                SaveArchive.restoreZip(files, id, new ByteArrayInputStream(archive(id, "user/new.bin")));
+            } else SaveArchive.backup(files, id);
+            require(!Files.exists(kept) && !Files.exists(keptModded) && Files.exists(other));
+        }
+    }
     public static void main(String[] args) throws Exception {
         if (args.length > 1) { child(args); return; }
         if (args.length == 1) {
@@ -383,7 +459,7 @@ public final class SaveArchiveCheck {
             return;
         }
         Path temp = Files.createTempDirectory("save-archive-check-").toRealPath();
-        try { shared(Files.createDirectory(temp.resolve("shared"))); run(Files.createDirectory(temp.resolve("archive"))); lowMode(Files.createDirectory(temp.resolve("low"))); } finally { delete(temp); }
+        try { shared(Files.createDirectory(temp.resolve("shared"))); run(Files.createDirectory(temp.resolve("archive"))); lowMode(Files.createDirectory(temp.resolve("low"))); quickResume(Files.createDirectory(temp.resolve("spots"))); } finally { delete(temp); }
         System.out.println("SaveArchive: " + checks + " checks passed");
     }
     private static void run(Path root) throws Exception {

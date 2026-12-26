@@ -16,12 +16,13 @@
 //! its own that goes away with it, and the console from before comes back.
 
 use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 
 use zakuro_gpu::raster::View;
 
@@ -237,6 +238,67 @@ pub(crate) fn read_saves(folder: &Path) -> Result<Saves, String> {
         }
     }
     Ok(saves)
+}
+
+/// the most save data a kept spot is taken with, the game being left while it
+/// is hashed.
+const MOST_KEPT_SAVES: u64 = 512 << 20;
+
+/// a hash of the save data in a folder, names and bytes and no times. a file at
+/// a time. more than most bytes of it are turned down before any is read.
+fn hash_saves(folder: &Path, most: u64) -> Result<String, String> {
+    let failed = |error: std::io::Error| format!("the save data could not be read, {error}");
+    let mut entries = Vec::new();
+    let mut size = 0;
+    let mut folders = vec![String::new()];
+    while let Some(inside) = folders.pop() {
+        let listed = match std::fs::read_dir(folder.join(&inside)) {
+            // a game that never saved
+            Err(error) if inside.is_empty() && error.kind() == std::io::ErrorKind::NotFound => break,
+            listed => listed.map_err(failed)?,
+        };
+        for entry in listed {
+            let entry = entry.map_err(failed)?;
+            let name = entry.file_name().into_string().map_err(|_| "the save data has a file with an odd name")?;
+            let name = if inside.is_empty() { name } else { format!("{inside}/{name}") };
+            let about = std::fs::metadata(entry.path()).map_err(failed)?;
+            let folder = about.is_dir();
+            size += if folder { 0 } else { about.len() };
+            if size > most {
+                log::warn!("where you left off: the save data is over {} MB, no spot is kept", most >> 20);
+                return Err(format!("the game's save data is over {} MB", most >> 20));
+            }
+            if folder {
+                folders.push(name.clone());
+            }
+            entries.push((name, folder));
+        }
+    }
+    entries.sort();
+    let mut sha = Sha1::new();
+    let mut buffer = vec![0; 1 << 16];
+    for (name, is_folder) in entries {
+        sha.update(name.as_bytes());
+        if is_folder {
+            sha.update(b"\0d");
+            continue;
+        }
+        let mut file = std::fs::File::open(folder.join(&name)).map_err(failed)?;
+        sha.update(b"\0f");
+        sha.update(file.metadata().map_err(failed)?.len().to_le_bytes());
+        loop {
+            let read = file.read(&mut buffer).map_err(failed)?;
+            if read == 0 {
+                break;
+            }
+            sha.update(&buffer[..read]);
+        }
+    }
+    Ok(hex(sha))
+}
+
+fn hex(sha: Sha1) -> String {
+    sha.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// puts save data into a new folder, one left there gone first.
@@ -527,6 +589,8 @@ pub(crate) struct Player {
     ended: Option<String>,
     /// the console from before, and what a state leaves out of it.
     before: Vec<u8>,
+    /// whether the player's game was saving then.
+    saving: bool,
     host: Host,
     nfc: NfcState,
     aac: services::dsp_aac::Aac,
@@ -559,6 +623,33 @@ impl System {
         match self.clip.as_deref() {
             Some(Session::Playing(player)) => Ok(player.before.clone()),
             _ => self.save_state(),
+        }
+    }
+
+    /// what a kept spot is tied to besides the save data, what play_clip
+    /// compares of a clip.
+    pub fn resume_identity(&self, mods: &str) -> String {
+        let is = (crate::state::VERSION, self.kernel.program_id, self.clip_build(), mods, self.config.new3ds, self.recompiled.is_some(), self.guest_refresh_rate);
+        let mut sha = Sha1::new();
+        sha.update(format!("{is:?}"));
+        hex(sha)
+    }
+
+    /// a hash of the player's save data, which a playing clip has put aside.
+    pub fn save_hash(&self) -> Result<String, String> {
+        let folder = match self.clip.as_deref() {
+            Some(Session::Playing(player)) => &player.user_dir,
+            _ => &self.services.fs.user_dir,
+        };
+        hash_saves(folder, MOST_KEPT_SAVES)
+    }
+
+    /// whether the console resume_state gives was saving: the player's, not a
+    /// playing clip's.
+    pub fn resume_saving(&mut self) -> bool {
+        match self.clip.as_deref() {
+            Some(Session::Playing(player)) => player.saving,
+            _ => self.saving(),
         }
     }
 
@@ -711,6 +802,7 @@ impl System {
         if head.refresh_rate != self.guest_refresh_rate {
             return Err(format!("it was recorded at {} FPS and the game now runs at {}", head.refresh_rate, self.guest_refresh_rate));
         }
+        let saving = self.saving();
         let before = self.write_state()?;
         let (user_dir, folder) = (self.services.fs.user_dir.clone(), self.clip_saves());
         if folder == user_dir {
@@ -734,6 +826,7 @@ impl System {
             blowing: blowing.clone(),
             ended: None,
             before,
+            saving,
             host: Host { camera: self.camera.take(), microphone: self.microphone.replace(Box::new(Breath { noise, blowing })) },
             nfc,
             aac: std::mem::take(&mut self.services.dsp.aac),
@@ -1060,6 +1153,83 @@ pub(crate) mod tests {
             assert_eq!(everything(&system), before);
         }
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// a kept spot is tied to the save data's names and bytes, the player's
+    /// own while a clip plays, and to what the game runs as.
+    #[test]
+    fn a_save_hash_follows_the_bytes_and_nothing_else() {
+        let (mut system, data) = game("hash");
+        let user = system.services.fs.user_dir.clone();
+        let start = system.save_hash().unwrap();
+        let mut seen = vec![start.clone()];
+        let mut differs = |system: &System, what: &str| {
+            let hash = system.save_hash().unwrap();
+            assert!(!seen.contains(&hash), "{what}");
+            seen.push(hash);
+        };
+        std::fs::create_dir_all(user.join("sdmc")).unwrap();
+        differs(&system, "a new folder");
+        std::fs::write(user.join("sdmc/a"), b"one").unwrap();
+        differs(&system, "a new file");
+        let kept = system.save_hash().unwrap();
+        std::fs::write(user.join("sdmc/a"), b"one").unwrap();
+        assert_eq!(system.save_hash().unwrap(), kept, "the same bytes written again");
+        std::fs::write(user.join("sdmc/a"), b"two").unwrap();
+        differs(&system, "a changed byte");
+        std::fs::rename(user.join("sdmc/a"), user.join("sdmc/b")).unwrap();
+        differs(&system, "another name");
+
+        let real = system.save_hash().unwrap();
+        let path = data.join("a.clip");
+        record(&mut system, &path, 10);
+        let real_after = system.save_hash().unwrap();
+        system.play_clip(Clip::open(&path).unwrap(), "mods").unwrap();
+        std::fs::write(system.services.fs.user_dir.join("in-the-clip"), b"x").unwrap();
+        assert_eq!(system.save_hash().unwrap(), real_after, "{real}");
+        system.stop_clip().unwrap();
+
+        let identity = system.resume_identity("mods");
+        assert_eq!(identity, system.resume_identity("mods"));
+        assert_ne!(identity, system.resume_identity("other mods"));
+        system.set_guest_refresh_rate(120);
+        assert_ne!(identity, system.resume_identity("mods"));
+        system.set_guest_refresh_rate(60);
+        system.config.new3ds = !system.config.new3ds;
+        assert_ne!(identity, system.resume_identity("mods"));
+        system.config.new3ds = !system.config.new3ds;
+        system.kernel.program_id += 1;
+        assert_ne!(identity, system.resume_identity("mods"));
+        std::fs::remove_dir_all(&user).unwrap();
+        assert_eq!(system.save_hash().unwrap(), "da39a3ee5e6b4b0d3255bfef95601890afd80709", "no save data");
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// a clip started while the game saves leaves the player's console saving,
+    /// whatever the clip's writes do after.
+    #[test]
+    fn a_clip_remembers_that_the_game_was_saving() {
+        let (mut system, data) = game("midsave");
+        let path = data.join("a.clip");
+        record(&mut system, &path, 10);
+        run(&mut system, 3, input);
+        assert!(system.saving());
+        system.play_clip(Clip::open(&path).unwrap(), "mods").unwrap();
+        assert!(system.resume_saving());
+        system.stop_clip().unwrap();
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// save data past the limit is turned down by its size alone.
+    #[test]
+    fn too_much_save_data_is_not_hashed() {
+        let data = std::env::temp_dir().join(format!("zakuro-clip-much-{}", std::process::id()));
+        std::fs::create_dir_all(data.join("sdmc")).unwrap();
+        std::fs::write(data.join("sdmc/a"), [0; 10]).unwrap();
+        std::fs::write(data.join("b"), [0; 10]).unwrap();
+        assert!(hash_saves(&data, 20).is_ok());
+        assert!(hash_saves(&data, 19).unwrap_err().contains("over"));
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     /// whatever the game writes, makes and deletes while a clip plays, the

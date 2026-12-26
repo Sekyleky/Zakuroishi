@@ -638,6 +638,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     // waits for an open write when dropped, however this function ends
     let mut writer = crate::storage::Writer::default();
     let mut state_key = String::new();
+    // what a kept spot of this game is tied to, and the one written that the game may go on past
+    let (mut identity, mut kept) = (String::new(), None::<std::path::PathBuf>);
+    // the pending resume: its mark, frames since the first picture, refused for a room
+    let (mut spot_mark, mut waited, mut held_for_room) = (None::<crate::storage::Mark>, 0u32, false);
+    // frames for which a resumed mid-save spot counts as saving still, saving() knowing nothing of it
+    let mut still_saving = 0u32;
+    // Java is leaving: the Resume of its closing menu must not run past the spot just kept
+    let mut leaving = false;
     let mut hold: Option<Instant> = None;
     let (mut pace_since, mut pace_frames, mut panel_outruns_60) = (Instant::now(), 0u32, false);
     let mut audio: Option<Audio> = None;
@@ -669,6 +677,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     // a mod runs without its built code: told once, when the interpreter is seen doing the work
     let mut mod_code_missing = false;
     let mut slow_watch = SlowWatch::default();
+    // the frame's sound, trading its room with the console's every frame
+    let mut sound = Vec::new();
     let mut window_compiles = (0, 0);
     let mut next_frame = Instant::now();
     let mut retry_audio = Instant::now();
@@ -786,6 +796,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
                 MainEvent::Resume { .. } => {
                     resumed = true;
+                    if let Some(path) = kept.take().filter(|_| !leaving) {
+                        writer.wait();
+                        crate::storage::retire_resume(&path);
+                    }
                     next_frame = Instant::now();
                 }
                 MainEvent::GainedFocus => {
@@ -997,6 +1011,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     input.let_go_all();
                     bridge::clear_input();
                 }
+                Command::Resume if leaving => {}
                 Command::Resume => {
                     // a Resume for a game that runs must not take a tap it has yet to see
                     if paused {
@@ -1008,7 +1023,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 // Java calls finish() right after; leave on its MainEvent::Destroy. Returning
                 // here freed this thread's looper while the input queue was still attached,
                 // and NativeActivity.onPause then crashed detaching it.
-                Command::Exit => paused = true,
+                Command::Exit => (paused, leaving) = (true, true),
                 // the connection goes before the room this device opened, as at the end of run
                 Command::ReloadCheats => {
                     if let Some(system) = &mut system {
@@ -1105,12 +1120,28 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
                 Command::SaveResume => {
                     // still waiting to be loaded, the file is where the player left off: it stays
-                    if let Some(system) = system.as_mut().filter(|_| !resume) {
+                    // nor does a room take away the spot it kept from loading
+                    let held = held_for_room && (room.is_some() || joining.is_some());
+                    if let Some(system) = system.as_mut().filter(|_| !resume && !held) {
                         let id = system.title.as_ref().map(|title| title.program_id()).unwrap_or(0);
                         let path = crate::storage::resume_path(&launch.data, id, &state_key);
                         let in_room = room.is_some() || joining.is_some();
-                        if let Err(error) = crate::storage::save_resume(&mut writer, &path, in_room, drawn, || system.resume_state()) {
-                            platform::message(app, &format!("Where you left off not saved: {error}"));
+                        let keeps = drawn && !launch.app_version.is_empty();
+                        kept = (keeps && !in_room).then(|| path.clone());
+                        let spot = || {
+                            let mid_save = system.resume_saving() || still_saving > 0;
+                            let state = system.resume_state()?;
+                            let mark = crate::storage::Mark {
+                                app: launch.app_version.clone(),
+                                code: crate::storage::code_stat(&launch.code),
+                                saves: system.save_hash()?,
+                                identity: identity.clone(),
+                                mid_save,
+                            };
+                            crate::storage::marked(&mark, &state)
+                        };
+                        if let Err(error) = crate::storage::save_resume(&mut writer, &path, in_room, keeps, spot) {
+                            platform::message(app, &format!("Quick Resume: spot not saved: {error}"));
                             if resumed {
                                 crate::storage::take_lost(&path);
                             }
@@ -1153,7 +1184,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         freeze.at(crate::freeze::Stage::Between);
         if let Some(error) = writer.error() {
-            platform::message(app, &format!("Where you left off not saved: {error}"));
+            platform::message(app, &format!("Quick Resume: spot not saved: {error}"));
             // told while the game is on the screen; otherwise the next start tells
             if let Some(system) = system.as_ref().filter(|_| resumed) {
                 let id = system.title.as_ref().map_or(0, |title| title.program_id());
@@ -1430,7 +1461,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             platform::state_key(app, &state_key);
             let id = loaded.title.as_ref().map_or(0, |title| title.program_id());
             if crate::storage::take_lost(&crate::storage::resume_path(&launch.data, id, &state_key)) {
-                platform::message(app, "Where you left off could not be saved last time.");
+                platform::message(app, "Quick Resume: the spot could not be saved last time.");
             }
             (adaptive_120, dropped_from_120) = (active.high_refresh && active.adaptive_step, false);
             slow_watch = SlowWatch::default();
@@ -1571,6 +1602,20 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     s.presenter.prebuild_frame_generation(options, loaded.gpu.scaled(Screen::Top.width()), loaded.gpu.scaled(Screen::Top.height()));
                 }
             }
+            identity = loaded.resume_identity(&state_key);
+            // before the guest runs: a game that writes its save as it boots must not refuse itself
+            if resume {
+                let path = crate::storage::resume_path(&launch.data, id, &state_key);
+                let code = crate::storage::code_stat(&launch.code);
+                waited = 0;
+                match crate::storage::check_resume(&path, &launch.app_version, code, &identity, || loaded.save_hash()) {
+                    Ok(mark) => spot_mark = Some(mark),
+                    Err(message) => {
+                        resume = false;
+                        platform::message(app, &message);
+                    }
+                }
+            }
             system = Some(loaded);
             next_frame = Instant::now();
             hold = settings.warm_before_start.then(Instant::now);
@@ -1702,7 +1747,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         freeze.at(crate::freeze::Stage::Emulating);
         let (outcome, cycles) = system.advance_frame(configured)?;
-        let sound = system.take_audio();
+        system.swap_audio(&mut sound);
         if let Some(film) = &mut video {
             film.recorder.add(cycles, system.guest_refresh_rate(), &sound, |at| match filming {
                 true => Some((at, film_pictures(system))),
@@ -1781,17 +1826,63 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             drawn = true;
             platform::game_drawn(app);
         }
-        // a game that writes its save as it boots keeps the spot waiting
-        if resume && drawn && !system.saving() {
-            resume = false;
-            let id = system.title.as_ref().map(|title| title.program_id()).unwrap_or(0);
-            let path = crate::storage::resume_path(&launch.data, id, &state_key);
-            writer.wait();
-            if let Err(error) = crate::storage::load(&path).and_then(|bytes| system.load_state(&bytes)) {
-                platform::message(app, &format!("Could not continue where you left off: {error}"));
+        if !system.plays_clip() {
+            still_saving = still_saving.saturating_sub(1);
+        }
+        // a game that writes its save as it boots keeps the spot waiting, for a while
+        if resume && drawn {
+            waited += 1;
+            let step = crate::storage::pending_resume(waited, system.saving(), room.is_some() || joining.is_some());
+            if step != crate::storage::Pending::Wait {
+                resume = false;
+                let id = system.title.as_ref().map(|title| title.program_id()).unwrap_or(0);
+                let path = crate::storage::resume_path(&launch.data, id, &state_key);
+                writer.wait();
+                match step {
+                    crate::storage::Pending::InRoom => {
+                        held_for_room = true;
+                        platform::message(app, "Leave the room first to load a state.");
+                    }
+                    crate::storage::Pending::GiveUp => {
+                        crate::storage::retire_resume(&path);
+                        platform::message(app, "Quick Resume: not loaded, the game kept saving.");
+                    }
+                    _ => {
+                        // taken mid-save, the saves must still be as then. of other spots a change is
+                        // only logged: a system save written at boot would make every resume fail
+                        let mid_save = spot_mark.as_ref().is_some_and(|mark| mark.mid_save);
+                        if !mid_save && spot_mark.as_ref().is_some_and(|mark| system.save_hash().is_ok_and(|saves| saves != mark.saves)) {
+                            log::warn!("where you left off: the save changed while the game started");
+                        }
+                        let still = match mid_save {
+                            true => {
+                                system.discard_prediction()?;
+                                let code = crate::storage::code_stat(&launch.code);
+                                crate::storage::check_resume(&path, &launch.app_version, code, &identity, || system.save_hash()).map(drop)
+                            }
+                            false => Ok(()),
+                        };
+                        match still {
+                            Ok(()) => {
+                                match crate::storage::take_resume(&path).and_then(|bytes| system.load_state(&bytes)) {
+                                    // the second saving() looks back
+                                    Ok(()) => still_saving = if mid_save { system.guest_refresh_rate() } else { 0 },
+                                    Err(error) => platform::message(app, &format!("Quick Resume: could not load the kept spot: {error}")),
+                                }
+                            }
+                            Err(message) => {
+                                // a spot that no longer fits is gone already
+                                if path.exists() {
+                                    crate::storage::retire_resume(&path);
+                                }
+                                platform::message(app, &message);
+                            }
+                        }
+                        next_frame = Instant::now();
+                        slow_watch.ignore_until(next_frame + Duration::from_secs(5));
+                    }
+                }
             }
-            next_frame = Instant::now();
-            slow_watch.ignore_until(next_frame + Duration::from_secs(5));
         }
         let present_start = Instant::now();
         // Under FIFO the display is the cap; a timer gate would drop frames that arrive a hair early.

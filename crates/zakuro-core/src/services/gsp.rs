@@ -66,6 +66,9 @@ pub struct GspState {
     pub waiting: [Option<(u32, u32)>; 2],
     /// the ring waits for the next refresh, see outdrawn.
     pub held: bool,
+    /// what a DMA copies through, kept so each one does not make its own.
+    #[serde(skip)]
+    dma: Vec<u8>,
 }
 
 /// command ids, straight from 3dbrew's GSP::GPU table.
@@ -183,11 +186,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let source = buffer.get(&mut system.memory, 1);
             let dest = buffer.get(&mut system.memory, 2);
             let size = buffer.get(&mut system.memory, 3);
-            system.sync_gpu(source, size);
-            system.sync_gpu(dest, size);
-            let mut data = vec![0u8; size as usize];
-            system.memory.read_bytes(source, &mut data);
-            system.memory.write_bytes(dest, &data);
+            copy_dma(system, source, dest, size);
             signal_interrupt(system, InterruptId::Dma);
             buffer.reply(&mut system.memory, id, &[]);
             true
@@ -545,6 +544,16 @@ fn process_command_queue(system: &mut System) {
     }
 }
 
+fn copy_dma(system: &mut System, source: u32, dest: u32, size: u32) {
+    system.sync_gpu(source, size);
+    system.sync_gpu(dest, size);
+    // through a buffer of its own, the two may overlap. read_bytes fills all of it.
+    let data = &mut system.services.gsp.dma;
+    data.resize(size as usize, 0);
+    system.memory.read_bytes(source, data);
+    system.memory.write_bytes(dest, data);
+}
+
 fn execute_command(system: &mut System, command: GxCommand) {
     log::trace!(
         "gx command 0x{:02X}: {:08X?}",
@@ -555,11 +564,7 @@ fn execute_command(system: &mut System, command: GxCommand) {
         // RequestDma(source, destination, size)
         0x00 => {
             let (src, dst, size) = (command.data[0], command.data[1], command.data[2]);
-            system.sync_gpu(src, size);
-            system.sync_gpu(dst, size);
-            let mut buf = vec![0u8; size as usize];
-            system.memory.read_bytes(src, &mut buf);
-            system.memory.write_bytes(dst, &buf);
+            copy_dma(system, src, dst, size);
             signal_interrupt(system, InterruptId::Dma);
         }
         // ProcessCommandList(address, size, ...)

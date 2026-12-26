@@ -188,11 +188,12 @@ public final class GameSettingsCheck {
         require(!GameLaunch.newer(state, saves.toPath()));
         Files.write(state.toPath(), new byte[1]); state.setLastModified(2_000_000_000_000L);
         for (File f : new File[]{save, save.getParentFile(), saves}) f.setLastModified(1_900_000_000_000L);
-        require(GameLaunch.newer(state, saves.toPath()) && GameLaunch.newer(state, new File(root, "none").toPath()));
+        require(GameLaunch.newer(state, saves.toPath()) && !GameLaunch.newer(state, new File(root, "none").toPath())); // no save folder: the saves were deleted
         save.setLastModified(2_000_000_000_000L); require(!GameLaunch.newer(state, saves.toPath()));
         save.setLastModified(2_100_000_000_000L); require(!GameLaunch.newer(state, saves.toPath()));
         save.delete(); save.getParentFile().delete(); saves.delete(); state.delete(); root.delete();
-        require(!fresh.flag("resume_state") && GameSettings.visible("resume_state", fresh.values) && !GameSettings.visible("resume_state", Collections.singletonMap("low_power", true)));
+        require(fresh.number("resume_keep") == 3 && !GameSettings.visible("resume_keep", Collections.singletonMap("low_power", true)));
+        require(!fresh.flag("resume_state") && !GameSettings.visible("resume_state", fresh.values) && !GameSettings.visible("resume_keep", fresh.values));
         require(GameSettings.visible("ambient_occlusion", fresh.values) && GameSettings.visible("field_of_view", fresh.values));
         for (String key : new String[]{"stereo", "slider_3d", "stereo_swap"}) require(GameSettings.visible(key, fresh.values) && !GameSettings.visible(key, Collections.singletonMap("low_power", true)));
         Map<String,Object> eyes = new HashMap<>(); eyes.put("stereo", "side_by_side"); eyes.put("slider_3d", 0f);

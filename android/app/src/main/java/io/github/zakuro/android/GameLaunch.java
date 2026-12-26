@@ -34,33 +34,95 @@ final class GameLaunch {
         settings.apply(context,intent,version);
         return intent;
     }
-    /** Asks "Continue where you left off?" when there is something to continue, then starts: true = load resume.state.
-     *  Closing the question without a choice (B, Back, Close, a tap outside) runs cancel and starts nothing. */
+    /** Quick Resume: asks when there is a kept spot, then starts: true = load resume.state, null = the game looks itself (see resume()).
+     *  Closing the question without a choice (B, Back, Close, a tap outside) or removing the spot runs cancel and starts nothing. */
     static void askResume(android.app.Activity a, String id, java.util.function.Consumer<Boolean> start, Runnable cancel) {
-        if (!canResume(a, id)) { start.accept(false); return; }
+        QuickResume.starting(id); // before the look: from here on the clean-up leaves this spot alone
+        Boolean can = canResume(a, id);
+        if (can == null || !can) { start.accept(can); return; }
         Boolean[] resume = {null};
-        new android.app.AlertDialog.Builder(a).setTitle("Continue where you left off?")
-                .setMessage("Start normally starts the game as usual; the kept state stays until you leave again.")
-                .setPositiveButton("Continue", (d, w) -> resume[0] = true).setNegativeButton("Start normally", (d, w) -> resume[0] = false)
-                .setOnDismissListener(d -> { if (resume[0] != null) start.accept(resume[0]); else cancel.run(); }).show();
+        String saving = QuickResume.midSave(QuickResume.header(spot(a, id))) ? "The game was saving when you left. Resuming may let it finish.\n\n" : "";
+        new android.app.AlertDialog.Builder(a).setTitle("Quick Resume")
+                .setMessage(saving + "Start fresh starts from the title screen. The kept spot is replaced when you leave.")
+                .setPositiveButton("Resume", (d, w) -> resume[0] = true).setNegativeButton("Start fresh", (d, w) -> resume[0] = false)
+                .setNeutralButton("Remove from Quick Resume", (d, w) -> {
+                    boolean gone;
+                    try { gone = QuickResume.remove(a.getFilesDir(), id); } catch (java.io.IOException e) { gone = false; }
+                    android.widget.Toast.makeText(a, gone ? "Removed. Your saves are kept." : "The kept spot could not be removed.", android.widget.Toast.LENGTH_SHORT).show();
+                })
+                .setOnDismissListener(d -> { if (resume[0] != null) start.accept(resume[0]); else { QuickResume.starting(null); cancel.run(); } }).show();
     }
-    private static boolean canResume(Context context, String id) {
+    /** Puts askResume's answer into the game's intent. */
+    static Intent resume(Intent game, Boolean answer) {
+        return answer == null ? game.putExtra("resume_if_kept", true) : game.putExtra("resume", (boolean) answer);
+    }
+    /**
+     * Whether to ask at a launch. The native side has the last word: it compares the saves themselves before it loads a spot.
+     * Null while a game still holds the saves, as just after Exit: it may be writing its spot, so the next one looks once it has them.
+     */
+    static Boolean canResume(Context context, String id) {
+        if (!on(context, id)) return false;
+        try { QuickResume.forBuild(context.getFilesDir(), build(context)); } // before the lock below, which would keep this game's old spot
+        catch (Exception e) { return false; }
+        // an export that is reading the save holds the lock itself, and then no game does
+        try (SaveArchive.Guard guard = SaveExport.giveWay(id) ? null : SaveArchive.lock(context.getFilesDir(), id)) {
+            return kept(context, id);
+        } catch (Exception e) {
+            if (SaveArchive.IN_USE.equals(e.getMessage())) return null;
+            return false; // start normally
+        }
+    }
+    private static boolean on(Context context, String id) {
         try {
             GameSettings settings = GameSettings.load(context, id);
-            if (!settings.flag("resume_state") || settings.flag("low_power")) return false;
+            return settings.flag("resume_state") && !settings.flag("low_power");
+        } catch (Exception e) { return false; }
+    }
+    /** Whether the game seems to have a usable kept spot: Quick Resume is on for it, and the spot has its header and is newer than the saves. */
+    static boolean kept(Context context, String id) {
+        try {
+            if (!on(context, id)) return false;
+            // the spot belongs to the built-in mods it was kept with: with others the native side looks in another folder
+            if (!mods(context, id).equals(context.getSharedPreferences("played", Context.MODE_MULTI_PROCESS).getString(id + ".stateMods", ""))) return false;
+            QuickResume.forBuild(context.getFilesDir(), build(context));
+            File spot = spot(context, id);
+            return QuickResume.header(spot) != null && newer(spot, SaveArchive.userDir(context.getFilesDir(), id));
+        } catch (Exception e) { return false; }
+    }
+    /** The built-in mods chosen for a game, in one order. Game stores it as .stateMods beside the folder they make, .stateKey. */
+    static String mods(Context context, String id) { return String.join("+", new java.util.TreeSet<>(GameSettings.load(context, id).gameMods)); }
+    /** resume.state of the mod selection the game last ran with. */
+    private static File spot(Context context, String id) {
+        try {
             File states = new File(GameImport.active(context, id), "data/states/" + id);
             String key = context.getSharedPreferences("played", Context.MODE_MULTI_PROCESS).getString(id + ".stateKey", "");
             if (key.matches("[a-f0-9]{64}")) states = new File(states, key); // as Game.stateFile
-            // an export that is reading the save holds the lock itself, and then no game does
-            try (SaveArchive.Guard guard = SaveExport.giveWay(id) ? null : SaveArchive.lock(context.getFilesDir(), id)) { // held while the game runs: then nothing to ask
-                return newer(new File(states, "resume.state"), SaveArchive.userDir(context.getFilesDir(), id));
-            }
-        } catch (Exception e) { return false; } // start normally
+            return new File(states, "resume.state");
+        } catch (java.io.IOException e) { throw new IllegalStateException(e); }
     }
-    /** Only a state newer than everything in the game's saves is offered, so an old one never hides newer progress. */
+    /** Drops the spots of another build and of games with the setting off, then the ones past "Games kept". Off the UI thread, and not as a game ends: it is still writing its spot. True when an app update cleared some. */
+    static boolean tidySpots(Context context) {
+        boolean cleared = false;
+        try {
+            cleared = QuickResume.forBuild(context.getFilesDir(), build(context));
+            QuickResume.dropOff(context.getFilesDir(), id -> GameSettings.load(context, id).flag("resume_state"));
+            QuickResume.prune(context.getFilesDir(), (int) GameSettings.load(context, GameSettings.DEFAULTS).number("resume_keep"));
+        } catch (Exception e) { android.util.Log.w("Zakuro", "Quick Resume clean-up", e); }
+        return cleared;
+    }
+    /** The install time too: nightlies and local builds share a version code. */
+    static String build(Context context) {
+        try {
+            android.content.pm.PackageInfo app = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            return app.getLongVersionCode() + " " + app.lastUpdateTime;
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) { throw new IllegalStateException(e); }
+    }
+    /**
+     * Only a state newer than everything in the game's saves is offered, so an old one never hides newer progress. No save
+     * folder means no: the import and every normal start make it, so a state without one outlived saves that were deleted.
+     */
     static boolean newer(File state, java.nio.file.Path saves) {
-        if (!state.isFile() || state.length() == 0) return false;
-        if (!java.nio.file.Files.exists(saves)) return true;
+        if (!state.isFile() || state.length() == 0 || !java.nio.file.Files.exists(saves)) return false;
         long time = state.lastModified();
         try (java.util.stream.Stream<java.nio.file.Path> all = java.nio.file.Files.walk(saves)) { // links are not followed
             return all.allMatch(path -> path.toFile().lastModified() < time);

@@ -20,15 +20,35 @@ An open-source Nintendo 3DS emulator for Android phones, tablets and handhelds. 
   <img align="top" width="49%" src="docs/pictures/game.webp" alt="Super Mario 3D Land running in Zakuroishi, with both 3DS screens" />
 </p>
 
+## Measured on the handheld
+
+Frame times measured on real hardware, not estimated. A frame has 16.7 ms at 60 Hz; the table shows how much of that emulation takes.
+
+| Game | Resolution | Emulation time per frame |
+| --- | --- | --- |
+| Ocarina of Time 3D (a 30 fps game) | 1x | 3.5–3.7 ms |
+| Mario Kart 7 | 1x | 8.4–8.5 ms |
+| Super Mario 3D Land | 2x | 12.1–12.2 ms |
+
+AYN Thor, stock driver, replayed recordings of 58–107 s, on test builds leading to 0.10.0. The display held 60.0–60.2 fps with no audio underruns; the worst single frames took 18–26 ms.
+
+Measured fixes, all on an AYN Thor, with builds before and after each change:
+
+- Super Mario 3D Land, 1x and 2x, stock driver (test builds before 0.10.0): CPU time per frame down from 14.5 to 12.1 ms, and slow frames from about 1,000 to 30–85 per run
+- Pokémon Ultra Moon, 3x with HD textures, Turnip driver (0.1.x builds, averages of 3 runs): worst frame at the start of a battle down from 66.7 to 41.3 ms with shader warm-up, and in a separate test from 53.8 to 37.6 ms with faster texture decoding
+- Same game and settings (0.1.x, average of 3 runs): the hitch on entering the field down from 58.9 to 46.8 ms
+- Experimental frame generation, Ultra Moon 3x with HD textures, Turnip, 120 Hz (0.3.1): 119 frames per second on screen from the game's 30, at 99.7% speed
+
 ## What it does
 
 - Turns each game's code into native ARM64 code, on your device or a PC, using [3dsrecomp](https://github.com/fearkov/3dsrecomp). Nothing is decompiled
-- Renders at up to 3x resolution, with optional HD texture packs
-- Offers experimental [frame generation](docs/android.md#performance), with your own `Lossless.dll`
-- Has optional [frame rate, widescreen and camera mods](docs/android.md#built-in-game-mods) for 13 games
-- Shows both 3DS screens on one display, or on two
-- Includes a [low-performance mode](docs/android.md#low-performance-mode) that does not need Vulkan 1.3
-- Supports save states, gamepads and on-screen controls
+- **Picture:** 0.5x to 5x resolution (4x and 5x not yet tried on a device), HD texture packs, screen layouts for one or two displays, optional [frame rate, widescreen and camera mods](docs/android.md#built-in-game-mods) for 13 games
+- **Smoother motion:** experimental [frame generation](docs/android.md#performance) (needs your own copy of the library) and optional frame interpolation for 30 fps games. Both are off by default and need a Turnip driver
+- **Saves:** save states, rewind, Quick Resume (new in 0.10.4) and automatic save export to a folder. The last three are off by default
+- **Controls:** gamepads with remapping, on-screen controls, motion controls, and a quick menu whose entries you choose and can swipe in during a game
+- **Weaker devices:** a [low-performance mode](docs/android.md#low-performance-mode) that does not need Vulkan 1.3 (not yet tried on weak hardware)
+
+Not measured yet: input latency, battery life and devices other than the AYN Thor.
 
 <p align="center">
   <img align="top" width="49%" src="docs/pictures/library.webp" alt="The library on one screen" />

@@ -286,7 +286,7 @@ pub fn handle(
     // file and directory sessions carry the object id in the session's
     // subhandle.
     if let Target::Service { name, subhandle } = target {
-        match name.as_str() {
+        match &**name {
             "FSFile" => return file_command(system, buffer, header, *subhandle),
             "FSDirectory" => return directory_command(system, buffer, header, *subhandle),
             _ => {}
@@ -1359,10 +1359,7 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
                 log::warn!("fs: read past the end of the ROM image");
                 return 0;
             };
-            // copying through a temporary keeps the borrow of title from
-            // overlapping the mutable borrow of memory.
-            let data = slice.to_vec();
-            system.write_from_service(dest, &data);
+            system.write_from_service(dest, slice);
             count as u32
         }
         FileBacking::Host(path) => {
@@ -1418,6 +1415,35 @@ pub const _MAPPED_BUFFER_RW: u32 = Descriptor::static_buffer(0, 0);
 
 #[cfg(test)]
 mod tests {
+    /// cargo test --release -p zakuro-core --lib rom_read_speed -- --ignored --nocapture
+    /// what a ROM read cost with its copy on the way and without.
+    #[test]
+    #[ignore]
+    fn rom_read_speed() {
+        use std::hint::black_box;
+        let mut system = crate::System::new(crate::Config::default());
+        let (dest, permission) = (0x1F00_0000, crate::memory::Permission::READ | crate::memory::Permission::WRITE);
+        system.memory.map(dest, 0x1800_0000, 0x40_0000, permission, crate::memory::MemoryState::Static);
+        for size in [4 << 10, 64 << 10, 1 << 20] {
+            let rom = vec![7u8; size];
+            let times = (256 << 20) / size;
+            let mut each = |copy: bool| {
+                let start = std::time::Instant::now();
+                for _ in 0..times {
+                    let slice = black_box(&rom[..]);
+                    if copy {
+                        system.write_from_service(dest, &slice.to_vec());
+                    } else {
+                        system.write_from_service(dest, slice);
+                    }
+                }
+                start.elapsed().as_secs_f64() * 1e6 / times as f64
+            };
+            let (before, after) = (each(true), each(false));
+            eprintln!("rom read of {} KB: {before:.2} us before, {after:.2} us after", size >> 10);
+        }
+    }
+
     use super::*;
     use crate::services::tests::system_with_thread;
     use crate::services::{handle_request, Target};

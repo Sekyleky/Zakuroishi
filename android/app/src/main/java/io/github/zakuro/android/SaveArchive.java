@@ -381,6 +381,7 @@ final class SaveArchive {
             Path retired = null;
             boolean movedOld = false;
             forgetLowConsent(parent); // before the swap: a kill in between must still bring the question
+            QuickResume.drop(filesDir, titleId); // it holds the replaced save
             try {
                 if (exists(previous)) {
                     retired = parent.resolve("user.retired-" + UUID.randomUUID());
@@ -450,6 +451,7 @@ final class SaveArchive {
     static void backup(File filesDir, String titleId) throws IOException {
         Path parent = parent(filesDir, titleId), user = userDir(filesDir, titleId);
         forgetLowConsent(parent); // an editor is about to write
+        QuickResume.drop(filesDir, titleId); // it holds the save as it was
         List<Path> paths = new ArrayList<>();
         collect(user, user, paths, new long[2]);
         List<Path> old = backups(filesDir, titleId);

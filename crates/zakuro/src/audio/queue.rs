@@ -1,7 +1,7 @@
 //! the sound queue and time stretcher, shared with the Android frontend,
 //! which includes this file by path (no cpal here).
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Mutex};
 
 /// how much sound to keep waiting, in the console's samples, about 125 ms.
 /// more rides out uneven frames, less answers sooner.
@@ -144,7 +144,6 @@ impl Stretch {
         if factor == 1.0 && self.factor < 1.001 {
             self.factor = 1.0;
         }
-        let mono = |s: [f32; 2]| s[0] + s[1];
         loop {
             // not stretching, each piece follows on from the last, with no
             // search and so no splice
@@ -162,21 +161,7 @@ impl Stretch {
             let start = if natural == due {
                 due
             } else {
-                let template = &self.input[natural..natural + HOP];
-                let score = |candidate: usize| {
-                    let (mut dot, mut energy) = (0.0f32, 1e-9f32);
-                    for (a, &b) in self.input[candidate..candidate + HOP].iter().zip(template) {
-                        dot += mono(*a) * mono(b);
-                        energy += mono(*a) * mono(*a);
-                    }
-                    dot / energy.sqrt()
-                };
-                (due.saturating_sub(SEARCH)..=due + SEARCH)
-                    .map(|candidate| (score(candidate), candidate))
-                    // a tie, as in silence, goes to the piece nearest the
-                    // natural one
-                    .max_by(|(a, x), (b, y)| a.total_cmp(b).then(natural.abs_diff(*y).cmp(&natural.abs_diff(*x))))
-                    .map_or(due, |(_, candidate)| candidate)
+                best_match(&self.input, due.saturating_sub(SEARCH), due + SEARCH, natural)
             };
             let piece = &self.input[start..start + GRAIN];
             let (first, second) = piece.split_at(HOP);
@@ -200,12 +185,69 @@ impl Stretch {
     }
 }
 
+/// candidates the search scores side by side.
+const LANES: usize = 8;
+
+/// where from low to high the piece that most looks like the one at natural
+/// starts, a tie going to the one nearest natural. LANES candidates are
+/// scored side by side, each adding up in the same order as by itself, which
+/// the compiler can do with vectors.
+fn best_match(input: &[[f32; 2]], low: usize, high: usize, natural: usize) -> usize {
+    let mono = |s: &[f32; 2]| s[0] + s[1];
+    let mut template = [0.0f32; HOP];
+    for (out, s) in template.iter_mut().zip(&input[natural..natural + HOP]) {
+        *out = mono(s);
+    }
+    // zeros past the end, for the last group's lanes that are no candidate
+    let mut around = [0.0f32; 2 * SEARCH + HOP + LANES];
+    for (out, s) in around.iter_mut().zip(&input[low..high + HOP]) {
+        *out = mono(s);
+    }
+    (0..=high - low)
+        .step_by(LANES)
+        .flat_map(|first| {
+            let (mut dot, mut energy) = ([0.0f32; LANES], [1e-9f32; LANES]);
+            for (i, &b) in template.iter().enumerate() {
+                let a: &[f32; LANES] = around[first + i..first + i + LANES].try_into().unwrap();
+                for k in 0..LANES {
+                    dot[k] += a[k] * b;
+                    energy[k] += a[k] * a[k];
+                }
+            }
+            std::array::from_fn::<_, LANES, _>(|k| (dot[k] / energy[k].sqrt(), low + first + k))
+        })
+        .take(high - low + 1)
+        .max_by(|(a, x), (b, y)| a.total_cmp(b).then(natural.abs_diff(*y).cmp(&natural.abs_diff(*x))))
+        .map_or(low, |(_, candidate)| candidate)
+}
+
 /// adds what the console played to the queue, stretched by how far the
 /// queue has run down.
 pub(crate) fn enqueue(queue: &mut Queue, stretch: &mut Stretch, samples: &[[f32; 2]]) {
-    let short = STRETCH_BELOW.saturating_sub(queue.samples.len()) as f64 / STRETCH_BELOW as f64;
+    let stretched = stretched_for(queue.samples.len(), stretch, samples);
+    append(queue, stretched);
+}
+
+/// enqueue on a queue the output also locks, which it does not hold while
+/// stretching, so the output never waits on the search.
+#[allow(dead_code)] // the desktop's push uses enqueue
+pub(crate) fn enqueue_shared(queue: &Mutex<Queue>, stretch: &mut Stretch, samples: &[[f32; 2]]) {
+    let Ok(queued) = queue.lock().map(|queue| queue.samples.len()) else { return };
+    let stretched = stretched_for(queued, stretch, samples);
+    if let Ok(mut queue) = queue.lock() {
+        append(&mut queue, stretched);
+    }
+}
+
+/// samples, stretched as a queue holding queued samples asks.
+fn stretched_for(queued: usize, stretch: &mut Stretch, samples: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let short = STRETCH_BELOW.saturating_sub(queued) as f64 / STRETCH_BELOW as f64;
     let mut stretched = Vec::with_capacity(samples.len() * 2);
     stretch.process(samples, (1.0 + short).min(MOST_STRETCH), &mut stretched);
+    stretched
+}
+
+fn append(queue: &mut Queue, stretched: Vec<[f32; 2]>) {
     queue.samples.extend(stretched);
     if !queue.starved {
         let error = (queue.samples.len() as f64 - TARGET as f64) / TARGET as f64;
@@ -341,6 +383,47 @@ mod tests {
         assert!((pitch - 440.0).abs() < 10.0, "pitch {pitch}");
     }
 
+    /// the search picks what scoring one candidate at a time picks, in noise
+    /// and in silence, where all tie.
+    #[test]
+    fn the_search_matches_one_candidate_at_a_time() {
+        let input = noise_with_a_pause(40_000);
+        for due in (SEARCH..input.len() - SEARCH - GRAIN).step_by(97) {
+            for (low, natural) in [(due - SEARCH, due + 31), (due - SEARCH, due - 70), (0, due)] {
+                let high = low + 2 * SEARCH;
+                let mono = |s: [f32; 2]| s[0] + s[1];
+                let score = |candidate: usize| {
+                    let (mut dot, mut energy) = (0.0f32, 1e-9f32);
+                    for (a, &b) in input[candidate..candidate + HOP].iter().zip(&input[natural..natural + HOP]) {
+                        dot += mono(*a) * mono(b);
+                        energy += mono(*a) * mono(*a);
+                    }
+                    dot / energy.sqrt()
+                };
+                let wanted = (low..=high)
+                    .map(|candidate| (score(candidate), candidate))
+                    .max_by(|(a, x), (b, y)| a.total_cmp(b).then(natural.abs_diff(*y).cmp(&natural.abs_diff(*x))))
+                    .map(|(_, candidate)| candidate);
+                assert_eq!(Some(best_match(&input, low, high, natural)), wanted, "due {due}, natural {natural}");
+            }
+        }
+    }
+
+    /// cargo test --release -p zakuro-android stretch_timing -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn stretch_timing() {
+        let input = noise_with_a_pause(32_728 * 10);
+        let mut out = Vec::with_capacity(input.len() * 2);
+        let mut stretch = Stretch::new();
+        let start = std::time::Instant::now();
+        for chunk in input.chunks(546) {
+            stretch.process(chunk, 1.5, &mut out);
+        }
+        std::hint::black_box(&out);
+        eprintln!("stretching 10 s of sound took {:?}", start.elapsed());
+    }
+
     #[test]
     fn output_falls_between_the_consoles_samples() {
         let mut queue = queue(TARGET, 0.5);
@@ -473,6 +556,52 @@ mod tests {
         assert!(seconds[3..].iter().all(|&ms| ms < 170), "{seconds:?}");
         assert!(*seconds.last().unwrap() < 140, "{seconds:?}");
         assert_eq!(queue.underruns, 0);
+    }
+
+    /// with nothing playing meanwhile, both ways queue the same.
+    #[test]
+    fn a_shared_queue_gets_what_enqueue_gives() {
+        let (mut alone, shared) = (queue(0, 1.0), Mutex::new(queue(0, 1.0)));
+        let (mut a, mut b) = (Stretch::new(), Stretch::new());
+        for chunk in noise_with_a_pause(20_000).chunks(546) {
+            enqueue(&mut alone, &mut a, chunk);
+            enqueue_shared(&shared, &mut b, chunk);
+        }
+        let shared = shared.lock().unwrap();
+        assert_eq!(alone.samples, shared.samples);
+        assert_eq!(alone.trim, shared.trim);
+    }
+
+    /// the longest the output waited for the queue while sound was stretched.
+    /// cargo test --release -p zakuro-android output_wait_timing -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn output_wait_timing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let shared = Mutex::new(queue(0, 1.0));
+        let done = AtomicBool::new(false);
+        let input = noise_with_a_pause(32_728 * 2);
+        std::thread::scope(|scope| {
+            let output = scope.spawn(|| {
+                let mut worst = std::time::Duration::ZERO;
+                while !done.load(Ordering::Relaxed) {
+                    let start = std::time::Instant::now();
+                    let mut queue = shared.lock().unwrap();
+                    worst = worst.max(start.elapsed());
+                    // empty it, so every push stretches
+                    queue.samples.clear();
+                    drop(queue);
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                worst
+            });
+            let mut stretch = Stretch::new();
+            for chunk in input.chunks(546) {
+                enqueue_shared(&shared, &mut stretch, chunk);
+            }
+            done.store(true, Ordering::Relaxed);
+            eprintln!("the output waited at most {:?}", output.join().unwrap());
+        });
     }
 
     #[test]

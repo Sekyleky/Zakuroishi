@@ -559,11 +559,21 @@ fn without_comments(text: &str) -> String {
 /// are followed, to a folder not scanned already.
 fn scan(dir: &Path, depth: u32, scanned: &mut HashSet<PathBuf>, files: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut entries: Vec<(String, PathBuf)> =
-        entries.filter_map(Result::ok).map(|entry| (entry.file_name().to_string_lossy().to_uppercase(), entry.path())).collect();
+    let mut entries: Vec<(String, PathBuf, bool)> = entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let path = entry.path();
+            // the listing has the type, only a link is looked through
+            let folder = match entry.file_type() {
+                Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+                _ => path.is_dir(),
+            };
+            (entry.file_name().to_string_lossy().to_uppercase(), path, folder)
+        })
+        .collect();
     entries.sort();
-    for (_, path) in entries {
-        if path.is_dir() {
+    for (_, path, folder) in entries {
+        if folder {
             let new = path.canonicalize().is_ok_and(|real| scanned.insert(real));
             if new && depth < 64 {
                 scan(&path, depth + 1, scanned, files);
@@ -1285,6 +1295,26 @@ mod tests {
         let mut texels_read = vec![0; reader.output_buffer_size().unwrap()];
         reader.next_frame(&mut texels_read).unwrap();
         assert_eq!(&texels_read[..4], &texels[0]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// cargo test --release -p zakuro-gpu pack_open_speed -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn pack_open_speed() {
+        let dir = std::env::temp_dir().join(format!("zakuro-pack-timing-{}", std::process::id()));
+        for i in 0..3500u64 {
+            let folder = dir.join(format!("part{}", i % 20));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(format!("tex1_32x32_{:016X}_13.png", i + 1)), [0u8; 8]).unwrap();
+        }
+        // once unmeasured, to fill the file system's cache
+        Pack::open(&dir).unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            assert_eq!(Pack::open(&dir).unwrap().materials.len(), 3500);
+        }
+        eprintln!("opening took {:.3} ms", start.elapsed().as_secs_f64() * 1e3 / 20.0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

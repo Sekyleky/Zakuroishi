@@ -1,4 +1,4 @@
-use crate::audio_queue::{enqueue, Queue as Managed, Stretch};
+use crate::audio_queue::{enqueue_shared, Queue as Managed, Stretch};
 use ndk::audio::{
     AudioCallbackResult, AudioDirection, AudioFormat, AudioPerformanceMode, AudioStream,
     AudioInputPreset, AudioStreamBuilder, AudioStreamDataCallback, AudioUsage,
@@ -21,7 +21,7 @@ struct Legacy {
 }
 enum Shared {
     Legacy(Arc<Mutex<Legacy>>),
-    Managed(Arc<Mutex<Managed>>, RefCell<Stretch>),
+    Managed(Arc<Mutex<Managed>>, RefCell<Stretch>, RefCell<Vec<[f32; 2]>>),
 }
 pub struct Audio {
     stream: AudioStream,
@@ -40,7 +40,7 @@ impl Audio {
                 let output = unsafe {
                     std::slice::from_raw_parts_mut(data.cast::<[f32; 2]>(), count as usize)
                 };
-                // Blocking: push holds the lock only to queue one frame's sound.
+                // Blocking: push holds the lock only to append one frame's sound.
                 let Ok(mut queue) = reader.lock() else {
                     output.fill([0.0; 2]);
                     return AudioCallbackResult::Continue;
@@ -51,7 +51,7 @@ impl Audio {
                 }
                 AudioCallbackResult::Continue
             });
-            (Shared::Managed(queue, RefCell::new(Stretch::new())), callback)
+            (Shared::Managed(queue, RefCell::new(Stretch::new()), RefCell::default()), callback)
         } else {
             let queue = Arc::new(Mutex::new(Legacy {
                 frames: VecDeque::with_capacity(CAPACITY),
@@ -133,13 +133,12 @@ impl Audio {
     }
     pub fn push(&self, frames: &[[i16; 2]], volume: f32) {
         match &self.shared {
-            Shared::Managed(queue, stretch) => {
+            Shared::Managed(queue, stretch, samples) => {
                 let scale = volume / 32768.0;
-                let samples: Vec<[f32; 2]> =
-                    frames.iter().map(|s| s.map(|v| f32::from(v) * scale)).collect();
-                if let Ok(mut queue) = queue.lock() {
-                    enqueue(&mut queue, &mut stretch.borrow_mut(), &samples);
-                }
+                let mut samples = samples.borrow_mut();
+                samples.clear();
+                samples.extend(frames.iter().map(|s| s.map(|v| f32::from(v) * scale)));
+                enqueue_shared(queue, &mut stretch.borrow_mut(), &samples);
             }
             Shared::Legacy(queue) => {
                 if let Ok(mut queue) = queue.lock() {
@@ -159,7 +158,7 @@ impl Audio {
     /// since the last call, for the benchmark line.
     pub fn take_stats(&self) -> (f64, u64) {
         let (len, underruns) = match &self.shared {
-            Shared::Managed(queue, _) => queue.lock().map_or((0, 0), |mut q| {
+            Shared::Managed(queue, ..) => queue.lock().map_or((0, 0), |mut q| {
                 (q.samples.len(), std::mem::take(&mut q.underruns))
             }),
             Shared::Legacy(queue) => queue.lock().map_or((0, 0), |mut q| {

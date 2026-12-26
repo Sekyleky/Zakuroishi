@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.10.4 — Quick Resume and speed (2026-12-26)
+
+Release notes: [0.10.4](releases/android-0.10.4.md). Installs over 0.10.3 and keeps games, settings and saves.
+
+- **Quick Resume** (System, off by default) replaces "Continue where you left off". It keeps your spot in the last 3, 5 or 10 games you left. Those games get a mark in the library, and their button says **Resume**.
+- You can remove one game's spot when you start it, or clear them all in the All games settings.
+- A kept spot is used once. It is dropped when the game's saves have changed since you left, and after an app update, so it can't bring back an old save. Saving inside the game is still the safe way.
+- Spots kept by the old setting are removed by this update; your saves are not touched.
+- **Speed, same output:** unchanged CPU-drawn screens are no longer processed again each frame, picture copies and texture decoding are faster, and the game thread allocates and re-checks less.
+- Sound stretching, used when a game runs slow, is several times cheaper and no longer stalls the sound output.
+- Game data reads, HD texture pack indexing and game start are faster.
+- A save state that fails to load no longer leaves the running game half-changed.
+- The interface does less work: with a game's options card open, the shelf behind it is no longer redrawn, and returning to the home screen allocates less.
+
 ## 0.10.3 — Save export, quick menu and settings (2026-12-26)
 
 Release notes: [0.10.3](releases/android-0.10.3.md). Installs over 0.10.2 and keeps games, settings and saves.

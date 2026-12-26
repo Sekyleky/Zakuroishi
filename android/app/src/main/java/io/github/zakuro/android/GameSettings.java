@@ -111,7 +111,8 @@ final class GameSettings {
         flag("Advanced", "warm_vertex_programs", "Warm up vertex programs at launch", true, "Remember the CPU vertex programs this game used and compile them in the background when it starts, so attacks and cutscenes seen before don't stutter. Turn off only to compare. Requires restart."),
         flag("Advanced", "warm_pipelines", "Warm up GPU pipelines at launch", true, "Remember the GPU pipelines this game used and create them in the background when it starts. Turn off only to compare. Requires restart."),
         flag("Performance", "custom_driver", "Use selected custom Vulkan driver", false, "Requires an imported ARM64 Android Vulkan driver and packaged native driver support. Restart after changing. Driver compatibility depends on your GPU."),
-        flag("System", "resume_state", "Continue where you left off", false, "Keeps a save state when you leave a game; saving inside the game is still the safe way."),
+        flag("System", "resume_state", "Quick Resume", false, "Keeps your spot when you leave a game. Updating the app clears it. Saving inside the game is still the safe way."),
+        number("System", "resume_keep", "Games kept", 3, 3, 10, "When there are more, the one played longest ago is dropped. Saves and save states are not touched."),
         choice("Controls", "button_mapping", "Face button layout", "nintendo", "nintendo|xbox", "Choose Nintendo positions or Xbox button labels."),
         choice("Controls", "dpad_mode", "D-pad mode", "dpad", "dpad|circle_pad", "What the D-pad drives: the 3DS D-pad, or the Circle Pad at full tilt (for games that only read the stick)."),
         choice("Controls", "left_stick", "Left stick", "circle_pad", "circle_pad|dpad", "Map the physical left stick to the Circle Pad or D-pad."),
@@ -181,11 +182,11 @@ final class GameSettings {
         "layout", "swap_screens", "inset_corner", "inset_size", "inset_opacity", "external_stretch", "late_screens", "screen_rotation",
         "filter", "integer_scale", "stretch", "screen_gap", "small_screen", "background", "background_hex",
         "top_x", "top_y", "top_size", "bottom_x", "bottom_y", "bottom_size", "picture_effect", "effect_strength", "custom_shader",
-        "stereo", "stereo_swap", "show_clock", "show_battery", "resume_state",
+        "stereo", "stereo_swap", "show_clock", "show_battery", "resume_state", "resume_keep",
             "button_mapping", "dpad_mode", "left_stick", "deadzone", "cursor_speed", "gyro_sensitivity", "gyro_invert_x", "gyro_invert_y", "gyro_invert_z",
             "stick_motion", "stick_motion_sensitivity", "stick_motion_gate", "tilt_button", "reverse_tilt_x", "reverse_tilt_y"));
     /** The LIVE keys only Java reads. */
-    static final Set<String> JAVA_LIVE = new LinkedHashSet<>(Arrays.asList("show_clock", "show_battery", "resume_state"));
+    static final Set<String> JAVA_LIVE = new LinkedHashSet<>(Arrays.asList("show_clock", "show_battery", "resume_state", "resume_keep"));
     /** The LIVE keys that differ in stored, as nativeLiveSettings takes them ("{}" for none); null when anything else differs, so the game must restart. */
     String liveChanges(GameSettings stored) {
         GameSettings same = copy();
@@ -434,7 +435,7 @@ final class GameSettings {
     }
     // A restart from either UI copies the launch intent, including its device profile.
     void apply(Intent intent, File version) {
-        intent.removeExtra("resume"); // asked at each launch from the library, never carried into a restart
+        intent.removeExtra("resume"); intent.removeExtra("resume_if_kept"); // asked at each launch from the library, never carried into a restart
         intent.putExtra("game_id", id); intent.putExtra("game_name", name.isEmpty() && version != null ? GameMetadata.name(version, id) : name);
         intent.putExtra("resolution", resolution); intent.putExtra("texture_packs", textures && hasTextures(version, id));
         intent.removeExtra("driver_dir"); intent.removeExtra("driver_name");
@@ -473,7 +474,8 @@ final class GameSettings {
             case "field_of_view": return !Boolean.TRUE.equals(values.get("low_power"));
             case "ambient_occlusion": return !Boolean.TRUE.equals(values.get("low_power")) && !Boolean.FALSE.equals(values.get("hardware_renderer"));
             case "occlusion_strength": return visible("ambient_occlusion", values) && !"off".equals(values.get("ambient_occlusion"));
-            case "resume_state": case "display_refresh": case "stereo": case "slider_3d": case "stereo_swap": return !Boolean.TRUE.equals(values.get("low_power")); // another engine
+            case "resume_state": case "resume_keep": return false; // needs the official build: this one never keeps a spot
+            case "display_refresh": case "stereo": case "slider_3d": case "stereo_swap": return !Boolean.TRUE.equals(values.get("low_power")); // another engine
             case "rewind_seconds": return Boolean.TRUE.equals(values.get("rewind"));
             default: return true;
         }

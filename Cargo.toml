@@ -28,7 +28,7 @@ zakuro-core   = { path = "crates/zakuro-core" }
 log = "0.4"
 thiserror = "2"
 bitflags = { version = "2", features = ["serde"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 recomp-abi = { git = "https://github.com/fearkov/3dsrecomp", rev = "730fbac3b104a904d1a3d2faab8b3c903fad7a09" }
 rayon = "1"
 memmap2 = "0.9"

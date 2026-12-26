@@ -1119,16 +1119,22 @@ impl VulkanPresenter {
                     Shown::Right => 2,
                 };
                 let Some((descriptor, area)) = crop(index) else { continue };
-                let mut constants: Vec<u8> = area.iter().flat_map(|c| c.to_le_bytes()).collect();
-                constants.extend_from_slice(&self.filter.mode().to_le_bytes());
+                // four-byte words, the stereo pass taking the most
+                let (mut constants, mut used) = ([0u8; STEREO_CONSTANTS as usize], 0);
+                let mut put = |word: [u8; 4]| {
+                    constants[used..used + 4].copy_from_slice(&word);
+                    used += 4;
+                };
+                area.iter().for_each(|c| put(c.to_le_bytes()));
+                put(self.filter.mode().to_le_bytes());
                 let (pipeline, layout, set) = if shown == Shown::Both {
                     // then how the eyes show, and the right eye's place
                     let Some((_, right)) = crop(2) else { continue };
                     let stereo = if self.stereo.mode == StereoMode::Anaglyph { 1i32 } else { 2 };
                     for word in [stereo, self.stereo.swap as i32, 0] {
-                        constants.extend_from_slice(&word.to_le_bytes());
+                        put(word.to_le_bytes());
                     }
-                    constants.extend(right.iter().flat_map(|c| c.to_le_bytes()));
+                    right.iter().for_each(|c| put(c.to_le_bytes()));
                     (self.stereo_pipeline, self.stereo_pipeline_layout, self.stereo_sets[self.frame])
                 } else if let (PictureEffect::Custom, Some((layout, pipeline))) = (self.effect, self.custom) {
                     // the user's picture shader, in 2D only
@@ -1141,8 +1147,9 @@ impl VulkanPresenter {
                 let opacity = self.spacing.inset.opacity;
                 let faded = self.arrangement == ScreenLayout::Inset && place % 2 == 1 && opacity < 1.0 && pipeline == self.pipeline;
                 let (pipeline, layout) = if faded { (self.faded_pipeline, self.faded_pipeline_layout) } else { (pipeline, layout) };
-                constants.extend_from_slice(&self.effect.mode().to_le_bytes());
-                constants.extend_from_slice(&self.effect_strength.to_le_bytes());
+                put(self.effect.mode().to_le_bytes());
+                put(self.effect_strength.to_le_bytes());
+                let constants = &constants[..used];
                 debug_assert_eq!(constants.len() as u32, if shown == Shown::Both { STEREO_CONSTANTS } else { CONSTANTS });
                 set_viewport(device, command_buffer, viewport, self.extent);
                 device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline);

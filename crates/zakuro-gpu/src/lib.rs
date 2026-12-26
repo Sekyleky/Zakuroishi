@@ -560,6 +560,18 @@ impl Gpu {
         let trace_pixels = std::env::var("ZAKURO_TRACE_PIXELS").is_ok();
         let mut distinct = std::collections::HashSet::new();
 
+        // without a downscale each pixel is converted alone, in a loop for
+        // the pair of formats
+        if (scale_x, scale_y) == (1, 1) && !trace_pixels {
+            let from = Buffer { width: input_width, tiled: !input_linear, format: input_format };
+            let to = Buffer { width: output_width, tiled: output_tiled, format: output_format };
+            let flip = flip_vertically.then_some(output_height);
+            convert(&input, from, &mut output, to, (copy_width, copy_height), flip);
+            memory.write(output_base, &output);
+            self.transfers += 1;
+            return;
+        }
+
         // the input's rows are read from the first, a flip writes them from
         // the output's last row up
         for y in 0..copy_height {
@@ -1598,6 +1610,68 @@ fn halve_tiles(input: &[u8], input_width: u32, output: &mut [u8], output_width: 
     }
 }
 
+/// one side of a transfer.
+#[derive(Clone, Copy)]
+struct Buffer {
+    width: u32,
+    tiled: bool,
+    format: ColorFormat,
+}
+
+impl Buffer {
+    #[inline]
+    fn offset(self, x: u32, y: u32, bytes_per_pixel: usize) -> usize {
+        if self.tiled {
+            morton(x, y, self.width, bytes_per_pixel)
+        } else {
+            (y * self.width + x) as usize * bytes_per_pixel
+        }
+    }
+}
+
+/// copies size pixels of input into output, converting each, the input's rows
+/// from the first and a flip writing them from the output's last row, given
+/// as its height, up. pixels outside either buffer are left out.
+fn convert(input: &[u8], from: Buffer, output: &mut [u8], to: Buffer, size: (u32, u32), flip: Option<u32>) {
+    fn pixels<const IN: usize, const OUT: usize>(
+        (input, from): (&[u8], Buffer),
+        (output, to): (&mut [u8], Buffer),
+        (width, height): (u32, u32),
+        flip: Option<u32>,
+        decode: impl Fn(&[u8]) -> [u8; 4],
+        encode: impl Fn([u8; 4], &mut [u8]),
+    ) {
+        for y in 0..height {
+            let out_y = flip.map_or(y, |height| height - 1 - y);
+            for x in 0..width {
+                let (src, dst) = (from.offset(x, y, IN), to.offset(x, out_y, OUT));
+                if let (Some(pixel), Some(out)) = (input.get(src..src + IN), output.get_mut(dst..dst + OUT)) {
+                    encode(decode(pixel), out);
+                }
+            }
+        }
+    }
+    fn into<const IN: usize>(input: (&[u8], Buffer), output: (&mut [u8], Buffer), size: (u32, u32), flip: Option<u32>, decode: impl Fn(&[u8]) -> [u8; 4]) {
+        use ColorFormat::*;
+        match output.1.format {
+            Rgba8 => pixels::<IN, 4>(input, output, size, flip, decode, |p, o| Rgba8.encode(p, o)),
+            Rgb8 => pixels::<IN, 3>(input, output, size, flip, decode, |p, o| Rgb8.encode(p, o)),
+            Rgb565 => pixels::<IN, 2>(input, output, size, flip, decode, |p, o| Rgb565.encode(p, o)),
+            Rgb5A1 => pixels::<IN, 2>(input, output, size, flip, decode, |p, o| Rgb5A1.encode(p, o)),
+            Rgba4 => pixels::<IN, 2>(input, output, size, flip, decode, |p, o| Rgba4.encode(p, o)),
+        }
+    }
+    use ColorFormat::*;
+    let (input, output) = ((input, from), (output, to));
+    match from.format {
+        Rgba8 => into::<4>(input, output, size, flip, |p| Rgba8.decode(p)),
+        Rgb8 => into::<3>(input, output, size, flip, |p| Rgb8.decode(p)),
+        Rgb565 => into::<2>(input, output, size, flip, |p| Rgb565.decode(p)),
+        Rgb5A1 => into::<2>(input, output, size, flip, |p| Rgb5A1.decode(p)),
+        Rgba4 => into::<2>(input, output, size, flip, |p| Rgba4.decode(p)),
+    }
+}
+
 /// converts a GSP register offset to an index into our external register file.
 fn external_index(gsp_offset: u32) -> Option<usize> {
     // GSP offsets are relative to 0x1EB00000, but the GPU's registers start at
@@ -1609,6 +1683,50 @@ fn external_index(gsp_offset: u32) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// display transfers without a downscale against a pixel at a time, then
+    /// timed: cargo test --release transfer_speed -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn transfer_speed() {
+        const OUTPUT: u32 = 0x10_0000;
+        let formats = [ColorFormat::Rgba8, ColorFormat::Rgb8, ColorFormat::Rgb565, ColorFormat::Rgb5A1, ColorFormat::Rgba4];
+        let (width, height) = (240u32, 400u32);
+        let size = width | height << 16;
+        let input: Vec<u8> = (0..width * height * 4).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for (from, to) in [(0, 0), (0, 1), (1, 1), (2, 2), (3, 4), (4, 3)] {
+            let (input_format, output_format) = (formats[from as usize], formats[to as usize]);
+            // tiled to linear, linear to tiled, and the first flipped
+            for flags in [0u32, 2, 1] {
+                let flags = flags | from << 8 | to << 12;
+                let (input_tiled, output_tiled) = (flags & 2 == 0, flags & 2 != 0);
+                let plain = |out: &mut [u8]| {
+                    let (ib, ob) = (input_format.bytes_per_pixel(), output_format.bytes_per_pixel());
+                    for y in 0..height {
+                        let out_y = if flags & 1 != 0 { height - 1 - y } else { y };
+                        for x in 0..width {
+                            let src = if input_tiled { morton(x, y, width, ib) } else { (y * width + x) as usize * ib };
+                            let dst = if output_tiled { morton(x, out_y, width, ob) } else { (out_y * width + x) as usize * ob };
+                            output_format.encode(input_format.decode(&input[src..src + ib]), &mut out[dst..dst + ob]);
+                        }
+                    }
+                };
+                let mut memory = FlatMemory(vec![0; 2 * OUTPUT as usize]);
+                memory.0[..input.len()].copy_from_slice(&input);
+                let mut gpu = Gpu::new();
+                gpu.display_transfer(&mut memory, 0, OUTPUT, size, size, flags);
+                let bytes = (width * height) as usize * output_format.bytes_per_pixel();
+                let mut expected = vec![0u8; bytes];
+                plain(&mut expected);
+                assert!(expected == memory.0[OUTPUT as usize..][..bytes], "flags 0x{flags:X}");
+                let start = std::time::Instant::now();
+                for _ in 0..100 {
+                    gpu.display_transfer(&mut memory, 0, OUTPUT, size, size, std::hint::black_box(flags));
+                }
+                println!("transfer 0x{flags:X}: {:.1} us", start.elapsed().as_secs_f64() * 1e6 / 100.0);
+            }
+        }
+    }
 
     /// guest memory as one flat block starting at address zero.
     #[derive(Clone)]

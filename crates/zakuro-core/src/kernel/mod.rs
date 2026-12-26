@@ -491,14 +491,12 @@ impl Kernel {
             return None;
         }
         for &id in &self.timers {
-            let waited = self.threads.iter().any(|t| t.status.is_blocked() && t.wait_objects.contains(&id));
-            if !waited {
-                continue;
-            }
-            if let Some(KObject::Timer(timer)) = self.objects.get(id) {
-                if let Some(at) = timer.fire_at {
-                    best = Some(best.map_or(at, |b: u64| b.min(at)));
-                }
+            // the threads are only gone through for a timer that would move
+            // the answer
+            let Some(KObject::Timer(timer)) = self.objects.get(id) else { continue };
+            let Some(at) = timer.fire_at.filter(|&at| best.is_none_or(|b| at < b)) else { continue };
+            if self.threads.iter().any(|t| t.status.is_blocked() && t.wait_objects.contains(&id)) {
+                best = Some(at);
             }
         }
         best
@@ -813,12 +811,11 @@ impl Kernel {
     /// signals an event, waking anything waiting on it at the next scheduling
     /// point.
     pub fn signal_event(&mut self, object: ObjectId) {
-        let waited = self.threads.iter().any(|t| t.status == ThreadStatus::WaitSync && t.wait_objects.contains(&object));
         if let Some(KObject::Event(event)) = self.objects.get_mut(object) {
             // a pulse wakes what waits on it now, and is gone after, lost
             // when nothing does
             if event.reset_type == ResetType::Pulse {
-                if !waited {
+                if !self.threads.iter().any(|t| t.status == ThreadStatus::WaitSync && t.wait_objects.contains(&object)) {
                     return;
                 }
                 self.pulsed.push(object);
@@ -975,5 +972,49 @@ mod tests {
         // the new thread's own object, not the one the ended thread had
         let object = kernel.thread_object(third);
         assert_eq!(kernel.objects.refcount(object), 1);
+    }
+
+    /// cargo test --release -p zakuro-core timing_next_event -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn timing_next_event() {
+        let mut kernel = Kernel::new(0, MemoryRegion::Application, 0x1400_0000);
+        let timers: Vec<ObjectId> = (0..8).map(|_| {
+            let timer = sync::Timer { name: "t".into(), reset_type: ResetType::OneShot, signaled: false, fire_at: None, interval: 0 };
+            let id = kernel.objects.insert(KObject::Timer(timer));
+            kernel.timers.push(id);
+            id
+        }).collect();
+        for i in 0..30u32 {
+            let id = kernel.create_thread("t", 0x0010_0000, 0x1000_0000 - i * 0x1000, 0, 0x30, 0);
+            if i % 2 == 0 {
+                let event = kernel.objects.insert(KObject::Event(sync::Event::new(ResetType::OneShot, "e")));
+                let thread = &mut kernel.threads[id as usize];
+                thread.status = ThreadStatus::WaitSync;
+                thread.wait_objects = vec![event];
+                if i == 28 {
+                    // one waits on the last timer too, one sleeps
+                    thread.wait_objects.push(timers[7]);
+                }
+                if i == 0 {
+                    thread.wakeup_at = Some(1000);
+                }
+            }
+        }
+        // half the timers run, later than the sleeper wakes
+        for (n, &id) in timers.iter().enumerate().skip(4) {
+            let Some(KObject::Timer(timer)) = kernel.objects.get_mut(id) else { panic!() };
+            timer.fire_at = Some(2000 + n as u64);
+        }
+        for sleeper in [Some(1000), None] {
+            kernel.threads[0].wakeup_at = sleeper;
+            let start = std::time::Instant::now();
+            for _ in 0..10_000_000 {
+                std::hint::black_box(std::hint::black_box(&kernel).next_event());
+            }
+            let took = start.elapsed().as_secs_f64() * 1e3;
+            eprintln!("sleeper {}: {took:.3} ms", sleeper.is_some());
+            assert_eq!(kernel.next_event(), Some(sleeper.unwrap_or(2007)));
+        }
     }
 }

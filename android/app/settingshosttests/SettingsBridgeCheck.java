@@ -178,7 +178,7 @@ public final class SettingsBridgeCheck {
         if (!runtime.contains("system.rewind_by(seconds)"))
             throw new AssertionError("The rewind duration does not reach the snapshot history");
         for(GameSettings.Setting setting:GameSettings.ALL) {
-            if(setting.key.equals("show_clock") || Arrays.asList("touch_controls","console_style","touch_auto_hide","show_battery","show_pause_button","orientation").contains(setting.key)) continue; // Java overlay settings.
+            if(setting.key.equals("show_clock") || Arrays.asList("touch_controls","console_style","touch_auto_hide","show_battery","show_pause_button","orientation","resume_keep").contains(setting.key)) continue; // Java overlay settings.
             if(!Pattern.compile("pub\\s+"+setting.key+"\\s*:").matcher(settings).find())
                 throw new AssertionError("No native advanced setting: "+setting.key);
         }

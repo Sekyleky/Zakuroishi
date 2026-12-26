@@ -34,6 +34,8 @@ pub mod y2r;
 
 use std::collections::BTreeMap;
 
+use std::sync::Arc;
+
 use crate::kernel::ipc::{CommandBuffer, Header};
 use crate::System;
 
@@ -41,17 +43,17 @@ use crate::System;
 #[derive(Debug, Clone)]
 pub enum Target {
     /// a connection made with svcConnectToPort, e.g. srv:.
-    Port(String),
+    Port(Arc<str>),
     /// a session obtained from srv:GetServiceHandle.
-    Service { name: String, subhandle: u32 },
+    Service { name: Arc<str>, subhandle: u32 },
 }
 
 impl Target {
-    pub fn port(name: String) -> Target {
+    pub fn port(name: Arc<str>) -> Target {
         Target::Port(name)
     }
 
-    pub fn service(name: String, subhandle: u32) -> Target {
+    pub fn service(name: Arc<str>, subhandle: u32) -> Target {
         Target::Service { name, subhandle }
     }
 
@@ -99,11 +101,11 @@ pub fn handle_request(system: &mut System, target: Target) {
     let buffer = CommandBuffer::new(thread.tls);
     let header = buffer.header(&mut system.memory);
     let command = header.command_id();
-    let name = target.name().to_owned();
+    let name = target.name();
 
     // Only services whose effects can be rolled back may run ahead. Opening an
     // archive can create directories or seed system files, even for a read.
-    if system.speculating() && !speculation_safe(&name, command) {
+    if system.speculating() && !speculation_safe(name, command) {
         system.abort_speculation();
         return;
     }
@@ -114,7 +116,7 @@ pub fn handle_request(system: &mut System, target: Target) {
         header.translate_params()
     );
 
-    let handled = match name.as_str() {
+    let handled = match name {
         "srv:" | "srv:pm" => srv::handle(system, &buffer, header),
         "APT:U" | "APT:A" | "APT:S" => apt::handle(system, &buffer, header),
         "gsp::Gpu" => gsp::handle(system, &buffer, header),
@@ -136,14 +138,14 @@ pub fn handle_request(system: &mut System, target: Target) {
         "nwm::UDS" => uds::handle(system, &buffer, header),
         "dlp:SRVR" => dlp::handle(system, &buffer, header),
         "dlp:FKCL" => dlp_client::handle(system, &buffer, header),
-        _ => misc::handle(system, &buffer, header, &name),
+        _ => misc::handle(system, &buffer, header, name),
     };
 
     if !handled {
-        if is_network_service(&name) {
-            offline(system, &buffer, header, &name);
+        if is_network_service(name) {
+            offline(system, &buffer, header, name);
         } else {
-            unimplemented(system, &buffer, header, &name);
+            unimplemented(system, &buffer, header, name);
         }
     }
 }

@@ -943,7 +943,7 @@ fn connect_to_port(system: &mut System) {
     let object = system
         .kernel
         .objects
-        .insert(KObject::ClientPort(name.clone()));
+        .insert(KObject::ClientPort(name.as_str().into()));
     let handle = system
         .kernel
         .handles

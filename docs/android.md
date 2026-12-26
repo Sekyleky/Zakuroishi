@@ -752,7 +752,7 @@ Files app. Back up saves before uninstalling or clearing app data.
 
 - **Rewind** (Advanced, default off) adds Rewind to the pause menu and to Button mapping. Each press goes back about 5 seconds. It turns Run-ahead off, and in-game saves stay as they are.
 - **Clips:** **Record clip** in the pause menu records, and **Clips…** plays a clip back without changing your save. With Rewind on, **Save the last moments** (Button mapping) keeps what just happened as a clip.
-- **Continue where you left off** (System, default off) keeps a save state when you leave a game and offers it at the next start. Saving inside the game is still the safe way.
+- **Quick Resume** (System, default off) keeps your spot when you leave a game and offers it at the next start. It keeps the 3, 5 or 10 games played last (**Games kept**, All games). A spot is used once. It is dropped when the game's saves have changed since you left, and all spots are dropped when the app is updated. Saving inside the game is still the safe way. Quick Resume needs the official build: a build from the public source does not have it.
 - **Videos:** save a clip as a video, or choose **Record video** in the pause menu. Videos are 800x960 MP4 files with the top screen above the bottom one and the game's sound, without the clock or on-screen buttons. They hold only picture and sound. A 120 FPS game is saved at 60. They are saved in `Movies/Zakuroishi`.
 
 ## Tools menu

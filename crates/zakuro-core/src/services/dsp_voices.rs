@@ -184,6 +184,10 @@ struct Filters {
 
 impl Filters {
     fn process(&mut self, samples: &mut [[i16; 2]]) {
+        // most voices have neither, and their samples stay as they are
+        if self.enabled & 3 == 0 {
+            return;
+        }
         for sample in samples {
             for (channel, out) in sample.iter_mut().enumerate() {
                 let mut value = *out as i32;
@@ -1498,6 +1502,19 @@ mod tests {
         assert_eq!(format!("{:?}", voice.queue), format!("{:?}", reference.queue), "{context}: queue");
         assert_eq!(format!("{:?}", voice.filters), format!("{:?}", reference.filters), "{context}: filters");
         assert_eq!(voice.decoded, reference.decoded, "{context}: decoded");
+    }
+
+    /// cargo test --release -p zakuro-core filters_off_timing -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn filters_off_timing() {
+        let mut filters = Filters::default();
+        let mut samples = [[1i16, -1]; FRAME_SAMPLES];
+        let start = std::time::Instant::now();
+        for _ in 0..1_000_000 {
+            filters.process(std::hint::black_box(&mut samples));
+        }
+        eprintln!("a million frames through no filter took {:?}", start.elapsed());
     }
 
     /// voices play to the bit what they did a sample at a time, whatever

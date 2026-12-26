@@ -95,6 +95,8 @@ pub struct Launch {
     pub rooms: bool,
     /// load resume.state once the game has drawn.
     pub resume: bool,
+    /// what a kept spot is taken under, empty when Java did not say: then none is kept or loaded.
+    pub app_version: String,
 }
 
 pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
@@ -141,6 +143,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         console_id,
         rooms,
         resume,
+        app_version,
     ) = with_activity(app, |env, activity| {
         let intent = env
             .call_method(activity, "getIntent", "()Landroid/content/Intent;", &[])?
@@ -167,6 +170,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         let driver_name = extra("driver_name")?;
         let name = extra("game_name")?.to_string_lossy().into_owned();
         let addons = (extra("addons")?, extra("game_id")?);
+        let app_version = extra("app_version")?.to_string_lossy().into_owned();
         let camera = extra("camera")?;
         let console_id = u64::from_str_radix(&extra("console_id")?.to_string_lossy(), 16).ok().filter(|id| *id != 0);
         let info = env
@@ -238,6 +242,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
             console_id,
             rooms,
             resume,
+            app_version,
         ))
     })?;
     let advanced = crate::settings::Advanced::parse(&advanced_json)?;
@@ -294,6 +299,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         console_id,
         rooms,
         resume,
+        app_version,
     })
 }
 

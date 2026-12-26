@@ -241,6 +241,24 @@ impl Memory {
         self.mapped.iter().enumerate().filter(|(_, &mapped)| mapped).map(|(block, _)| block * BLOCK..(block + 1) * BLOCK)
     }
 
+    /// whether load_map can take the map, checked with nothing changed.
+    pub(crate) fn check_map(&self, state: &MapState) -> Result<(), String> {
+        if state.allocated.len() != self.phys.allocation().0.len() {
+            return Err("the console's memory is not the size the state has".into());
+        }
+        for &(page, read, write) in &state.pages {
+            if page as usize >= PAGE_TABLE_ENTRIES {
+                return Err("a page of the state is past the memory map".into());
+            }
+            for paddr in [read, write] {
+                if paddr != NO_PAGE && self.phys.host_slice(paddr, PAGE_SIZE).is_none() {
+                    return Err(format!("the state maps a page to 0x{paddr:08X}, where there is no memory"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// the memory map as a saved state had it, with nothing the GPU drew
     /// held back from the CPU.
     pub fn load_map(&mut self, state: MapState) -> Result<(), String> {

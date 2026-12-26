@@ -33,6 +33,117 @@ fn mark_lost(path: &Path) {
     }
 }
 
+/// What a kept spot is tied to, in front of its state: MARK, the JSON's length (u32 LE), the
+/// JSON. GameLaunch reads it too.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct Mark {
+    /// Java's app_version, compared whole.
+    pub app: String,
+    /// `code_stat` of the recompiled code.
+    pub code: [u64; 2],
+    /// `System::save_hash` and `System::resume_identity`.
+    pub saves: String,
+    pub identity: String,
+    /// The game was saving when it was left; only Java asks.
+    pub mid_save: bool,
+}
+const MARK: &[u8; 8] = b"ZKRESUM1";
+const MOST_MARK: usize = 4096;
+const GONE: &str = "The kept spot is no longer there.";
+
+/// Size and time of the recompiled code, zeros when there is none.
+pub fn code_stat(path: &Path) -> [u64; 2] {
+    fs::metadata(path).map_or([0, 0], |file| {
+        let time = file.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+        [file.len(), time.map_or(0, |time| time.as_secs())]
+    })
+}
+
+pub fn marked(mark: &Mark, state: &[u8]) -> Result<Vec<u8>, String> {
+    let json = serde_json::to_vec(mark).map_err(|e| e.to_string())?;
+    Ok([MARK.as_slice(), &(json.len() as u32).to_le_bytes(), &json, state].concat())
+}
+
+/// The mark at the start of a spot, and how many bytes it takes.
+fn read_mark(file: &mut impl Read) -> Option<(Mark, usize)> {
+    let mut start = [0; 12];
+    file.read_exact(&mut start).ok()?;
+    let length = u32::from_le_bytes(start[8..].try_into().ok()?) as usize;
+    if &start[..8] != MARK || length > MOST_MARK {
+        return None;
+    }
+    let mut json = vec![0; length];
+    file.read_exact(&mut json).ok()?;
+    Some((serde_json::from_slice(&json).ok()?, 12 + length))
+}
+
+/// How long after its first picture a game may hold a resume up, about 10 s of frames: later
+/// than that it would load over what the player has played.
+const RESUME_WAIT_FRAMES: u32 = 600;
+
+#[derive(Debug, PartialEq)]
+pub enum Pending {
+    Wait,
+    Load,
+    GiveUp,
+    InRoom,
+}
+
+/// What to do with a pending resume `waited` frames after the first picture. A spot never loads
+/// into a room, and not while the game saves.
+pub fn pending_resume(waited: u32, saving: bool, in_room: bool) -> Pending {
+    match () {
+        _ if in_room => Pending::InRoom,
+        _ if waited > RESUME_WAIT_FRAMES => Pending::GiveUp,
+        _ if saving => Pending::Wait,
+        _ => Pending::Load,
+    }
+}
+
+/// Asked before the game runs: whether the spot may be loaded once it draws. One that no longer
+/// fits is removed; the error is what the player is told. Ok is the spot's mark.
+pub fn check_resume(path: &Path, app: &str, code: [u64; 2], identity: &str, saves: impl FnOnce() -> Result<String, String>) -> Result<Mark, String> {
+    let cannot = |why: &str| format!("Quick Resume: could not load the kept spot: {why}");
+    let drop_it = |message: String| {
+        if let Err(error) = fs::remove_file(path) {
+            log::error!("where you left off: the old file stays: {error}");
+        }
+        Err(message)
+    };
+    if app.is_empty() {
+        return Err(cannot("the app's version is unknown"));
+    }
+    let mut file = File::open(path).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { GONE.into() } else { cannot(&e.to_string()) })?;
+    let mark = read_mark(&mut file);
+    drop(file);
+    let Some((mark, _)) = mark else { return drop_it(cannot("it was kept by an older version or is damaged")) };
+    if mark.app != app || mark.code != code || mark.identity != identity {
+        return drop_it(cannot("the app or the game changed since you left"));
+    }
+    // saves that cannot be read say nothing about the spot, which stays
+    if saves().map_err(|e| cannot(&e))? != mark.saves {
+        return drop_it("Your save changed since you left, so the game started normally.".into());
+    }
+    Ok(mark)
+}
+
+/// The spot's state, the file renamed to resume.used first, which is never loaded again.
+pub fn take_resume(path: &Path) -> Result<Vec<u8>, String> {
+    let used = path.with_extension("used");
+    fs::rename(path, &used).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { GONE.into() } else { format!("Could not open saved state: {e}") })?;
+    let mut bytes = load(&used)?;
+    let (_, start) = read_mark(&mut bytes.as_slice()).ok_or("the kept spot is damaged")?;
+    bytes.drain(..start);
+    Ok(bytes)
+}
+
+/// The game goes on after its spot was written: it must not come back by itself.
+pub fn retire_resume(path: &Path) {
+    if let Err(error) = fs::rename(path, path.with_extension("used")) {
+        log::warn!("where you left off: could not put the spot aside: {error}");
+    }
+}
+
 /// Whether writing the spot failed and the player has not been told yet.
 pub fn take_lost(path: &Path) -> bool {
     fs::remove_file(path.with_extension("lost")).is_ok()
@@ -68,7 +179,10 @@ impl Writer {
             let started = std::time::Instant::now();
             let result = save(&path, &bytes);
             match &result {
-                Ok(()) => drop(take_lost(&path)),
+                Ok(()) => {
+                    take_lost(&path);
+                    let _ = fs::remove_file(path.with_extension("used"));
+                }
                 Err(_) => mark_lost(&path),
             }
             log::info!("resume state: {} bytes written in {} ms", bytes.len(), started.elapsed().as_millis());
@@ -130,10 +244,13 @@ pub fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
 pub fn load(path: &Path) -> Result<Vec<u8>, String> {
     const LIMIT: u64 = 512 * 1024 * 1024;
     let file = File::open(path).map_err(|e| format!("Could not open saved state: {e}"))?;
-    if file.metadata().map_err(|e| e.to_string())?.len() > LIMIT {
+    let length = file.metadata().map_err(|e| e.to_string())?.len();
+    if length > LIMIT {
         return Err("Saved state is too large".into());
     }
     let mut bytes = Vec::new();
+    // one allocation and no copies as it grows, a Take reads without a size hint
+    bytes.try_reserve_exact(length as usize + 1).map_err(|e| e.to_string())?;
     file.take(LIMIT + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
@@ -209,6 +326,69 @@ mod tests {
         drop(writer);
         assert!(!path.exists());
         fs::remove_dir_all(data).unwrap();
+    }
+    #[test]
+    fn a_kept_spot_is_loaded_once_and_only_over_the_save_it_was_taken_with() {
+        let data = std::env::temp_dir().join(format!("zakuro-mark-{}", std::process::id()));
+        let path = resume_path(&data, 1, "");
+        let used = path.with_extension("used");
+        let mark = Mark { app: "29".into(), code: [0, 0], saves: String::new(), identity: String::new(), mid_save: false };
+        let bytes = marked(&mark, b"ZAKUROST").unwrap();
+        // the fixture SaveArchiveCheck.quickResume reads
+        let json = br#"{"app":"29","code":[0,0],"saves":"","identity":"","mid_save":false}"#;
+        assert_eq!(bytes, [b"ZKRESUM1".as_slice(), &(json.len() as u32).to_le_bytes(), json, b"ZAKUROST"].concat());
+        let check = |app: &str, code, identity: &str, saves: Result<&str, &str>| check_resume(&path, app, code, identity, || saves.map(str::to_owned).map_err(str::to_owned));
+        let fits = || check("29", [0, 0], "", Ok(""));
+
+        for length in 0..bytes.len() - 8 {
+            save(&path, &bytes[..length]).unwrap();
+            assert!(fits().is_err() && !path.exists(), "cut at {length}");
+        }
+        save(&path, b"ZAKUROST from before there was a mark").unwrap();
+        assert!(fits().is_err() && !path.exists());
+        for (app, code, identity, saves) in [("30", [0, 0], "", ""), ("29", [1, 0], "", ""), ("29", [0, 0], "x", ""), ("29", [0, 0], "", "x")] {
+            save(&path, &bytes).unwrap();
+            let why = check(app, code, identity, Ok(saves)).unwrap_err();
+            assert!(!path.exists(), "{why}");
+            assert_eq!(why.starts_with("Your save changed"), !saves.is_empty(), "{why}");
+        }
+        // nothing to judge by: the file stays
+        save(&path, &bytes).unwrap();
+        assert!(check("", [0, 0], "", Ok("")).is_err() && check("29", [0, 0], "", Err("unreadable")).is_err());
+        assert_eq!(load(&path).unwrap(), bytes);
+
+        save(&path, &marked(&Mark { mid_save: true, ..mark }, b"ZAKUROST").unwrap()).unwrap();
+        assert!(fits().unwrap().mid_save);
+        // asked again at load time, a save written meanwhile refuses
+        assert!(check("29", [0, 0], "", Ok("written while booting")).is_err() && !path.exists());
+        save(&path, &bytes).unwrap();
+        assert!(!fits().unwrap().mid_save);
+        assert_eq!(take_resume(&path).unwrap(), b"ZAKUROST");
+        assert!(!path.exists() && used.exists());
+        assert_eq!(fits().err().as_deref(), Some(GONE));
+        assert_eq!(take_resume(&path), Err(GONE.into()));
+        assert!(used.exists());
+
+        // a spot that fails to be written leaves the used one, a written one takes it away
+        let mut writer = Writer::default();
+        assert!(save_resume(&mut writer, &path, false, true, || Err("no".into())).is_err());
+        assert!(used.exists());
+        save_resume(&mut writer, &path, false, true, || Ok(bytes.clone())).unwrap();
+        writer.wait();
+        assert!(path.exists() && !used.exists());
+        retire_resume(&path);
+        assert!(!path.exists() && used.exists());
+        fs::remove_dir_all(data).unwrap();
+    }
+    #[test]
+    fn a_resume_is_given_up_in_time_and_never_loads_into_a_room() {
+        assert_eq!(pending_resume(1, false, false), Pending::Load);
+        assert_eq!(pending_resume(1, true, false), Pending::Wait);
+        assert_eq!(pending_resume(RESUME_WAIT_FRAMES, false, false), Pending::Load);
+        for saving in [false, true] {
+            assert_eq!(pending_resume(RESUME_WAIT_FRAMES + 1, saving, false), Pending::GiveUp);
+            assert_eq!(pending_resume(1, saving, true), Pending::InRoom);
+        }
     }
     #[test]
     fn replaces_a_slot_and_preserves_it_when_parent_is_unwritable() {

@@ -31,6 +31,7 @@ use zakuro_common::memory_map::*;
 use zakuro_common::ConsoleModel;
 use zakuro_cpu::{Cpu, Exit};
 use zakuro_fs::Title;
+use zakuro_gpu::format::ColorFormat;
 use zakuro_gpu::{Gpu, GpuMemory, Renderer, SoftwareRenderer};
 
 use kernel::thread::{ThreadId, WaitResult, WaitSyscall, THREAD_EXIT_MAGIC};
@@ -197,10 +198,11 @@ pub struct System {
     /// the title's cheats, from its file in the data folder.
     pub cheats: Vec<cheats::Cheat>,
     pub config: Config,
-    /// each screen's last picture read from memory and that grown to the GPU's
-    /// scale: a screen the CPU draws (a menu below) mostly keeps its picture,
-    /// and growing it again every frame costs scale² as many pixels.
-    grown: [Option<(Vec<u8>, Screen)>; 3],
+    /// each screen's last framebuffer bytes read from memory and the picture
+    /// made of them at the GPU's scale: a screen the CPU draws (a menu below)
+    /// mostly keeps its picture, and turning and growing it again every frame
+    /// costs far more than comparing.
+    grown: [Option<(Vec<u8>, ColorFormat, Screen)>; 3],
 
     pub exited: bool,
     pub broke: bool,
@@ -1222,7 +1224,16 @@ impl System {
     /// the stereo samples the console played since the last call, at
     /// AUDIO_SAMPLE_RATE.
     pub fn take_audio(&mut self) -> Vec<[i16; 2]> {
-        std::mem::take(&mut self.services.dsp.output)
+        // room for as much again, so the next frame does not grow from nothing
+        let output = &mut self.services.dsp.output;
+        let length = output.len();
+        std::mem::replace(output, Vec::with_capacity(length))
+    }
+
+    /// take_audio into a buffer the caller keeps, whose room is used next.
+    pub fn swap_audio(&mut self, out: &mut Vec<[i16; 2]>) {
+        out.clear();
+        std::mem::swap(out, &mut self.services.dsp.output);
     }
 
     /// what the software keyboard asks for, while a title waits on it.
@@ -1401,17 +1412,17 @@ impl System {
         if let Some(scaled) = self.scaled_screen(screen, right) {
             return scaled;
         }
-        let native = self.read_screen_at(screen, right);
-        if scale == 1 {
-            return (std::sync::Arc::new(native), width, height);
+        let (source, stride, format) = self.screen_source(screen, right);
+        let index = if right { 2 } else { screen as usize };
+        if let Some((_, _, kept)) = self.grown[index].as_ref().filter(|(last, as_format, kept)| *last == source && *as_format == format && kept.1 == width * scale) {
+            return kept.clone();
         }
-        let slot = &mut self.grown[if right { 2 } else { screen as usize }];
-        if let Some((_, grown)) = slot.as_ref().filter(|(last, grown)| *last == native && grown.1 == width * scale) {
-            return grown.clone();
-        }
-        let grown: Screen = (std::sync::Arc::new(grow(&native, width, scale)), width * scale, height * scale);
-        *slot = Some((native, grown.clone()));
-        grown
+        let mut native = vec![0u8; (width * height * 4) as usize];
+        upright(&mut native, &source, stride, format, width, height);
+        let picture = if scale == 1 { native } else { grow(&native, width, scale) };
+        let picture: Screen = (std::sync::Arc::new(picture), width * scale, height * scale);
+        self.grown[index] = Some((source, format, picture.clone()));
+        picture
     }
 
     /// whether the title draws the top screen in 3D, a picture for each
@@ -1545,47 +1556,38 @@ impl System {
 
     /// the same, the top screen's picture for the right eye when right.
     fn read_screen_at(&mut self, screen: zakuro_common::Screen, right: bool) -> Vec<u8> {
+        let (width, height) = (screen.width(), screen.height());
+        let mut out = vec![0u8; (width * height * 4) as usize];
+        let (source, stride, format) = self.screen_source(screen, right);
+        upright(&mut out, &source, stride, format, width, height);
+        out
+    }
+
+    /// the bytes of memory a screen shows, how far apart its columns are and
+    /// their format. no bytes while the screen is dark.
+    fn screen_source(&mut self, screen: zakuro_common::Screen, right: bool) -> (Vec<u8>, usize, ColorFormat) {
         let index = match screen {
             zakuro_common::Screen::Top => 0,
             zakuro_common::Screen::Bottom => 1,
         };
         let config = self.gpu.framebuffers[index];
-        let width = screen.width();
-        let height = screen.height();
-        let mut out = vec![0u8; (width * height * 4) as usize];
-
-        let address = if right { config.address_right() } else { config.address_left() };
-        if self.lcd_force_black || address == 0 {
-            return out;
-        }
-
         let format = config.color_format();
-        let bpp = format.bytes_per_pixel();
         let stride = if config.stride == 0 {
-            height * bpp as u32
+            screen.height() * format.bytes_per_pixel() as u32
         } else {
             config.stride
         };
+        let address = if right { config.address_right() } else { config.address_left() };
+        if self.lcd_force_black || address == 0 {
+            return (Vec::new(), stride as usize, format);
+        }
 
         let base = services::gsp::physical_to_virtual(self, address);
-        let source_len = (stride * width) as usize;
+        let source_len = (stride * screen.width()) as usize;
         self.sync_gpu(base, source_len as u32);
         let mut source = vec![0u8; source_len];
         self.memory.read_bytes(base, &mut source);
-
-        for x in 0..width {
-            for y in 0..height {
-                // column-major in memory, and the panel scans bottom to top.
-                let offset = (x * stride + (height - 1 - y) * bpp as u32) as usize;
-                if offset + bpp > source.len() {
-                    continue;
-                }
-                let pixel = format.decode(&source[offset..offset + bpp]);
-                let dst = ((y * width + x) * 4) as usize;
-                out[dst..dst + 4].copy_from_slice(&pixel);
-            }
-        }
-        out
+        (source, stride as usize, format)
     }
 
     /// a one-line summary for the window title and the log.
@@ -1760,20 +1762,44 @@ impl Drop for System {
     }
 }
 
+/// turns a framebuffer upright into RGBA: it is column-major in memory,
+/// stride bytes from one column to the next, and the panel scans bottom to top.
+/// pixels past the end of source are left as they are.
+fn upright(out: &mut [u8], source: &[u8], stride: usize, format: ColorFormat, width: u32, height: u32) {
+    fn turn<const BPP: usize>(out: &mut [u8], source: &[u8], stride: usize, (width, height): (usize, usize), decode: impl Fn(&[u8]) -> [u8; 4]) {
+        let out = &mut out.as_chunks_mut::<4>().0[..width * height];
+        for x in 0..width {
+            let column = source.get(x * stride..).unwrap_or(&[]);
+            let column = &column[..column.len().min(height * BPP)];
+            for (up, pixel) in column.as_chunks::<BPP>().0.iter().enumerate() {
+                out[(height - 1 - up) * width + x] = decode(pixel);
+            }
+        }
+    }
+    let size = (width as usize, height as usize);
+    // each format its own loop, so the match leaves the pixels
+    match format {
+        ColorFormat::Rgba8 => turn::<4>(out, source, stride, size, |p| ColorFormat::Rgba8.decode(p)),
+        ColorFormat::Rgb8 => turn::<3>(out, source, stride, size, |p| ColorFormat::Rgb8.decode(p)),
+        ColorFormat::Rgb565 => turn::<2>(out, source, stride, size, |p| ColorFormat::Rgb565.decode(p)),
+        ColorFormat::Rgb5A1 => turn::<2>(out, source, stride, size, |p| ColorFormat::Rgb5A1.decode(p)),
+        ColorFormat::Rgba4 => turn::<2>(out, source, stride, size, |p| ColorFormat::Rgba4.decode(p)),
+    }
+}
+
 /// an RGBA picture of a given width grown by a whole factor, each pixel
 /// repeated.
 fn grow(pixels: &[u8], width: u32, scale: u32) -> Vec<u8> {
     let (width, scale) = (width as usize, scale as usize);
-    let mut out = Vec::with_capacity(pixels.len() * scale * scale);
-    for row in pixels.chunks_exact(width * 4) {
-        let mut grown = Vec::with_capacity(row.len() * scale);
-        for pixel in row.as_chunks::<4>().0 {
-            for _ in 0..scale {
-                grown.extend_from_slice(pixel);
-            }
+    let mut out = vec![0u8; pixels.len() * scale * scale];
+    let line = width * 4 * scale;
+    for (row, rows) in pixels.chunks_exact(width * 4).zip(out.chunks_exact_mut(line * scale)) {
+        let (first, others) = rows.split_at_mut(line);
+        for (pixel, run) in row.as_chunks::<4>().0.iter().zip(first.as_chunks_mut::<4>().0.chunks_exact_mut(scale)) {
+            run.fill(*pixel);
         }
-        for _ in 0..scale {
-            out.extend_from_slice(&grown);
+        for other in others.chunks_exact_mut(line) {
+            other.copy_from_slice(first);
         }
     }
     out
@@ -1785,6 +1811,148 @@ mod tests {
     use kernel::object::KObject;
     use kernel::thread::ThreadStatus;
     use zakuro_cpu::Bus;
+
+    /// against a pixel at a time, then timed.
+    #[test]
+    #[ignore]
+    fn grow_speed() {
+        let (width, height) = (320usize, 240usize);
+        let pixels: Vec<u8> = (0..(width * height * 4) as u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let plain = |scale: usize| {
+            let mut out = Vec::with_capacity(pixels.len() * scale * scale);
+            for row in pixels.chunks_exact(width * 4) {
+                let mut grown = Vec::with_capacity(row.len() * scale);
+                for pixel in row.as_chunks::<4>().0 {
+                    for _ in 0..scale {
+                        grown.extend_from_slice(pixel);
+                    }
+                }
+                for _ in 0..scale {
+                    out.extend_from_slice(&grown);
+                }
+            }
+            out
+        };
+        for scale in [2usize, 3, 4] {
+            assert_eq!(plain(scale), grow(&pixels, width as u32, scale as u32));
+            let time = |work: &dyn Fn() -> Vec<u8>| {
+                let start = std::time::Instant::now();
+                for _ in 0..50 {
+                    std::hint::black_box(work());
+                }
+                start.elapsed().as_secs_f64() * 1000.0 / 50.0
+            };
+            let before = time(&|| plain(std::hint::black_box(scale)));
+            let after = time(&|| grow(&pixels, width as u32, std::hint::black_box(scale) as u32));
+            println!("grow {scale}x: before {before:.3} ms, after {after:.3} ms");
+        }
+    }
+
+    /// a system whose bottom screen shows an RGB8 picture in VRAM.
+    fn bottom_screen_in_vram() -> System {
+        let mut system = System::new(Config::default());
+        system.memory.map(zakuro_common::memory_map::VRAM_VADDR, 0x1800_0000, 0x60000, Permission::READ | Permission::WRITE, MemoryState::Static);
+        let noise: Vec<u8> = (0..240 * 320 * 3usize).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+        system.memory.write_bytes(zakuro_common::memory_map::VRAM_VADDR, &noise);
+        let config = &mut system.gpu.framebuffers[1];
+        (config.address_a_left, config.stride, config.format) = (0x1800_0000, 720, 1);
+        system
+    }
+
+    #[test]
+    fn an_unchanged_screen_is_the_same_picture_and_a_changed_one_is_not() {
+        use zakuro_common::Screen::Bottom;
+        let mut system = bottom_screen_in_vram();
+        let first = system.read_screen_scaled(Bottom);
+        assert!(*first.0 == system.read_screen(Bottom) && first.0.iter().any(|&b| b != 0));
+        assert!(std::sync::Arc::ptr_eq(&first.0, &system.read_screen_scaled(Bottom).0));
+        system.memory.write_bytes(zakuro_common::memory_map::VRAM_VADDR + 5000, &[1, 2, 3]);
+        let written = system.read_screen_scaled(Bottom);
+        assert!(*written.0 != *first.0 && *written.0 == system.read_screen(Bottom));
+        // the same bytes read as another format are another picture
+        system.gpu.framebuffers[1].format = 2;
+        let other = system.read_screen_scaled(Bottom);
+        assert!(*other.0 != *written.0 && *other.0 == system.read_screen(Bottom));
+        system.gpu.framebuffers[1].address_a_left = 0;
+        assert!(system.read_screen_scaled(Bottom).0.iter().all(|&b| b == 0));
+    }
+
+    /// cargo test --release -p zakuro-core --lib screen_copy_speed -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn screen_copy_speed() {
+        use std::hint::black_box;
+        use zakuro_common::Screen::Bottom;
+        fn each(mut work: impl FnMut()) -> f64 {
+            let start = std::time::Instant::now();
+            (0..2000).for_each(|_| work());
+            start.elapsed().as_secs_f64() * 1000.0 / 2000.0
+        }
+        let mut system = bottom_screen_in_vram();
+        let last = system.read_screen(Bottom);
+        // what every frame of a still screen did: turn it upright, then compare
+        let before = each(|| {
+            black_box(system.read_screen(Bottom) == *black_box(&last));
+        });
+        let after = each(|| {
+            black_box(system.read_screen_scaled(Bottom));
+        });
+        // a changing screen costs what it did, plus comparing and keeping
+        let mut n = 0u8;
+        let changing = each(|| {
+            n = n.wrapping_add(1);
+            system.memory.write_bytes(zakuro_common::memory_map::VRAM_VADDR, &[n]);
+            black_box(system.read_screen_scaled(Bottom));
+        });
+        eprintln!("still screen: {before:.3} ms before, {after:.3} ms after; changing screen {changing:.3} ms after");
+    }
+
+    /// the screen turned upright against a pixel at a time, then timed:
+    /// cargo test --release -p zakuro-core --lib upright_speed -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn upright_speed() {
+        let (width, height) = (320usize, 240usize);
+        for raw in 0..5 {
+            let format = ColorFormat::from_raw(raw);
+            let bpp = format.bytes_per_pixel();
+            // lines longer than the screen, shorter than it, and data cut short
+            for (stride, len) in [(height * bpp, height * bpp * width), (256 * bpp, 256 * bpp * width - 7), (200 * bpp, 200 * bpp * width)] {
+                let source: Vec<u8> = (0..len as u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+                let plain = |format: ColorFormat| {
+                    let mut out = vec![0u8; width * height * 4];
+                    for x in 0..width {
+                        for y in 0..height {
+                            let at = x * stride + (height - 1 - y) * bpp;
+                            if at + bpp > source.len() {
+                                continue;
+                            }
+                            let to = (y * width + x) * 4;
+                            out[to..to + 4].copy_from_slice(&format.decode(&source[at..at + bpp]));
+                        }
+                    }
+                    out
+                };
+                let turned = || {
+                    let mut out = vec![0u8; width * height * 4];
+                    upright(&mut out, &source, stride, std::hint::black_box(format), width as u32, height as u32);
+                    out
+                };
+                assert_eq!(plain(format), turned(), "{format:?} stride {stride}");
+                if stride != height * bpp {
+                    continue;
+                }
+                let time = |work: &dyn Fn() -> Vec<u8>| {
+                    let start = std::time::Instant::now();
+                    for _ in 0..200 {
+                        std::hint::black_box(work());
+                    }
+                    start.elapsed().as_secs_f64() * 1e6 / 200.0
+                };
+                println!("screen {format:?}: before {:.1} us, after {:.1} us", time(&|| plain(std::hint::black_box(format))), time(&turned));
+            }
+        }
+    }
 
     #[test]
     fn guest_refresh_rate_changes_vblank_without_changing_the_clock() {

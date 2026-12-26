@@ -207,7 +207,6 @@ impl System {
     /// from the folder it was in to another, see crate::clip.
     pub(crate) fn read_state(&mut self, bytes: &[u8], moved: Option<(&Path, &Path)>) -> Result<(), String> {
         self.discard_prediction()?;
-        self.forget_loops();
         let mut reader = Reader(bytes);
         if reader.take(MAGIC.len())? != MAGIC {
             return Err("it is not a saved state".into());
@@ -237,7 +236,8 @@ impl System {
             }
         }
 
-        // all of it read, the console takes it
+        // all of it read and checked, the console takes it
+        self.forget_loops();
         self.forget_points();
         let phys = &mut self.memory.phys;
         for (memory, store) in memories.iter().zip([&mut phys.fcram, &mut phys.vram, &mut phys.dsp_ram, &mut phys.axi_wram]) {
@@ -277,6 +277,10 @@ impl System {
             let file = file.open((&images, &layers)).ok_or("an open file of the state reads from no image of the game's")?;
             files.insert(handle, file);
         }
+        // what take_console could turn down, asked before anything changes,
+        // the GPU's on one of no consequence
+        self.memory.check_map(&saved.map)?;
+        zakuro_gpu::Gpu::new().load_state(&saved.gpu)?;
         Ok((saved, files))
     }
 
@@ -590,5 +594,145 @@ mod tests {
         let error = system.load_state(&bytes).unwrap_err();
         assert!(error.contains("another version of Zakuroishi"), "{error}");
         assert_eq!(system.cpu.regs[0], 5);
+    }
+
+    fn play(system: &mut crate::System, frames: std::ops::Range<u32>) {
+        for frame in frames {
+            system.advance_frame(crate::clip::tests::input(frame)).unwrap();
+        }
+    }
+
+    /// what a resume does, a state saved by one console and loaded by one
+    /// built anew, as a new process has it.
+    #[test]
+    fn a_state_resumes_in_a_fresh_console() {
+        use crate::clip::tests::{everything, game};
+        let (mut old, _) = game("resume");
+        play(&mut old, 0..60);
+        old.gpu.write_external(0x10, 7);
+        let state = old.save_state().unwrap();
+        let saved = (everything(&old), old.memory.write_map(Vec::new()).unwrap(), postcard::to_allocvec(&old.gpu.save_state()).unwrap());
+        drop(old);
+
+        let (mut new, data) = game("resume");
+        assert_ne!(everything(&new), saved.0);
+        new.read_state(&state, None).unwrap();
+        assert!(saved == (everything(&new), new.memory.write_map(Vec::new()).unwrap(), postcard::to_allocvec(&new.gpu.save_state()).unwrap()));
+        play(&mut new, 60..70);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// every byte of the console is as it was after a state is refused. by
+    /// read_state, the synthetic game never stopping saving.
+    fn refused(target: &mut crate::System, state: &[u8], why: &str, what: &str) {
+        let before = target.write_state().unwrap();
+        let error = target.read_state(state, None).expect_err(what);
+        assert!(error.contains(why), "{what}: {error}");
+        assert!(target.write_state().unwrap() == before, "{what} changed the console");
+    }
+
+    /// cut short or damaged, up to the parts only the memory map and the GPU
+    /// can turn down.
+    #[test]
+    fn a_damaged_state_changes_nothing() {
+        use crate::clip::tests::game;
+        let (mut source, data) = game("damaged");
+        play(&mut source, 0..30);
+        let state = source.save_state().unwrap();
+        let at = super::MAGIC.len() + 4 + super::VERSION.len() + 8;
+        let mut reader = super::Reader(&state[at..]);
+        let console = reader.section(super::MOST_STATE).unwrap();
+        let damaged = |part: &[u8], other: Vec<u8>| {
+            let found = console.windows(part.len()).position(|window| window == part).unwrap();
+            let mut console = console.clone();
+            console.splice(found..found + part.len(), other);
+            let mut out = state[..at].to_vec();
+            super::section(&mut out, &console);
+            out.extend_from_slice(reader.0);
+            out
+        };
+        let map = source.memory.write_map(Vec::new()).unwrap();
+        let pages = source.memory.phys.allocation().0.len();
+        let past = (Vec::<u8>::new(), vec![(u32::MAX, u32::MAX, u32::MAX)], vec![false; pages], [(0u32, 0u32); 3]);
+        let bad_map = damaged(&map, postcard::to_allocvec(&past).unwrap());
+        let gpu = postcard::to_allocvec(&source.gpu.save_state()).unwrap();
+        let (mut registers, rest) = postcard::take_from_bytes::<Vec<u32>>(&gpu).unwrap();
+        registers.pop();
+        let mut short = postcard::to_allocvec(&registers).unwrap();
+        short.extend_from_slice(rest);
+        let bad_gpu = damaged(&gpu, short);
+
+        play(&mut source, 30..90);
+        for length in [0, 5, at, state.len() / 2, state.len() - 1] {
+            refused(&mut source, &state[..length], "", &format!("a state cut at {length}"));
+        }
+        refused(&mut source, &bad_map, "past the memory map", "a page past the map");
+        refused(&mut source, &bad_gpu, "registers do not fit", "a GPU register short");
+        source.read_state(&state, None).unwrap();
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn a_state_of_another_program_changes_nothing() {
+        use crate::clip::tests::game;
+        let (mut system, data) = game("program");
+        let state = system.save_state().unwrap();
+        play(&mut system, 0..30);
+        system.kernel.program_id += 1;
+        refused(&mut system, &state, "another game", "another program's state");
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// size and time of a state of the synthetic machine, with its memory
+    /// nearly empty and with FCRAM that does not compress, not a real game:
+    /// cargo test --release -p zakuro-core --lib resume_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn resume_bench() {
+        use std::time::Instant;
+        let (mut system, data) = crate::clip::tests::game("bench");
+        play(&mut system, 0..30);
+        let spread = |mut ms: Vec<f64>| {
+            ms.sort_by(f64::total_cmp);
+            format!("median {:.1} ms, {:.1} to {:.1} ms", ms[2], ms[0], ms[4])
+        };
+        for noisy in [false, true] {
+            if noisy {
+                // all but the pages the game itself runs in
+                let mut x = 0x9E37_79B9_7F4A_7C15u64;
+                let half = system.memory.phys.fcram.len() / 2;
+                for chunk in system.memory.phys.fcram[half..].chunks_exact_mut(8) {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    chunk.copy_from_slice(&x.to_le_bytes());
+                }
+            }
+            let (mut saves, mut loads, mut size) = (Vec::new(), Vec::new(), 0);
+            for _ in 0..5 {
+                let start = Instant::now();
+                let state = system.save_state().unwrap();
+                saves.push(start.elapsed().as_secs_f64() * 1000.0);
+                size = state.len();
+                let start = Instant::now();
+                system.read_state(&state, None).unwrap();
+                loads.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            let what = if noisy { "half of FCRAM noise" } else { "nearly empty" };
+            println!("{what}: {size} bytes; save {}; load {}", spread(saves), spread(loads));
+            // as a resume has it, into a console built anew each time
+            let state = system.save_state().unwrap();
+            drop(system);
+            let loads = (0..5).map(|_| {
+                let (mut fresh, _) = crate::clip::tests::game("bench");
+                let start = Instant::now();
+                fresh.read_state(&state, None).unwrap();
+                start.elapsed().as_secs_f64() * 1000.0
+            });
+            println!("{what}: bytes; save n/a; load into a fresh console {}", spread(loads.collect()));
+            system = crate::clip::tests::game("bench").0;
+            system.read_state(&state, None).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(data);
     }
 }
