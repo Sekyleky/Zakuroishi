@@ -53,7 +53,8 @@ that confirmation may be skipped after the first update the app installed itself
 
 The same dialog has **Check for updates when the app opens**, on by default. Then the app
 contacts `api.github.com` at most once a day when the library opens, says nothing on
-failure, and when there is a newer version shows the same Install / Later prompt. A check that
+failure, and when there is a newer version shows the same Install / Later prompt. The first start never checks; the first
+check comes a day or more later. A check that
 fails is tried again the next time the app opens. Untick it to stop the automatic check; the app then contacts
 GitHub only when you choose **Check now**. Requests carry a generic user agent and no device,
 game or account details. The APK declares `INTERNET`, `REQUEST_INSTALL_PACKAGES` and
@@ -91,7 +92,9 @@ adb -s DEVICE_SERIAL shell am start -n io.github.zakuro.android/.Launcher
 5. Choose **Play**. Settings are saved per game; resolution starts at 1x.
 
 The importer accepts a nested build folder but rejects multiple games or multiple
-compatible native libraries. Keep desktop, Linux and old Pocket Native builds out
+compatible native libraries. If the folder holds a usable `title.so`, the app shows its SHA-256 before
+it copies anything and asks: **Skip it** (the game is added without it, or built on the device if that is on),
+**Use it** or **Cancel**. Keep desktop, Linux and old Pocket Native builds out
 of the selected folder. A folder with a `title.so` that is the wrong
 architecture or ABI, or one of several, is refused, never imported as ROM-only. Native code
 executes inside the app: use only builds you trust (see [Security](../SECURITY.md)).
@@ -124,7 +127,10 @@ In a game's **Settings → Advanced → Local wireless**:
   means 24873). To host, a port from 1024 up, or empty for 24873.
 - **Nickname**: the name others see, and the console's own while in a room. Empty is Player.
 - **Room name**: when hosting, the name the room shows. Empty is "<nickname>'s room".
-- **Room password**: empty for none; host and guests use the same one.
+- **Room password**: empty for none; host and guests use the same one. Set one before you host: with none, anyone
+  who can reach the device can join.
+
+Rooms are not encrypted, and the password is sent as plain text. Use them only on a network you trust.
 
 When hosting, the game shows "Hosting room on <address>:<port>"; enter that on the other console.
 If the room cannot be opened or joined, the game says why and what to change (port in use,
@@ -382,7 +388,8 @@ The **Menu** holds Sort, Settings (the defaults for all games), Appearance (them
 sounds, motion and hints), Add games, Setup help, Frontends, Storage, the diagnostics and settings files,
 **Check for updates…** (see [Install or update](#updates-from-inside-the-app))
 and **Download artwork**. Where the home screen supports it, a game's options also offer **Pin to home
-screen**.
+screen**. **About**, the last entry, shows the version, the warranty note and the licences of the software and fonts
+in the app.
 
 While native code is building, the Menu also has **Cancel build**. On a device that looks too slow for the
 normal mode it has **Device recommendation**, which offers the low-performance setup again.
@@ -713,13 +720,24 @@ Press **X** on a game and choose **Saves**, or use **Settings → Manage saves**
   provider. The ZIP contains ordinary files you can extract on a computer.
 - **Restore ZIP…**: choose a Zakuro save backup for the same game and confirm
   replacement. The archive is checked before replacing the current saves. The
-  previous saves are retained locally as a recovery copy.
+  previous saves are first kept as a recovery copy (see **Automatic copies**); if
+  that copy cannot be made, nothing is replaced.
 - **All games…** (also **Menu → Save exports**): choose a folder once, then the app
   writes `TITLE_ID.zip`, the same ZIP as Export ZIP, after you close a game whose
   saves changed. **Export all saves now** does it for every game. Off by default.
   These are copies and are never read back: restore one with Restore ZIP. A ZIP of
   that name already in the folder before the first export is kept as
   `TITLE_ID.kept.zip`. Give each device that syncs its exports its own folder.
+
+**Automatic copies.** When a game starts, its in-game saves are copied if they
+changed since the last such copy, and before Restore ZIP replaces them they are
+copied too. The newest 3 of each kind are kept. To go back, choose **Restore ZIP…**,
+open **Zakuroishi saves** in the picker, then the game, **Automatic copies**, and the
+date you want. Saves over 8 MB are not copied at game start, nor is any save
+when less than 256 MB of storage is free, and a copy at start that fails does not stop
+the game. **Uninstalling the app deletes every save and
+these copies** unless you export first (or tick the keep-data box, where Android
+shows one).
 
 **Save editors (file picker).** Zakuroishi appears as **Zakuroishi saves** in
 Android's file picker (Open from → scroll the side drawer), with one folder per game
@@ -747,6 +765,7 @@ The app stores files privately beneath Android's app files directory:
 | `savedata/TITLE_ID/user/` | Stable in-game saves, linked into each import |
 | `savedata/TITLE_ID/user.previous/` | Recovery copy retained by Restore ZIP (0.3.1 and earlier: also the save-editor backup) |
 | `savedata/TITLE_ID/user.backup-<ms>/` | Save-editor backups, 3 newest kept (0.4.0 and later) |
+| `savedata/TITLE_ID/before-start-*.zip`, `before-restore-*.zip` | Automatic copies, 3 newest of each |
 | `imports/TITLE_ID.active` | Atomically activated version UUID |
 | `imports/UUID/game/game.3ds` | Imported original ROM |
 | `imports/UUID/code/title.so` | Read-only native game library |
@@ -792,13 +811,13 @@ In 0.4.0 and 0.5.0 the library header has a **Tools** menu; from 0.6.0 the same 
   lists an active import or anything in `savedata`. Deleting an old import also deletes
   its quick states. It refuses while a game or an import runs.
 - **Export diagnostics** writes app, device and log details to a text file. Picker
-  addresses are removed; file paths remain, so read it before sharing.
+  and IPv4 addresses are removed; file paths, game IDs and nicknames can remain, so read it before sharing.
 - **Crash reports**: when a panic in the emulator ends a game, a text file is written to the app's
   `files/reports` (newest 5: version, title id, a few settings, the error), and the library offers
   to share it once. Nothing is sent by itself. Native crashes (signals) and Low-performance mode
   write none.
 - **Export settings** / **Import settings** use a JSON file of the All games settings, per-game settings,
-  controller mappings, enhancements and the menu music choice (not your own song). No drivers, saves or ROMs. Import refuses the
+  controller mappings, enhancements and the menu music choice (not your own song). No drivers, saves, ROMs or wireless room settings; room settings in an older file are ignored. Import refuses the
   whole file if any value is invalid.
 
 **Read game data ahead** (`read_ahead`, off until measured): large game reads and

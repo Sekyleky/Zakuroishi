@@ -42,6 +42,18 @@ final class ImportPlan {
         this.titleId = titleId; this.rom = rom; this.code = code;
         this.files = Collections.unmodifiableList(new ArrayList<>(files)); this.bytes = bytes;
     }
+    /** The native code the plan would install: code/title.so and the low-performance library. */
+    List<Item> nativeCode() {
+        List<Item> found = new ArrayList<>();
+        for (Item item : files) if (item.destination.startsWith("code/")) found.add(item);
+        return found;
+    }
+    /** The same import without them, for a user who did not approve the folder's code. */
+    ImportPlan withoutNativeCode() {
+        List<Item> kept = new ArrayList<>(files); long size = bytes;
+        for (Item item : nativeCode()) { kept.remove(item); size -= item.source.size; }
+        return new ImportPlan(titleId, rom, null, kept, size);
+    }
     void checkDestination(File stage) throws IOException {
         String root = stage.getCanonicalPath() + File.separator;
         for (Item item : files) {

@@ -191,6 +191,15 @@ public final class GameSettingsCheck {
         require(GameSettings.from(persisted, "0004000000123500").number("volume") == 0.5f);
         // an older file has no All games: that stays as it is
         require(SettingsTransfer.save(context, SettingsTransfer.toMap(Collections.singletonList(own))) == 1 && GameSettings.from(persisted, GameSettings.DEFAULTS).number("volume") == 0.5f);
+        // room settings stay on this device: not exported, and ignored in older files without refusing them
+        GameSettings roomy = GameSettings.from(new HashMap<>(), "0004000000123400");
+        roomy.values.put("room_password", "secret"); roomy.values.put("room_mode", "host");
+        require(!SettingsTransfer.toMap(Collections.singletonList(roomy)).toString().contains("room_"));
+        Map<String,Object> older = SettingsTransfer.toMap(Collections.singletonList(roomy));
+        @SuppressWarnings("unchecked") Map<String,Object> oldAdvanced = (Map<String,Object>) ((Map<?,?>) ((Map<?,?>) older.get("games")).get("0004000000123400")).get("advanced");
+        oldAdvanced.put("room_mode", "join"); oldAdvanced.put("room_address", "192.0.2.1:24873");
+        GameSettings read = SettingsTransfer.parse(older, key -> GameSettings.from(new HashMap<>(), key)).get("0004000000123400");
+        require("off".equals(read.values.get("room_mode")) && "".equals(read.values.get("room_address")));
         // what the question before leaving promises
         long most = GameLaunch.MOST_KEPT_SAVES;
         require(GameLaunch.leaving(true, most, false, "lost").startsWith("Your spot is kept") && GameLaunch.leaving(true, most + 1, false, "lost").equals("lost") && GameLaunch.leaving(false, 0, false, "lost").equals("lost"));

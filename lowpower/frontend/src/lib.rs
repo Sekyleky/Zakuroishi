@@ -826,6 +826,8 @@ pub fn run(mut args: Vec<String>) {
             }
         }
 
+        // the activity lets the screen sleep then; a room or a download goes on behind the menu
+        MENU_HOLDS.store(menu.open && !download_play && zakuro_core::services::uds::room(&system).is_empty(), std::sync::atomic::Ordering::Relaxed);
         if menu.open || tapped {
             let action = if !menu.open {
                 if download_play {
@@ -1663,6 +1665,7 @@ fn overlays(overlay: &Option<Arc<Overlay>>, controls: &Option<Arc<Overlay>>) -> 
 /// ends, before the process does: an Android activity finishes with it.
 const STALE_CODE: i32 = 4;
 
+pub static MENU_HOLDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static BEFORE_EXIT: std::sync::OnceLock<fn(i32)> = std::sync::OnceLock::new();
 
 /// the folder of the Vulkan driver the next game may draw with, as the

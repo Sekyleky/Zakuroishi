@@ -11,7 +11,7 @@ import org.json.JSONObject;
 /**
  * Per-game and All games settings, controller mappings and enhancements as one JSON file. A file to import is untrusted: only known keys with
  * valid values are accepted (the validation of {@link DebugSettings#apply}), and the whole file is refused on the first problem.
- * Driver choices, driver files, saves and ROMs are never part of it.
+ * Driver choices, driver files, saves, ROMs and local wireless room settings (password, address, names) are never part of it.
  */
 final class SettingsTransfer {
     static final int MAX_BYTES = 1 << 20;
@@ -25,7 +25,7 @@ final class SettingsTransfer {
         for (GameSettings s : games) {
             Map<String, Object> advanced = new LinkedHashMap<>();
             // custom_driver names a driver that only exists on this device
-            for (GameSettings.Setting setting : GameSettings.ALL) if (!setting.key.equals("custom_driver")) advanced.put(setting.key, s.values.get(setting.key));
+            for (GameSettings.Setting setting : GameSettings.ALL) if (!setting.key.equals("custom_driver") && !room(setting.key)) advanced.put(setting.key, s.values.get(setting.key));
             Map<String, Object> game = new LinkedHashMap<>();
             game.put("resolution", s.resolution); game.put("textures", s.textures); game.put("advanced", advanced);
             game.put("controller_bindings", new LinkedHashMap<>(s.controllerBindings)); game.put("touch_bindings", new LinkedHashMap<>(s.touchBindings)); game.put("enhancements", new ArrayList<>(s.enhancements));
@@ -57,6 +57,7 @@ final class SettingsTransfer {
                 boolean known = false;
                 for (GameSettings.Setting candidate : GameSettings.ALL) known |= candidate.key.equals(setting.getKey());
                 if (!known || setting.getKey().equals("custom_driver")) throw new IllegalArgumentException("Unknown setting " + setting.getKey());
+                if (room(setting.getKey())) continue; // older files hold them: a shared file must not open or join a room
                 // files from before 0.11.0 hold every value: this one's false was its default, so it is no choice
                 boolean old = setting.getKey().equals("dual_display") && Boolean.FALSE.equals(setting.getValue());
                 changes.put(setting.getKey(), old ? SecondScreen.AUTO : setting.getValue());
@@ -87,6 +88,7 @@ final class SettingsTransfer {
         }
         return result;
     }
+    private static boolean room(String key) { return key.startsWith("room_"); }
     @SuppressWarnings("unchecked")
     private static Map<String, Object> object(Object value, String what) {
         if (!(value instanceof Map<?, ?>)) throw new IllegalArgumentException(what + " must be an object");

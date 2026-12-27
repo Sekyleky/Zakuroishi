@@ -33,6 +33,8 @@ public final class SavesProvider extends DocumentsProvider {
     private static final String OLDER = ":older";
     /** SaveArchive.lowCopies: ZIPs the ordinary restore takes, read-only. */
     private static final String BEFORE_LOW = ":before-low";
+    /** SaveArchive.autoCopies: ZIPs the ordinary restore takes, read-only. */
+    private static final String AUTO = ":automatic";
     private static final String[] ROOT_COLUMNS = {Root.COLUMN_ROOT_ID, Root.COLUMN_FLAGS, Root.COLUMN_TITLE, Root.COLUMN_DOCUMENT_ID, Root.COLUMN_ICON};
     private static final String[] DOCUMENT_COLUMNS = {Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED};
 
@@ -74,11 +76,16 @@ public final class SavesProvider extends DocumentsProvider {
                     for (Path copy : SaveArchive.lowCopies(getContext().getFilesDir(), title(parent))) add(result, parent + "/" + copy.getFileName());
                     return result;
                 }
+                if (parent.endsWith("/" + AUTO)) {
+                    for (Path copy : SaveArchive.autoCopies(getContext().getFilesDir(), title(parent))) add(result, parent + "/" + copy.getFileName());
+                    return result;
+                }
                 Path dir = path(parent);
                 if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) throw new FileNotFoundException("Not a folder");
                 if (parent.indexOf('/') < 0 && !SaveArchive.backups(getContext().getFilesDir(), parent).isEmpty()) add(result, parent + "/" + BACKUPS);
                 if (parent.indexOf('/') < 0 && SaveArchive.olderCopy(getContext().getFilesDir(), parent) != null) add(result, parent + "/" + OLDER);
                 if (parent.indexOf('/') < 0 && !SaveArchive.lowCopies(getContext().getFilesDir(), parent).isEmpty()) add(result, parent + "/" + BEFORE_LOW);
+                if (parent.indexOf('/') < 0 && !SaveArchive.autoCopies(getContext().getFilesDir(), parent).isEmpty()) add(result, parent + "/" + AUTO);
                 try (DirectoryStream<Path> children = Files.newDirectoryStream(dir)) {
                     for (Path child : children) {
                         if (Files.isSymbolicLink(child)) continue;
@@ -124,11 +131,21 @@ public final class SavesProvider extends DocumentsProvider {
             if (id.endsWith("/" + BACKUPS)) name = "Backups (newest 3, read-only)";
             else if (id.endsWith("/" + OLDER)) name = "Older low-performance saves (read-only)";
             else if (id.endsWith("/" + BEFORE_LOW)) name = "Copies made before low-performance mode (read-only)";
+            else if (id.endsWith("/" + AUTO)) name = "Automatic copies (restore with Restore ZIP)";
+            else if (id.contains("/" + AUTO + "/")) name = copyName(name);
             else if (isBackup(id) && !id.substring(id.indexOf(BACKUPS) + BACKUPS.length() + 1).contains("/"))
                 name = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.ROOT).format(new java.util.Date(Long.parseLong(name.substring(12))));
             row(result, id, name, dir ? Document.MIME_TYPE_DIR : "application/octet-stream",
                 dir || isBackup(id) || isOlder(id) || isCopy(id) ? 0 : Document.FLAG_SUPPORTS_WRITE, dir ? 0 : Files.size(file), Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toMillis());
         } catch (IOException e) { throw notFound(e); }
+    }
+
+    /** "before-start-MILLIS-DIGEST.zip" as a date a person can pick by. */
+    private static String copyName(String file) {
+        boolean start = file.startsWith(SaveArchive.START_PREFIX);
+        int at = (start ? SaveArchive.START_PREFIX : SaveArchive.RESTORE_PREFIX).length();
+        return new java.text.SimpleDateFormat("yyyy-MM-dd HH.mm.ss", java.util.Locale.ROOT).format(new java.util.Date(Long.parseLong(file.substring(at, at + 15))))
+                + (start ? " before a game start.zip" : " before a restore.zip");
     }
 
     private static void row(MatrixCursor result, String id, String name, String mime, int flags, long size, long modified) {
@@ -145,7 +162,7 @@ public final class SavesProvider extends DocumentsProvider {
 
     private static boolean isBackup(String id) { return id.contains("/" + BACKUPS); }
     private static boolean isOlder(String id) { return id.contains("/" + OLDER); }
-    private static boolean isCopy(String id) { return id.contains("/" + BEFORE_LOW); }
+    private static boolean isCopy(String id) { return id.contains("/" + BEFORE_LOW) || id.contains("/" + AUTO); }
     /** One game with an unsafe folder must not empty the whole list. */
     private boolean hasSaves(String title) {
         try {
@@ -163,6 +180,8 @@ public final class SavesProvider extends DocumentsProvider {
         if (relative.equals(BACKUPS)) return SaveArchive.saveFile(getContext().getFilesDir(), title(id), ""); // the listing itself is virtual
         if (relative.equals(BEFORE_LOW)) return SaveArchive.saveFile(getContext().getFilesDir(), title(id), ""); // virtual too
         if (relative.startsWith(BEFORE_LOW + "/")) return SaveArchive.lowCopy(getContext().getFilesDir(), title(id), relative.substring(BEFORE_LOW.length() + 1));
+        if (relative.equals(AUTO)) return SaveArchive.saveFile(getContext().getFilesDir(), title(id), ""); // virtual too
+        if (relative.startsWith(AUTO + "/")) return SaveArchive.autoCopy(getContext().getFilesDir(), title(id), relative.substring(AUTO.length() + 1));
         if (relative.equals(OLDER)) return SaveArchive.olderFile(getContext().getFilesDir(), title(id), "");
         if (relative.startsWith(OLDER + "/")) return SaveArchive.olderFile(getContext().getFilesDir(), title(id), relative.substring(OLDER.length() + 1));
         if (relative.startsWith(BACKUPS + "/")) return SaveArchive.backupFile(getContext().getFilesDir(), title(id), relative.substring(BACKUPS.length() + 1));

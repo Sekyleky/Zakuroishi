@@ -15,7 +15,8 @@ saves) and nothing more:
 - **Frame generation.** The shaders it uses are translated on the device from your own
   `Lossless.dll`. The output is stored and run as GPU code.
 
-Use only files you built yourself or got from someone you trust.
+Use only files you built yourself or got from someone you trust. A `title.so` found in a
+game folder you add is copied only after you choose to use it.
 
 ## What the app checks
 
@@ -46,9 +47,12 @@ could send away anything the app can reach. Only use code you trust. It could al
 games, or crash the device's graphics driver. Android's sandbox still applies.
 
 The app's own code uses the network for three things. The updater asks `api.github.com` for new
-releases when the library opens, at most once a day; this check is on by default and can be turned
-off, and nothing is downloaded until you choose Install. Local wireless rooms connect to, or
-listen for, the addresses you set. Online artwork, below, is the third.
+releases when the library opens, at most once a day and not on the first start; this check is on
+by default and can be turned off, and nothing is downloaded until you choose Install. Local
+wireless rooms are off by default. Joining connects to the address you set. Hosting listens on
+every IPv4 network the device is connected to, and with no room password anyone who can reach
+the port can join. Room traffic, including the password, is not encrypted: use rooms only on a
+network you trust. Exported settings leave room settings out. Online artwork, below, is the third.
 
 Online artwork is off until you turn on Interface > Online artwork or choose
 Menu > Download artwork. It then requests pictures over HTTPS from `art.gametdb.com` (the URL

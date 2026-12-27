@@ -38,6 +38,17 @@ public final class LowPowerScreen implements SurfaceHolder.Callback, View.OnTouc
     /** whether the activity is in front: a display that comes meanwhile waits for it. */
     private static boolean front = true;
 
+    private static boolean awake = true;
+
+    /** the activity's keep-screen-on, for this window too; on the UI thread. */
+    static void stayAwake(boolean on) {
+        awake = on;
+        Window window = shown == null ? null : shown.getWindow();
+        if (window == null) return;
+        if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+
     /**
      * shows the screen on the display the game's setting picks, from the
      * activity's own thread, and says whether there was such a display.
@@ -125,7 +136,7 @@ public final class LowPowerScreen implements SurfaceHolder.Callback, View.OnTouc
                     // touchable, but never taking the buttons from the game
                     window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | WindowManager.LayoutParams.FLAG_FULLSCREEN
-                            | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                            | (awake ? WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON : 0));
                     window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
                             | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                             | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);

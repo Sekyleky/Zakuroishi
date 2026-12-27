@@ -308,6 +308,7 @@ public final class GameImportCheck {
                 && !GameImport.outOfSpace(new IOException("Source file changed")) && !GameImport.outOfSpace(new IOException()));
         String redacted = Diagnostics.redact("W/x: opened content://com.android.externalstorage.documents/tree/primary%3APrivate%20Folder/document/a and file:///storage/emulated/0/Roms/x.3ds done");
         require(!redacted.contains("Private") && !redacted.contains("Roms") && redacted.contains("opened <uri removed> and <uri removed> done"));
+        require(Diagnostics.redact("joined 192.0.2.10:24873, Mesa 26.3.0").equals("joined <ip removed>:24873, Mesa 26.3.0"));
         File old = new File(dir, "old.so"), current = new File(dir, "current.so");
         Files.write(old.toPath(), NativeFixture.elf(4, false)); Files.write(current.toPath(), NativeFixture.elf(5, false, NativeLibrary.GENERATION));
         StringBuilder hex = new StringBuilder();

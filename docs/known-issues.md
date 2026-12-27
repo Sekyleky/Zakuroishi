@@ -4,6 +4,85 @@ As of 0.6.0 and the 2026-11-15/16 Thor checks ([testing notes](testing.md)). Upd
 page with each release. Nothing here has been measured on more than one device, an AYN Thor.
 Entries that name an older version describe the build tested at the time.
 
+## Known risks and limits
+
+As of 0.11.1. Zakuroishi comes [without warranty](../README.md#no-warranty), and you use it at your own risk.
+Each line says what can happen and what you can do about it.
+
+### Saves
+
+- **Automatic copies of in-game saves are limited.** The app copies a changed save when its game starts and keeps the
+  newest three, but not for saves over 8 MB or with less than 256 MB of storage free, and a copy that fails does not
+  stop the game. Progress since the last start is not in them. A crash, a forced stop or a flat battery while a game
+  is saving can still damage the save. Export your saves regularly and keep a copy off the device.
+- **Uninstalling deletes everything in the app:** saves, their automatic copies, save states, imported games and
+  settings. So does clearing the app's data. Some Android versions offer to keep the data, but do not rely on it.
+  Export first.
+- **Restoring a save** first copies the one it replaces, and the newest three of these copies are kept. To go back,
+  choose Restore ZIP and open Zakuroishi saves, the game, then Automatic copies. If no copy can be made, nothing is
+  restored. More restores push out the oldest. Export the current save before you restore.
+- **Editing saves through a file manager:** the app keeps three backups. Several edits in a row can push out the
+  original. Copy the save somewhere else before you edit it.
+- **Automatic export keeps one copy per game.** A damaged or reset save can replace the good one, and so can another
+  device that exports to the same folder. Give each device its own folder and keep older copies yourself.
+- **Save states and Quick Resume are not backups.** An update can refuse save states from an older version and clears
+  Quick Resume spots. Save inside the game before you update.
+- **Low-performance mode** saves over a used state slot, and loads a state, without asking. Check the slot first.
+- **Importing settings or cheats** replaces the current ones without a backup. Export your settings first.
+- **Removing the camera picture** does not ask first. Keep the original image.
+
+### Files you add
+
+- **Native code (`title.so`)** is a program that runs with everything the app can reach: your saves, your games, the
+  network and, if you allowed it, the microphone. If a game folder already holds one, the app asks before it copies
+  it. Choose "Skip it" unless you built it yourself or trust its source.
+- **Custom GPU drivers** are programs too, with the same access. A bad driver can crash or freeze the game or the
+  device, and it is loaded again at the next start. Use only drivers you trust. If a game no longer starts, turn off
+  "Use selected custom Vulkan driver" in that game's Performance settings.
+- **Damaged games, updates or patches** can freeze or close the app, in low-performance mode more easily, and a very
+  large add-on can fill the storage. Use files you made from your own games.
+- **The frame generation library** (`Lossless.dll`) is read by the app, and a fake or damaged file can crash it or do
+  worse. Use only the genuine file from your own copy.
+
+### Network and privacy
+
+- **Wireless rooms are not encrypted.** The password is optional and is sent as plain text, and a short one can be
+  guessed. Others on the network may read it. Do not reuse a password from somewhere else.
+- **Hosting is open to every network the device is on,** including public Wi-Fi and a VPN. Without a password, anyone
+  who can reach the device can join, see nicknames and disturb the game. Host only on a network you trust, set a
+  password and turn hosting off afterwards; the setting stays on for the next start.
+- **In a room the game keeps running** while another window is in front, and so does the microphone if the game uses
+  it. Leave the room when you stop playing.
+- **Settings files exported before 0.11.1** contain the room password, address and nickname. Export again before you
+  share one.
+- **Diagnostics can contain nicknames, game IDs and file names.** IPv4 addresses are removed. Read the file before you
+  share it.
+- **The update check** contacts GitHub, which then sees your IP address. It never runs at the first start, and you can
+  turn it off under "Check for updates" in the Menu.
+- **Screenshots and videos** go to the device's gallery. If a photo app uploads your gallery, it may upload them too.
+- **Other apps can start a game** you have imported. If that game is set to host a room, it hosts again.
+
+### Device, heat and battery
+
+- **The screen stays on** while a game runs, also when nobody is playing, and behind the menu while the game is in a
+  wireless room. That uses battery, and a still picture can mark an OLED screen. Open the menu or turn the screen off
+  when you take a break.
+- **The app does not react to heat warnings.** Android's own protection still applies. If the device gets hot, stop
+  playing and let it cool down.
+- **Fast-forward, unlimited speed and frame generation** use more battery and make the device hotter. Turn them off
+  for long sessions.
+- **Storage:** shader caches have no size limit, and each Quick Resume spot can be large. Check free space, clear a
+  game's shader cache if needed, and keep fewer Quick Resume spots.
+- **Flashing pictures:** some games flash, and fast-forward and frame generation can make it stronger. Do not use them
+  if you are sensitive to flashing light, and stop if you feel unwell.
+
+### Display
+
+- **60 Hz screens:** on some, one picture is shown twice every few seconds. This comes from the system's timing. If
+  your screen has a 120 Hz mode, use it.
+- **120 Hz screens:** a game too heavy to hold full speed falls back to the older frame timing and can look less even.
+  Lower the resolution or turn off extra effects.
+
 ## Not tested in 0.10.0
 
 - Redraw text: the latest changes, for typed dialogue and text with a border, were tried on test letters and

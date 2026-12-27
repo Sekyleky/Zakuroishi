@@ -106,12 +106,49 @@ impl RomFs {
             )?
             .to_vec();
 
-        Ok(RomFs {
+        let fs = RomFs {
             base,
             header,
             dir_meta,
             file_meta,
-        })
+        };
+        fs.check_links()?;
+        Ok(fs)
+    }
+
+    /// walks the tree once as its readers do, taking each entry's bytes out of
+    /// its table's size. links that loop or share an entry run out of it, so
+    /// every walk after this one ends.
+    fn check_links(&self) -> Result<(), FsError> {
+        /// the entry at, and its size, none where dir_at or file_at fail.
+        fn entry(table: &[u8], at: u32, header: usize) -> Option<(Reader<'_>, usize)> {
+            let r = Reader::new(table).at(at as usize).ok()?;
+            let name_len = r.u32(header - 4).ok()? as usize;
+            r.bytes(header, name_len).ok()?;
+            Some((r, header + name_len))
+        }
+        let looped = FsError::BadRomFs("the directory links loop or overlap");
+        let (mut dir_room, mut file_room) = (self.dir_meta.len(), self.file_meta.len());
+        let mut dirs = vec![0u32];
+        while let Some(at) = dirs.pop() {
+            let Some((dir, _)) = entry(&self.dir_meta, at, 0x18) else { continue };
+            let mut cursor = dir.u32(0x0C)?;
+            while cursor != INVALID {
+                let Some((file, size)) = entry(&self.file_meta, cursor, 0x20) else { break };
+                let Some(left) = file_room.checked_sub(size) else { return Err(looped) };
+                file_room = left;
+                cursor = file.u32(0x04)?;
+            }
+            let mut cursor = dir.u32(0x08)?;
+            while cursor != INVALID {
+                let Some((child, size)) = entry(&self.dir_meta, cursor, 0x18) else { break };
+                let Some(left) = dir_room.checked_sub(size) else { return Err(looped) };
+                dir_room = left;
+                dirs.push(cursor);
+                cursor = child.u32(0x04)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> Result<DirEntry, FsError> {
@@ -238,4 +275,39 @@ fn utf16_name(raw: &[u8]) -> String {
 #[inline]
 fn align_up(value: u64, align: u64) -> u64 {
     (value + align - 1) & !(align - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// a level-3 image of the two tables, a directory as (next sibling, first
+    /// child, first file), a file as its next sibling, all without names.
+    fn image(dirs: &[(u32, u32, u32)], files: &[u32]) -> Vec<u8> {
+        let (dir_size, file_size) = (dirs.len() as u32 * 0x18, files.len() as u32 * 0x20);
+        let mut words = vec![0x28, 0x28, 0, 0x28, dir_size, 0x28, 0, 0x28 + dir_size, file_size, 0x28 + dir_size + file_size];
+        for &(sibling, child, file) in dirs {
+            words.extend([0, sibling, child, file, INVALID, 0]);
+        }
+        for &sibling in files {
+            words.extend([0, sibling, 0, 0, 0, 0, INVALID, 0]);
+        }
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn links_that_loop_are_turned_down() {
+        let tree = [(INVALID, 0x18, 0), (0x30, INVALID, INVALID), (INVALID, INVALID, INVALID)];
+        let romfs = RomFs::parse_level3(&image(&tree, &[0x20, INVALID]), 0).unwrap();
+        assert_eq!(romfs.count_entries(), (3, 2));
+        // a file its own sibling, a directory its own, and one inside itself
+        for (dirs, files) in [
+            (&tree[..], &[0x20, 0][..]),
+            (&[(INVALID, 0x18, INVALID), (0x18, INVALID, INVALID)][..], &[][..]),
+            (&[(INVALID, 0x18, INVALID), (INVALID, 0x18, INVALID)][..], &[][..]),
+            (&[(INVALID, 0, INVALID)][..], &[][..]),
+        ] {
+            assert!(matches!(RomFs::parse_level3(&image(dirs, files), 0), Err(FsError::BadRomFs(_))));
+        }
+    }
 }

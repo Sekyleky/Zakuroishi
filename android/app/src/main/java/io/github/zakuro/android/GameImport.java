@@ -29,11 +29,22 @@ final class GameImport {
         if (!buildIfMissing && !nightly) throw new IOException(NEEDS_NATIVE_CODE);
         return buildIfMissing;
     }
-    private static boolean needsBuild(ImportPlan plan) { return plan.files.stream().noneMatch(item -> item.destination.startsWith("code/")); }
-    /** Whether adding this folder would have to build native code: asked before the build service is started. Worker thread. */
-    static boolean needsBuild(android.content.Context context, Uri tree) throws Exception {
+    static boolean needsBuild(ImportPlan plan) { return plan.nativeCode().isEmpty(); }
+    /** What a chosen folder holds, asked before anything is copied or the build service is started. */
+    static final class FolderCheck {
+        final ImportPlan plan;
+        /** File name and SHA-256 of each native library found, in the plan's order. */
+        final Map<String, String> code = new LinkedHashMap<>();
+        FolderCheck(ImportPlan plan) { this.plan = plan; }
+    }
+    /** Worker thread. */
+    static FolderCheck check(android.content.Context context, Uri tree) throws Exception {
         DocumentsSource source = new DocumentsSource(context.getContentResolver(), tree);
-        return needsBuild(ImportPlan.inspect(source, DocumentsContract.getTreeDocumentId(tree), false));
+        FolderCheck found = new FolderCheck(ImportPlan.inspect(source, DocumentsContract.getTreeDocumentId(tree), false));
+        for (ImportPlan.Item item : found.plan.nativeCode()) try (SeekableByteChannel channel = source.open(item.source.id)) {
+            found.code.put(item.destination.substring("code/".length()), sha256(java.nio.channels.Channels.newInputStream(channel)));
+        }
+        return found;
     }
     /** Free space that must remain after an import or replacement: the larger of 256 MiB and 5% of what is copied. */
     static long margin(long bytes) { return Math.max(256L << 20, bytes / 20); }
@@ -175,8 +186,13 @@ final class GameImport {
         return install(context, tree, includeTextures, progress, null);
     }
     static String install(android.content.Context context, Uri tree, boolean includeTextures, Progress progress, java.util.function.Consumer<String> buildProgress) throws Exception {
+        return install(context, tree, includeTextures, progress, buildProgress, Collections.emptySet());
+    }
+    /** approvedCode: SHA-256 of the folder's native libraries the user chose to run. Empty leaves them all out. */
+    static String install(android.content.Context context, Uri tree, boolean includeTextures, Progress progress, java.util.function.Consumer<String> buildProgress, Set<String> approvedCode) throws Exception {
         DocumentsSource source = new DocumentsSource(context.getContentResolver(), tree);
         ImportPlan plan = ImportPlan.inspect(source, DocumentsContract.getTreeDocumentId(tree), includeTextures);
+        if (approvedCode.isEmpty()) plan = plan.withoutNativeCode();
         boolean build = shouldBuild(plan, nightly(context), buildProgress != null);
         if (build) DeviceCompiler.clearScratch(context);
         File imports = new File(context.getFilesDir(), "imports");
@@ -193,6 +209,8 @@ final class GameImport {
         try {
             Files.createFile(new File(stage, UNFINISHED).toPath());
             copy(source, plan, stage, progress);
+            for (ImportPlan.Item item : plan.nativeCode()) if (!approvedCode.contains(sha256(new File(stage, item.destination))))
+                throw new IOException("The native code changed after you chose to use it. Add the game again.");
             File rom = new File(stage, "game/game.3ds"), executable = new File(stage, "code/title.so");
             if (!plan.titleId.equals(title(rom)) || (plan.code != null && !arm64(executable))) throw new IOException("The source changed during import");
             GameSettings settings = build ? GameSettings.load(context, plan.titleId) : null;
@@ -836,12 +854,13 @@ final class GameImport {
         if (dropOld) for (Swap swap : done) if (swap.moved) remove(swap.backup);
     }
     static String sha256(File file) throws IOException {
+        try (InputStream in = Files.newInputStream(file.toPath())) { return sha256(in); }
+    }
+    private static String sha256(InputStream in) throws IOException {
         MessageDigest digest;
         try { digest = MessageDigest.getInstance("SHA-256"); } catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
-        try (InputStream in = Files.newInputStream(file.toPath())) {
-            byte[] buffer = new byte[65536]; int n;
-            while ((n = in.read(buffer)) > 0) digest.update(buffer, 0, n);
-        }
+        byte[] buffer = new byte[65536]; int n;
+        while ((n = in.read(buffer)) > 0) digest.update(buffer, 0, n);
         StringBuilder hex = new StringBuilder();
         for (byte value : digest.digest()) hex.append(String.format(Locale.ROOT, "%02x", value));
         return hex.toString();

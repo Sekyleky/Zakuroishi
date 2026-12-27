@@ -90,6 +90,8 @@ public final class Updater extends BroadcastReceiver {
     /** "Check for updates when the app opens" on, and no check in the last 24 hours. */
     static boolean due(Context context) {
         long last = preferences(context).getLong("checked", 0), now = System.currentTimeMillis();
+        // never on the first start: the switch that turns this off must be reachable first
+        if (last == 0) { preferences(context).edit().putLong("checked", now).apply(); return false; }
         return GameImport.nightly(context) && preferences(context).getBoolean("auto", true) && (now - last >= DAY || now < last);
     }
     static String installed(Context context) {

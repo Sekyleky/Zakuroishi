@@ -459,8 +459,80 @@ public final class SaveArchiveCheck {
             return;
         }
         Path temp = Files.createTempDirectory("save-archive-check-").toRealPath();
-        try { shared(Files.createDirectory(temp.resolve("shared"))); run(Files.createDirectory(temp.resolve("archive"))); lowMode(Files.createDirectory(temp.resolve("low"))); quickResume(Files.createDirectory(temp.resolve("spots"))); } finally { delete(temp); }
+        try { shared(Files.createDirectory(temp.resolve("shared"))); run(Files.createDirectory(temp.resolve("archive"))); lowMode(Files.createDirectory(temp.resolve("low"))); quickResume(Files.createDirectory(temp.resolve("spots"))); copies(Files.createDirectory(temp.resolve("auto"))); } finally { delete(temp); }
         System.out.println("SaveArchive: " + checks + " checks passed");
+    }
+    private static String zipped(Path zip) throws IOException {
+        try (java.util.zip.ZipFile file = new java.util.zip.ZipFile(zip.toFile())) {
+            return new BufferedReader(new InputStreamReader(file.getInputStream(file.getEntry("user/main")), StandardCharsets.UTF_8)).readLine();
+        }
+    }
+    private static List<Path> ofKind(File files, String prefix) throws IOException {
+        List<Path> found = new ArrayList<>();
+        for (Path copy : SaveArchive.autoCopies(files, TITLE)) if (copy.getFileName().toString().startsWith(prefix)) found.add(copy);
+        return found;
+    }
+    /** The copies made at game start and before a restore. */
+    private static void copies(Path root) throws Exception {
+        File files = root.toFile();
+        Path user = root.resolve("savedata/" + TITLE + "/user"), main = user.resolve("main");
+        try (SaveArchive.Guard guard = SaveArchive.lock(files, TITLE)) {
+            SaveArchive.copyAtStart(files, TITLE); // no save yet
+            require(SaveArchive.autoCopies(files, TITLE).isEmpty());
+            Files.createDirectories(user);
+            Files.write(main, text("mine"));
+
+            // two restores in a row: what the player had before the first one is still there, and restores
+            restore(files, archive(TITLE, "user/main"));
+            restore(files, raw("save-manifest.txt", null, "user/main", "third"));
+            List<Path> kept = ofKind(files, SaveArchive.RESTORE_PREFIX);
+            require(kept.size() == 2 && zipped(kept.get(1)).equals("mine") && zipped(kept.get(0)).equals("new save"));
+            restore(files, Files.readAllBytes(kept.get(1)));
+            require(read(main).equals("mine"));
+
+            // at start: one per changed save, the newest 3
+            SaveArchive.copyAtStart(files, TITLE);
+            SaveArchive.copyAtStart(files, TITLE);
+            require(ofKind(files, SaveArchive.START_PREFIX).size() == 1);
+            for (int i = 0; i < 4; i++) { Files.write(main, text("play " + i)); SaveArchive.copyAtStart(files, TITLE); }
+            List<Path> starts = ofKind(files, SaveArchive.START_PREFIX);
+            require(starts.size() == 3 && zipped(starts.get(0)).equals("play 3") && zipped(starts.get(2)).equals("play 1"));
+            require(ofKind(files, SaveArchive.RESTORE_PREFIX).size() == 3); // launches never rotate these
+            require(SaveArchive.autoCopy(files, TITLE, starts.get(0).getFileName().toString()).equals(starts.get(0)));
+            fails(() -> SaveArchive.autoCopy(files, TITLE, "../user/main"));
+
+            // a copy that cannot be written: the launch goes on, nothing is lost; a restore changes nothing
+            Files.write(main, text("unsaved elsewhere"));
+            Map<String, String> before = snapshot(user);
+            List<Path> all = SaveArchive.autoCopies(files, TITLE);
+            SaveArchive.copyOutput = out -> new FilterOutputStream(out) {
+                @Override public void write(int b) throws IOException { throw new IOException("disk full"); }
+            };
+            try {
+                SaveArchive.copyAtStart(files, TITLE);
+                fails(() -> restore(files, archive(TITLE, "user/main")));
+            } finally { SaveArchive.copyOutput = out -> out; }
+            require(snapshot(user).equals(before) && SaveArchive.autoCopies(files, TITLE).equals(all));
+            try (DirectoryStream<Path> parts = Files.newDirectoryStream(user.getParent(), "*.part")) { require(!parts.iterator().hasNext()); }
+
+            // too big to copy while the player waits
+            long max = SaveArchive.maxStartBytes;
+            SaveArchive.maxStartBytes = 1;
+            try { SaveArchive.copyAtStart(files, TITLE); } finally { SaveArchive.maxStartBytes = max; }
+            long free = SaveArchive.minFreeBytes;
+            SaveArchive.minFreeBytes = Long.MAX_VALUE; // storage nearly full: left to the game
+            try { SaveArchive.copyAtStart(files, TITLE); } finally { SaveArchive.minFreeBytes = free; }
+            require(SaveArchive.autoCopies(files, TITLE).equals(all));
+
+            // user.previous left by an older version is copied before a restore lets go of it
+            for (Path copy : ofKind(files, SaveArchive.RESTORE_PREFIX)) Files.delete(copy);
+            Path previous = user.resolveSibling("user.previous");
+            delete(previous); Files.createDirectory(previous);
+            Files.write(previous.resolve("main"), text("older"));
+            restore(files, archive(TITLE, "user/main"));
+            kept = ofKind(files, SaveArchive.RESTORE_PREFIX);
+            require(kept.size() == 2 && zipped(kept.get(1)).equals("older"));
+        }
     }
     private static void run(Path root) throws Exception {
         File files = root.toFile();

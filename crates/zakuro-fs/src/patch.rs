@@ -2,6 +2,10 @@
 
 use crate::FsError;
 
+/// the most a patch may add to its file, as much as all the memory a New 3DS
+/// has. IPS32 and BPS can ask for 4 GiB and more.
+const MOST_GROWTH: usize = 256 << 20;
+
 /// data with an IPS patch applied, PATCH with 24-bit offsets or IPS32 with
 /// 32-bit ones. a record past the end grows the data.
 pub fn ips(patch: &[u8], data: &[u8]) -> Result<Vec<u8>, FsError> {
@@ -13,6 +17,7 @@ pub fn ips(patch: &[u8], data: &[u8]) -> Result<Vec<u8>, FsError> {
     let number = |bytes: &[u8]| bytes.iter().fold(0usize, |value, &byte| value << 8 | byte as usize);
     let bytes = |at: usize, len: usize| patch.get(at..at + len).ok_or_else(cut_short);
 
+    let most = data.len().saturating_add(MOST_GROWTH);
     let mut out = data.to_vec();
     let mut at = 5;
     loop {
@@ -36,8 +41,9 @@ pub fn ips(patch: &[u8], data: &[u8]) -> Result<Vec<u8>, FsError> {
         } else {
             (size, None)
         };
-        if out.len() < offset + len {
-            out.resize(offset + len, 0);
+        let end = offset.checked_add(len).filter(|&end| end <= most).ok_or_else(too_big)?;
+        if out.len() < end {
+            out.resize(end, 0);
         }
         match fill {
             Some(value) => out[offset..offset + len].fill(value),
@@ -69,9 +75,12 @@ pub fn bps(patch: &[u8], source: &[u8]) -> Result<Vec<u8>, FsError> {
     let source_size = reader.number()?;
     let target_size = reader.number()?;
     let metadata = reader.number()?;
-    reader.at += metadata;
+    reader.at = reader.at.checked_add(metadata).ok_or_else(cut_short)?;
     if source_size != source.len() {
         return Err(FsError::PatchMismatch);
+    }
+    if target_size > source.len().saturating_add(MOST_GROWTH) {
+        return Err(too_big());
     }
 
     let mut target = Vec::with_capacity(target_size);
@@ -80,6 +89,10 @@ pub fn bps(patch: &[u8], source: &[u8]) -> Result<Vec<u8>, FsError> {
     while reader.at < footer {
         let action = reader.number()?;
         let length = (action >> 2) + 1;
+        // no action goes past the target's size, which is within bounds
+        if length > target_size.saturating_sub(target.len()) {
+            return Err(too_big());
+        }
         match action & 3 {
             // the source's bytes where the target is now
             0 => {
@@ -94,7 +107,8 @@ pub fn bps(patch: &[u8], source: &[u8]) -> Result<Vec<u8>, FsError> {
             // bytes from elsewhere in the source
             2 => {
                 source_at = source_at.checked_add_signed(signed(reader.number()?)).ok_or_else(cut_short)?;
-                target.extend_from_slice(source.get(source_at..source_at + length).ok_or_else(cut_short)?);
+                let end = source_at.checked_add(length).ok_or_else(cut_short)?;
+                target.extend_from_slice(source.get(source_at..end).ok_or_else(cut_short)?);
                 source_at += length;
             }
             // bytes from earlier in the target, one at a time, as a copy can
@@ -113,6 +127,10 @@ pub fn bps(patch: &[u8], source: &[u8]) -> Result<Vec<u8>, FsError> {
         return Err(FsError::BadPatch("the BPS patch made something other than its target"));
     }
     Ok(target)
+}
+
+fn too_big() -> FsError {
+    FsError::BadPatch("the patch makes too big a file")
 }
 
 fn cut_short() -> FsError {
@@ -199,6 +217,11 @@ mod tests {
             encode((length - 1) << 2 | kind, &mut patch);
             patch.extend_from_slice(rest);
         }
+        sealed(patch, source, target)
+    }
+
+    /// the patch with its three checksums after it.
+    fn sealed(mut patch: Vec<u8>, source: &[u8], target: &[u8]) -> Vec<u8> {
         patch.extend_from_slice(&crc32fast::hash(source).to_le_bytes());
         patch.extend_from_slice(&crc32fast::hash(target).to_le_bytes());
         let whole = crc32fast::hash(&patch);
@@ -221,6 +244,37 @@ mod tests {
             &[(0, 6, b""), (1, 6, b"there "), (2, 5, &back), (1, 3, b"!ab"), (3, 4, &target_back)],
         );
         assert_eq!(bps(&patch, source).unwrap(), target);
+    }
+
+    #[test]
+    fn oversized_and_overflowing_patches_are_turned_down() {
+        // IPS32 writing one byte just short of 4 GiB
+        let mut patch = b"IPS32".to_vec();
+        patch.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xF0, 0, 1, b'!']);
+        patch.extend_from_slice(b"EEOF");
+        assert!(matches!(ips(&patch, b"abc"), Err(FsError::BadPatch(_))));
+
+        // a BPS that says its target is past the bound
+        let mut patch = bps_patch(b"one", b"", &[]);
+        patch.truncate(4);
+        for value in [3, usize::MAX >> 1, 0] {
+            encode(value, &mut patch);
+        }
+        assert!(matches!(bps(&sealed(patch, b"one", b""), b"one"), Err(FsError::BadPatch(_))));
+
+        // one copy longer than the target, and offsets that overflow
+        let patch = bps_patch(b"one", b"two", &[(3, usize::MAX >> 3, b"")]);
+        assert!(matches!(bps(&patch, b"one"), Err(FsError::BadPatch(_))));
+        let mut far = Vec::new();
+        encode(usize::MAX - 1, &mut far);
+        let patch = bps_patch(b"one", b"two", &[(2, 1, &far), (2, 3, &[0x80])]);
+        assert!(matches!(bps(&patch, b"one"), Err(FsError::BadPatch(_))));
+        // metadata longer than the address space
+        let mut patch = b"BPS1".to_vec();
+        for value in [3, 0, usize::MAX] {
+            encode(value, &mut patch);
+        }
+        assert!(matches!(bps(&sealed(patch, b"one", b""), b"one"), Err(FsError::BadPatch(_))));
     }
 
     #[test]

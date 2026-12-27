@@ -3,13 +3,21 @@
 
 use crate::FsError;
 
+/// the most a .code can decompress to: a New 3DS has 256 MiB of memory in all,
+/// and the code has to fit in it. the footer alone could ask for 4 GiB.
+const MOST_CODE: usize = 256 << 20;
+
 /// reads the footer to work out how big the decompressed image is.
 pub fn decompressed_size(compressed: &[u8]) -> Result<usize, FsError> {
     if compressed.len() < 8 {
         return Err(FsError::BadLz77("buffer shorter than the footer"));
     }
     let add_size = read_u32(compressed, compressed.len() - 4) as usize;
-    Ok(compressed.len() + add_size)
+    compressed
+        .len()
+        .checked_add(add_size)
+        .filter(|&size| size <= MOST_CODE)
+        .ok_or(FsError::BadLz77("decompresses to more than the console's memory"))
 }
 
 /// decompresses a BLZ stream.
@@ -139,6 +147,15 @@ mod tests {
         back.extend_from_slice(&(8u32 << 24 | span as u32).to_le_bytes());
         back.extend_from_slice(&((out.len() - back.len() - 4) as u32).to_le_bytes());
         (back, out)
+    }
+
+    #[test]
+    fn an_oversized_output_is_turned_down() {
+        for add in [u32::MAX, MOST_CODE as u32 - 7] {
+            let footer = [(8u32 << 24 | 8).to_le_bytes(), add.to_le_bytes()].concat();
+            assert!(matches!(decompress(&footer), Err(FsError::BadLz77(_))), "{add}");
+        }
+        assert_eq!(decompressed_size(&[0; 8]).unwrap(), 8);
     }
 
     #[test]

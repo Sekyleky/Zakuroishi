@@ -26,7 +26,7 @@ $components = @([regex]::Matches((Get-Content -Raw -LiteralPath $Manifest), '<(?
 $rules = @($components | ForEach-Object { "-keep class io.github.zakuro.android.$_ { <init>(); }" }) +
     '-keepclasseswithmembers,includedescriptorclasses class * { native <methods>; }' +
     "-keepclassmembers class io.github.zakuro.android.Game { $(($called | ForEach-Object { "*** $_(...);" }) -join ' ') }" +
-    '-keepclassmembers class io.github.zakuro.android.LowPowerGame { *** finishWith(...); *** refreshAt(...); }' +
+    '-keepclassmembers class io.github.zakuro.android.LowPowerGame { *** finishWith(...); *** refreshAt(...); *** keepScreenOn(...); }' +
     '-keepclassmembers class io.github.zakuro.android.LowPowerScreen { *** show(...); }' +
     '-keep class io.github.zakuro.android.SaveSafety { *** beforeNormalGame(...); }' +
     '-keepattributes LineNumberTable' + '-renamesourcefileattribute' + "-repackageclasses ''" + '-allowaccessmodification'

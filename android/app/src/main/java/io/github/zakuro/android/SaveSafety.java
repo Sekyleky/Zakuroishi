@@ -15,6 +15,7 @@ public final class SaveSafety {
             String id = game.getIntent().getStringExtra("game_id");
             SaveArchive.linkSaves(game.getFilesDir(), id, new java.io.File(game.getIntent().getStringExtra("data")));
             SaveArchive.normalModeStarts(game.getFilesDir(), id, SaveArchive.addonsUsed(GameImport.addonsDir(game, id))); // low-performance mode asks first
+            SaveArchive.copyAtStart(game.getFilesDir(), id); // never throws
             return null;
         } catch (Throwable e) {
             return e.getMessage() == null ? "Couldn't protect this save, so the game wasn't started." : "Cannot open saves. " + e.getMessage();

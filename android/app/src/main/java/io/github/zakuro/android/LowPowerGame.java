@@ -35,6 +35,7 @@ public final class LowPowerGame extends NativeActivity {
         try {
             SaveExport.forGame(getCacheDir(), () -> SaveArchive.hold(getFilesDir(), id)); // until the process ends, which is how every game of this activity ends
             SaveArchive.recover(getFilesDir(), id);
+            SaveArchive.copyAtStart(getFilesDir(), id); // never throws
             SaveArchive.shareSaves(getFilesDir(), id, new java.io.File(getIntent().getStringExtra("root")),
                     new java.io.File(getIntent().getStringExtra("data")));
             if (SaveArchive.lowMayAsk(getFilesDir(), id, SaveArchive.addonsUsed(GameImport.addonsDir(this, id)))) {
@@ -159,6 +160,15 @@ public final class LowPowerGame extends NativeActivity {
                 attributes.preferredDisplayModeId = id;
                 getWindow().setAttributes(attributes);
             }
+        });
+    }
+
+    /** from the game's thread: off while its menu holds the game, so a handheld put down there can sleep. */
+    public void keepScreenOn(boolean on) {
+        runOnUiThread(() -> {
+            if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            LowPowerScreen.stayAwake(on);
         });
     }
 

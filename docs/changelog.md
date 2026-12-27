@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.11.1 — Save copies and clearer warnings (2026-12-27)
+
+Release notes: [0.11.1](releases/android-0.11.1.md). Installs over 0.11.0 and keeps games, settings and saves. The changes were checked with automated tests on a PC; none of them was run on a device.
+
+- **Automatic copies of in-game saves:** when a game starts, its save is copied if it changed since the last copy. The newest 3 are kept. Saves over 8 MB are not copied, nor is any save when less than 256 MB of storage is free.
+- **Restore ZIP** first copies the save it replaces, and the newest 3 of these are kept too. If that copy cannot be made, nothing is replaced. To go back, choose **Restore ZIP…** and open **Zakuroishi saves**, the game, then **Automatic copies**.
+- **Uninstalling:** where Android supports it, it now offers to keep the app's data. Export your saves first anyway.
+- **Adding a game:** if the folder holds a `title.so`, the app shows its SHA-256 and asks before it copies it: Skip it, Use it or Cancel.
+- **Settings files** no longer hold wireless room settings (password, address, names), and those in older files are ignored.
+- **Diagnostics** no longer contain IPv4 addresses.
+- **Update check:** it no longer runs at the first start, so you can turn it off first.
+- **Screen:** it can turn off while a game is held by the menu, a dialog or a paused clip. It stays on in a wireless room.
+- **Warnings** about custom drivers, wireless rooms, and the heat and battery use of fast-forward, unlimited speed and frame generation.
+- **Damaged game files and patches** are refused in more cases, instead of freezing the app or using up its memory. This does not cover low-performance mode.
+- **About** in the Menu shows the version, the warranty note and the licences.
+- [Known risks and limits](known-issues.md#known-risks-and-limits) lists what can go wrong and what you can do about it.
+
 ## 0.11.0 — Menu music, safer saves and fewer stutters (2026-12-27)
 
 Release notes: [0.11.0](releases/android-0.11.0.md). Installs over 0.10.4 and keeps games, settings and saves.

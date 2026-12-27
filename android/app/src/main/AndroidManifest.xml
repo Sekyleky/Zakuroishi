@@ -1,4 +1,4 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.zakuro.android" android:versionCode="31" android:versionName="0.11.0">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.zakuro.android" android:versionCode="32" android:versionName="0.11.1">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35" />
     <!-- asked for only when a game's Microphone setting is the handheld's -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -9,7 +9,7 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00403000" android:required="false" />
-    <application android:label="Zakuroishi" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:logo="@drawable/brand_logo" android:allowBackup="false" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.NoActionBar" android:hasCode="true">
+    <application android:label="Zakuroishi" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:logo="@drawable/brand_logo" android:allowBackup="false" android:hasFragileUserData="true" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.NoActionBar" android:hasCode="true">
         <profileable android:shell="true" />
         <activity android:name=".Launcher" android:exported="true">
             <intent-filter>

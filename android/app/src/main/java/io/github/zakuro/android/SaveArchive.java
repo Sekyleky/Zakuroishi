@@ -228,7 +228,7 @@ final class SaveArchive {
         String save = digest(userDir(filesDir, titleId));
         // no save to lose, or the normal mode left it as it was
         if (save.equals("none") || ("normal " + save).equals(state)) { setLowState(parent, "ok"); return null; }
-        keepCopy(filesDir, titleId, save);
+        keepCopy(filesDir, titleId, userDir(filesDir, titleId), save);
         return save;
     }
 
@@ -284,42 +284,85 @@ final class SaveArchive {
     }
 
     /** One copy per distinct save; complete once it has its name. */
-    private static void keepCopy(File filesDir, String titleId, String save) throws IOException {
-        String end = "-" + save.substring(0, 16) + ".zip";
-        for (Path copy : lowCopies(filesDir, titleId)) if (copy.getFileName().toString().endsWith(end)) return;
+    private static void keepCopy(File filesDir, String titleId, Path user, String save) throws IOException {
+        for (Path copy : lowCopies(filesDir, titleId)) if (copy.getFileName().toString().endsWith(end(save))) return;
+        writeCopy(filesDir, titleId, user, COPY_PREFIX, System.currentTimeMillis(), save);
+    }
+    private static String end(String save) { return "-" + save.substring(0, 16) + ".zip"; }
+    private static void writeCopy(File filesDir, String titleId, Path user, String prefix, long stamp, String save) throws IOException {
         Path parent = parent(filesDir, titleId);
         // one a kill cut off; no other copy is being written under this Guard
-        try (DirectoryStream<Path> old = Files.newDirectoryStream(parent, COPY_PREFIX + "*.part")) {
+        try (DirectoryStream<Path> old = Files.newDirectoryStream(parent, prefix + "*.part")) {
             for (Path cut : old) Files.delete(cut);
         }
-        Path part = Files.createTempFile(parent, COPY_PREFIX, ".part");
+        Path part = Files.createTempFile(parent, prefix, ".part");
         try {
             try (FileOutputStream file = new FileOutputStream(part.toFile())) {
                 OutputStream out = new BufferedOutputStream(copyOutput.apply(file), 1 << 16);
-                exportZip(filesDir, titleId, out);
+                zip(user, titleId, out);
                 out.flush();
                 file.getFD().sync();
             }
-            Files.move(part, parent.resolve(String.format(Locale.ROOT, COPY_PREFIX + "%015d", System.currentTimeMillis()) + end), StandardCopyOption.ATOMIC_MOVE);
+            Files.move(part, parent.resolve(String.format(Locale.ROOT, prefix + "%015d", stamp) + end(save)), StandardCopyOption.ATOMIC_MOVE);
             try (FileChannel folder = FileChannel.open(parent, StandardOpenOption.READ)) { folder.force(true); }
             catch (IOException notOnThisHost) { /* Windows opens no folders; the file itself is synced */ }
         } finally { Files.deleteIfExists(part); }
     }
 
     /** The copies made before low-performance mode, newest first. */
-    static List<Path> lowCopies(File filesDir, String titleId) throws IOException {
+    static List<Path> lowCopies(File filesDir, String titleId) throws IOException { return copies(filesDir, titleId, COPY_PREFIX); }
+    static Path lowCopy(File filesDir, String titleId, String name) throws IOException { return named(lowCopies(filesDir, titleId), name); }
+    private static List<Path> copies(File filesDir, String titleId, String prefix) throws IOException {
         List<Path> found = new ArrayList<>();
-        try (DirectoryStream<Path> children = Files.newDirectoryStream(parent(filesDir, titleId), COPY_PREFIX + "*.zip")) {
+        try (DirectoryStream<Path> children = Files.newDirectoryStream(parent(filesDir, titleId), prefix + "*.zip")) {
             for (Path child : children)
-                if (child.getFileName().toString().matches("before-low-\\d{15}-[0-9a-f]{16}\\.zip") && Files.isRegularFile(child, NOFOLLOW)) found.add(child);
+                if (child.getFileName().toString().matches(prefix + "\\d{15}-[0-9a-f]{16}\\.zip") && Files.isRegularFile(child, NOFOLLOW)) found.add(child);
         }
         Collections.sort(found, Collections.reverseOrder());
         return found;
     }
-    static Path lowCopy(File filesDir, String titleId, String name) throws IOException {
-        for (Path copy : lowCopies(filesDir, titleId)) if (copy.getFileName().toString().equals(name)) return copy;
+    private static Path named(List<Path> copies, String name) throws IOException {
+        for (Path copy : copies) if (copy.getFileName().toString().equals(name)) return copy;
         throw new IOException("No such copy");
     }
+
+    // ---- automatic copies: the save as it was when a game started, and as it was before a restore replaced it ----
+
+    static final String START_PREFIX = "before-start-", RESTORE_PREFIX = "before-restore-";
+    /** ponytail: a bigger save is not copied at game start, it would hold up the launch (low-performance mode copies on the UI thread); copy in the background if one turns up. */
+    static long maxStartBytes = 8L << 20;
+    /** With less free space than this, none is made at game start: the game's own save needs what is left. */
+    static long minFreeBytes = 256L << 20;
+
+    /** A ZIP the ordinary restore takes, when the save differs from the newest one of its kind; the newest 3 of each kind are kept. */
+    private static void autoCopy(File filesDir, String titleId, Path user, String prefix) throws IOException {
+        String save = digest(user);
+        if (save.equals("none")) return;
+        List<Path> old = copies(filesDir, titleId, prefix);
+        long stamp = System.currentTimeMillis();
+        if (!old.isEmpty()) {
+            String newest = old.get(0).getFileName().toString();
+            if (newest.endsWith(end(save))) return;
+            // names sort by time; never go below the newest, even if the clock was set back
+            stamp = Math.max(stamp, Long.parseLong(newest.substring(prefix.length(), prefix.length() + 15)) + 1);
+        }
+        writeCopy(filesDir, titleId, user, prefix, stamp, save);
+        List<Path> all = copies(filesDir, titleId, prefix);
+        for (int i = KEEP_BACKUPS; i < all.size(); i++) Files.delete(all.get(i));
+    }
+    /** Under the Guard, after recover(), before the game can write. Never fails or delays a launch for long, never touches the save. */
+    static void copyAtStart(File filesDir, String titleId) {
+        try {
+            if (filesDir.getUsableSpace() >= minFreeBytes && lastChange(filesDir, titleId)[1] <= maxStartBytes) autoCopy(filesDir, titleId, userDir(filesDir, titleId), START_PREFIX);
+        } catch (Throwable ignored) { /* a full disk or an unreadable save must not keep the game from starting */ }
+    }
+    /** Both kinds, newest first within each. */
+    static List<Path> autoCopies(File filesDir, String titleId) throws IOException {
+        List<Path> found = new ArrayList<>(copies(filesDir, titleId, START_PREFIX));
+        found.addAll(copies(filesDir, titleId, RESTORE_PREFIX));
+        return found;
+    }
+    static Path autoCopy(File filesDir, String titleId, String name) throws IOException { return named(autoCopies(filesDir, titleId), name); }
 
     /** The locks of the games this process has played, held until it ends: each game its own. */
     private static final Map<String, Guard> PLAYING = new HashMap<>();
@@ -343,7 +386,9 @@ final class SaveArchive {
 
     static void exportZip(File filesDir, String titleId, OutputStream out) throws IOException {
         recover(filesDir, titleId);
-        Path user = userDir(filesDir, titleId);
+        zip(userDir(filesDir, titleId), titleId, out);
+    }
+    private static void zip(Path user, String titleId, OutputStream out) throws IOException {
         List<Path> paths = new ArrayList<>();
         long[] totals = new long[2];
         collect(user, user, paths, totals);
@@ -394,7 +439,17 @@ final class SaveArchive {
             recover(filesDir, titleId);
             Path user = parent.resolve("user"), previous = parent.resolve("user.previous");
             Path retired = null;
-            boolean movedOld = false;
+            boolean movedOld = false, keepRetired = false;
+            // user.previous from a version that made no ZIP copies may be the only copy of that save
+            if (exists(previous) && copies(filesDir, titleId, RESTORE_PREFIX).isEmpty()) {
+                try { autoCopy(filesDir, titleId, previous, RESTORE_PREFIX); }
+                catch (IOException uncopied) { keepRetired = true; }
+            }
+            // the save about to be replaced must survive any number of later restores, or nothing is replaced
+            if (exists(user)) {
+                try { autoCopy(filesDir, titleId, user, RESTORE_PREFIX); }
+                catch (IOException e) { throw new IOException("Could not keep a copy of your current saves, so nothing was changed. " + e.getMessage(), e); }
+            }
             forgetLowConsent(parent); // before the swap: a kill in between must still bring the question
             QuickResume.drop(filesDir, titleId); // it holds the replaced save
             try {
@@ -412,7 +467,7 @@ final class SaveArchive {
                 throw failure;
             }
             // Commit succeeded. A cleanup failure leaves an extra backup, not a failed restore.
-            if (retired != null) cleanup(retired);
+            if (retired != null && !keepRetired) cleanup(retired);
         } finally { cleanup(work); }
     }
 

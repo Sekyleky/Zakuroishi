@@ -104,6 +104,7 @@ fn android_main(app: AndroidApp) {
     let mut last_size = None;
     // the frame rate the window was asked for, the game's wish
     let mut asked = (0.0, std::ptr::null_mut());
+    let mut held = false;
     loop {
         app.poll_events(Some(Duration::from_millis(8)), |event| match event {
             // the app away holds the game still, back it goes on
@@ -137,6 +138,11 @@ fn android_main(app: AndroidApp) {
                 refresh_at(wanted.0 as f32);
             }
             asked = wanted;
+        }
+        let holds = pocket_native::MENU_HOLDS.load(Ordering::Relaxed);
+        if holds != held {
+            held = holds;
+            call_activity("keepScreenOn", "(Z)V", JValue::Bool(u8::from(!held)));
         }
         // the window's size now, which turns with the phone
         let size = window.as_ref().map(|window| (window.width(), window.height()));
@@ -448,6 +454,12 @@ fn clipboard() -> Option<String> {
 /// the display's mode set to refresh so many times a second, 0 for the one
 /// the system picks, where a window's frame rate alone leaves it at 60.
 fn refresh_at(rate: f32) {
+    call_activity("refreshAt", "(F)V", rate.into());
+}
+
+/// a method of LowPowerGame with one argument and no result; shrink.ps1 keeps
+/// their names.
+fn call_activity(method: &str, signature: &str, argument: JValue) {
     let (vm, activity) = (VM.load(Ordering::Relaxed), ACTIVITY.load(Ordering::Relaxed));
     if vm.is_null() || activity.is_null() {
         return;
@@ -457,7 +469,7 @@ fn refresh_at(rate: f32) {
     let Ok(vm) = (unsafe { JavaVM::from_raw(vm.cast()) }) else { return };
     let Ok(mut env) = vm.attach_current_thread_permanently() else { return };
     let activity = unsafe { JObject::from_raw(activity.cast()) };
-    let _ = env.call_method(&activity, "refreshAt", "(F)V", &[rate.into()]);
+    let _ = env.call_method(&activity, method, signature, &[argument]);
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
     }

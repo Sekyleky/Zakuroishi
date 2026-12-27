@@ -586,7 +586,15 @@ public final class ImportPlanCheck {
             check(!GameImport.sameLibrary(installed, built), "Changed final byte ignored");
         } finally { GameImport.remove(root.toFile()); }
     }
+    /** A folder's title.so is left out unless the user approves it: the plan without it copies no code. */
+    private static void unapprovedCode() throws Exception {
+        ImportPlan full = ImportPlan.inspect(valid(), "root"), bare = full.withoutNativeCode();
+        check(full.nativeCode().size() == 1 && !GameImport.needsBuild(full), "Folder code not found");
+        check(bare.code == null && bare.nativeCode().isEmpty() && GameImport.needsBuild(bare), "Unapproved code kept");
+        check(bare.files.size() == full.files.size() - 1 && bare.bytes == full.bytes - full.nativeCode().get(0).source.size, "Wrong plan without code");
+    }
     public static void main(String[] args) throws Exception {
+        unapprovedCode();
         repeatedBuilds();
         validPlan(); romOnly(); badStructure(); badPayloads(); unknownSizes(); directHeaders();
         destinationBounds(); capturedHeaders();

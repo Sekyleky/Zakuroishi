@@ -64,6 +64,8 @@ Not measured yet: input latency, battery life and devices other than the AYN Tho
 
 No games, keys or firmware are included.
 
+**Saves:** they are kept inside the app, so uninstalling it deletes them. Export them first (**Saves → Export ZIP…**).
+
 ## Good to know
 
 This is a developer preview. Most testing was done on one device, an AYN Thor, with few games. On-screen controls have not been tried on a real phone or foldable. See [known issues](docs/known-issues.md) before you rely on it.
@@ -94,6 +96,8 @@ Zakuroishi is free software, provided as is, without warranty of any kind. You u
 To the extent the law allows, the maintainer and contributors are not liable for any damage or loss from using it. That includes damage to your device or battery, damage from heat or from custom GPU drivers, and lost or damaged saves and other files.
 
 This applies to the source code and to every released APK as a whole, including the interface. See the [licence](LICENSE).
+
+What can go wrong, and what you can do about it, is listed under [known risks and limits](docs/known-issues.md#known-risks-and-limits).
 
 ## Licence and credits
 
