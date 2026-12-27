@@ -100,6 +100,31 @@ pub fn pending_resume(waited: u32, saving: bool, in_room: bool) -> Pending {
     }
 }
 
+/// What the player asks of a running game that a kept spot or a save under way may forbid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Ask {
+    Save,
+    Load,
+    Rewind,
+    /// Records a clip.
+    Record,
+    /// Plays a clip, or makes a video of one.
+    Play,
+    /// Leaves the game, which writes a new spot over the kept one.
+    Leave,
+}
+
+/// Why not, if so. `waiting`: the kept spot is still to be loaded. A clip would use it up, a slot
+/// would be loaded over by it, and leaving would put the boot in its place. `saving`: a console in
+/// the middle of a save, kept in a slot, would write the rest of it into a newer save once loaded.
+pub fn refusal(ask: Ask, waiting: bool, saving: bool) -> Option<&'static str> {
+    match ask {
+        Ask::Load | Ask::Record | Ask::Play | Ask::Leave if waiting => Some("the spot you left at is still loading, try again in a moment"),
+        Ask::Save | Ask::Load | Ask::Rewind if saving => Some("the game is saving, try again in a moment"),
+        _ => None,
+    }
+}
+
 /// Asked before the game runs: whether the spot may be loaded once it draws. One that no longer
 /// fits is removed; the error is what the player is told. Ok is the spot's mark.
 pub fn check_resume(path: &Path, app: &str, code: [u64; 2], identity: &str, saves: impl FnOnce() -> Result<String, String>) -> Result<Mark, String> {
@@ -149,33 +174,60 @@ pub fn take_lost(path: &Path) -> bool {
     fs::remove_file(path.with_extension("lost")).is_ok()
 }
 
-/// The one thread writing resume.state, so the loop does not wait for the disk. Dropping it, on
-/// every way out of the game, waits for an open write.
+/// The one thread writing resume.state and the slots, so the loop does not wait for the disk.
+/// One write at a time, in the order asked for. Dropping it, on every way out of the game, waits
+/// for an open write.
 #[derive(Default)]
 pub struct Writer {
-    thread: Option<std::thread::JoinHandle<Result<(), String>>>,
+    /// The open write, with its slot; None is resume.state.
+    thread: Option<(Option<u8>, std::thread::JoinHandle<Result<(), String>>)>,
     failed: Option<String>,
+    saved: Vec<(u8, Result<(), String>)>,
 }
 impl Writer {
     /// Waits for the open write, if any.
     pub fn wait(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            if let Err(error) = thread.join().unwrap_or_else(|_| Err("the state writer stopped".into())) {
-                self.failed = Some(error);
+        if let Some((slot, thread)) = self.thread.take() {
+            let result = thread.join().unwrap_or_else(|_| Err("the state writer stopped".into()));
+            match (slot, result) {
+                (Some(slot), result) => self.saved.push((slot, result)),
+                (None, Err(error)) => self.failed = Some(error),
+                (None, Ok(())) => {}
             }
         }
     }
-    /// A write that failed since the last call; does not wait.
-    pub fn error(&mut self) -> Option<String> {
-        if self.thread.as_ref().is_some_and(|thread| thread.is_finished()) {
+    fn look(&mut self) {
+        if self.thread.as_ref().is_some_and(|(_, thread)| thread.is_finished()) {
             self.wait();
         }
+    }
+    /// A spot that failed to be written since the last call; does not wait.
+    pub fn error(&mut self) -> Option<String> {
+        self.look();
         self.failed.take()
+    }
+    /// The slots whose write ended since the last call, and how; does not wait.
+    pub fn saved(&mut self) -> Vec<(u8, Result<(), String>)> {
+        self.look();
+        std::mem::take(&mut self.saved)
+    }
+    /// Packs and writes a slot after the write before it is done.
+    pub fn save_slot(&mut self, slot: u8, path: PathBuf, pack: impl FnOnce() -> Vec<u8> + Send + 'static) {
+        self.wait();
+        let write = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let bytes = pack();
+            let packed = started.elapsed();
+            let result = save(&path, &bytes);
+            log::info!("state: {} bytes packed in {} ms, written in {} ms", bytes.len(), packed.as_millis(), (started.elapsed() - packed).as_millis());
+            result
+        });
+        self.thread = Some((Some(slot), write));
     }
     /// Saves after the write before it is done: the newest wins, and the temporary file has one writer.
     fn start(&mut self, path: PathBuf, bytes: Vec<u8>) {
         self.wait();
-        self.thread = Some(std::thread::spawn(move || {
+        let write = std::thread::spawn(move || {
             let started = std::time::Instant::now();
             let result = save(&path, &bytes);
             match &result {
@@ -187,7 +239,8 @@ impl Writer {
             }
             log::info!("resume state: {} bytes written in {} ms", bytes.len(), started.elapsed().as_millis());
             result
-        }));
+        });
+        self.thread = Some((None, write));
     }
 }
 impl Drop for Writer {
@@ -195,6 +248,11 @@ impl Drop for Writer {
         self.wait();
         if let Some(error) = self.failed.take() {
             log::error!("where you left off not saved: {error}");
+        }
+        for (slot, result) in self.saved.drain(..) {
+            if let Err(error) = result {
+                log::error!("slot {slot} not saved: {error}");
+            }
         }
     }
 }
@@ -210,11 +268,12 @@ pub fn save_resume(writer: &mut Writer, path: &Path, in_room: bool, drawn: bool,
             _ => Ok(()),
         };
     }
+    // a slot's copy of the console goes before this one's is made
+    writer.wait();
     let started = std::time::Instant::now();
     let bytes = match state() {
         Ok(bytes) => bytes,
         Err(error) => {
-            writer.wait();
             mark_lost(path);
             return Err(error);
         }
@@ -389,6 +448,153 @@ mod tests {
             assert_eq!(pending_resume(RESUME_WAIT_FRAMES + 1, saving, false), Pending::GiveUp);
             assert_eq!(pending_resume(1, saving, true), Pending::InRoom);
         }
+    }
+    /// A start with Resume, frame by frame: whatever is asked before the spot loads, the spot wins and
+    /// is still there; once it is in, the same is done.
+    #[test]
+    fn the_kept_spot_wins_over_a_clip_a_slot_and_leaving_until_it_is_loaded() {
+        let data = std::env::temp_dir().join(format!("zakuro-order-{}", std::process::id()));
+        let path = resume_path(&data, 1, "");
+        let mark = Mark { app: "29".into(), code: [0, 0], saves: String::new(), identity: String::new(), mid_save: false };
+        for ask in [Ask::Load, Ask::Record, Ask::Play, Ask::Leave] {
+            for asked_at in 0..6 {
+                save(&path, &marked(&mark, b"SPOT").unwrap()).unwrap();
+                // it draws from frame 2 on and saves until frame 3
+                let (mut waiting, mut waited, mut console) = (true, 0, b"BOOT".to_vec());
+                for frame in 0..6 {
+                    if frame == asked_at {
+                        let why = refusal(ask, waiting, false);
+                        assert_eq!(why.is_some(), frame <= 4, "{ask:?} at {frame}");
+                        assert_eq!(path.exists(), waiting, "{ask:?} at {frame}");
+                    }
+                    if waiting && frame >= 2 {
+                        waited += 1;
+                        if pending_resume(waited, frame <= 3, false) == Pending::Load {
+                            waiting = false;
+                            console = take_resume(&path).unwrap();
+                        }
+                    }
+                }
+                assert_eq!(console, b"SPOT", "{ask:?} at {asked_at}");
+            }
+        }
+        // the boot may be saved in a slot and gone back in, neither touches the spot
+        assert_eq!(refusal(Ask::Save, true, false).or(refusal(Ask::Rewind, true, false)), None);
+        fs::remove_dir_all(data).unwrap();
+    }
+    #[test]
+    fn a_slot_is_neither_saved_nor_loaded_in_the_middle_of_a_save() {
+        for ask in [Ask::Save, Ask::Load, Ask::Rewind] {
+            assert!(refusal(ask, false, true).is_some_and(|why| why.contains("saving")), "{ask:?}");
+            assert_eq!(refusal(ask, false, false), None, "{ask:?}");
+        }
+        // leaving keeps a spot all the same, marked as mid-save, and clips bring their own saves
+        for ask in [Ask::Leave, Ask::Record, Ask::Play] {
+            assert_eq!(refusal(ask, false, true), None, "{ask:?}");
+        }
+    }
+    /// A pack that takes until it is let go, and says when it began.
+    fn slow(bytes: &'static [u8]) -> (std::sync::mpsc::Sender<()>, impl FnOnce() -> Vec<u8> + Send + 'static) {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        (go, move || {
+            let _ = wait.recv();
+            bytes.to_vec()
+        })
+    }
+    fn soon(go: std::sync::mpsc::Sender<()>) {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(go);
+        });
+    }
+    #[test]
+    fn a_slot_is_told_only_once_it_is_on_the_disk_and_nothing_overtakes_it() {
+        let data = std::env::temp_dir().join(format!("zakuro-slots-{}", std::process::id()));
+        let path = |slot| state_path(&data, 1, slot, "");
+        let (one, spot) = (path(1), resume_path(&data, 1, ""));
+        save(&one, b"old").unwrap();
+        let mut writer = Writer::default();
+
+        // while it is packed the slot holds its old state and nobody is told
+        let (go, pack) = slow(b"first");
+        writer.save_slot(1, one.clone(), pack);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(writer.saved().is_empty() && writer.error().is_none());
+        assert_eq!(load(&one).unwrap(), b"old");
+        drop(go);
+        while writer.thread.as_ref().is_some_and(|(_, thread)| !thread.is_finished()) {
+            std::thread::yield_now();
+        }
+        assert_eq!(writer.saved(), [(1, Ok(()))]);
+        assert_eq!(load(&one).unwrap(), b"first");
+        assert!(writer.saved().is_empty());
+
+        // a load asked for meanwhile waits, as the loop does, and finds the new state whole
+        let (go, pack) = slow(b"second");
+        writer.save_slot(1, one.clone(), pack);
+        soon(go);
+        writer.wait();
+        assert_eq!(load(&one).unwrap(), b"second");
+        assert_eq!(writer.saved(), [(1, Ok(()))]);
+
+        // two saves of a slot, and one of another: in order, each told
+        for (slot, bytes) in [(1, b"third".as_slice()), (1, b"fourth"), (2, b"other")] {
+            let (go, pack) = slow(bytes);
+            writer.save_slot(slot, path(slot), pack);
+            soon(go);
+        }
+        writer.wait();
+        assert_eq!(writer.saved(), [(1, Ok(())), (1, Ok(())), (2, Ok(()))]);
+        assert_eq!((load(&one).unwrap(), load(&path(2)).unwrap()), (b"fourth".to_vec(), b"other".to_vec()));
+
+        // Quick Resume meanwhile: the slot is there before the spot is even made, both are kept
+        let (go, pack) = slow(b"fifth");
+        writer.save_slot(1, one.clone(), pack);
+        soon(go);
+        save_resume(&mut writer, &spot, false, true, || {
+            assert_eq!(load(&one).unwrap(), b"fifth");
+            Ok(b"spot".to_vec())
+        })
+        .unwrap();
+        // and a slot after a spot
+        writer.save_slot(1, one.clone(), || b"sixth".to_vec());
+        assert_eq!(load(&spot).unwrap(), b"spot");
+        writer.wait();
+        assert_eq!(writer.saved(), [(1, Ok(())), (1, Ok(()))]);
+        assert_eq!(writer.error(), None);
+
+        // leaving the game, on any way out: the write ends first
+        let (go, pack) = slow(b"last");
+        writer.save_slot(1, one.clone(), pack);
+        soon(go);
+        drop(writer);
+        assert_eq!(load(&one).unwrap(), b"last");
+        assert_eq!(fs::read_dir(one.parent().unwrap()).unwrap().count(), 3, "no temporary file stays");
+        fs::remove_dir_all(data).unwrap();
+    }
+    #[test]
+    fn a_slot_that_cannot_be_written_or_packed_is_told_as_failed_and_keeps_its_old_state() {
+        let data = std::env::temp_dir().join(format!("zakuro-slot-fails-{}", std::process::id()));
+        let path = state_path(&data, 1, 3, "");
+        save(&path, b"old").unwrap();
+        let mut writer = Writer::default();
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+        writer.save_slot(3, path.clone(), || b"new".to_vec());
+        writer.wait();
+        fs::remove_dir(path.with_extension("tmp")).unwrap();
+        writer.save_slot(3, path.clone(), || panic!("a pack that panics, on purpose"));
+        writer.wait();
+        let told = writer.saved();
+        assert!(told.len() == 2 && told.iter().all(|(slot, result)| *slot == 3 && result.is_err()), "{told:?}");
+        // it is not the spot that failed
+        assert_eq!(writer.error(), None);
+        assert_eq!(load(&path).unwrap(), b"old");
+        // and the next one works
+        writer.save_slot(3, path.clone(), || b"new".to_vec());
+        writer.wait();
+        assert_eq!(writer.saved(), [(3, Ok(()))]);
+        assert_eq!(load(&path).unwrap(), b"new");
+        fs::remove_dir_all(data).unwrap();
     }
     #[test]
     fn replaces_a_slot_and_preserves_it_when_parent_is_unwritable() {

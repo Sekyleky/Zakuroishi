@@ -109,9 +109,58 @@ pub(crate) fn may_add_pictures(guest_rate: u32, dropped_from_120: bool) -> bool 
     guest_rate == 60 && !dropped_from_120
 }
 
-/// Keep alternating heavy/cheap guest ticks on the same timeline, with at most one step of debt.
-pub(crate) fn next_deadline(deadline: Instant, now: Instant, step: Duration) -> Instant {
-    (deadline + step).max(now.checked_sub(step).unwrap_or(now))
+/// Rests the pictures added between the game's own while they cost it its speed: two slow seconds
+/// stop them for 10 s, twice as long each time they fail again within a minute.
+#[derive(Default)]
+pub(crate) struct AddedPictures {
+    until: Option<Instant>,
+    rest: u64,
+}
+
+impl AddedPictures {
+    pub(crate) fn resting(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+
+    /// Takes one stats window, with the slow ones in a row so far; true when a rest starts.
+    pub(crate) fn window(&mut self, now: Instant, adding: bool, slow: &SlowWatch) -> bool {
+        if !adding || slow.slow < 2 || self.resting(now) {
+            return false;
+        }
+        let held = self.until.is_none_or(|until| now.saturating_duration_since(until) >= Duration::from_secs(60));
+        self.rest = if held { 10 } else { (self.rest * 2).min(160) };
+        self.until = Some(now + Duration::from_secs(self.rest));
+        true
+    }
+}
+
+/// The session's late frames, for the log.
+#[derive(Default)]
+pub(crate) struct LateFrames {
+    pub(crate) late: u32,
+    pub(crate) longest: u32,
+    run: u32,
+}
+
+impl LateFrames {
+    /// Late: more work than a frame has time for, or a wait for the GPU well past it.
+    pub(crate) fn add(&mut self, work: Duration, whole: Duration, frame_time: Duration) {
+        let late = work > frame_time || whole > frame_time.mul_f64(1.2);
+        self.late += u32::from(late);
+        self.run = if late { self.run + 1 } else { 0 };
+        self.longest = self.longest.max(self.run);
+    }
+}
+
+/// How many frames a hitch may be caught up by. More than one only where the display holds the loop
+/// back: the pictures then fill its queue again and still go up one a refresh.
+pub(crate) fn catch_up_steps(refill: bool, vsync: bool, panel_outruns_60: bool) -> u32 {
+    if refill && vsync && !panel_outruns_60 { 3 } else { 1 }
+}
+
+/// Keep alternating heavy/cheap guest ticks on the same timeline, with at most `debt` steps of debt.
+pub(crate) fn next_deadline(deadline: Instant, now: Instant, step: Duration, debt: u32) -> Instant {
+    (deadline + step).max(now.checked_sub(step * debt).unwrap_or(now))
 }
 
 /// the panel rate to ask for: the player's choice where the panel offers it. none for Auto, for a
@@ -121,11 +170,107 @@ pub(crate) fn choose_refresh(offered: &[f32], wanted: Option<f32>, needed: u32) 
     offered.iter().copied().filter(|&hz| (hz - wanted).abs() < 2.0).min_by(|a, b| (a - wanted).abs().total_cmp(&(b - wanted).abs()))
 }
 
-/// how often each tick's picture is presented: twice for a 60 Hz game on a panel the player put at
-/// 120 Hz, so it holds exactly two refreshes. frame generation presents on its own.
-pub(crate) fn presents_per_tick(chosen: Option<f32>, panel_hz: f64, guest_rate: u32, vsync: bool, generating: bool) -> u32 {
-    let doubled = chosen.is_some_and(|hz| hz > 100.0) && (panel_hz - 120.0).abs() < 2.5 && guest_rate == 60 && vsync && !generating;
-    if doubled { 2 } else { 1 }
+/// whether the panel runs at 120 Hz, by its measured rate, whatever was asked of it.
+#[derive(Default)]
+pub(crate) struct FastPanel {
+    ticks: u32,
+    failed: bool,
+}
+
+impl FastPanel {
+    /// ticks at 120 Hz before it counts: over a second, as Android may still lower the panel for a
+    /// 60 FPS game that just started, and the rate is only asked every 64 presents.
+    const SETTLED: u32 = 90;
+
+    /// takes the rate each tick; at once where the player chose 120.
+    pub(crate) fn look(&mut self, panel_hz: f64, chosen: Option<f32>) {
+        self.ticks = if (panel_hz - 120.0).abs() >= 2.5 {
+            0
+        } else if chosen.is_some_and(|hz| hz > 100.0) {
+            Self::SETTLED
+        } else {
+            (self.ticks + 1).min(Self::SETTLED)
+        };
+    }
+
+    /// the game ran at half speed on it: not at 120 whatever it says, for the rest of the session.
+    pub(crate) fn fail(&mut self) {
+        self.failed = true;
+    }
+
+    pub(crate) fn steady(&self) -> bool {
+        self.ticks == Self::SETTLED && !self.failed
+    }
+}
+
+/// Gives up the second present while the game cannot hold its speed with it: both wait for the
+/// display, and a heavy game misses refreshes it would make with one. Tries again after a minute,
+/// twice as long each time that fails soon.
+#[derive(Default)]
+pub(crate) struct Doubling {
+    last: Option<Instant>,
+    /// This window's start, ticks and emulated cycles, and whether it held a stall.
+    since: Option<Instant>,
+    ticks: u32,
+    cycles: u64,
+    stalled: bool,
+    slow: u32,
+    until: Option<Instant>,
+    rest: u64,
+}
+
+impl Doubling {
+    pub(crate) fn allowed(&self, now: Instant) -> bool {
+        self.until.is_none_or(|until| now >= until)
+    }
+
+    /// A longer tick is a load, a shader compile or a pause, which one present stalls on too. The
+    /// second present costs ticks of 33 to 50 ms, with short ones after that make up for a part.
+    const STALL: Duration = Duration::from_millis(100);
+
+    /// Takes the end of a tick, whether it presented twice, and what it emulated of a game with
+    /// `frame_cycles` a frame. The speed, percent, as the benchmark line has it, and the seconds of
+    /// rest when one starts.
+    pub(crate) fn tick(&mut self, now: Instant, doubled: bool, cycles: u64, frame_cycles: u64) -> Option<(f64, u64)> {
+        if !doubled {
+            *self = Self { until: self.until, rest: self.rest, ..Self::default() };
+            return None;
+        }
+        let Some(last) = self.last.replace(now) else {
+            self.since = Some(now);
+            return None;
+        };
+        self.stalled |= now.saturating_duration_since(last) > Self::STALL;
+        self.cycles += cycles;
+        self.ticks += 1;
+        if self.ticks < PACE_WINDOW {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.since.replace(now)?);
+        let (_, speed) = emulation_rates(std::mem::take(&mut self.cycles), elapsed, frame_cycles);
+        self.ticks = 0;
+        if std::mem::take(&mut self.stalled) {
+            return None;
+        }
+        // measured: 84 to 93% where two presents cost speed, 99.7% where they do not (a panel at 119.3 Hz)
+        let since_retry = self.until.map(|until| now.saturating_duration_since(until));
+        let retried = since_retry.is_some_and(|since| since < Duration::from_secs(10));
+        self.slow = if speed >= 99.0 { 0 } else if speed < 97.0 || retried { 2 } else { self.slow + 1 };
+        if self.slow < 2 {
+            return None;
+        }
+        let held = since_retry.is_none_or(|since| since >= Duration::from_secs(300));
+        self.rest = if held { 60 } else { (self.rest * 2).min(480) };
+        self.until = Some(now + Duration::from_secs(self.rest));
+        Some((speed, self.rest))
+    }
+}
+
+/// how often each tick's picture is presented: twice for a 60 Hz game on a panel at 120 Hz, so it
+/// holds exactly two refreshes. once there leaves the queue empty, and every picture appears as unevenly
+/// as its emulation took. frame generation presents on its own.
+pub(crate) fn presents_per_tick(fast: bool, guest_rate: u32, vsync: bool, generating: bool) -> u32 {
+    if fast && guest_rate == 60 && vsync && !generating { 2 } else { 1 }
 }
 
 /// what the display did with a benchmark window's pictures: the median, 95th percentile and longest
@@ -195,14 +340,110 @@ mod tests {
 
     #[test]
     fn a_60_hz_game_holds_two_refreshes_only_on_a_panel_at_120() {
-        let chosen = Some(120.0);
-        assert_eq!(presents_per_tick(chosen, 120.0, 60, true, false), 2);
-        assert_eq!(presents_per_tick(chosen, 119.88, 60, true, false), 2);
-        for (chosen, panel, guest, vsync, generating) in [(None, 120.0, 60, true, false), (Some(60.0), 120.0, 60, true, false),
-            (chosen, 60.0, 60, true, false), (chosen, 144.0, 60, true, false), (chosen, 120.0, 120, true, false),
-            (chosen, 120.0, 60, false, false), (chosen, 120.0, 60, true, true)] {
-            assert_eq!(presents_per_tick(chosen, panel, guest, vsync, generating), 1);
+        assert_eq!(presents_per_tick(true, 60, true, false), 2);
+        for (fast, guest, vsync, generating) in [(false, 60, true, false), (true, 120, true, false),
+            (true, 60, false, false), (true, 60, true, true)] {
+            assert_eq!(presents_per_tick(fast, guest, vsync, generating), 1);
         }
+    }
+
+    /// A heavy scene, made to a measured one's speed and longest ticks: a tick that waits for the
+    /// display, then short ones that catch up a part. 88% on the whole.
+    const HEAVY: [f64; 5] = [36.0, 12.0, 12.0, 16.0, 19.0];
+
+    /// One window of ticks this long, ms, from `now` on; what came of it.
+    fn doubled(doubling: &mut Doubling, now: &mut Instant, tick_ms: &[f64]) -> Option<(f64, u64)> {
+        let cycles = zakuro_core::CYCLES_PER_FRAME;
+        if doubling.last.is_none() {
+            doubling.tick(*now, true, cycles, cycles);
+        }
+        let mut dropped = None;
+        for tick in tick_ms.iter().cycle().take(PACE_WINDOW as usize) {
+            *now += Duration::from_secs_f64(tick / 1000.0);
+            dropped = dropped.or(doubling.tick(*now, true, cycles, cycles));
+        }
+        dropped
+    }
+
+    #[test]
+    fn a_game_that_loses_speed_to_the_second_present_gets_one() {
+        let (mut doubling, mut now) = (Doubling::default(), Instant::now());
+        assert_eq!(doubled(&mut doubling, &mut now, &[16.76]), None);
+        let start = now;
+        let (speed, rest) = doubled(&mut doubling, &mut now, &HEAVY).unwrap();
+        // the same number as the benchmark line's
+        let benchmark = emulation_rates(zakuro_core::CYCLES_PER_FRAME * u64::from(PACE_WINDOW), now - start, zakuro_core::CYCLES_PER_FRAME).1;
+        assert!((87.0..89.0).contains(&speed) && (speed - benchmark).abs() < 0.01 && rest == 60, "{speed} {benchmark} {rest}");
+        assert!(!doubling.allowed(now) && doubling.allowed(now + Duration::from_secs(60)));
+        // wherever in a window it begins, the next full one ends it
+        let (mut doubling, mut now) = (Doubling::default(), Instant::now());
+        let mut late = [16.76; PACE_WINDOW as usize];
+        late[110..115].copy_from_slice(&HEAVY);
+        assert_eq!(doubled(&mut doubling, &mut now, &late), None);
+        assert!(doubled(&mut doubling, &mut now, &HEAVY).is_some());
+        // a small loss takes two windows in a row
+        let (mut doubling, mut now) = (Doubling::default(), Instant::now());
+        for tick in [17.0, 16.76, 17.0] {
+            assert_eq!(doubled(&mut doubling, &mut now, &[tick]), None, "{tick}");
+        }
+        assert!(doubled(&mut doubling, &mut now, &[17.0]).is_some());
+    }
+
+    #[test]
+    fn full_speed_and_stalls_keep_the_second_present() {
+        let (mut doubling, mut now) = (Doubling::default(), Instant::now());
+        // a light game on a panel at 119.3 Hz, uneven waits that add up, and a load or a compile
+        let mut stall = [16.76; PACE_WINDOW as usize];
+        stall[7] = 250.0;
+        for ticks in [&[16.76][..], &[8.4, 25.1], &stall, &[150.0]] {
+            for _ in 0..3 {
+                assert_eq!(doubled(&mut doubling, &mut now, ticks), None);
+            }
+        }
+        // a stall hides its own window only
+        assert!(doubled(&mut doubling, &mut now, &HEAVY).is_some());
+    }
+
+    #[test]
+    fn each_retry_that_fails_waits_longer() {
+        let (mut doubling, mut now) = (Doubling::default(), Instant::now());
+        for wait in [60, 120, 240, 480, 480] {
+            assert_eq!(doubled(&mut doubling, &mut now, &HEAVY).map(|(_, rest)| rest), Some(wait));
+            now += Duration::from_secs(wait);
+            assert!(doubling.allowed(now));
+            assert_eq!(doubling.tick(now, false, 0, 1), None);
+        }
+        // right after a retry one window is enough, even for a small loss
+        assert!(doubled(&mut doubling, &mut now, &[17.0]).is_some());
+        // held for five minutes: the next one starts over
+        now += Duration::from_secs(480 + 300);
+        doubling.tick(now, false, 0, 1);
+        assert_eq!(doubled(&mut doubling, &mut now, &HEAVY).map(|(_, rest)| rest), Some(60));
+    }
+
+    #[test]
+    fn the_panel_counts_as_120_by_its_measured_rate() {
+        let after = |ticks: u32, hz: f64, chosen: Option<f32>| {
+            let mut panel = FastPanel::default();
+            (0..ticks).for_each(|_| panel.look(hz, chosen));
+            panel
+        };
+        // Auto, once Android left it there; at once where the player chose it
+        assert!(!after(FastPanel::SETTLED - 1, 119.9, None).steady());
+        assert!(after(FastPanel::SETTLED + 5, 119.9, None).steady());
+        assert!(after(1, 120.0, Some(120.0)).steady());
+        for hz in [60.0, 90.0, 144.0] {
+            assert!(!after(500, hz, None).steady() && !after(500, hz, Some(120.0)).steady());
+        }
+        // a drop to 60 ends it at the next tick, and it may come back
+        let mut panel = after(200, 120.0, None);
+        panel.look(60.0, None);
+        assert!(!panel.steady());
+        (0..FastPanel::SETTLED).for_each(|_| panel.look(120.0, None));
+        assert!(panel.steady());
+        panel.fail();
+        panel.look(120.0, Some(120.0));
+        assert!(!panel.steady());
     }
 
     #[test]
@@ -298,9 +539,9 @@ mod tests {
     fn alternating_heavy_and_cheap_ticks_keep_the_timeline() {
         let start = Instant::now();
         let step = Duration::from_millis(16);
-        let after_heavy = next_deadline(start, start + Duration::from_millis(20), step);
+        let after_heavy = next_deadline(start, start + Duration::from_millis(20), step, 1);
         assert_eq!(after_heavy, start + step);
-        let after_cheap = next_deadline(after_heavy, start + Duration::from_millis(21), step);
+        let after_cheap = next_deadline(after_heavy, start + Duration::from_millis(21), step, 1);
         assert_eq!(after_cheap, start + step * 2);
     }
 
@@ -309,16 +550,78 @@ mod tests {
         let start = Instant::now();
         let step = Duration::from_millis(16);
         let now = start + Duration::from_secs(10);
-        assert_eq!(next_deadline(start, now, step), now - step);
+        assert_eq!(next_deadline(start, now, step, 1), now - step);
+        assert_eq!(next_deadline(start, now, step, 3), now - step * 3);
     }
 
     #[test]
     fn light_non_fifo_frames_keep_the_configured_interval() {
         let start = Instant::now();
         let step = Duration::from_millis(20);
-        let first = next_deadline(start, start + Duration::from_millis(2), step);
-        let second = next_deadline(first, first + Duration::from_millis(2), step);
+        let first = next_deadline(start, start + Duration::from_millis(2), step, 1);
+        let second = next_deadline(first, first + Duration::from_millis(2), step, 1);
         assert_eq!(first, start + step);
         assert_eq!(second, start + step * 2);
+    }
+
+    #[test]
+    fn catching_up_further_needs_the_display_to_hold_the_loop_back() {
+        assert_eq!(catch_up_steps(true, true, false), 3);
+        assert_eq!(catch_up_steps(false, true, false), 1, "off");
+        assert_eq!(catch_up_steps(true, false, false), 1, "a timer would show the frames in a burst");
+        assert_eq!(catch_up_steps(true, true, true), 1, "so would a 120 Hz panel");
+    }
+
+    /// A 60 Hz display with four images, 5 ms frames and two 60 ms ones: how many refreshes
+    /// repeat a picture.
+    fn repeats(debt: u32) -> u32 {
+        let start = Instant::now();
+        let (refresh, step) = (Duration::from_micros(16_667), Duration::from_secs_f64(1.0 / 61.0));
+        let (mut now, mut deadline, mut vblank) = (start, start, start + refresh);
+        let (mut queued, mut repeated) = (0u32, 0u32);
+        for frame in 0..600 {
+            now = now.max(deadline) + Duration::from_millis(if frame == 400 || frame == 410 { 60 } else { 5 });
+            // one image is on screen, so a fourth picture waits for the next refresh
+            while vblank <= now || queued == 3 {
+                now = now.max(vblank);
+                vblank += refresh;
+                repeated += u32::from(queued == 0 && frame >= 400);
+                queued = queued.saturating_sub(1);
+            }
+            queued += 1;
+            deadline = next_deadline(deadline, now, step, debt);
+        }
+        repeated
+    }
+
+    #[test]
+    fn a_refilled_queue_hides_more_of_the_next_hitch() {
+        assert!(repeats(3) < repeats(1), "{} and {}", repeats(3), repeats(1));
+    }
+
+    #[test]
+    fn added_pictures_rest_only_while_they_cost_speed() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let slow = |windows| SlowWatch { calm: None, slow: windows };
+        let mut added = AddedPictures::default();
+        assert!(!added.window(at(1), true, &slow(1)), "one slow second is a hitch");
+        assert!(!added.window(at(2), false, &slow(9)), "nothing is added");
+        assert!(added.window(at(2), true, &slow(2)));
+        assert!(added.resting(at(11)) && !added.resting(at(12)));
+        assert!(added.window(at(14), true, &slow(2)), "failed again at once");
+        assert!(added.resting(at(33)) && !added.resting(at(34)), "so it rests twice as long");
+        assert!(added.window(at(100), true, &slow(2)), "held for a minute");
+        assert!(added.resting(at(109)) && !added.resting(at(110)));
+    }
+
+    #[test]
+    fn late_frames_count_work_and_waits_and_their_longest_run() {
+        let ms = Duration::from_millis;
+        let mut frames = LateFrames::default();
+        for (work, whole) in [(5, 16), (17, 17), (6, 25), (5, 16), (40, 41)] {
+            frames.add(ms(work), ms(whole), ms(16));
+        }
+        assert_eq!((frames.late, frames.longest), (3, 2));
     }
 }

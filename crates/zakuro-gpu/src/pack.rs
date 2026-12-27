@@ -364,11 +364,19 @@ fn readers() -> Option<&'static rayon::ThreadPool> {
             rayon::ThreadPoolBuilder::new()
                 .num_threads((cores / 2).clamp(1, 4))
                 .thread_name(|index| format!("texture pack {index}"))
+                .start_handler(|_| crate::threads::give_way())
                 .build()
                 .inspect_err(|error| log::warn!("could not start threads to read texture packs on, {error}, reading on the game's own"))
                 .ok()
         })
         .as_ref()
+}
+
+/// a pack's picture that has been read.
+#[cfg(all(test, feature = "vulkan"))]
+pub(crate) fn read_material(hash: u64, picture: Picture) -> Arc<Material> {
+    let state = Mutex::new(State::Read(Arc::new(picture)));
+    Arc::new(Material { hash, path: PathBuf::new(), flipped: false, game: None, finer: Default::default(), before: Default::default(), passed: Default::default(), state })
 }
 
 /// a pack with one picture, named for these bytes as Citra hashed them.
@@ -384,7 +392,7 @@ pub(crate) fn pack_for(data: &[u8], format: TextureFormat, width: u32, height: u
 /// hashing them.
 pub(crate) fn look_up(job: impl FnOnce() + Send + 'static) {
     static LOOKUP: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    match LOOKUP.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(1).thread_name(|_| "pack lookup".into()).build().ok()) {
+    match LOOKUP.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(1).thread_name(|_| "pack lookup".into()).start_handler(|_| crate::threads::give_way()).build().ok()) {
         Some(pool) => pool.spawn(job),
         // ponytail: no thread to look up on, so the frame hashes it itself
         None => job(),

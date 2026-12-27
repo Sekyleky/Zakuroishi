@@ -127,7 +127,8 @@ try {
     New-Item -ItemType Directory -Force "$work/assets/licenses" | Out-Null
     Invoke-Tool 'py.exe' @('-3',"$PSScriptRoot/provision-mods.py",'--output',"$work/assets/mods")
     $llvm = & "$PSScriptRoot/provision-llvm.ps1" (Join-Path $out 'toolchain-cache')
-    Copy-Item -LiteralPath $llvm -Destination "$work/assets/llvm-18.1.8-android.tar.zst"
+    New-Item -ItemType Directory -Force "$work/stored/assets" | Out-Null
+    Copy-Item -LiteralPath $llvm -Destination "$work/stored/assets/llvm-18.1.8-android.tar.zst"
     foreach ($license in @('ADRENOTOOLS','LINKERNSBYPASS','LSFG','ZAKURO')) {
         Copy-Item -LiteralPath "$repo/android/app/src/main/assets/licenses/$license.txt" -Destination "$work/assets/licenses/$license.txt"
     }
@@ -137,7 +138,9 @@ try {
     Copy-Item -Recurse -LiteralPath "$repo/lowpower/titles" -Destination "$work/assets/titles"
     Get-ChildItem "$work/assets/titles" -Recurse -Directory -Filter overrides | Remove-Item -Recurse # C for the PC builder only
     Invoke-Tool "$JavaHome/bin/jar.exe" @('--update','--file',"$work/unsigned.apk",'--no-manifest',
-        '--no-compress','-C',"$work/dex",'classes.dex','-C',$work,'lib','-C',$work,'assets')
+        '-C',$work,'lib','-C',$work,'assets')
+    Invoke-Tool "$JavaHome/bin/jar.exe" @('--update','--file',"$work/unsigned.apk",'--no-manifest',
+        '--no-compress','-C',"$work/dex",'classes.dex','-C',"$work/stored",'assets')
     Invoke-Tool "$tools/zipalign.exe" @('-P','16','-f','4',"$work/unsigned.apk","$work/aligned.apk")
     # The Windows fallback has its own local test identity; no Docker key is exported.
     $private = Join-Path $out 'private-signing'

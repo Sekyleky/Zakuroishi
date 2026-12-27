@@ -81,7 +81,7 @@ pub(crate) fn portability_subset(instance: &ash::Instance, physical: vk::Physica
         .then_some(ash::khr::portability_subset::NAME)
 }
 
-/// VK_GOOGLE_display_timing where the device has it, for the benchmark's cadence.
+/// VK_GOOGLE_display_timing where the device has it, for the panel's rate and when pictures were shown.
 pub(crate) fn display_timing(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Option<&'static CStr> {
     // SAFETY: a query on a GPU of the instance
     let available = unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();

@@ -17,6 +17,7 @@ pub mod romfs_build;
 pub mod testing;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use memmap2::Mmap;
@@ -82,6 +83,10 @@ pub enum FsError {
     PatchMismatch,
 }
 
+/// whether the storage is asked for large ROM reads and for the recompiled
+/// code before they are touched, the app's read_ahead setting.
+pub static READ_AHEAD: AtomicBool = AtomicBool::new(false);
+
 /// a memory-mapped ROM file. Games are up to 4 GiB, so nothing is read eagerly.
 pub struct RomImage {
     path: PathBuf,
@@ -113,6 +118,18 @@ impl RomImage {
 
     pub fn len(&self) -> usize {
         self.map.len()
+    }
+
+    /// with READ_AHEAD on, has the system read a large range in one go rather
+    /// than fault by fault as a copy reaches it. advice only, the bytes read
+    /// are the same without it.
+    pub fn will_need(&self, offset: usize, len: usize) {
+        #[cfg(unix)]
+        if len >= 64 << 10 && READ_AHEAD.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = self.map.advise_range(memmap2::Advice::WillNeed, offset, len);
+        }
+        #[cfg(not(unix))]
+        let _ = (offset, len);
     }
 
     pub fn is_empty(&self) -> bool {

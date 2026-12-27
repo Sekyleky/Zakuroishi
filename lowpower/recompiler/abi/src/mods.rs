@@ -300,6 +300,29 @@ fn at(path: &Path, error: std::io::Error) -> String {
     format!("{}, {error}", path.display())
 }
 
+/// what a mod of a title's mods folder is listed as when its files were put
+/// straight into that folder, as Import mod folder does.
+pub const IMPORTED: &str = "Imported folder";
+
+/// the folders that may each be a mod, in the order they apply: the title's
+/// mods folder itself when it holds a mod's files, then the folders in it by
+/// name, those that are a part of that mod or a leftover apart.
+pub fn dirs(mods: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+    let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(mods)?
+        .flatten()
+        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
+        .filter(|(name, path)| {
+            let lower = name.to_ascii_lowercase();
+            path.is_dir() && !name.starts_with('.') && !lower.contains(".previous-") && !["romfs", "romfs_ext", "exefs", "textures"].contains(&lower.as_str())
+        })
+        .collect();
+    dirs.sort();
+    if child(mods, "romfs").is_some_and(|path| path.is_dir()) || code_patch(mods).is_some() {
+        dirs.insert(0, (IMPORTED.to_owned(), mods.to_owned()));
+    }
+    Ok(dirs)
+}
+
 /// the mods a game has on, mods/<title id>/<name>/ in the order of their
 /// names, each with its root. a mod with a file named off in it is off.
 fn enabled(folders: &Folders, program_id: u64) -> Result<Vec<(String, PathBuf)>, String> {
@@ -307,14 +330,7 @@ fn enabled(folders: &Folders, program_id: u64) -> Result<Vec<(String, PathBuf)>,
     if !mods.is_dir() {
         return Ok(Vec::new());
     }
-    let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(&mods)
-        .map_err(|e| at(&mods, e))?
-        .flatten()
-        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
-        .filter(|(name, path)| path.is_dir() && !name.starts_with('.'))
-        .collect();
-    dirs.sort();
-    Ok(dirs.into_iter().filter(|(_, dir)| !dir.join("off").exists()).filter_map(|(name, dir)| Some((name, root(&dir, program_id)?))).collect())
+    Ok(dirs(&mods).map_err(|e| at(&mods, e))?.into_iter().filter(|(_, dir)| !dir.join("off").exists()).filter_map(|(name, dir)| Some((name, root(&dir, program_id)?))).collect())
 }
 
 /// the code.bin, code.ips or code.bps of each mod a game has on, in turn.

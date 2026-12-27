@@ -33,9 +33,11 @@ final class SaveExport {
     static final class FolderGone extends IOException { FolderGone(Throwable cause) { super("The export folder cannot be opened.", cause); } }
 
     private static final class Stopped extends IOException { }
+    private static final class Unfinished extends IOException { }
 
     static final class Result {
         int exported, unchanged, busy, stopped, failed; // stopped: not looked at, as a game was about to start or the library was left
+        int unfinished; // left while the game was saving: the ZIP in the folder is the better one
         boolean gone;
         String why; // the first failure, for the export the user asked for
     }
@@ -45,6 +47,7 @@ final class SaveExport {
         String line = "Saves exported: " + r.exported + ". Unchanged: " + r.unchanged + ".";
         if (r.busy > 0) line += " In use: " + r.busy + ". Exit the game to the library, then export again.";
         if (r.stopped > 0) line += " Stopped before: " + r.stopped + ". Export again for the rest.";
+        if (r.unfinished > 0) line += " Left while saving: " + r.unfinished + ". Save again in the game, then export again.";
         if (r.failed > 0) line += " Failed: " + r.failed + ".\n\n" + r.why;
         return line;
     }
@@ -54,7 +57,7 @@ final class SaveExport {
     static final String GONE = "gone", FAILED = "failed";
     /** Remembers what a run ran into. Only a run that left nothing undone clears it. */
     static void note(Result result, Store store) {
-        String problem = result.gone ? GONE : result.failed > 0 ? FAILED : result.busy + result.stopped > 0 ? null : "";
+        String problem = result.gone ? GONE : result.failed > 0 ? FAILED : result.busy + result.stopped + result.unfinished > 0 ? null : "";
         if (problem == null || problem.equals(problem(store))) return;
         store.put("problem", problem);
         if (problem.isEmpty()) store.put("told", "");
@@ -147,6 +150,7 @@ final class SaveExport {
                 result.gone = true; result.why = e.getMessage();
                 return result; // the same for every other title
             } catch (Stopped e) { result.stopped++;
+            } catch (Unfinished e) { result.unfinished++;
             } catch (IOException | RuntimeException e) {
                 if (SaveArchive.IN_USE.equals(e.getMessage())) { result.busy++; continue; }
                 result.failed++;
@@ -218,6 +222,7 @@ final class SaveExport {
                 throw new IOException(SaveArchive.IN_USE);
             String stamp = stamp(filesDir, id);
             if (stamp.isEmpty()) return null;
+            if (QuickResume.unfinishedSave(filesDir, id)) throw new Unfinished();
             try (FileOutputStream file = new FileOutputStream(zip)) {
                 OutputStream out = new BufferedOutputStream(new OutputStream() {
                     @Override public void write(int b) throws IOException { write(new byte[]{(byte) b}, 0, 1); }
@@ -302,14 +307,50 @@ final class SaveExport {
     }
     /** Writes and reads back: some folders report a full disk late or not at all. */
     private static void write(Folder folder, String document, File zip) throws IOException {
+        try (OutputStream out = folder.write(document)) { copy(zip, out); }
+        try (InputStream got = folder.read(document)) { if (!same(zip, got)) throw new IOException("The folder did not keep the whole ZIP. It may be full."); }
+    }
+    private static void copy(File zip, OutputStream out) throws IOException {
         byte[] buffer = new byte[32768];
-        try (InputStream in = new FileInputStream(zip); OutputStream out = folder.write(document)) {
-            for (int n; (n = in.read(buffer)) != -1; ) out.write(buffer, 0, n);
-        }
-        try (InputStream want = new BufferedInputStream(new FileInputStream(zip)); InputStream got = new BufferedInputStream(folder.read(document))) {
+        try (InputStream in = new FileInputStream(zip)) { for (int n; (n = in.read(buffer)) != -1; ) out.write(buffer, 0, n); }
+    }
+    private static boolean same(File zip, InputStream document) throws IOException {
+        try (InputStream want = new BufferedInputStream(new FileInputStream(zip)); InputStream got = new BufferedInputStream(document)) {
             int a;
-            do { a = want.read(); if (a != got.read()) throw new IOException("The folder did not keep the whole ZIP. It may be full."); } while (a != -1);
+            do { a = want.read(); if (a != got.read()) return false; } while (a != -1);
         }
+        return true;
+    }
+
+    // ---- "Export ZIP" ----
+
+    /** The file chosen for one ZIP: a new, empty one, or one that was there before. write empties it first. */
+    interface Target {
+        OutputStream write() throws IOException;
+        InputStream read() throws IOException;
+        void delete() throws IOException;
+    }
+    /**
+     * One title's ZIP to a chosen file. It is complete in the cache before that file is touched, and the save lock is held only
+     * until then. A failure deletes the file only when it was empty, as the picker makes it: any other is the user's own.
+     */
+    static void toFile(File filesDir, String id, File cacheDir, Target target) throws IOException {
+        File zip = File.createTempFile("export-", ".zip", cacheDir);
+        boolean ours = false, written = false;
+        try {
+            try (InputStream in = target.read()) { ours = in.read() == -1; } catch (IOException | RuntimeException unknown) { /* then it stays */ }
+            waitAside(id);
+            try (SaveArchive.Guard ignored = SaveArchive.lock(filesDir, id); OutputStream out = new BufferedOutputStream(new FileOutputStream(zip))) {
+                SaveArchive.exportZip(filesDir, id, out);
+            }
+            written = true;
+            try (OutputStream out = target.write()) { copy(zip, out); }
+            try (InputStream in = target.read()) { if (!same(zip, in)) throw new IOException("The file does not hold the whole ZIP. There may be no space left."); }
+        } catch (IOException | RuntimeException e) {
+            boolean gone = false;
+            if (ours) try { target.delete(); gone = true; } catch (IOException | RuntimeException stays) { /* said below */ }
+            throw new IOException("Export failed. " + (written && !gone ? "The chosen file may hold only a part of the ZIP; do not use it. " : ours ? "" : "The chosen file was not changed. ") + e.getMessage(), e);
+        } finally { zip.delete(); }
     }
 
     private static MessageDigest sha() throws IOException {

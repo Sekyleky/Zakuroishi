@@ -324,7 +324,7 @@ backups and **Zakuroishi saves** in the Files app use that folder too. A few old
 keep saves inside their own imported files: Restore refuses there (export, add the game again, then
 restore). If an earlier build of this mode wrote separate saves for such a game, they are kept and can be
 copied out of **Zakuroishi saves → the game → Older low-performance saves**. Save states, updates, DLC, rooms and most
-of the settings here are not: this mode has its own in-game menu.
+of the settings here are not: this mode has its own in-game menu, and the app shows only the settings it uses.
 
 This mode runs the base game without its update or DLC, on the same save. For a game that has them,
 or has been played with them since this check exists, the app first copies the save aside and asks.
@@ -400,6 +400,11 @@ background. On two screens **Bottom background** is Paired with the top one unle
 **Low-performance interface** (Auto, On or Off; default Auto) makes the menus lighter: no blur or moving
 effects. Auto turns it on for slow devices. It is separate from the per-game **Low-performance mode**.
 
+**Menu music** plays in the library only, never over a game or another app's music: Off, one of four built-in
+tracks (Lofi is the default) or Custom. **Menu music volume** sets how loud it is. **Custom song** adds your own
+audio file, up to 50 MB. The first time a built-in track plays it may have a slight hitch when it repeats; after
+that it loops exactly. The app keeps about 14 MB in its cache for the current track.
+
 A video plays muted. **Video background** sets Auto, Play or Still. Auto plays it unless the interface is in
 low performance, Play always plays it, and reduced motion shows its first picture.
 
@@ -429,6 +434,9 @@ In a game, the **quick menu** sets speed and on-screen items. **Menu → Appeara
 chooses its entries. A swipe from the left edge, off the game's touch screen, opens
 it without pausing; the swipe can be switched off, or set to pause the game.
 
+If you leave, switch or restart a game while it is saving, the app first lets it finish, for up to four seconds.
+If it may still be saving after that, the question before leaving says so.
+
 **System → Console language** defaults to *Device*: at each start the game gets the
 device's language if its region offers it, else English (Japanese for Japanese
 games). A chosen language stays; low-performance mode has its own and ignores this.
@@ -453,7 +461,7 @@ Some 120 FPS mods can also run at 60. With such a mod, if the game stays below 9
 seconds at the 100% speed setting, it goes on at 60 FPS and says so; 120 FPS returns at the next
 start. Tried on an AYN Thor with Super Mario 3D Land.
 
-**Display → Screen refresh rate** (Auto, 60 or 120; default Auto) asks the screen for that mode from the next game start. At 120 each picture of a 60 FPS game is held for two refreshes; a screen without 120 Hz is left as it is, and 144 Hz is never asked for. Host-checked, not run on device.
+**Display → Screen refresh rate** (Auto, 60 or 120; default Auto) asks the screen for that mode from the next game start. At 120 each picture of a 60 FPS game is held for two refreshes, as on Auto once the screen has stayed at 120 Hz for a second and a half; a game that cannot hold full speed that way goes back to showing each picture once, less evenly, and this is tried again after one to eight minutes; a screen without 120 Hz is left as it is, and 144 Hz is never asked for. On an AYN Thor at 120 Hz no picture came late in three minutes of one game, on Auto or with 120 chosen.
 
 **Display → Delay second display by one frame** (off by default) lets the second display show the
 previous frame, to wait less for the GPU. It helped in Rhythm Paradise Megamix at 3x
@@ -596,6 +604,9 @@ sound/tap latching (Audio/Controls):
 - **HD textures: pooled upload memory / limit upload size per frame / copy pictures
   in the background**, on: remove HD picture allocations and copies from the game
   thread; no single one measurably changes the worst frame.
+- **Game textures: pooled memory** (`pooled_textures`), off: the game's own textures share
+  memory blocks as HD pictures do. An earlier try made no difference at battle start; scene
+  changes are not measured yet.
 
 - **Warm up vertex programs / GPU pipelines at launch**, on: compiles what earlier
   sessions used in the background at start; battle-start worst frame 66.7 → 41.3 ms.
@@ -604,6 +615,7 @@ sound/tap latching (Audio/Controls):
   the first emulated frame until both warm-ups above are done (vertex programs and
   GPU pipelines, 30 s at most; "Preparing shaders..." shows meanwhile). Not measured
   on a device yet.
+- **Wait for the fallback shaders at launch** (`ready_fallbacks`), off: holds the first frame only until the general shaders that stand in for unfinished ones are made (30 s at most), so no draw builds one. Not measured on a device yet.
 - **Shade draws on other threads**, on: the shade-ahead for the CPU vertex path,
   ported from upstream 0.2.31; off only to compare.
 - **Keep vertex arrays on the GPU** (`kept_arrays`), on: upstream's vertex-array heap after 0.2.32,
@@ -627,6 +639,17 @@ sound/tap latching (Audio/Controls):
   Android 12+ hint session, which has only the emulation thread otherwise; also no reports at unlimited speed. Not measured on a device yet.
 - **Performance hints: keep cores fast** (`performance_hints_tight`), off: the session's target is a quarter
   of the frame time, so cores do not idle between frames; more heat and battery use. Not measured yet.
+- **Catch up further after a stutter** (`refill_vsync_queue`), off: under vsync a slow frame is made up for by up to three frames at once, not one. Not measured yet.
+- **Pause added pictures when too slow** (`rest_added_pictures`), off: interpolation and frame generation pause for 10 s or more after two seconds under 95% speed. Not measured yet.
+- **Background work gives way to the game** (`helper_threads_give_way`), on: the warm-up and hot-recompile
+  threads, pipeline compilers, and texture pack reading and lookup run at nice 4 and on any core
+  (the texture upscaler, already lower, only gains the cores). Off only to compare. Not measured on a device yet.
+- **Keep the sound output open** (`keep_audio_stream`), on: the menu, a lost focus, quick states
+  and rewind pause or empty one output instead of closing it and opening it again; a changed output
+  device still opens it anew. Off is the old way, to compare. On an AYN Thor one output lasted through a launch, a state save and load, and five menu visits.
+- **Save states in the background** (`background_state_save`), off: saving a slot holds the game for a copy of
+  its memory (135 MB, 266 MB as a New 3DS) while a thread packs and writes it; "saved" and the slot's picture come when it is
+  on the storage. Off: the game waits for all of it. On an AYN Thor the game was held for about 36 ms; the wait with it off was not timed.
 
 Scripted A/B on a device: `android/scripts/device-test.sh` (see its header).
 
@@ -664,8 +687,10 @@ These measurements do not rank every driver release, game or device; see
 
 ## Two displays and custom drivers
 
-Enable the second-display option to route the top screen to the main display and
-the touch screen to an available secondary display. Swap exchanges them;
+**Bottom screen on second display** routes the top screen to the main display and the touch screen to
+the second one. Auto, the default, uses only a second screen built into the device; On also uses a TV
+or other display, the built-in one first; Off keeps both screens on the main display. Low-performance
+mode follows the same setting. Swap exchanges the two screens;
 external stretch is independent. Disconnecting the second display falls back to
 the normal main-screen layout. The external presenter currently uses GPU
 readback. Main/top and secondary/bottom routing have been checked on the Thor;
@@ -731,13 +756,14 @@ The app stores files privately beneath Android's app files directory:
 | `imports/UUID/data/states/TITLE_ID/1.state` to `9.state` | Numbered state slots (pause menu: Save state… / Load state…) |
 
 Save state… and Load state… list the quick slot (slot 0, also X and Y in the pause menu) and slots 1-9
-with their save time (file modified time); overwriting and loading ask first, and empty slots cannot be loaded. Deleting an old import
+with their save time (file modified time); overwriting and loading ask first, and empty slots cannot be loaded.
+While the game writes its own save, saving or loading a state is refused with a short message; try again a moment later. Deleting an old import
 removes its whole `states` folder, so every slot goes with it.
-Each save also writes a small `N.png` thumbnail beside `N.state` (the game as the pause menu opened, or at the Quick save hotkey), shown in the slot list; states from older builds show a blank tile and load as before.
+Each save also writes a small `N.png` thumbnail beside `N.state` (the game as the state was saved; a save that is refused or fails leaves the old picture), shown in the slot list; states from older builds show a blank tile and load as before.
 **Button mapping** can also bind Quick save, Quick load (asks first), Swap screens, Screenshot and Pause menu to controller buttons; they act once per press and never reach the game. It can also bind a button to a Circle Pad or C-stick direction (up, down, left, right): held, it pushes that stick all the way, over what the stick itself does; two opposite buttons cancel (checked on the AYN Thor).
 **Cycle layout** (a Button mapping action) switches the screen layout live to the next of Top over bottom, Side by side, Large top, Hybrid, Inset, Custom, Top screen only and Bottom screen only, then back, with a short message naming it; like Swap screens it lasts for the session and does not change saved settings. With Bottom screen on second display and a second display connected it only says "Layout is fixed with two displays". Host-checked, not run on device.
 **Turbo** (a Button mapping action): while held, A, B, X and Y that are also held repeat about 15 times a second (2 frames down, 2 up); alone it does nothing. Host-checked, not run on device.
-**Blow into microphone** (a Button mapping action): while held, the game's microphone hears blowing (noise); otherwise it hears silence, as Android gives games no real microphone yet. Host-checked, not run on device.
+**Blow into microphone** (a Button mapping action): while held, the game's microphone hears blowing (noise); otherwise it hears what **Microphone** (Audio) says: silence, or the handheld's own microphone. Host-checked, not run on device.
 **Fast-forward (toggle)** (a Button mapping action): one press turns fast-forward on, the next turns it off, with a short message; it runs at the Fast-forward speed setting, and the hold-to-run Fast-forward button still works alongside it. Host-checked, not run on device.
 **Button mapping** can also bind **Enlarge small screen**, **Stylus down (hold)** and **Slow motion** (speed: **Slow motion speed**, under Controls). Enlarge in Stacked or Side by side shows the bottom screen big. With **Right stick** set to stylus drag, the stick drags the stylus on the bottom screen. **Touch buttons…** makes a gamepad button tap a chosen spot of the bottom screen.
 
@@ -770,9 +796,13 @@ In 0.4.0 and 0.5.0 the library header has a **Tools** menu; from 0.6.0 the same 
   `files/reports` (newest 5: version, title id, a few settings, the error), and the library offers
   to share it once. Nothing is sent by itself. Native crashes (signals) and Low-performance mode
   write none.
-- **Export settings** / **Import settings** use a JSON file of per-game settings,
-  controller mappings and enhancements. No drivers, saves or ROMs. Import refuses the
+- **Export settings** / **Import settings** use a JSON file of the All games settings, per-game settings,
+  controller mappings, enhancements and the menu music choice (not your own song). No drivers, saves or ROMs. Import refuses the
   whole file if any value is invalid.
+
+**Read game data ahead** (`read_ahead`, off until measured): large game reads and
+the recompiled code are asked of the storage before they are used. The `frame
+hitch` log line's `major_faults` counts the waits it is meant to remove.
 
 ## Verification limits
 

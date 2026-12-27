@@ -54,8 +54,19 @@ public final class SettingsBridgeCheck {
             throw new AssertionError("Runtime does not install advanced renderer options");
         if(!runtime.contains("request_wait_idle: settings.request_wait_idle"))
             throw new AssertionError("Runtime does not pass request_wait_idle to the core config");
+        if(!runtime.contains("ask == Ask::Save && settings.background_state_save"))
+            throw new AssertionError("Runtime does not apply background_state_save");
+        // no command overtakes a slot still being written: it ends, and is told, before the command is looked at
+        String settle="if matches!(command, Command::Save(_) | Command::Load(_) | Command::SaveResume | Command::Restart | Command::Exit) {";
+        int settled=runtime.indexOf(settle);
+        if(settled<0 || !runtime.substring(settled+settle.length()).stripLeading().startsWith("writer.wait();") || settled>runtime.indexOf("match command {",settled) || settled>runtime.indexOf("Command::SaveResume =>"))
+            throw new AssertionError("A command can overtake a slot still being written");
+        if(!runtime.contains("catch_up_steps(settings.refill_vsync_queue, vsync, panel_outruns_60)") || !runtime.contains("if settings.rest_added_pictures && "))
+            throw new AssertionError("Runtime does not apply refill_vsync_queue or rest_added_pictures");
         if(!runtime.contains("if settings.raised_thread_priority {"))
             throw new AssertionError("Runtime does not apply raised_thread_priority");
+        if(!runtime.contains("HELPERS_GIVE_WAY.store(settings.helper_threads_give_way"))
+            throw new AssertionError("Runtime does not apply helper_threads_give_way");
         if(!runtime.contains("filter(|_| settings.dump_textures)") || !runtime.contains("zakuro_gpu::pack::set_dump_folder(dump);"))
             throw new AssertionError("Runtime does not give dump_textures' folder to the texture dump");
         if(!runtime.contains("geometry::spacing(settings)") || !settings.contains("self.screen_gap.clamp(0, 40)") || !settings.contains("self.small_screen.clamp(25, 100)"))
@@ -113,6 +124,9 @@ public final class SettingsBridgeCheck {
             if(Arrays.stream(GameSettings.ALL).noneMatch(setting->setting.key.equals(choice[0]) && String.join("|",setting.choices).equals(choice[1])) || !settings.contains("choice!("+choice[2]+");"))
                 throw new AssertionError(choice[0]+" choices differ from Rust");
         if(!settings.contains("pub redraw_text: bool,")) throw new AssertionError("redraw_text is not a Rust setting");
+        if(!settings.contains("pooled_textures: self.pooled_textures,")) throw new AssertionError("pooled_textures is not given to the renderer");
+        if(!settings.contains("pub ready_fallbacks: bool,") || !runtime.contains("settings.warm_before_start || settings.ready_fallbacks"))
+            throw new AssertionError("ready_fallbacks is not a Rust setting or does not hold the first frame");
         // rendering resolution: the Intent extra is clamped to the Java range
         if(!settings.contains("pub const MAX_RESOLUTION: u32 = "+GameSettings.MAX_RESOLUTION+";") || !platform.contains("crate::settings::resolution(resolution)"))
             throw new AssertionError("The resolution extra is not clamped to GameSettings.MAX_RESOLUTION");
@@ -155,6 +169,8 @@ public final class SettingsBridgeCheck {
                     || !(hardware+jit).contains("options."+pair[1]))
                 throw new AssertionError("Missing native shader consumer: "+pair[0]);
         }
+        if(!runtime.contains("zakuro_fs::READ_AHEAD.store(settings.read_ahead,"))
+            throw new AssertionError("The read_ahead setting does not reach the ROM reader");
         String[] commands={"Pause","Save","Load","Restart","Recalibrate","Swap","Resume","Exit","LeaveRoom","JoinRoom","ReloadCheats","CycleLayout","Screenshot","Clip","Rewind","SaveResume"};
         String[] constants={"PAUSE","SAVE","LOAD","RESTART","RECALIBRATE","SWAP","RESUME","EXIT","LEAVEROOM","JOINROOM","RELOADCHEATS","CYCLELAYOUT","SCREENSHOT","CLIP","REWIND","KEEP_RESUME"};
         for(int i=0;i<(closed?commands.length:13);i++) {
@@ -257,6 +273,12 @@ public final class SettingsBridgeCheck {
         if(!frontend.contains("Backing up save") || !frontend.contains("COPIES.execute("))
             throw new AssertionError("The copy must run off the UI thread, saying so");
         String archive=Files.readString(app.resolve("SaveArchive.java"));
+        // a kept spot belongs to the mods it was kept with: it goes before they change
+        String imports=Files.readString(app.resolve("GameImport.java"));
+        for(String[] change:new String[][]{{"static String installModArchive(","ModArchive.install("},{"static String removeMods(android.content.Context context, String id, String... parts)","dropModParts("}}) {
+            String body=imports.substring(imports.indexOf(change[0])); int drop=body.indexOf("QuickResume.removeOrStop(");
+            if(drop<0 || drop>body.indexOf(change[1])) throw new AssertionError("Mods change under a kept spot: "+change[0]);
+        }
         String restore=archive.substring(archive.indexOf("static void restoreZip("),archive.indexOf("static Path saveFile("));
         if(restore.indexOf("forgetLowConsent(")<0 || restore.indexOf("forgetLowConsent(")>restore.indexOf("Files.move(user, previous)"))
             throw new AssertionError("A restore must drop the consent before it swaps the save");
@@ -276,6 +298,9 @@ public final class SettingsBridgeCheck {
         if(!Files.readString(app.resolve("BuildService.java")).contains("cancelListener") || !launcher.contains("DeviceCompiler.pill("))
             throw new AssertionError("Cancel must show on the build's progress pill at once");
         }
+        // the kept sound output: the switch reaches the loop that stops, clears and closes it
+        if(!runtime.contains("Sound::<Audio>::new(settings.keep_audio_stream)"))
+            throw new AssertionError("The keep_audio_stream setting is not wired into the runtime");
         System.out.println("Java/native contracts passed: "+(closed?"sixteen":"thirteen")+" command IDs, JNI exports, platform callbacks, advanced keys, eight shader consumer mappings, binding targets, hotkeys and room settings.");
     }
 }

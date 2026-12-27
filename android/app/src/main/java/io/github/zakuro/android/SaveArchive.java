@@ -295,7 +295,7 @@ final class SaveArchive {
         Path part = Files.createTempFile(parent, COPY_PREFIX, ".part");
         try {
             try (FileOutputStream file = new FileOutputStream(part.toFile())) {
-                OutputStream out = new BufferedOutputStream(copyOutput.apply(file), 1 << 16); // exportZip writes byte by byte
+                OutputStream out = new BufferedOutputStream(copyOutput.apply(file), 1 << 16);
                 exportZip(filesDir, titleId, out);
                 out.flush();
                 file.getFD().sync();
@@ -327,6 +327,20 @@ final class SaveArchive {
         if (!PLAYING.containsKey(titleId)) PLAYING.put(titleId, lock(filesDir, titleId));
     }
 
+    /** When anything in the saves last changed, in milliseconds, and how many bytes they are; zeros without any. Links are not followed. */
+    static long[] lastChange(File filesDir, String titleId) throws IOException {
+        long[] found = new long[2];
+        Path user = userDir(filesDir, titleId);
+        if (!exists(user)) return found;
+        try (java.util.stream.Stream<Path> all = Files.walk(user)) {
+            for (Path path : (Iterable<Path>) all::iterator) {
+                found[0] = Math.max(found[0], Files.getLastModifiedTime(path, NOFOLLOW).toMillis());
+                if (Files.isRegularFile(path, NOFOLLOW)) found[1] += Files.size(path);
+            }
+        } catch (UncheckedIOException e) { throw e.getCause(); }
+        return found;
+    }
+
     static void exportZip(File filesDir, String titleId, OutputStream out) throws IOException {
         recover(filesDir, titleId);
         Path user = userDir(filesDir, titleId);
@@ -335,6 +349,7 @@ final class SaveArchive {
         collect(user, user, paths, totals);
         if (totals[1] == 0) throw new IOException("No nonempty save files");
         try (ZipOutputStream zip = new ZipOutputStream(new FilterOutputStream(out) {
+            @Override public void write(byte[] bytes, int from, int count) throws IOException { out.write(bytes, from, count); } // the inherited one goes byte by byte
             public void close() throws IOException { flush(); }
         })) {
             zip.putNextEntry(new ZipEntry(MANIFEST)); zip.write(manifest(titleId)); zip.closeEntry();

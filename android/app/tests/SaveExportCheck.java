@@ -191,6 +191,78 @@ public final class SaveExportCheck {
         } finally { SaveArchive.deleteTree(other); }
         SaveArchive.deleteTree(user);
     }
+    /** A save cut in two by leaving never replaces the ZIP; the next write in the game, or a later clean exit, lets it through. */
+    private static void leftWhileSaving() throws IOException {
+        write(TITLE, "whole"); Fake folder = new Fake(); Memory memory = new Memory();
+        result(run(folder, memory, false), 1, 0, 0, 0, "whole save");
+        Path spots = files.toPath().resolve("imports/01234567-89ab-cdef-0123-456789abcdef/data/states/" + TITLE), marker = files.toPath().resolve("savedata/" + TITLE + "/left.saving");
+        Files.createDirectories(spots);
+        long now = System.currentTimeMillis() + 60_000; // after the folders made here
+        for (String name : new String[]{"resume.state", "resume.used", "left.saving"}) {
+            write(TITLE, "half " + name); Files.setLastModifiedTime(save(TITLE), FileTime.fromMillis(now));
+            Path mark = name.equals("left.saving") ? marker : spots.resolve(name);
+            if (mark == marker) QuickResume.leftSaving(files, TITLE); else Files.write(mark, spot(true));
+            Files.setLastModifiedTime(mark, FileTime.fromMillis(now + 1000));
+            SaveExport.Result r = run(folder, memory, true);
+            result(r, 0, 0, 0, 0, "half a save, " + name);
+            require(r.unfinished == 1 && "whole".equals(restored(folder.get(NAME))) && folder.names.size() == 1, "the good ZIP stays, " + name + ": " + folder.names);
+            require(SaveExport.line(r).endsWith("Left while saving: 1. Save again in the game, then export again."), SaveExport.line(r));
+            // left once more, not saving: that spot is the newer one
+            Path clean = spots.resolve(name.equals("resume.state") ? "resume.used" : "resume.state");
+            Files.write(clean, spot(false)); Files.setLastModifiedTime(clean, FileTime.fromMillis(now + 2000));
+            require(!QuickResume.unfinishedSave(files, TITLE), "left again after " + name);
+            Files.delete(clean);
+            require(QuickResume.unfinishedSave(files, TITLE), "still half, " + name);
+            write(TITLE, "whole"); Files.setLastModifiedTime(save(TITLE), FileTime.fromMillis(now + 3000));
+            require(run(folder, memory, true).unfinished == 0, "finished, " + name);
+            Files.delete(mark);
+        }
+        SaveArchive.deleteTree(files.toPath().resolve("imports"));
+    }
+    private static byte[] spot(boolean saving) {
+        byte[] json = ("{\"mid_save\":" + saving + "}").getBytes(StandardCharsets.UTF_8);
+        return java.nio.ByteBuffer.allocate(12 + json.length).order(java.nio.ByteOrder.LITTLE_ENDIAN).put("ZKRESUM1".getBytes(StandardCharsets.UTF_8)).putInt(json.length).put(json).array();
+    }
+
+    /** Export ZIP to a file the user chose: null = just made by the picker. */
+    private static final class Chosen implements SaveExport.Target {
+        byte[] data; boolean deleted; int room = Integer.MAX_VALUE; boolean opened;
+        Chosen(byte[] data) { this.data = data; }
+        public OutputStream write() {
+            opened = true; data = new byte[0];
+            return new ByteArrayOutputStream() { @Override public void close() { data = Arrays.copyOf(toByteArray(), Math.min(size(), room)); } };
+        }
+        public InputStream read() { return new ByteArrayInputStream(data); }
+        public void delete() { deleted = true; }
+    }
+    private static String refused(Chosen chosen) {
+        try { SaveExport.toFile(files, TITLE, work.getParentFile(), chosen); } catch (IOException e) { return e.getMessage(); }
+        throw new AssertionError("exported");
+    }
+    private static void chosenFile() throws IOException {
+        write(TITLE, "manual"); byte[] longer = new byte[100_000];
+        for (byte[] before : new byte[][]{new byte[0], longer}) {
+            Chosen chosen = new Chosen(before); SaveExport.toFile(files, TITLE, work.getParentFile(), chosen);
+            require("manual".equals(restored(chosen.data)) && !chosen.deleted, "exported over " + before.length);
+            Chosen full = new Chosen(before); full.room = 10; String why = refused(full);
+            require(full.deleted == (before.length == 0) && why.contains("only a part") == (before.length > 0), "cut off over " + before.length + ": " + why);
+        }
+        byte[] noise = new byte[100_000]; new Random(4).nextBytes(noise); Files.write(save(TITLE), noise);
+        int[] single = new int[1]; // the data goes on in blocks; only the ZIP's own headers come byte by byte
+        SaveArchive.exportZip(files, TITLE, new OutputStream() {
+            @Override public void write(int b) { single[0]++; }
+            @Override public void write(byte[] b, int from, int count) { }
+        });
+        require(single[0] < 2000, single[0] + " single bytes");
+        write(TITLE, ""); // nothing to export
+        Chosen backup = new Chosen(longer), fresh = new Chosen(new byte[0]);
+        String why = refused(backup);
+        require(!backup.deleted && !backup.opened && backup.data == longer && why.startsWith("Export failed. The chosen file was not changed. "), "an older backup survives: " + why);
+        refused(fresh); require(fresh.deleted, "the picker's empty file goes");
+        require(work.getParentFile().list((dir, name) -> name.startsWith("export-")).length == 0, "nothing left in the cache");
+        try (SaveArchive.Guard free = SaveArchive.lock(files, TITLE)) { checks++; }
+    }
+
     /** The same folder chosen again after it was emptied, or not. */
     private static void sameFolderAgain() throws IOException {
         write(TITLE, "seven"); Fake folder = new Fake(); Memory memory = new Memory();
@@ -324,6 +396,8 @@ public final class SaveExportCheck {
             hangingFolder();
             everyFileComesBack();
             sameFolderAgain();
+            leftWhileSaving();
+            chosenFile();
             write(TITLE, "four");
 
             // a restore that was cut off is left for the game's next start

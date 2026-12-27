@@ -369,6 +369,8 @@ pub struct Advanced {
     pub warm_pipelines: bool,
     /// hold the first frame until both warm-ups are done, for 30 s at most.
     pub warm_before_start: bool,
+    /// hold it only until the pipelines draws fall back on are there.
+    pub ready_fallbacks: bool,
     /// upstream 0.2.31: shade a command list's draws ahead on other threads.
     pub shade_ahead: bool,
     /// upstream after 0.2.32: keep unchanged vertex arrays on the GPU across batches.
@@ -409,8 +411,24 @@ pub struct Advanced {
     /// the hosted room's name, empty for "<nickname>'s room" as on the desktop.
     pub room_name: String,
     pub room_password: String,
+    /// compile, decode and lookup threads run a little below the game's, on any core.
+    pub helper_threads_give_way: bool,
     pub enhancements: Vec<String>,
     pub game_mods: String,
+    /// after a hitch under vsync, catch up by three frames instead of one, so the display's queue is full again.
+    pub refill_vsync_queue: bool,
+    /// interpolation and frame generation pause while the game runs slow with them.
+    pub rest_added_pictures: bool,
+    /// the game's own textures share memory blocks as HD pictures do, see zakuro-gpu's
+    /// RendererOptions. Off: an earlier try made no difference at battle start.
+    pub pooled_textures: bool,
+    /// the sound output stays open over a menu, a state and a rewind (output.rs). Off: opened anew.
+    pub keep_audio_stream: bool,
+    /// a slot's state is packed and written beside the game, which is held for a copy of its
+    /// memory only. Off: the game waits for all of it.
+    pub background_state_save: bool,
+    /// large ROM reads and the recompiled code asked of the storage ahead of use; off until measured.
+    pub read_ahead: bool,
 }
 impl Default for Advanced {
     fn default() -> Self {
@@ -518,6 +536,7 @@ impl Default for Advanced {
             warm_vertex_programs: true,
             warm_pipelines: true,
             warm_before_start: false,
+            ready_fallbacks: false, // not measured on a device yet
             shade_ahead: true,
             kept_arrays: true,
             tile_passes: true,
@@ -537,8 +556,15 @@ impl Default for Advanced {
             room_nickname: String::new(),
             room_name: String::new(),
             room_password: String::new(),
+            helper_threads_give_way: true,
             enhancements: Vec::new(),
             game_mods: String::new(),
+            refill_vsync_queue: false, // neither is measured on a device yet
+            rest_added_pictures: false,
+            pooled_textures: false,
+            keep_audio_stream: true,
+            background_state_save: false, // until it has been checked on a device
+            read_ahead: false,
         }
     }
 }
@@ -578,6 +604,7 @@ impl Advanced {
                 TextureUpscale::Crisp4x => zakuro_gpu::TextureUpscale::Crisp4x,
             },
             frame_generation: self.frame_generation,
+            pooled_textures: self.pooled_textures,
         }
     }
     /// samples a pixel of ambient occlusion, 0 for none.
@@ -721,6 +748,11 @@ impl Advanced {
     }
     /// Resolves independent chords, longest first. An active overlap survives partial release until all its keys are up.
     pub fn resolve_chords(&self, down: &std::collections::BTreeSet<i32>, active: &mut std::collections::BTreeSet<String>) -> Vec<ChordMatch> {
+        // validate drops every combination, so this is each call there is, several a frame
+        if !self.controller_bindings.keys().any(|chord| chord.contains('+')) {
+            active.clear();
+            return Vec::new();
+        }
         active.retain(|chord| chord_codes(chord).is_some_and(|codes| codes.iter().any(|code| down.contains(code))));
         let mut complete: Vec<(String, Vec<i32>, Binding)> = self.controller_bindings.iter().filter_map(|(chord, binding)| {
             let codes = chord_codes(chord)?;
@@ -902,6 +934,14 @@ mod tests {
         assert_eq!(Advanced::parse(r#"{"touch_bindings":{"96":[1,1]}}"#).unwrap().binding(96), None);
     }
     #[test]
+    fn stored_combinations_are_gone_and_nothing_is_resolved_for_them() {
+        let settings = Advanced::parse(r#"{"controller_bindings":{"96+97":"quick_save","98":"turbo"}}"#).unwrap();
+        // one left active from anywhere goes at once, keys down or not
+        let mut active = std::collections::BTreeSet::from(["96+97".to_string()]);
+        assert!(settings.resolve_chords(&[96, 97].into(), &mut active).is_empty());
+        assert!(active.is_empty());
+    }
+    #[test]
     fn slow_motion_speed_defaults_and_clamps() {
         let of = |json: &str| Advanced::parse(json).unwrap().slow_motion_speed;
         assert!(!Advanced::parse("{}").unwrap().resume_state && Advanced::parse(r#"{"resume_state":true}"#).unwrap().resume_state);
@@ -968,6 +1008,9 @@ mod tests {
         assert!(running.apply_live(r#"{"controller_bindings":{}}"#) && running.controller_bindings.is_empty());
         let settings = Advanced::parse("{}").unwrap();
         assert!(!settings.late_screens && !settings.native_mods);
+        // Java's Auto, On or Off comes as true or false; never the words
+        assert!(!settings.dual_display && Advanced::parse(r#"{"dual_display":true}"#).unwrap().dual_display);
+        assert!(Advanced::parse(r#"{"dual_display":"auto"}"#).is_err());
         let enabled = Advanced::parse(r#"{"late_screens":true,"native_mods":true}"#).unwrap();
         assert!(enabled.late_screens && enabled.native_mods);
         assert!(!settings.performance_hints_helpers && !settings.performance_hints_tight);
@@ -991,6 +1034,8 @@ mod tests {
         assert!(Advanced::parse(r#"{"run_ahead":true}"#).unwrap().run_ahead);
         assert!(Advanced::parse(r#"{"request_wait_idle":true}"#).unwrap().request_wait_idle);
         assert!(!settings.short_vsync_queue);
+        assert!(!settings.background_state_save);
+        assert!(Advanced::parse(r#"{"background_state_save":true}"#).unwrap().background_state_save);
         assert!(Advanced::parse(r#"{"short_vsync_queue":true}"#).unwrap().short_vsync_queue);
         assert!(!Advanced::parse(r#"{"audio_queue_managed":false}"#).unwrap().audio_queue_managed);
         let options = settings.renderer_options();
@@ -1001,6 +1046,8 @@ mod tests {
         assert!(!cold.warm_vertex_programs && !cold.warm_pipelines);
         assert!(!settings.warm_before_start);
         assert!(Advanced::parse(r#"{"warm_before_start":true}"#).unwrap().warm_before_start);
+        assert!(!settings.ready_fallbacks);
+        assert!(Advanced::parse(r#"{"ready_fallbacks":true}"#).unwrap().ready_fallbacks);
         assert!(options.shade_ahead);
         assert!(!Advanced::parse(r#"{"shade_ahead":false}"#).unwrap().renderer_options().shade_ahead);
         assert!(options.kept_arrays && options.tile_passes);
@@ -1009,6 +1056,8 @@ mod tests {
         assert!(!settings.dump_textures && Advanced::parse(r#"{"dump_textures":true}"#).unwrap().dump_textures);
         let off = Advanced::parse(r#"{"pooled_uploads":false,"upload_size_budget":false,"threaded_picture_copy":false,"fast_texture_decode":false}"#).unwrap().renderer_options();
         assert!(!off.pooled_uploads && !off.upload_size_budget && !off.threaded_picture_copy && !off.fast_texture_decode);
+        assert!(!options.pooled_textures && Advanced::parse(r#"{"pooled_textures":true}"#).unwrap().renderer_options().pooled_textures);
+        assert!(settings.helper_threads_give_way && !Advanced::parse(r#"{"helper_threads_give_way":false}"#).unwrap().helper_threads_give_way);
     }
     #[test]
     fn speed_limit_defaults_clamps_and_scales_emulation_only() {
@@ -1053,6 +1102,13 @@ mod tests {
         );
         assert!(Advanced::parse(r#"{"layout":"fake"}"#).is_err());
         assert!(Advanced::parse(r#"{"volume":"loud"}"#).is_err());
+    }
+    #[test]
+    fn the_overload_switches_are_off_unless_chosen() {
+        let off = Advanced::default();
+        assert!(!off.refill_vsync_queue && !off.rest_added_pictures);
+        let on = Advanced::parse(r#"{"refill_vsync_queue":true,"rest_added_pictures":true}"#).unwrap();
+        assert!(on.refill_vsync_queue && on.rest_added_pictures);
     }
     #[test]
     fn field_of_view_defaults_and_clamps() {
@@ -1258,5 +1314,15 @@ mod tests {
             let settings = Advanced::parse(&format!(r#"{{"rewind":true,"rewind_seconds":{asked}}}"#)).unwrap();
             assert_eq!((settings.rewind, settings.rewind_seconds), (true, kept));
         }
+    }
+    #[test]
+    fn the_sound_output_is_kept_open_by_default() {
+        assert!(Advanced::parse("{}").unwrap().keep_audio_stream);
+        assert!(!Advanced::parse(r#"{"keep_audio_stream":false}"#).unwrap().keep_audio_stream);
+    }
+    #[test]
+    fn read_ahead_is_off_until_asked_for() {
+        assert!(!Advanced::parse("{}").unwrap().read_ahead);
+        assert!(Advanced::parse(r#"{"read_ahead":true}"#).unwrap().read_ahead);
     }
 }

@@ -541,7 +541,16 @@ fn store(cpu: &Cpu, ctx: &mut Context) {
 impl Library {
     /// a library 3dsrecomp built.
     pub fn open(path: &Path) -> Result<Library, String> {
-        recomp_abi::Library::open(path).map(Library::new)
+        let library = recomp_abi::Library::open(path).map(Library::new)?;
+        // its pages are otherwise read one fault at a time, as the game first
+        // runs each part, reading the file through puts them in the page cache
+        if zakuro_fs::READ_AHEAD.load(std::sync::atomic::Ordering::Relaxed) {
+            let path = path.to_path_buf();
+            let _ = std::thread::Builder::new().name("code-read-ahead".into()).spawn(move || {
+                let _ = std::fs::File::open(path).and_then(|mut file| std::io::copy(&mut file, &mut std::io::sink()));
+            });
+        }
+        Ok(library)
     }
 
     /// the code linked into the program.

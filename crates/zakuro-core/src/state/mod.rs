@@ -99,6 +99,24 @@ impl System {
         self.write_state()
     }
 
+    /// save_state, with most of the work left for another thread: memory is
+    /// copied as it is now, 135 MB of an Old 3DS and 266 MB of a New one,
+    /// and what is given packs the copy.
+    pub fn save_state_later(&mut self) -> Result<impl FnOnce() -> Vec<u8> + Send + 'static, String> {
+        if self.plays_clip() {
+            return Err("a clip is playing".into());
+        }
+        self.discard_prediction()?;
+        let start = Instant::now();
+        let console = self.write_console()?;
+        let written = start.elapsed();
+        let phys = &self.memory.phys;
+        let memories = [&phys.fcram, &phys.vram, &phys.dsp_ram, &phys.axi_wram].map(|memory| copied(memory));
+        log::info!("state: held the game for {:.1} ms, of which {:.1} ms copying memory", start.elapsed().as_secs_f64() * 1000.0, (start.elapsed() - written).as_secs_f64() * 1000.0);
+        let program_id = self.kernel.program_id;
+        Ok(move || state_file(program_id, &console, [&memories[0], &memories[1], &memories[2], &memories[3]]))
+    }
+
     pub(crate) fn write_state(&mut self) -> Result<Vec<u8>, String> {
         self.discard_prediction()?;
         let console = self.write_console()?;
@@ -340,6 +358,24 @@ impl System {
     }
 }
 
+/// a copy of a memory, made by a few threads at once: most of it is the host
+/// making room for the new pages.
+fn copied(memory: &[u8]) -> Vec<u8> {
+    const PART: usize = 32 << 20;
+    let mut copy = vec![0; memory.len()];
+    std::thread::scope(|scope| {
+        let mut parts = copy.chunks_mut(PART).zip(memory.chunks(PART));
+        let own = parts.next();
+        for (into, from) in parts {
+            scope.spawn(move || into.copy_from_slice(from));
+        }
+        if let Some((into, from)) = own {
+            into.copy_from_slice(from);
+        }
+    });
+    copy
+}
+
 /// a saved state's file, of what write_console gave and the memories.
 pub(crate) fn state_file(program_id: u64, console: &[u8], memories: [&[u8]; 4]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -502,6 +538,63 @@ mod tests {
         assert_eq!(system.cpu.regs[3], 7);
         assert_eq!(system.kernel.resolve(handle), Some(event));
         assert_eq!(system.frames, 600);
+    }
+
+    /// what runs between asking for a state and packing it is not in it.
+    #[test]
+    fn a_state_packed_later_is_of_the_moment_it_was_asked_for() {
+        let mut system = busy();
+        // across the parts the copy is made in
+        for at in (0..system.memory.phys.fcram.len()).step_by(0x10_0001) {
+            system.memory.phys.fcram[at] = at as u8 | 1;
+        }
+        system.memory.phys.vram[5] = 5;
+        system.cpu.regs[3] = 7;
+        system.frames = 600;
+        let at_once = system.save_state().unwrap();
+        let pack = system.save_state_later().unwrap();
+        system.memory.phys.fcram.fill(9);
+        system.memory.phys.vram.fill(9);
+        system.cpu.regs[3] = 9;
+        system.frames = 900;
+        let later = std::thread::spawn(pack).join().unwrap();
+        assert!(later == at_once);
+        system.load_state(&later).unwrap();
+        assert_eq!((system.cpu.regs[3], system.frames, system.memory.phys.vram[5]), (7, 600, 5));
+        assert_eq!(system.memory.phys.fcram[0x10_0001], 1);
+    }
+
+    /// the copy the game waits for and the packing it does not:
+    /// cargo test --release -p zakuro-core --lib pack_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn pack_bench() {
+        use std::time::Instant;
+        // a memory like a game's: a third empty, a third repeating, a third noise
+        let mut memory = vec![0u8; 135 << 20];
+        let third = memory.len() / 3;
+        let mut seed = 1u64;
+        for (i, word) in memory[third..].chunks_exact_mut(8).enumerate() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let value = if i * 8 < third { (i as u64 / 6) & 0xFFFF_00FF } else { seed ^ seed >> 29 };
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        let time = |name: &str, work: &dyn Fn() -> Vec<u8>| {
+            let mut best = f64::MAX;
+            let mut size = 0;
+            for _ in 0..8 {
+                let start = Instant::now();
+                size = std::hint::black_box(work()).len();
+                best = best.min(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            println!("{name:10} {best:7.1} ms {size:10} bytes");
+        };
+        time("to_vec", &|| memory.to_vec());
+        time("copied", &|| super::copied(&memory));
+        time("lz4", &|| lz4_flex::compress_prepend_size(&memory));
+        let packed = lz4_flex::compress_prepend_size(&memory);
+        time("unpack", &|| lz4_flex::decompress_size_prepended(&packed).unwrap());
+        assert!(lz4_flex::decompress_size_prepended(&packed).unwrap() == memory);
     }
 
     /// an enhancement on when a state was saved and off when it is loaded,

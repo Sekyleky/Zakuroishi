@@ -362,7 +362,7 @@ struct Binding {
 const WAIT: Duration = Duration::from_secs(5);
 /// what the help line says while it waits.
 const BIND_KEY: &str = "Press a button or move a stick. B to cancel.";
-const BIND_COMBO: &str = "Hold the combo, then release. B to cancel.";
+const BIND_COMBO: &str = "Press one button, then let go. B to cancel.";
 const CODE_HELP: &str = if cfg!(target_os = "android") { "Patches game code. Rebuild the game to apply." } else { "Patches game code. Rebuild on the PC to apply." };
 
 /// whether a field does anything on this handheld: touch controls where a
@@ -1746,7 +1746,7 @@ impl Menu {
                     _ => None,
                 });
                 let (key, mapped) = key?;
-                Some(format!("{} is mapped to {} here. Use it in a combo.", input::name(key)?, MAPPED[mapped].1))
+                Some(format!("{} is mapped to {} here. Pick another button.", input::name(key)?, MAPPED[mapped].1))
             }
             _ => None,
         }
@@ -1840,7 +1840,7 @@ impl Menu {
             } else if let Some(binding) = self.binding.as_ref().filter(|_| selected) {
                 let ask = match binding.field {
                     Field::Shortcut(_) if !binding.most.is_empty() => format!("{}...", input::combo_name(&binding.most)),
-                    Field::Shortcut(_) => "Hold the combo, then release".into(),
+                    Field::Shortcut(_) => "Press a button".into(),
                     _ => format!("Press a button for {name}"),
                 };
                 canvas.text(BIG, &ask, x0 + 22.0, y, rgba(WARNING, 255), false);
@@ -1900,7 +1900,7 @@ impl Menu {
 /// the screen a start shows while it builds the shaders the game's list
 /// and the kit's precache list hold, how many of how many and about how
 /// long is left, before the game itself.
-pub fn preparing(canvas: &mut Canvas, (width, height): (u32, u32), done: usize, total: usize, remaining: Option<std::time::Duration>) {
+pub fn preparing(canvas: &mut Canvas, (width, height): (u32, u32), done: usize, total: usize, remaining: Option<std::time::Duration>, skipped: bool) {
     let (width, height) = (width as f32, height as f32);
     let centred = |canvas: &mut Canvas, size: usize, text: &str, y: f32, color: [u8; 3]| canvas.text(size, text, (width - canvas.measure(size, text)) / 2.0, y, rgba(color, 255), false);
     centred(canvas, BIG, "Preparing shaders", height / 2.0 - 40.0, TEXT);
@@ -1914,7 +1914,8 @@ pub fn preparing(canvas: &mut Canvas, (width, height): (u32, u32), done: usize, 
     };
     centred(canvas, SMALL, &count, top + 22.0, DIM);
     centred(canvas, SMALL, "Only on first launch, or when the game needs new ones", top + 44.0, DIM);
-    centred(canvas, SMALL, "Press B to skip, the rest build while you play", top + 80.0, TEXT);
+    let hint = if skipped { "Starting once the basic shaders are ready" } else { "Press B to skip, the rest build while you play" };
+    centred(canvas, SMALL, hint, top + 80.0, TEXT);
 }
 
 /// what the bottom corners show while the game runs: the frame rate and the
@@ -2229,11 +2230,12 @@ mod tests {
 
     /// every page but the paused one opens from its parent, from one entry,
     /// and back from it lands on that entry. the cheats typed in come up
-    /// from the keyboard.
+    /// from the keyboard, and nothing opens Multiplayer: this app has no
+    /// rooms in this mode.
     #[test]
     fn every_page_opens_from_its_parent_and_goes_back() {
         let (settings, profile) = (Settings::default(), Profile::default());
-        for page in PAGES.into_iter().skip(1).filter(|&page| page != Page::Adding) {
+        for page in PAGES.into_iter().skip(1).filter(|&page| page != Page::Adding && page != Page::Multiplayer) {
             let opened = every(page.parent(), &profile, &settings).into_iter().flat_map(|(_, fields)| fields).filter(|&field| field == Field::Open(page)).count();
             assert_eq!(opened, 1, "{page:?}");
             if page.parent() != Page::Main {
@@ -2591,8 +2593,8 @@ mod tests {
         assert_eq!(menu.row(Field::Map(1), &settings, &game, &profile), ("3DS B".into(), "B".into(), true));
     }
 
-    /// a shortcut binds the most keys held together once they are let go;
-    /// B alone cancels, and the menu's combos stay its own.
+    /// a shortcut binds one button once it is let go, two at once none; B
+    /// alone cancels, and the menu's button stays its own.
     #[test]
     fn a_shortcut_binds_by_holding_it() {
         let (mut settings, mut game, profile) = (Settings::default(), GameSettings::default(), Profile::default());
@@ -2604,12 +2606,10 @@ mod tests {
             menu.input(&keys.iter().copied().collect(), &mut settings, &mut game, &profile)
         };
         hold(&[input::SELECT], &mut menu);
-        hold(&[input::SELECT, input::R1], &mut menu);
-        hold(&[input::R1], &mut menu);
         assert!(menu.binding());
         assert!(matches!(hold(&[], &mut menu), Action::Changed));
         assert!(!menu.binding());
-        assert_eq!(settings.shortcuts.get("Swap"), Some(&vec!["Select+R1".to_owned()]));
+        assert_eq!(settings.shortcuts.get("Swap"), Some(&vec!["Select".to_owned()]));
         press(&mut menu, A, &mut settings, &mut game, &profile);
         press(&mut menu, B, &mut settings, &mut game, &profile);
         assert_eq!((settings.shortcuts.get("Swap").map(Vec::len), menu.binding()), (Some(1), false));
@@ -2618,15 +2618,15 @@ mod tests {
             let _one = PICKER.lock().unwrap_or_else(PoisonError::into_inner);
             menu.input(&keys.iter().copied().collect(), &mut settings, &mut game, &profile);
         }
-        assert_eq!(settings.shortcuts.get("Swap"), Some(&vec!["Select+R1".to_owned()]));
+        assert_eq!(settings.shortcuts.get("Swap"), Some(&vec!["Select".to_owned()]));
         assert!(menu.said.is_some());
         press(&mut menu, X, &mut settings, &mut game, &profile);
         assert_eq!(menu.row(Field::Shortcut(2), &settings, &game, &profile), ("Swap screens".into(), "Off".into(), false));
         press(&mut menu, X, &mut settings, &mut game, &profile);
-        assert_eq!(menu.row(Field::Shortcut(2), &settings, &game, &profile), ("Swap screens".into(), "FN+L1, L3+L1, L2".into(), true));
+        assert_eq!(menu.row(Field::Shortcut(2), &settings, &game, &profile), ("Swap screens".into(), "L2".into(), true));
         select(&mut menu, Field::Shortcut(0), &profile);
         press(&mut menu, X, &mut settings, &mut game, &profile);
-        assert_eq!(menu.row(Field::Shortcut(0), &settings, &game, &profile).1, "FN, L3+R2");
+        assert_eq!(menu.row(Field::Shortcut(0), &settings, &game, &profile).1, "FN");
     }
 
     /// what the help line says while a row waits, and of a key that is two

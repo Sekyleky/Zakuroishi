@@ -177,7 +177,11 @@ impl SavedFile<'_> {
     pub fn open(self, (images, layers): Images) -> Option<OpenFile> {
         let backing = match self.backing {
             SavedBacking::RomImage { image, offset, size } => FileBacking::RomImage { image: images.get(image as usize)?.clone(), offset, size },
-            SavedBacking::Host(path) => FileBacking::Host(path),
+            SavedBacking::Host(path) => {
+                // a kept spot can carry a write no run has synced yet
+                host_archive::wrote(&path);
+                FileBacking::Host(path)
+            }
             SavedBacking::Memory(bytes) => FileBacking::Memory(bytes.into_owned()),
             SavedBacking::Layered { layered, image } => {
                 FileBacking::Layered(layers.get(layered as usize)?.clone(), images.get(image as usize)?.clone())
@@ -401,6 +405,7 @@ fn make_mii_database(archive: &HostArchive, name: &str) -> Result<(), ResultCode
     if !empty {
         return Ok(());
     }
+    host_archive::wrote(&file);
     std::fs::write(file, super::mii_selector::database(name)).map_err(|_| errors::FS_NOT_FORMATTED)
 }
 
@@ -416,6 +421,7 @@ fn make_play_coins(archive: &HostArchive) -> Result<(), ResultCode> {
     coins.extend_from_slice(&2014u16.to_le_bytes());
     coins.extend_from_slice(&[12, 29]);
     let file = archive.resolve("gamecoin.dat")?;
+    host_archive::wrote(&file);
     std::fs::write(file, coins).map_err(|_| errors::FS_NOT_FORMATTED)
 }
 
@@ -1359,6 +1365,7 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
                 log::warn!("fs: read past the end of the ROM image");
                 return 0;
             };
+            image.will_need(start, count);
             system.write_from_service(dest, slice);
             count as u32
         }
@@ -1527,6 +1534,25 @@ mod tests {
         HostArchive::save_data(&dir, 0x0004_0000_0011_3200).format(FormatInfo::default()).unwrap();
         assert_eq!(open(&mut system), 0);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// files written other than by the title's own calls, and those open in
+    /// a kept spot, are synced when it closes them.
+    #[test]
+    fn made_and_restored_files_are_still_to_be_synced() {
+        let dir = std::env::temp_dir().join(format!("zakuro-made-files-{}", std::process::id()));
+        let archive = HostArchive::ext_data(&dir, PLAY_COINS as u64, true);
+        make_play_coins(&archive).unwrap();
+        make_mii_database(&archive, "Player").unwrap();
+        let coins = archive.resolve("gamecoin.dat").unwrap();
+        assert!(host_archive::flush(&coins));
+        assert!(host_archive::flush(&archive.resolve("CFL_DB.dat").unwrap()));
+
+        assert!(!host_archive::flush(&coins));
+        let open = OpenFile { path: "/gamecoin.dat".into(), backing: FileBacking::Host(coins.clone()) };
+        open.save((&[], &[])).unwrap().open((&[], &[])).unwrap();
+        assert!(host_archive::flush(&coins));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

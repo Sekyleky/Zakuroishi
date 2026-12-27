@@ -300,7 +300,7 @@ fn halved(texels: &[[u8; 4]], width: usize) -> Vec<[u8; 4]> {
 pub(crate) fn spawn(job: impl FnOnce() + Send + 'static) -> bool {
     static UPSCALER: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     let pool = UPSCALER.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new().num_threads(1).thread_name(|_| "texture upscale".into()).start_handler(|_| give_way()).build().ok()
+        rayon::ThreadPoolBuilder::new().num_threads(1).thread_name(|_| "texture upscale".into()).start_handler(|_| { crate::threads::any_core(); give_way() }).build().ok()
     });
     pool.as_ref().map(|pool| pool.spawn_fifo(job)).is_some()
 }

@@ -1,4 +1,5 @@
 use crate::audio_queue::{enqueue_shared, Queue as Managed, Stretch};
+use crate::output::Output;
 use ndk::audio::{
     AudioCallbackResult, AudioDirection, AudioFormat, AudioPerformanceMode, AudioStream,
     AudioInputPreset, AudioStreamBuilder, AudioStreamDataCallback, AudioUsage,
@@ -131,14 +132,15 @@ impl Audio {
             disconnected,
         })
     }
-    pub fn push(&self, frames: &[[i16; 2]], volume: f32) {
+    /// speed: what the game runs at in percent, 0 as fast as it can.
+    pub fn push(&self, frames: &[[i16; 2]], volume: f32, speed: i32) {
         match &self.shared {
             Shared::Managed(queue, stretch, samples) => {
                 let scale = volume / 32768.0;
                 let mut samples = samples.borrow_mut();
                 samples.clear();
                 samples.extend(frames.iter().map(|s| s.map(|v| f32::from(v) * scale)));
-                enqueue_shared(queue, &mut stretch.borrow_mut(), &samples);
+                enqueue_shared(queue, &mut stretch.borrow_mut(), &samples, speed);
             }
             Shared::Legacy(queue) => {
                 if let Ok(mut queue) = queue.lock() {
@@ -167,8 +169,35 @@ impl Audio {
         };
         (len as f64 * 1000.0 / zakuro_core::AUDIO_SAMPLE_RATE, underruns)
     }
-    pub fn disconnected(&self) -> bool {
+    fn disconnected(&self) -> bool {
         self.disconnected.load(Ordering::Relaxed)
+    }
+}
+impl Output for Audio {
+    fn pause(&self) -> bool {
+        self.stream.request_pause().inspect_err(|e| log::warn!("AAudio pause: {e}")).is_ok()
+    }
+    fn start(&self) -> bool {
+        self.stream.request_start().inspect_err(|e| log::warn!("AAudio start: {e}")).is_ok()
+    }
+    fn lost(&self) -> bool {
+        self.disconnected()
+    }
+    fn clear(&self) {
+        match &self.shared {
+            Shared::Managed(queue, stretch, _) => {
+                if let Ok(mut queue) = queue.lock() {
+                    queue.clear();
+                }
+                stretch.borrow_mut().clear();
+            }
+            Shared::Legacy(queue) => {
+                if let Ok(mut queue) = queue.lock() {
+                    queue.frames.clear();
+                    queue.fraction = 0.0;
+                }
+            }
+        }
     }
 }
 impl Drop for Audio {

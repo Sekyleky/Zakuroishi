@@ -2151,7 +2151,7 @@ impl Egl {
                     return Err(sdl_failure(get_error, "could not configure an OpenGL ES 3.1 context"));
                 }
             }
-            window.window = create_window(c"Pocket Native".as_ptr(), SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 640, 480, SDL_WINDOW_OPENGL_FULLSCREEN);
+            window.window = create_window(c"Zakuroishi".as_ptr(), SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 640, 480, SDL_WINDOW_OPENGL_FULLSCREEN);
             if window.window.is_null() {
                 return Err(sdl_failure(get_error, "could not create the Wayland window"));
             }

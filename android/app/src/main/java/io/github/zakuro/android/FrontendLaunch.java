@@ -117,7 +117,10 @@ public final class FrontendLaunch extends Activity {
                 }
             } else throw new IOException("Use a content URI or Zakuroishi game link");
             if(request.getBooleanExtra("stale",false)) stale(id);
-            else if(request.getBooleanExtra("again",false)) again(id,30); else start(id);
+            else if(request.getBooleanExtra("again",false)) again(id,30);
+            // as the library: a build's compile threads would contend with the game
+            else if(BuildService.running()) { android.widget.Toast.makeText(this,"A game build is running. Wait for it to finish.",android.widget.Toast.LENGTH_LONG).show(); finish(); }
+            else start(id);
         } catch(Exception e) { fail(e); }
     }
 }

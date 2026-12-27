@@ -52,6 +52,15 @@ final class GameLaunch {
                 })
                 .setOnDismissListener(d -> { if (resume[0] != null) start.accept(resume[0]); else { QuickResume.starting(null); cancel.run(); } }).show();
     }
+    /** Above this much save data the native side keeps no spot (MOST_KEPT_SAVES in zakuro-core's clip.rs). */
+    static final long MOST_KEPT_SAVES = 512L << 20;
+    /** What leaving a game costs, for the question before it. kept: a spot is asked for; saving: the game may still be writing its save. */
+    static String leaving(boolean kept, long saveBytes, boolean saving, String lost) {
+        kept &= saveBytes <= MOST_KEPT_SAVES;
+        if (saving) return "The game is still saving. " + (kept ? "Your spot is kept: resume it next time so that the save can finish."
+                : "Leaving now can damage the in-game save. Choose Cancel and let the game run for a moment first.");
+        return kept ? "Your spot is kept, so you can continue next time. Saving inside the game is still the safe way." : lost;
+    }
     /** Puts askResume's answer into the game's intent. */
     static Intent resume(Intent game, Boolean answer) {
         return answer == null ? game.putExtra("resume_if_kept", true) : game.putExtra("resume", (boolean) answer);
@@ -155,7 +164,8 @@ final class GameLaunch {
         if (DeviceSpecs.slow(context)) intent.putExtra("weak", "1"); // the engine's light profile, else it judges the device itself
         return intent.putExtra("rom", new File(version, "game/game.3ds").getAbsolutePath()).putExtra("code", code.getAbsolutePath())
                 .putExtra("root", new File(version, "data").getAbsolutePath()).putExtra("data", data.getAbsolutePath())
-                .putExtra("hooks", context.getApplicationInfo().nativeLibraryDir).putExtra("orientation", String.valueOf(settings.values.get("orientation")));
+                .putExtra("hooks", context.getApplicationInfo().nativeLibraryDir).putExtra("orientation", String.valueOf(settings.values.get("orientation")))
+                .putExtra("second_screen", String.valueOf(settings.values.get("dual_display")));
     }
     /**
      * This install's console number, made once and kept, as the desktop does: in a room, consoles tell each other apart by it.

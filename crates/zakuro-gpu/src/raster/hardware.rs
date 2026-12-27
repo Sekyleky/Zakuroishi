@@ -556,6 +556,13 @@ fn uncarve(free: &mut Vec<(u64, u64)>, at: u64, size: u64) {
     }
 }
 
+/// whether a block may go: nothing is carved from it, nor from another of
+/// its kind, which stays for the next picture, as making one holds up a frame.
+fn surplus(heap: &[HeapBlock], index: usize) -> bool {
+    let empty = |block: &HeapBlock| block.kind == heap[index].kind && block.free == [(0, block.size)];
+    empty(&heap[index]) && heap.iter().filter(|block| empty(block)).count() > 1
+}
+
 /// a picture whose texels are being copied to staging memory on another
 /// thread, to be uploaded from there once done.
 struct Copying {
@@ -626,6 +633,8 @@ struct Surface {
     watch: Option<u64>,
     /// the image is known to match guest memory in this batch.
     checked: bool,
+    /// the rows of memory it matches, while it is checked.
+    checked_rows: (u32, u32),
     /// the rows drawn into since guest memory last got the image, rows of
     /// memory from the buffer's start, whole rows of tiles.
     dirty: Option<(u32, u32)>,
@@ -1068,6 +1077,25 @@ fn newest(surface: &Surface, (start, end): (u32, u32)) -> (bool, u32) {
     (surface.dirty.is_some_and(|(from, to)| from < end && start < to), surface.height)
 }
 
+/// the surface a screen of some rows at an address is shown from, of those
+/// with room for it. a title can change a transfer's height and keep its
+/// address, the older buffer is still there then, so one the GPU drew these
+/// rows of goes first, else one that holds what guest memory does.
+fn shown_from<'a>(holding: impl Iterator<Item = (usize, &'a Surface)>, addr: u32, height: u32, guest: &[u8]) -> Option<usize> {
+    let mut kept = None;
+    for (index, s) in holding {
+        let first = (addr - s.addr) / s.row_bytes();
+        if newest(s, (first, first + height)).0 {
+            return Some(index);
+        }
+        let shown = (first * s.row_bytes()) as usize..((first + height) * s.row_bytes()) as usize;
+        if kept.is_none() && s.shadows(shown, guest) {
+            kept = Some(index);
+        }
+    }
+    kept
+}
+
 /// the rows of memory of a tiled surface a fill covers, when it covers some
 /// of its rows of tiles whole but not all of them.
 fn rows_filled(surface: &Surface, addr: u32, len: u32) -> Option<(u32, u32)> {
@@ -1078,6 +1106,20 @@ fn rows_filled(surface: &Surface, addr: u32, len: u32) -> Option<(u32, u32)> {
     let whole = |offset: u64| offset.is_multiple_of(row * 8);
     let partial = start > 0 || end < surface.size() as u64;
     (surface.tiled && end > start && partial && whole(start) && whole(end)).then(|| ((start / row) as u32, (end / row) as u32))
+}
+
+/// whether rows lie inside others.
+fn within((from, to): (u32, u32), (start, end): (u32, u32)) -> bool {
+    from <= start && end <= to
+}
+
+/// the rows checked once more of them were, one span, which leaves out the
+/// earlier ones rather than take in rows between the two nobody checked.
+fn joined(known: Option<(u32, u32)>, (start, end): (u32, u32)) -> (u32, u32) {
+    match known {
+        Some((from, to)) if from <= end && start <= to => (from.min(start), to.max(end)),
+        _ => (start, end),
+    }
 }
 
 /// the rows of a span left once other rows are taken out of it, which can
@@ -1454,6 +1496,16 @@ impl Filtering {
         Filtering { magnify: false, minify: false, between: false, s: Wrap::ClampToEdge, t: Wrap::ClampToEdge, levels: (0, 0), bias: 0, anisotropic: false };
 }
 
+/// runs a picture's copy on a thread of its own rather than rayon's, which
+/// the draws shade their vertices on and would wait for.
+fn copy_apart(job: impl FnOnce() + Send + 'static) {
+    static COPIER: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    match COPIER.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(1).thread_name(|_| "picture copy".into()).build().ok()) {
+        Some(pool) => pool.spawn(job),
+        None => rayon::spawn(job),
+    }
+}
+
 /// how long a refresh spends uploading texture pack pictures, and how many
 /// bytes of them it uploads, past the first picture, so that a scene's
 /// pictures coming in at once are spread over a few frames rather than hold
@@ -1485,6 +1537,20 @@ const UPSCALING_MOST: usize = 16;
 /// of their own, which takes a while to make.
 const RING_PICTURE: u64 = 4 << 20;
 
+/// images nothing draws with any more that go in one batch, as each takes
+/// the driver a while and a scene left behind leaves hundreds at once.
+const LET_GO: usize = 8;
+
+/// how many of the stale images go now, of room for so many: a share of a
+/// long line of them goes past that, so that it can't grow without end.
+fn going(stale: usize, room: usize) -> usize {
+    let now = stale.min(room.max(stale / 64));
+    if now < stale {
+        crate::tally(2, 1);
+    }
+    now
+}
+
 /// batches a picture goes unused before it goes to make room for others,
 /// when they take most of the room they may, otherwise they stay.
 const REPLACED_IDLE: u64 = 60;
@@ -1510,6 +1576,13 @@ struct PipelineKey {
     /// the fragment shader's specialization constants, what decides its
     /// shape, the combiners, the units, lighting, the alpha test, depth.
     fragment: [u32; FRAGMENT_CONSTANTS],
+}
+
+impl PipelineKey {
+    /// whether it runs the generic fragment shader.
+    fn is_generic(&self) -> bool {
+        self.fragment[FRAGMENT_CONSTANTS - 1] != 0
+    }
 }
 
 /// the fragment shader's specialization constants, as raster.frag numbers
@@ -1731,7 +1804,7 @@ impl Compiler {
                 let (jobs, sent, device, kept) = (queue.clone(), sent.clone(), device.clone(), kept.clone());
                 thread::Builder::new()
                     .name("shader compiler".into())
-                    .spawn(move || compile(&jobs, &sent, &device, cache, kept.as_deref(), layout, fragments, dynamic, depth_format))
+                    .spawn(move || { crate::threads::give_way(); compile(&jobs, &sent, &device, cache, kept.as_deref(), layout, fragments, dynamic, depth_format) })
                     .ok()
             })
             .collect();
@@ -1745,6 +1818,7 @@ impl Compiler {
             return;
         }
         let (queue, ready) = &*self.queue;
+        crate::WARM_LEFT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         queue.lock().unwrap_or_else(PoisonError::into_inner).generic.push_back(job);
         ready.notify_one();
         self.outstanding += 1;
@@ -1752,7 +1826,8 @@ impl Compiler {
 
     /// queues the pipelines of earlier runs behind everything else, and
     /// has the keys kept from now on. their pipelines land in the map as
-    /// the others do, before the game asks for them.
+    /// the others do, before the game asks for them. the generic ones among
+    /// them are kept too, but went ahead through send_generic.
     fn warm(&mut self, keys: Vec<PipelineKey>, mut job: impl FnMut(PipelineKey) -> Job) {
         let (queue, ready) = &*self.queue;
         let mut waiting = queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1761,6 +1836,7 @@ impl Compiler {
         };
         *kept = keys.clone();
         waiting.keys_saved = keys.len();
+        let keys: Vec<PipelineKey> = keys.into_iter().filter(|key| !key.is_generic()).collect();
         if self.threads.is_empty() || keys.is_empty() {
             return;
         }
@@ -1813,11 +1889,14 @@ impl Compiler {
         waiting.generic.clear();
         waiting.compiles.clear();
         waiting.warm.clear();
-        crate::WARM_LEFT[1].store(0, std::sync::atomic::Ordering::Relaxed);
         ready.notify_all();
         drop(waiting);
         for thread in self.threads.drain(..) {
             let _ = thread.join();
+        }
+        // after the threads, which count down the jobs they were on
+        for left in &crate::WARM_LEFT[1..] {
+            left.store(0, std::sync::atomic::Ordering::Relaxed);
         }
         let made = self.made.try_iter().filter_map(|made| match made {
             Made::Compiled(_, Ok(pipeline)) => Some(pipeline),
@@ -1846,10 +1925,12 @@ fn compile(
     loop {
         let mut waiting = lock();
         let mut warmed = false;
+        let mut fallback;
         let job = loop {
             if waiting.stopped {
                 return;
             }
+            fallback = waiting.translations.is_empty() && !waiting.generic.is_empty();
             if let Some(job) =
                 waiting.translations.pop_front().or_else(|| waiting.generic.pop_front()).or_else(|| waiting.compiles.pop())
             {
@@ -1899,6 +1980,10 @@ fn compile(
         drop(waiting);
         if sent.send(made).is_err() {
             return;
+        }
+        // once a draw can take it in
+        if fallback && crate::WARM_LEFT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            log::info!("the fallback pipelines are made");
         }
     }
 }
@@ -2151,6 +2236,8 @@ pub struct Hardware {
     /// compare the two.
     generic: bool,
     compiler: Compiler,
+    /// what goes to crate::DRAW_PIPELINES.
+    waited: [u64; 4],
     /// whether the device does logic ops.
     logic_ops: bool,
     /// the state draws set as they go, and what sets it.
@@ -2221,6 +2308,8 @@ pub struct Hardware {
     /// the switches for pooled memory, the size budget and copying
     /// pictures on another thread.
     pooled_uploads: bool,
+    /// the same memory for the game's own textures.
+    pooled_textures: bool,
     upload_size_budget: bool,
     threaded_picture_copy: bool,
     /// the kept_arrays switch: off stages every array in the ring.
@@ -2475,6 +2564,7 @@ impl Hardware {
                 waits: cfg!(test) || crate::backend::renderer_options().map_or_else(|| std::env::var_os("ZAKURO_WAIT_FOR_SHADERS").is_some(), |options| options.wait_for_shaders),
                 generic: crate::backend::renderer_options().map_or_else(|| std::env::var_os("ZAKURO_GENERIC_SHADERS").is_some(), |options| options.generic_shaders),
                 compiler,
+                waited: [0; 4],
                 logic_ops,
                 dynamic,
                 blend_state,
@@ -2521,6 +2611,7 @@ impl Hardware {
                 replacing: (std::time::Duration::ZERO, 0),
                 staged: Vec::new(),
                 pooled_uploads: crate::backend::renderer_options().map_or(true, |options| options.pooled_uploads),
+                pooled_textures: crate::backend::renderer_options().is_some_and(|options| options.pooled_uploads && options.pooled_textures),
                 upload_size_budget: crate::backend::renderer_options().map_or(true, |options| options.upload_size_budget),
                 threaded_picture_copy: crate::backend::renderer_options().map_or(true, |options| options.threaded_picture_copy),
                 kept_arrays: crate::backend::renderer_options().map_or(true, |options| options.kept_arrays),
@@ -2593,23 +2684,13 @@ impl Hardware {
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                 vk::ImageAspectFlags::COLOR,
             )?;
-            // the generic pipelines, while the title starts. a draw that
-            // needs one before it is made makes it itself, as before
-            if dynamic.blend && !hardware.waits {
-                for key in generic_keys(hardware.shades) {
-                    let module = hardware.vertex_module(key.vertex);
-                    hardware.compiler.send_generic(Job::Compile(key, module));
-                }
+            for total in &crate::DRAW_PIPELINES {
+                total.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+            if !hardware.waits {
+                hardware.start_pipelines();
             }
             if let Some(path) = hardware.kept_pipelines.clone().filter(|_| !hardware.waits) {
-                if warms_pipelines() {
-                    let keys = read_keys(&keys_path(&path), dynamic);
-                    let modules = [hardware.vertex_shader, hardware.shade_shader];
-                    let shades = hardware.shades;
-                    // an interpreted key is of no use to a run that does not shade
-                    let keys = keys.into_iter().filter(|key| shades || key.vertex == VertexStage::Placed).collect();
-                    hardware.compiler.warm(keys, |key| Job::Compile(key, if key.vertex == VertexStage::Placed { modules[0] } else { modules[1] }));
-                }
                 if warms_programs() {
                     let programs = path.parent().and_then(std::path::Path::parent).zip(path.file_stem()).map(|(zakuro, title)| {
                         zakuro.join("programs").join(title).with_extension("bin")
@@ -2619,6 +2700,35 @@ impl Hardware {
             }
             Ok(hardware)
         }
+    }
+
+    /// has the compiler make the generic pipelines, while the title starts,
+    /// then those of earlier runs. a draw that needs a generic one before it
+    /// is made makes it itself. where the pipelines hold some of the blend
+    /// state there are too many generic ones to make them all, those that
+    /// earlier runs drew through are made instead.
+    fn start_pipelines(&mut self) {
+        let (dynamic, shades) = (self.dynamic, self.shades);
+        let mut keys = match &self.kept_pipelines {
+            Some(path) if warms_pipelines() => read_keys(&keys_path(path), dynamic),
+            _ => Vec::new(),
+        };
+        // an interpreted key is of no use to a run that does not shade
+        keys.retain(|key| shades || key.vertex == VertexStage::Placed);
+        let mut fallbacks = if dynamic.blend { generic_keys(shades) } else { Vec::new() };
+        for key in keys.iter().filter(|key| key.is_generic()) {
+            if !fallbacks.contains(key) {
+                fallbacks.push(*key);
+            }
+        }
+        log::info!("{} fallback pipelines are made at the start, dynamic blend {} logic op {}", fallbacks.len(), dynamic.blend, dynamic.logic_op);
+        crate::WARM_QUEUED[2].store(fallbacks.len(), std::sync::atomic::Ordering::Relaxed);
+        for key in fallbacks {
+            let module = self.vertex_module(key.vertex);
+            self.compiler.send_generic(Job::Compile(key, module));
+        }
+        let modules = [self.vertex_shader, self.shade_shader];
+        self.compiler.warm(keys, |key| Job::Compile(key, if key.vertex == VertexStage::Placed { modules[0] } else { modules[1] }));
     }
 
     /// the GPU it draws with.
@@ -2702,6 +2812,7 @@ impl Hardware {
             .enumerate()
             .position(|(i, t)| requirements.memory_type_bits & (1 << i) != 0 && t.property_flags.contains(flags))
             .ok_or("no memory type fits")?;
+        let start = std::time::Instant::now();
         // SAFETY: an allocation of a type the device reported
         let memory = unsafe {
             self.device.allocate_memory(
@@ -2710,6 +2821,8 @@ impl Hardware {
             )
         }
         .map_err(vk_error("allocate memory"))?;
+        crate::tally(5, 1);
+        crate::tally(6, start.elapsed().as_micros() as u64);
         Ok((memory, types[index].property_flags))
     }
 
@@ -2747,10 +2860,13 @@ impl Hardware {
                 return Ok((block.memory, at, true));
             }
         }
+        let start = std::time::Instant::now();
         // SAFETY: an allocation of a type the device reported
         let made = unsafe {
             self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(POOL_BLOCK).memory_type_index(index as u32), None)
         };
+        crate::tally(7, 1);
+        crate::tally(8, start.elapsed().as_micros() as u64);
         let Ok(memory) = made else {
             drop(heap);
             return self.allocate(requirements, flags).map(|(memory, _)| (memory, 0, false));
@@ -2762,14 +2878,15 @@ impl Hardware {
     }
 
     /// gives pooled memory back, and a block wholly free goes unless it is
-    /// the only one. ponytail: that one stays, 64 MB held for good.
+    /// the only such one. ponytail: that one stays, 64 MB held for good.
     fn pool_free(&self, memory: vk::DeviceMemory, at: u64, size: u64) {
         let mut heap = self.picture_heap.borrow_mut();
         let Some(index) = heap.iter().position(|block| block.memory == memory) else { return };
         uncarve(&mut heap[index].free, at, size);
-        if heap.len() > 1 && heap[index].free == [(0, heap[index].size)] {
+        if surplus(&heap, index) {
             // SAFETY: nothing is carved from it, and the GPU is done with what was
             unsafe { self.device.free_memory(memory, None) };
+            crate::tally(9, 1);
             heap.remove(index);
         }
     }
@@ -2785,6 +2902,7 @@ impl Hardware {
         aspect: vk::ImageAspectFlags,
         pooled: bool,
     ) -> Result<Image, String> {
+        debug_assert!(self.rendering.is_none(), "an image made inside a pass");
         // SAFETY: plain object creation on our device, and a barrier into
         // the command buffer being recorded
         unsafe {
@@ -2858,6 +2976,7 @@ impl Hardware {
     }
 
     fn destroy_image(&self, image: &Image) {
+        crate::tally(1, 1);
         // SAFETY: only called once the GPU is done with the image
         unsafe {
             self.device.destroy_image_view(image.view, None);
@@ -3345,6 +3464,8 @@ impl Hardware {
         {
             Some(index) => index,
             None => {
+                // making an image records a barrier, which can't go in a pass
+                self.end_passes();
                 let (format, usage, aspect) = surface_image(kind, self.depth_format);
                 let image = self.image(scaled(width, self.scale2), scaled(height, self.scale2), format, usage | self.occlusion_usage(kind), aspect)?;
                 let native = match self.scale2 {
@@ -3368,6 +3489,7 @@ impl Hardware {
                     pixel: None,
                     watch: None,
                     checked: false,
+                    checked_rows: (0, 0),
                     dirty: None,
                     guarded: None,
                     write_guarded: None,
@@ -3383,10 +3505,16 @@ impl Hardware {
                     twin_generation: 0,
                     twin_upright: None,
                 });
+                // none is ever let go, so the last line tells how many there are
+                if self.surfaces.len().is_multiple_of(10) {
+                    log::info!("drawing buffers: {} held, about {} MB", self.surfaces.len(), self.surface_bytes() >> 20);
+                }
                 self.surfaces.len() - 1
             }
         };
-        if self.surfaces[index].checked {
+        let asked = rows.unwrap_or((0, height));
+        let known = self.surfaces[index].checked.then_some(self.surfaces[index].checked_rows);
+        if known.is_some_and(|known| within(known, asked)) {
             return Ok(index);
         }
         // what another surface over the same memory drew has to reach guest
@@ -3442,8 +3570,23 @@ impl Hardware {
             // over it
             self.surfaces[index].watch = memory.watch(addr, size);
         }
+        // a flush above can have dropped what was checked before
+        let known = known.filter(|_| self.surfaces[index].checked);
         self.surfaces[index].checked = true;
+        self.surfaces[index].checked_rows = joined(known, asked);
         Ok(index)
+    }
+
+    /// about the memory the surfaces' images and shadows take.
+    fn surface_bytes(&self) -> u64 {
+        let pixels = |s: &Surface, scale2: u32| u64::from(scaled(s.width, scale2)) * u64::from(scaled(s.height, scale2)) * 4;
+        self.surfaces
+            .iter()
+            .map(|s| {
+                let big = 1 + s.twin.is_some() as u64 + s.upright.is_some() as u64 + s.twin_upright.is_some() as u64;
+                big * pixels(s, self.scale2) + s.native.is_some() as u64 * pixels(s, 2) + s.shadow.capacity() as u64
+            })
+            .sum()
     }
 
     /// the GPU drew rows of a surface, which other surfaces over the same
@@ -3466,6 +3609,11 @@ impl Hardware {
     /// starts the next emulated refresh's texture upload budget.
     pub(crate) fn refresh_done(&mut self) {
         self.replacing = (std::time::Duration::ZERO, 0);
+        // every half a minute or so, for sessions without a hitch line
+        static REFRESHES: AtomicU32 = AtomicU32::new(0);
+        if REFRESHES.fetch_add(1, Ordering::Relaxed) % 1800 == 1799 {
+            log::info!("texture work {}", crate::texture_work());
+        }
     }
 
     /// whether draws go into twins.
@@ -3705,15 +3853,19 @@ impl Hardware {
         let _timed = crate::timed(3);
         self.mark(Work::Upload, false);
         self.end_passes();
-        let image = self.image_levels(
+        let image = self.image_in(
             bound.width,
             bound.height,
             bound.levels,
             COLOR_FORMAT,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
             vk::ImageAspectFlags::COLOR,
+            self.pooled_textures,
         )?;
+        crate::tally(0, 1);
         let size = bound.texels.len() as u64 * 4;
+        crate::count(1, 1);
+        crate::count(2, size);
         let offset = self.stage(size, 16)?;
         let staging = self.ring(offset, size);
         for (out, texel) in staging.as_chunks_mut::<4>().0.iter_mut().zip(bound.texels.iter()) {
@@ -3781,6 +3933,11 @@ impl Hardware {
             if !copy.done.load(Ordering::Acquire) {
                 return None;
             }
+            // several may be done at once, each takes a while to upload too
+            if spent >= REPLACING_TIME {
+                crate::tally(11, 1);
+                return None;
+            }
             copied = self.copying.remove(&hash);
         }
         // the picture the copy was made from is the one uploaded
@@ -3801,10 +3958,12 @@ impl Hardware {
                 return None;
             }
             if self.threaded_picture_copy && bytes > RING_PICTURE {
+                // making the staging buffer takes from the refresh's time
+                let start = std::time::Instant::now();
                 match self.start_copy(&picture) {
                     Ok((staging, done)) => {
                         self.copying.insert(hash, Copying { staging, done, picture: picture.clone(), used: batch });
-                        self.replacing = (spent, uploaded + bytes);
+                        self.replacing = (spent + start.elapsed(), uploaded + bytes);
                     }
                     Err(error) => {
                         log::warn!("a texture pack picture can't go on the GPU yet, {error}");
@@ -3905,6 +4064,8 @@ impl Hardware {
                 return Err(error);
             }
         };
+        crate::count(3, 1);
+        crate::count(4, size);
         let regions: Vec<vk::BufferImageCopy> = picture
             .levels
             .iter()
@@ -3940,6 +4101,7 @@ impl Hardware {
         if let Some(best) = best {
             return Ok(self.spare.swap_remove(best));
         }
+        crate::tally(10, 1);
         // grown on demand, a bigger picture may follow
         self.buffer(size.next_power_of_two().max(8 << 20), vk::BufferUsageFlags::TRANSFER_SRC, false)
     }
@@ -3957,7 +4119,7 @@ impl Hardware {
 
     /// starts copying a picture's texels into staging memory on another
     /// thread, and the flag that is set once it is done.
-    /// ponytail: one task per picture on rayon's pool, and the picture is
+    /// ponytail: one thread for all of them, and the picture is
     /// uploaded when it is next asked for, a frame or more later.
     fn start_copy(&mut self, picture: &Arc<crate::pack::Picture>) -> Result<(Buffer, Arc<std::sync::atomic::AtomicBool>), String> {
         let staging = self.staging(picture.texels.len() as u64)?;
@@ -3965,7 +4127,7 @@ impl Hardware {
         let (picture, flag, to) = (picture.clone(), done.clone(), staging.mapped as usize);
         // SAFETY: the buffer is mapped for at least the picture's size, and
         // is no one else's until the flag is set, the Drop waits for it
-        rayon::spawn(move || {
+        copy_apart(move || {
             unsafe { std::ptr::copy_nonoverlapping(picture.texels.as_ptr(), to as *mut u8, picture.texels.len()) };
             flag.store(true, Ordering::Release);
         });
@@ -4086,6 +4248,25 @@ impl Hardware {
         Ok(offset)
     }
 
+    /// counts a draw's wait since started, for a compile at 0 or a look in
+    /// the driver's cache at 2.
+    fn note_waited(&mut self, at: usize, started: std::time::Instant) {
+        self.waited[at] += 1;
+        self.waited[at + 1] += started.elapsed().as_nanos() as u64;
+        for i in [at, at + 1] {
+            crate::DRAW_PIPELINES[i].store(self.waited[i], std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// the generic pipeline a draw falls back on, made right here when it is
+    /// not there, and then kept for the next run to make at its start.
+    fn fallback(&mut self, key: PipelineKey) -> Result<vk::Pipeline, String> {
+        if !self.pipelines.contains_key(&key) {
+            self.compiler.record(key);
+        }
+        self.pipeline(key)
+    }
+
     fn pipeline(&mut self, key: PipelineKey) -> Result<vk::Pipeline, String> {
         if let Some(&pipeline) = self.pipelines.get(&key) {
             return Ok(pipeline);
@@ -4101,7 +4282,9 @@ impl Hardware {
             vk::PipelineCreateFlags::empty(),
             self.dynamic,
             self.depth_format,
-        )?;
+        );
+        self.note_waited(0, started);
+        let pipeline = pipeline?;
         log::debug!(
             target: "zakuro_gpu::pipelines",
             "compiled pipeline {} on the draw in {:.1} ms",
@@ -4118,7 +4301,9 @@ impl Hardware {
         let modules = [self.vertex_module(key.vertex), fragment_module(self.fragment_modules(), &key)];
         let started = std::time::Instant::now();
         let flags = vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
-        let pipeline = compile_pipeline(&self.device, self.pipeline_cache, self.layout, modules, &key, flags, self.dynamic, self.depth_format).ok()?;
+        let pipeline = compile_pipeline(&self.device, self.pipeline_cache, self.layout, modules, &key, flags, self.dynamic, self.depth_format);
+        self.note_waited(2, started);
+        let pipeline = pipeline.ok()?;
         log::debug!(
             target: "zakuro_gpu::pipelines",
             "took pipeline {} from the cache in {:.1} ms",
@@ -4143,7 +4328,7 @@ impl Hardware {
         };
         let generic = PipelineKey { vertex, fragment: generic(&key.fragment), ..key };
         if self.generic {
-            return self.pipeline(generic);
+            return self.fallback(generic);
         }
         if let Some((last, pipeline)) = self.last_pipeline {
             if last == key {
@@ -4172,7 +4357,7 @@ impl Hardware {
                 return self.pipeline(interpreted);
             }
         }
-        self.pipeline(generic)
+        self.fallback(generic)
     }
 
     /// raster.frag leaving depth to the rasterizer, and working it out.
@@ -4495,7 +4680,9 @@ impl Hardware {
                 None => return,
             },
         };
+        let started = std::time::Instant::now();
         let made = work(job, &self.device, self.pipeline_cache, self.layout, self.fragment_modules(), self.dynamic, self.depth_format);
+        self.note_waited(0, started);
         self.take(made);
     }
 
@@ -6479,7 +6666,7 @@ impl Hardware {
     pub(crate) fn screen(&mut self, addr: u32, (width, height): (u32, u32), stride: u32, format: ColorFormat, guest: &[u8]) -> Option<ScreenRef> {
         // the buffer the screen is rows of, maybe some rows into it
         let row_bytes = stride * Kind::Color(format).bytes();
-        let found = self.surfaces.iter().position(|s| {
+        let holding = self.surfaces.iter().enumerate().filter(|(_, s)| {
             s.kind == Kind::Color(format)
                 && !s.tiled
                 && s.width == stride
@@ -6487,13 +6674,10 @@ impl Hardware {
                 && addr >= s.addr
                 && (addr - s.addr).is_multiple_of(row_bytes)
                 && (addr - s.addr) / row_bytes + height <= s.height
-        })?;
+        });
+        let found = shown_from(holding, addr, height, guest)?;
         let s = &mut self.surfaces[found];
         let first = (addr - s.addr) / row_bytes;
-        let shown = (first * row_bytes) as usize..((first + height) * row_bytes) as usize;
-        if s.dirty.is_none() && !s.shadows(shown, guest) {
-            return None;
-        }
         let (surface, size) = (s.addr, (s.width, s.height));
         let batch = match &mut s.upright {
             Some(upright) => upright.current.then_some(upright.batch)?,
@@ -6773,19 +6957,24 @@ impl Hardware {
         self.uniforms.at = None;
         self.shading.at = None;
         self.batch += 1;
+        self.let_go_of_replaced_textures();
 
         // textures nobody drew with for a while go, long after the GPU
         // last used them
         let batch = self.batch;
         let stale: Vec<usize> = self.textures.iter().filter(|(_, t)| batch - t.used > 600).map(|(&k, _)| k).collect();
-        for key in stale {
+        let now = going(stale.len(), LET_GO);
+        let mut room = LET_GO.saturating_sub(now);
+        for key in stale.into_iter().take(now) {
             if let Some(texture) = self.textures.remove(&key) {
                 self.destroy_image(&texture.image);
             }
         }
         for twin in [false, true] {
             let stale: Vec<DrawnTexture> = self.copies(twin).iter().filter(|(_, c)| batch - c.used > 600).map(|(&k, _)| k).collect();
-            for key in stale {
+            let now = going(stale.len(), room);
+            room = room.saturating_sub(now);
+            for key in stale.into_iter().take(now) {
                 if let Some(copy) = self.copies(twin).remove(&key) {
                     self.destroy_image(&copy.image);
                 }
@@ -6793,6 +6982,26 @@ impl Hardware {
         }
         self.let_go_of_pictures();
         Ok(())
+    }
+
+    /// textures whose texels only this still holds go once no batch in
+    /// flight reads them: the key is the texels' address, so no draw can ask
+    /// for them again. one a title animates leaves one behind each change.
+    fn let_go_of_replaced_textures(&mut self) {
+        // looking at every texture's count takes a while, so not each batch
+        if self.batch % 4 != 0 {
+            return;
+        }
+        let oldest = self.in_flight.front().and_then(|frame| frame.pending).unwrap_or(self.batch);
+        let gone = self.textures.iter().filter(|(_, t)| t.used < oldest && Arc::strong_count(&t._texels) == 1);
+        // a few at a time, as each takes the driver a while
+        let gone: Vec<usize> = gone.map(|(&key, _)| key).take(16).collect();
+        for key in gone {
+            if let Some(texture) = self.textures.remove(&key) {
+                crate::tally(3, 1);
+                self.destroy_image(&texture.image);
+            }
+        }
     }
 
     /// whether the pictures take most of the room they may, in bytes or in
@@ -6822,7 +7031,7 @@ impl Hardware {
             }
         }
         // a line typed out leaves a picture for each letter
-        let outgrown: Vec<u64> = self.outgrown.iter().copied().filter(|hash| self.replaced.get(hash).is_none_or(|replaced| batch - replaced.used > REPLACED_IDLE)).collect();
+        let outgrown: Vec<u64> = self.outgrown.iter().copied().filter(|hash| self.replaced.get(hash).is_none_or(|replaced| batch - replaced.used > REPLACED_IDLE)).take(LET_GO).collect();
         for hash in outgrown {
             self.outgrown.remove(&hash);
             self.drop_replaced(hash);
@@ -6839,7 +7048,8 @@ impl Hardware {
             .map(|(&hash, replaced)| (!replaced.upscaled, replaced.used, hash))
             .collect();
         idle.sort_unstable();
-        for (picture, _, hash) in idle {
+        // the rest in the next batches, while they still take most of it
+        for (picture, _, hash) in idle.into_iter().take(LET_GO) {
             let roomy = self.replaced_bytes <= self.replaced_budget / 4 * 3 && self.replaced.len() <= self.replaced_most / 4 * 3;
             if roomy && (picture || self.upscaled_bytes <= upscaled_budget / 4 * 3) {
                 break;
@@ -6945,6 +7155,8 @@ impl Hardware {
     /// when those still hold them, else running the batch and reading them
     /// back.
     fn write_back<M: GpuMemory>(&mut self, memory: &mut M, dirty: Vec<usize>) -> Result<(), String> {
+        let _frame = crate::timed(7);
+        crate::count(6, 1);
         let start = std::time::Instant::now();
         let result = self.write_back_inner(memory, dirty);
         note_wait(&READBACKS, start);
@@ -7840,6 +8052,17 @@ mod tests {
     }
 
     #[test]
+    fn one_empty_block_is_kept_spare() {
+        let block = |kind, free| HeapBlock { memory: vk::DeviceMemory::null(), kind, size: POOL_BLOCK, free };
+        let (empty, used) = (vec![(0, POOL_BLOCK)], vec![(16, POOL_BLOCK - 16)]);
+        let mut heap = vec![block(0, used.clone()), block(0, empty.clone()), block(1, empty.clone())];
+        assert!(!surplus(&heap, 0), "in use");
+        assert!(!surplus(&heap, 1), "the only empty one of its kind");
+        heap[0].free = empty;
+        assert!(surplus(&heap, 0) && surplus(&heap, 1) && !surplus(&heap, 2));
+    }
+
+    #[test]
     fn pooled_ranges_are_carved_and_joined() {
         let mut free = vec![(0, 100)];
         assert_eq!(carve(&mut free, 10, 16), Some(0));
@@ -7850,6 +8073,54 @@ mod tests {
         assert_eq!(free, [(10, 90)]);
         uncarve(&mut free, 0, 10);
         assert_eq!(free, [(0, 100)]);
+    }
+
+    /// textures nothing draws with go a few a batch, not all at once, and
+    /// all of them in the end.
+    #[test]
+    fn stale_textures_go_a_few_a_batch() {
+        assert_eq!((going(3, LET_GO), going(100, LET_GO), going(6400, LET_GO), going(5, 0)), (3, LET_GO, 100, 0));
+        let Ok(mut hardware) = Hardware::new() else { return };
+        for key in 0..20 {
+            hardware.begin().unwrap();
+            let image = hardware.image(8, 8, COLOR_FORMAT, vk::ImageUsageFlags::SAMPLED, vk::ImageAspectFlags::COLOR).unwrap();
+            hardware.textures.insert(key, Texture { image, _texels: Arc::from([[0u8; 4]; 64]), used: hardware.batch });
+        }
+        // held here, so that being old is all they go for
+        let _held: Vec<_> = hardware.textures.values().map(|texture| texture._texels.clone()).collect();
+        hardware.submit().unwrap();
+        hardware.wait().unwrap();
+        assert_eq!(hardware.textures.len(), 20);
+        hardware.batch += 600;
+        for left in [20 - LET_GO, 20 - 2 * LET_GO, 0] {
+            hardware.begin().unwrap();
+            hardware.submit().unwrap();
+            assert_eq!(hardware.textures.len(), left);
+        }
+    }
+
+    /// a texture no one can draw with again goes early, but not while a batch
+    /// in flight may read it, and one still held stays.
+    #[test]
+    fn replaced_textures_go_once_the_gpu_is_done() {
+        let Ok(mut hardware) = Hardware::new() else { return };
+        let held: Arc<[[u8; 4]]> = Arc::from([[0u8; 4]; 64]);
+        hardware.begin().unwrap();
+        for (key, texels) in [(1, held.clone()), (2, Arc::from([[1u8; 4]; 64]))] {
+            let image = hardware.image(8, 8, COLOR_FORMAT, vk::ImageUsageFlags::SAMPLED, vk::ImageAspectFlags::COLOR).unwrap();
+            hardware.textures.insert(key, Texture { image, _texels: texels, used: hardware.batch });
+        }
+        // handed over and not yet known to be done
+        hardware.batch = hardware.batch.next_multiple_of(4) + 3;
+        hardware.textures.values_mut().for_each(|texture| texture.used = hardware.batch);
+        hardware.submit().unwrap();
+        assert!(hardware.batch % 4 == 0 && hardware.textures.len() == 2, "a batch in flight reads it");
+        for _ in 0..4 {
+            hardware.wait().unwrap();
+            hardware.begin().unwrap();
+            hardware.submit().unwrap();
+        }
+        assert!(hardware.textures.contains_key(&1) && !hardware.textures.contains_key(&2));
     }
 
     fn sample_keys() -> Vec<PipelineKey> {
@@ -7894,6 +8165,28 @@ mod tests {
         assert!(!upload_fits(spent, 0, UPLOAD_BYTES + 1, false), "put off the first time");
         assert!(upload_fits(spent, 0, UPLOAD_BYTES + 1, true), "alone on the next");
         assert!(!upload_fits(REPLACING_TIME, 0, 1, true));
+    }
+
+    /// a picture copied on another thread waits for a refresh with time left
+    /// before it uploads, and then does.
+    #[test]
+    fn copied_pictures_keep_to_the_refreshs_time() {
+        let Ok(mut hardware) = Hardware::new() else { return };
+        // more than goes through the ring
+        let (width, height) = (1024, 1025);
+        let levels = vec![crate::pack::Level { offset: 0, width, height }];
+        let picture = crate::pack::Picture { width, height, texels: vec![7; (width * height * 4) as usize], levels };
+        let material = crate::pack::read_material(5, picture);
+        hardware.begin().unwrap();
+        assert!(hardware.replacement(&material, (64, 64)).is_none());
+        assert!(hardware.replacing.0 > std::time::Duration::ZERO, "starting a copy is timed");
+        while !hardware.copying[&5].done.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        hardware.replacing.0 = REPLACING_TIME;
+        assert!(hardware.replacement(&material, (64, 64)).is_none() && hardware.copying.contains_key(&5));
+        hardware.refresh_done();
+        assert!(hardware.replacement(&material, (64, 64)).is_some() && hardware.copying.is_empty());
     }
 
     #[test]
@@ -7987,6 +8280,7 @@ mod tests {
                 pixel: None,
                 watch: None,
                 checked: false,
+                checked_rows: (0, 0),
                 dirty: None,
                 guarded: None,
                 write_guarded: None,
@@ -8065,6 +8359,19 @@ mod tests {
         }
     }
 
+    /// a surface checked for some rows is not taken as checked for others.
+    #[test]
+    fn rows_nobody_checked_do_not_count_as_checked() {
+        assert!(within((0, 16), (8, 16)));
+        assert!(!within((8, 16), (0, 8)));
+        assert!(!within((8, 16), (0, 16)));
+        assert_eq!(joined(None, (8, 16)), (8, 16));
+        assert_eq!(joined(Some((8, 16)), (0, 8)), (0, 16));
+        assert_eq!(joined(Some((0, 8)), (4, 24)), (0, 24));
+        // the rows between were never looked at
+        assert_eq!(joined(Some((0, 8)), (16, 24)), (16, 24));
+    }
+
     /// the generic pipelines made at the start are every one a draw can ask
     /// for while the blend state is dynamic.
     #[test]
@@ -8085,6 +8392,45 @@ mod tests {
                 assert!(made.contains(&PipelineKey { fragment: generic(&key.fragment), ..key }));
             }
         }
+    }
+
+    /// a draw of a shape never seen does not compile anything itself once
+    /// the fallbacks made at the start are there, those with a blend state
+    /// in the pipeline being the ones the run before drew through.
+    #[test]
+    fn a_new_draw_does_not_wait_for_a_compile_once_the_fallbacks_are_made() {
+        let Ok(shared) = own_device().map(Arc::new) else { return };
+        let dir = std::env::temp_dir().join(format!("zakuro-fallbacks-{}", std::process::id()));
+        let started = || {
+            let mut hardware = Hardware::with_device(shared.clone(), false, Some(dir.join("pipelines/game.bin"))).unwrap();
+            hardware.waits = false;
+            hardware.start_pipelines();
+            let since = std::time::Instant::now();
+            while hardware.compiler.outstanding > 0 {
+                assert!(since.elapsed().as_secs() < 120, "the pipelines are never made");
+                hardware.collect();
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+            hardware
+        };
+        // a draw whose own pipeline the compiler is still on
+        let draw = |hardware: &mut Hardware, blend: Option<u32>| {
+            let key = PipelineKey { blend, logic_op: None, mask: 0xF, depth: true, vertex: VertexStage::Placed, fragment: [0; FRAGMENT_CONSTANTS] };
+            hardware.compiler.asked.insert(key);
+            hardware.pipeline_for(key, false).unwrap();
+            hardware.waited[0]
+        };
+        let blend = Some(0x7676_0000);
+        let mut first = started();
+        if first.dynamic.blend {
+            assert_eq!(draw(&mut first, None), 0, "one of the generic pipelines made at every start");
+        }
+        assert_eq!(draw(&mut first, blend), 1, "the first run has yet to learn of it");
+        drop(first);
+        let mut second = started();
+        assert_eq!(draw(&mut second, blend), 0, "a draw compiled its own fallback");
+        drop(second);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// a depth buffer scaled up and then down the way blits would comes back

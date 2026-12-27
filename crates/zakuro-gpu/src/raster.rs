@@ -1087,12 +1087,24 @@ impl Job {
 }
 
 impl Handed {
-    /// a draw's vertex work, on its way to the pool.
+    /// a draw's vertex work, for the pool once start tells it.
     fn new(seen: Arc<Seen>, writes: Option<u64>, fetched: Fetched) -> Handed {
         let job = Arc::new(Job { state: Mutex::new(Work::Waiting(fetched)), done: Condvar::new() });
-        let (shared, work) = (seen.clone(), job.clone());
-        rayon::spawn(move || _ = work.run(&shared));
         Handed { seen, writes, job }
+    }
+
+    /// sets the pool's threads on the work of a command list's draws, each
+    /// from the first draw on, past those another thread took. told once a
+    /// list, and not through rayon::spawn: its queue has the pool's threads
+    /// spin for a job that is only half put in, which kept the core from
+    /// the thread putting it in, for 20 to 45 ms. a broadcast goes to each
+    /// thread's own queue, which nothing waits on.
+    pub(crate) fn start(ahead: &VecDeque<Option<Handed>>) {
+        let jobs: Vec<_> = ahead.iter().flatten().map(|handed| (handed.seen.clone(), handed.job.clone())).collect();
+        // the real walk gets to a lone draw before a thread wakes
+        if jobs.len() > 1 {
+            rayon::spawn_broadcast(move |_| jobs.iter().for_each(|(seen, job)| _ = job.run(seen)));
+        }
     }
 
     /// the work done, here if no thread started on it yet. while another
@@ -2332,7 +2344,8 @@ const KEPT_TEXTS: usize = 32;
 /// written.
 const WRITING: u64 = 120;
 
-/// how many texels the cache holds before it starts over, 256 MiB of them.
+/// how many texels the cache holds before the longest unused go, 256 MiB of
+/// them.
 const CACHED_TEXELS: usize = 64 * 1024 * 1024;
 
 impl TextureCache {
@@ -2477,6 +2490,23 @@ impl TextureCache {
         }
     }
 
+    /// lets go of the textures checked the longest ago until the cache holds
+    /// no more than most texels. all of them going had every texture on
+    /// screen decoded and uploaded again in one frame.
+    fn make_room(&mut self, most: usize) {
+        let mut entries: Vec<(u64, TextureKey)> = self.entries.iter().map(|(&key, decoded)| (decoded.checked.0, key)).collect();
+        entries.sort_unstable_by_key(|&(list, _)| list);
+        for (_, key) in entries {
+            if self.texels <= most {
+                break;
+            }
+            if let Some(decoded) = self.entries.remove(&key) {
+                self.texels -= decoded.texels.len();
+                crate::tally(4, 1);
+            }
+        }
+    }
+
     fn decoded(&mut self, key: TextureKey, data: &[u8]) -> Found {
         let _timed = crate::timed(1);
         let (_, format, width, height, levels) = key;
@@ -2488,6 +2518,7 @@ impl TextureCache {
                 // a title changing a few sprites of an atlas rewrites a
                 // handful of its 8x8 tiles, those alone are decoded again,
                 // into a copy, as the old texels may still be uploading
+                crate::count(0, 1);
                 let mut copy: Arc<[[u8; 4]]> = Arc::from(&decoded.texels[..]);
                 let texels = Arc::get_mut(&mut copy).expect("a copy no one else holds");
                 let tile = 64 * format.bits_per_pixel() as usize / 8;
@@ -2574,11 +2605,11 @@ impl TextureCache {
                 ),
             }
         }
+        crate::count(0, 1);
         let texels: Arc<[[u8; 4]]> = texels.into();
         let count = texels.len();
         if self.texels + count > CACHED_TEXELS {
-            self.entries.clear();
-            self.texels = 0;
+            self.make_room(CACHED_TEXELS / 16 * 15);
         }
         let replacement = lookup(&self.pack, threaded, &mut self.rows, data, &texels, key);
         let decoded = Decoded {
@@ -5107,6 +5138,26 @@ mod tests {
         }
     }
 
+    /// a full cache lets go of what was drawn the longest ago and keeps what
+    /// is on screen.
+    #[test]
+    fn a_full_cache_drops_idle_textures_first() {
+        let key = |n: u32| (0x1000 * (n + 1), TextureFormat::Rgba8, 8, 8, 1);
+        let mut cache = TextureCache { threaded_lookup: Some(false), ..Default::default() };
+        for n in 0..4 {
+            cache.begin_list();
+            cache.decoded(key(n), &[n as u8; 256]);
+        }
+        // the oldest is drawn again, which leaves the second the longest unused
+        cache.begin_list();
+        let kept = cache.decoded(key(0), &[0; 256]).0;
+        cache.make_room(3 * 64);
+        assert!(!cache.entries.contains_key(&key(1)) && cache.entries.len() == 3);
+        cache.make_room(64);
+        assert_eq!((cache.entries.len(), cache.texels), (1, 64));
+        assert!(Arc::ptr_eq(&kept, &cache.decoded(key(0), &[0; 256]).0), "not decoded again");
+    }
+
     /// the pack's picture comes first, and a texture that keeps changing is
     /// left alone until it has stayed the same for a while, longer each time.
     #[test]
@@ -5882,6 +5933,49 @@ mod tests {
         registers[REG_FRAMEBUFFER_DIMENSIONS] = width | ((height - 1) << 12) | 1 << 24;
     }
 
+    /// a screen is shown from the buffer the last transfer wrote, not from an
+    /// older one of another height at the same address.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_screen_comes_from_the_newest_buffer_at_its_address() {
+        const OUTPUT: u32 = 0x10_0000;
+        let Ok(hardware) = hardware::Hardware::new() else { return };
+        let mut registers = target_registers();
+        sized(&mut registers, 8, 16);
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        let mut transfer = hardware::Transfer {
+            input: COLOR,
+            output: OUTPUT,
+            input_width: 8,
+            output_width: 8,
+            output_height: 16,
+            copy: (8, 16),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: ColorFormat::Rgba8,
+            output_format: ColorFormat::Rgba8,
+        };
+        for (color, height) in [(RED, 16), (GREEN, 8)] {
+            rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, color));
+            (transfer.output_height, transfer.copy) = (height, (8, height));
+            assert!(resources.hardware.as_mut().unwrap().display_transfer(&mut memory, &transfer).unwrap());
+        }
+        let hardware = resources.hardware.as_mut().unwrap();
+        // while the GPU alone has the picture, and once memory has it too
+        for written_back in [false, true] {
+            if written_back {
+                hardware.flush(&mut memory).unwrap();
+            }
+            let mut guest = [0u8; 256];
+            memory.read(OUTPUT, &mut guest);
+            let shown = hardware.screen(OUTPUT, (8, 8), 8, ColorFormat::Rgba8, &guest).expect("the GPU holds it");
+            assert_eq!(shown.size, (8, 8), "written back: {written_back}");
+        }
+    }
+
     /// a fill over every row the GPU drew leaves the buffer as memory holds
     /// it, and the next draw there has the CPU's writes ask first again.
     #[cfg(feature = "vulkan")]
@@ -5963,6 +6057,42 @@ mod tests {
         let mut out = [0u8; 256];
         memory.read(OUTPUT, &mut out);
         assert!(out.as_chunks::<4>().0.iter().all(|p| ColorFormat::Rgba8.decode(p) == [0, 255, 0, 255]));
+    }
+
+    /// a buffer used for some of its rows and then, in the same batch, for
+    /// others another buffer drew, has what that one drew there.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn rows_another_buffer_drew_are_there_when_a_later_draw_reaches_them() {
+        let draw = |hardware: Option<hardware::Hardware>| {
+            let mut short = target_registers();
+            short[REG_DEPTH_COLOR_MASK] |= 1 << 12;
+            short[REG_DEPTH_BUFFER_ADDRESS] = 0x5000 >> 3;
+            let mut tall = target_registers();
+            sized(&mut tall, 8, 16);
+            tall[REG_DEPTH_COLOR_MASK] |= 1 << 12;
+            tall[REG_DEPTH_BUFFER_ADDRESS] = 0x6000 >> 3;
+            let mut memory = ConsoleMemory::default();
+            let on_gpu = hardware.is_some();
+            let mut resources = Resources { hardware, ..Default::default() };
+            // the first eight rows of memory, through the shorter buffer
+            rasterize_shaded(&short, &mut memory, &mut resources, &cover(-0.5, GREEN));
+            // the taller one's last eight, which leave those alone
+            tall[REG_VIEWPORT_HEIGHT] = float24(4.0);
+            rasterize_shaded(&tall, &mut memory, &mut resources, &cover(-0.5, RED));
+            // then a corner of the first eight, the rest of them still green
+            tall[REG_VIEWPORT_XY] = 8 << 16;
+            tall[REG_VIEWPORT_WIDTH] = float24(2.0);
+            rasterize_shaded(&tall, &mut memory, &mut resources, &cover(-0.5, RED));
+            if on_gpu {
+                resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
+            }
+            let mut out = vec![0u8; 512];
+            memory.read(COLOR, &mut out);
+            out
+        };
+        let Ok(hardware) = hardware::Hardware::new() else { return };
+        assert_eq!(draw(Some(hardware)), draw(None));
     }
 
     /// a screen shown late from the native copy of a transfer's output is the
@@ -7144,6 +7274,30 @@ mod tests {
                 assert!(expected.chunks(4).filter(|pixel| *pixel != [0; 4]).count() > 50, "too little drawn to tell");
                 assert!(got == expected, "base 0x{base:08X}, a draw that holds {holds} drew differently");
             }
+        }
+    }
+
+    /// a list's handed out draws wait until the pool is told of them, and
+    /// then all get done with no draw taking them.
+    #[test]
+    fn the_pool_does_a_lists_draws_once_told() {
+        let seen = || {
+            Arc::new(Seen {
+                registers: vec![0; 0x300].into(),
+                vertex_shader: ShaderUnit::default(),
+                geometry_shader: None,
+                fixed_attributes: [shader::ZERO; 16],
+                view: None,
+            })
+        };
+        let ahead: VecDeque<_> = (0..50).map(|i| (i % 5 != 0).then(|| Handed::new(seen(), None, Fetched::Inputs(Vec::new(), None)))).collect();
+        let count = |wanted: fn(&Work) -> bool| ahead.iter().flatten().filter(|handed| wanted(&handed.job.state.lock().unwrap())).count();
+        assert_eq!(count(|work| matches!(work, Work::Waiting(_))), 40);
+        Handed::start(&ahead);
+        let start = std::time::Instant::now();
+        while count(|work| matches!(work, Work::Done(_))) < 40 {
+            assert!(start.elapsed().as_secs() < 20, "draws left undone");
+            std::thread::yield_now();
         }
     }
 

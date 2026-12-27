@@ -43,6 +43,8 @@ pub struct RendererOptions {
     pub texture_upscale: TextureUpscale,
     /// Draw the letters of text textures from their outlines.
     pub redraw_text: bool,
+    /// Carve the game's own textures from pooled blocks too, with pooled_uploads.
+    pub pooled_textures: bool,
 }
 impl RendererOptions {
     fn encode(self) -> u32 {
@@ -58,6 +60,7 @@ impl RendererOptions {
             | ((self.frame_generation as u32) << 17) | ((self.kept_arrays as u32) << 18)
             | ((self.tile_passes as u32) << 19) | (self.anisotropy.clamp(1, 16).ilog2() << 20)
             | ((self.texture_upscale as u32) << 23) | ((self.redraw_text as u32) << 25)
+            | ((self.pooled_textures as u32) << 28)
     }
     fn decode(bits: u32) -> Option<Self> {
         if bits & (1 << 31) == 0 { return None; }
@@ -75,6 +78,7 @@ impl RendererOptions {
             tile_passes: bits & (1 << 19) != 0, anisotropy: 1 << (bits >> 20 & 7),
             texture_upscale: match bits >> 23 & 3 { 1 => TextureUpscale::Smooth, 2 => TextureUpscale::Crisp, 3 => TextureUpscale::Crisp4x, _ => TextureUpscale::Off },
             redraw_text: bits & (1 << 25) != 0,
+            pooled_textures: bits & (1 << 28) != 0,
         })
     }
 }
@@ -96,6 +100,8 @@ pub mod vulkan;
 mod vulkan_overlay;
 #[cfg(feature = "vulkan")]
 pub mod framegen;
+#[cfg(feature = "vulkan")]
+pub mod lateness;
 #[cfg(feature = "vulkan")]
 pub mod picture_shader;
 
@@ -727,6 +733,7 @@ mod tests {
                     tile_passes: flags & 131072 != 0, anisotropy: 1 << (flags % 5),
                     texture_upscale: [TextureUpscale::Off, TextureUpscale::Smooth, TextureUpscale::Crisp, TextureUpscale::Crisp4x][flags as usize % 4],
                     redraw_text: flags & 262144 != 0,
+                    pooled_textures: flags & 5 == 5,
                 };
                 assert_eq!(RendererOptions::decode(options.encode()), Some(options));
             }

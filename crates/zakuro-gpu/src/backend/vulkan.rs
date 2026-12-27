@@ -8,6 +8,7 @@ use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use super::framegen::{self, FrameGen, FrameGenOptions};
+use super::lateness::{self, Lateness};
 use super::vulkan_overlay::OverlayPainter;
 use super::{place_configured, GpuScreen, Overlay, PictureEffect, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, ScreenSpacing, Shown, Stereo, StereoMode, Viewport};
 use crate::raster::hardware::{can_render, render_device};
@@ -33,6 +34,10 @@ const STEREO_CONSTANTS: u32 = 88;
 /// how many frames may be recorded before waiting on the oldest.
 const FRAMES_IN_FLIGHT: usize = 2;
 
+/// presents between looks at the panel's rate, which can change without a new swapchain. the query
+/// goes to the system, so not every frame.
+const REFRESH_EVERY: u32 = 64;
+
 fn presentation_transform(capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::SurfaceTransformFlagsKHR {
     // We draw in window coordinates, so the compositor must handle panel rotation.
     // shortcut: this can cost a composition pass; use pre-rotation only with matching geometry.
@@ -40,6 +45,52 @@ fn presentation_transform(capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::Surf
         vk::SurfaceTransformFlagsKHR::IDENTITY
     } else {
         capabilities.current_transform
+    }
+}
+
+/// the swapchain's size. a current extent of u32::MAX means the surface takes
+/// its size from the swapchain rather than the other way round.
+fn surface_extent(capabilities: &vk::SurfaceCapabilitiesKHR, window: (u32, u32)) -> vk::Extent2D {
+    if capabilities.current_extent.width != u32::MAX {
+        return capabilities.current_extent;
+    }
+    let (least, most) = (capabilities.min_image_extent, capabilities.max_image_extent);
+    vk::Extent2D { width: window.0.clamp(least.width, most.width), height: window.1.clamp(least.height, most.height) }
+}
+
+/// whether a swapchain built at this size and transform still fits the surface.
+/// a half turn keeps the size and changes only the transform.
+fn swapchain_fits(
+    capabilities: &vk::SurfaceCapabilitiesKHR,
+    window: (u32, u32),
+    extent: vk::Extent2D,
+    transform: vk::SurfaceTransformFlagsKHR,
+) -> bool {
+    surface_extent(capabilities, window) == extent && capabilities.current_transform == transform
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_changed_size_or_transform_rebuilds() {
+        let turned = vk::SurfaceTransformFlagsKHR::ROTATE_90;
+        let size = vk::Extent2D { width: 1920, height: 1080 };
+        let surface = vk::SurfaceCapabilitiesKHR { current_extent: size, current_transform: turned, ..Default::default() };
+        // Android reports events that change neither: a pad, system bars, a font size.
+        assert!(swapchain_fits(&surface, (1920, 1080), size, turned));
+        assert!(!swapchain_fits(&surface, (1920, 1080), vk::Extent2D { width: 1920, height: 1000 }, turned));
+        assert!(!swapchain_fits(&surface, (1920, 1080), size, vk::SurfaceTransformFlagsKHR::ROTATE_270));
+        // a surface with no size of its own follows the window, within its limits
+        let follows = vk::SurfaceCapabilitiesKHR {
+            current_extent: vk::Extent2D { width: u32::MAX, height: u32::MAX },
+            max_image_extent: vk::Extent2D { width: 4096, height: 4096 },
+            current_transform: turned,
+            ..Default::default()
+        };
+        assert!(swapchain_fits(&follows, (1920, 1080), size, turned));
+        assert!(!swapchain_fits(&follows, (1280, 720), size, turned));
     }
 }
 
@@ -100,6 +151,8 @@ struct Screen {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
+    /// room for the pixels of each frame in flight, one after another, the
+    /// GPU can still be copying the frame before's.
     staging: vk::Buffer,
     staging_memory: vk::DeviceMemory,
     staging_mapping: *mut u8,
@@ -130,6 +183,12 @@ pub struct VulkanPresenter {
     timing: Option<ash::google::display_timing::Device>,
     present_id: u32,
     shown_at: Vec<u64>,
+    /// which of those came late.
+    lateness: Lateness,
+    /// the display's refresh interval, ns, asked again every REFRESH_EVERY presents: 0 unknown.
+    refresh_ns: u64,
+    /// a picture came late: the panel may have slowed down, ask at the next present.
+    ask_refresh: bool,
     swapchain: vk::SwapchainKHR,
     surface_format: vk::SurfaceFormatKHR,
     extent: vk::Extent2D,
@@ -199,6 +258,10 @@ pub struct VulkanPresenter {
     spacing: ScreenSpacing,
     /// set when the swapchain no longer matches the window.
     stale: bool,
+    /// the window reported an event; the next present checks what changed.
+    resized: bool,
+    /// the surface's transform when the swapchain was built.
+    built_transform: vk::SurfaceTransformFlagsKHR,
     /// frame generation wanted for now, and the graph once the first picture gave its size.
     frame_generation: Option<FrameGenOptions>,
     framegen: Option<FrameGen>,
@@ -539,6 +602,9 @@ impl VulkanPresenter {
             timing,
             present_id: 0,
             shown_at: Vec::new(),
+            lateness: Lateness::default(),
+            refresh_ns: 0,
+            ask_refresh: false,
             swapchain: vk::SwapchainKHR::null(),
             surface_format,
             extent: vk::Extent2D {
@@ -588,6 +654,8 @@ impl VulkanPresenter {
             swap_screens: false,
             spacing: ScreenSpacing::default(),
             stale: false,
+            resized: false,
+            built_transform: vk::SurfaceTransformFlagsKHR::default(),
             frame_generation: None,
             framegen: None,
             framegen_failed: false,
@@ -605,22 +673,7 @@ impl VulkanPresenter {
         }
         .map_err(vk_fail("querying surface capabilities"))?;
 
-        // a current extent of u32::MAX means the surface takes its size from
-        // the swapchain rather than the other way round.
-        let extent = if capabilities.current_extent.width == u32::MAX {
-            vk::Extent2D {
-                width: self.window.0.clamp(
-                    capabilities.min_image_extent.width,
-                    capabilities.max_image_extent.width,
-                ),
-                height: self.window.1.clamp(
-                    capabilities.min_image_extent.height,
-                    capabilities.max_image_extent.height,
-                ),
-            }
-        } else {
-            capabilities.current_extent
-        };
+        let extent = surface_extent(&capabilities, self.window);
 
         if extent.width == 0 || extent.height == 0 {
             // the window is minimized, nothing to build.
@@ -694,6 +747,7 @@ impl VulkanPresenter {
 
         self.swapchain = swapchain;
         self.extent = extent;
+        self.built_transform = capabilities.current_transform;
 
         let images = unsafe { self.swapchain_device.get_swapchain_images(swapchain) }
             .map_err(vk_fail("getting swapchain images"))?;
@@ -774,10 +828,10 @@ impl VulkanPresenter {
         let bytes = (image.width * image.height * 4) as usize;
         let count = bytes.min(image.pixels.len());
         // SAFETY: the staging buffer is host visible, persistently mapped and
-        // at least bytes long, and no command using it is in flight because
-        // the frame's fence was waited on first.
+        // bytes long for each frame in flight, and no command using this
+        // frame's part is in flight because its fence was waited on first.
         unsafe {
-            std::ptr::copy_nonoverlapping(image.pixels.as_ptr(), screen.staging_mapping, count);
+            std::ptr::copy_nonoverlapping(image.pixels.as_ptr(), screen.staging_mapping.add(self.frame * bytes), count);
         }
         screen.dirty = true;
         screen.showing = true;
@@ -853,6 +907,17 @@ impl VulkanPresenter {
             self.short_queue = short;
             self.stale = true;
         }
+    }
+
+    /// the panel's rate as the display reports it, none where it does not.
+    pub fn refresh_hz(&self) -> Option<f64> {
+        (self.refresh_ns > 0).then(|| 1e9 / self.refresh_ns as f64)
+    }
+
+    /// how long each picture should stay up while the display paces the frames, none otherwise, to
+    /// count those that came late. callers may set it every frame.
+    pub fn set_period(&mut self, period: Option<std::time::Duration>) {
+        self.lateness.set_period(period.filter(|_| self.waits), self.present_id);
     }
 
     /// generates pictures between the top screen's own while this is some. callers may set it every frame.
@@ -1018,7 +1083,7 @@ impl VulkanPresenter {
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
-                .expect("begin command buffer");
+                .map_err(vk_fail("beginning a command buffer"))?;
         }
         painter.upload(device, &self.memory_properties, command_buffer, self.frame, overlay)?;
         unsafe {
@@ -1046,6 +1111,7 @@ impl VulkanPresenter {
                     screen.image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &[vk::BufferImageCopy::default()
+                        .buffer_offset(self.frame as u64 * u64::from(screen.width * screen.height * 4))
                         .image_subresource(
                             vk::ImageSubresourceLayers::default()
                                 .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -1164,7 +1230,7 @@ impl VulkanPresenter {
 
             painter.draw(device, command_buffer, self.frame, overlay, self.extent);
             device.cmd_end_render_pass(command_buffer);
-            device.end_command_buffer(command_buffer).expect("end command buffer");
+            device.end_command_buffer(command_buffer).map_err(vk_fail("ending a command buffer"))?;
         }
         Ok(())
     }
@@ -1178,6 +1244,13 @@ impl VulkanPresenter {
         right: ScreenImage<'_>,
         overlay: &Overlay,
     ) -> Result<(), PresentError> {
+        // a rebuild waits for the GPU and drops this frame, so only for a real change
+        if std::mem::take(&mut self.resized) && !self.stale {
+            // SAFETY: the surface in use
+            let capabilities = unsafe { self.surface_instance.get_physical_device_surface_capabilities(self.physical_device, self.surface) };
+            // a failed query rebuilds, which reports it
+            self.stale = !capabilities.is_ok_and(|now| swapchain_fits(&now, self.window, self.extent, self.built_transform));
+        }
         if self.stale {
             // the swapchain no longer matches the window. rebuilding it is
             // what lets a minimized window come back: while minimized the
@@ -1227,13 +1300,6 @@ impl VulkanPresenter {
             }
         };
 
-        // only reset the fence once we know we are going to submit.
-        unsafe {
-            self.device
-                .reset_fences(&[fence])
-                .map_err(vk_fail("resetting a fence"))?;
-        }
-
         for screen in &mut self.screens {
             screen.dirty = false;
         }
@@ -1274,7 +1340,12 @@ impl VulkanPresenter {
             .wait_dst_stage_mask(&stages)
             .command_buffers(&buffers)
             .signal_semaphores(&signal);
+        // reset only here, past everything that can fail: the next wait on a
+        // fence reset and not submitted would never end.
         unsafe {
+            self.device
+                .reset_fences(&[fence])
+                .map_err(vk_fail("resetting a fence"))?;
             self.device
                 .queue_submit(self.queue, &[submit], fence)
                 .map_err(vk_fail("submitting"))?;
@@ -1287,6 +1358,11 @@ impl VulkanPresenter {
             .swapchains(&swapchains)
             .image_indices(&indices);
         self.present_id = self.present_id.wrapping_add(1);
+        if let Some(timing) = self.timing.as_ref().filter(|_| self.present_id % REFRESH_EVERY == 1 || self.ask_refresh) {
+            self.ask_refresh = false;
+            // SAFETY: the swapchain in use
+            self.refresh_ns = unsafe { timing.get_refresh_cycle_duration(self.swapchain) }.map_or(0, |cycle| cycle.refresh_duration);
+        }
         let times = [vk::PresentTimeGOOGLE { present_id: self.present_id, desired_present_time: 0 }];
         let mut timed = vk::PresentTimesInfoGOOGLE::default().times(&times);
         if self.timing.is_some() {
@@ -1302,7 +1378,13 @@ impl VulkanPresenter {
             if self.shown_at.len() > 4096 {
                 self.shown_at.clear();
             }
-            self.shown_at.extend(past.iter().map(|shown| shown.actual_present_time));
+            for shown in past {
+                self.shown_at.push(shown.actual_present_time);
+                if let Some((gap, late)) = self.lateness.shown(shown.present_id, shown.actual_present_time, self.refresh_ns) {
+                    lateness::count(gap, late);
+                    self.ask_refresh |= late;
+                }
+            }
         }
 
         match result {
@@ -1333,6 +1415,9 @@ impl Presenter for VulkanPresenter {
         overlay: &Overlay,
     ) -> Result<(), PresentError> {
         let Some(pictures) = self.generated_pictures(&top, &right) else {
+            if let Some(made) = &mut self.framegen {
+                made.skipped();
+            }
             return self.present_one(top, bottom, right, overlay);
         };
         // ponytail: what is drawn over the screens shows on the first picture only (the right-stick
@@ -1362,7 +1447,7 @@ impl Presenter for VulkanPresenter {
 
     fn resize(&mut self, width: u32, height: u32) {
         self.window = (width.max(1), height.max(1));
-        self.stale = true;
+        self.resized = true;
     }
 
     fn set_layout(&mut self, arrangement: ScreenLayout) {
@@ -1825,7 +1910,7 @@ impl Screen {
         width: u32,
         height: u32,
     ) -> Result<Screen, PresentError> {
-        let size = (width as vk::DeviceSize) * (height as vk::DeviceSize) * 4;
+        let size = (width as vk::DeviceSize) * (height as vk::DeviceSize) * 4 * FRAMES_IN_FLIGHT as vk::DeviceSize;
 
         let image = unsafe {
             device.create_image(

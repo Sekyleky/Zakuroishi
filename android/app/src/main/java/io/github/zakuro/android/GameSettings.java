@@ -22,6 +22,7 @@ final class GameSettings {
         }
         Object normalize(Object value) {
             if (initial instanceof Boolean) return value instanceof Boolean ? value : initial;
+            if (key.equals("dual_display") && value instanceof Boolean) return (Boolean) value ? SecondScreen.ON : SecondScreen.OFF; // a switch before 0.11.0
             if (initial instanceof String) {
                 if (value instanceof String && (choices == null ? ((String) value).length() <= 64 : Arrays.asList(choices).contains(value))) return value;
                 return initial;
@@ -48,7 +49,7 @@ final class GameSettings {
         return new Setting(group, key, label, value, min, max, null, help);
     }
     static final Setting[] ALL = {
-        flag("Display", "dual_display", "Bottom screen on second display", false, "Shows the 3DS bottom screen on the second display."),
+        choice("Display", "dual_display", "Bottom screen on second display", "auto", "auto|on|off", "Auto uses a built-in second screen. On also uses a TV or other display."),
         choice("Display", "layout", "Screen layout", "stacked", "stacked|side_by_side|large_top|hybrid|inset|custom|top_only|bottom_only", "How the two 3DS screens share one display. Inset puts one small in a corner of the other."),
         choice("Display", "inset_corner", "Inset corner", "top_right", "top_right|top_left|bottom_right|bottom_left", "Where the small screen sits."),
         number("Display", "inset_size", "Inset size (%)", 28, 15, 50, "Width of the small screen, in percent of the display."),
@@ -100,16 +101,18 @@ final class GameSettings {
         flag("Advanced", "performance_hints_tight", "Performance hints: keep cores fast", false, "Asks Android for frames four times faster than needed, so processor cores stay awake and fast between frames. May give fewer slow frames; adds heat and uses more battery. Android 12 or newer. Requires restart."),
         flag("Advanced", "request_wait_idle", "Service requests wait for the reply even when idle", false, "Off: a request to a system service is answered at once when no other game thread could run, so the core no longer waits on the GPU for every request. On brings back the old wait, to compare. Requires restart."),
         flag("Advanced", "short_vsync_queue", "Vsync: show frames sooner", false, "With vsync pacing, keep fewer finished frames queued for the display. On a custom Turnip driver the picture shows about 17 ms sooner; the system driver gains nothing and stutters slightly more. Applies without a restart."),
-        flag("Performance", "low_power", "Low-performance mode", false, "For handhelds too slow for the normal mode, and for GPUs without Vulkan 1.3. Runs the game with Pocket Native's engine: an OpenGL ES 3.1 renderer tuned for Mali GPUs (Vulkan with a custom driver) and game code written as ARM64. It needs its own game code: Build on device while this is on, or import a title.so built for it. Saves are shared; save states, updates and DLC are not, and it has its own in-game menu, so most settings here do not apply."),
+        flag("Performance", "low_power", "Low-performance mode", false, "For handhelds too slow for the normal mode, and for GPUs without Vulkan 1.3. Runs the game with Pocket Native's engine: an OpenGL ES 3.1 renderer tuned for Mali GPUs (Vulkan with a custom driver) and game code written as ARM64. It needs its own game code: Build on device while this is on, or import a title.so built for it. Saves are shared; save states, updates and DLC are not, and it has its own in-game menu: change the rest there."),
         flag("Performance", "interpolate", "Frame interpolation", false, "Draws a picture in between for games that run at 30 fps, so motion looks like 60 at normal game speed. Use a Turnip driver: on the stock driver games can slow down. Adds a little input delay. Needs hardware rendering; off while GPU readback is forced or the top screen is on the second display. May show artifacts. Turning this on turns off Frame generation."),
         flag("Performance", "frame_generation", "Frame generation (Lossless Scaling)", false, "Experimental. Shows pictures made between the game's own, so a 30 fps game looks much smoother. Needs a Turnip driver and your own copy of Lossless Scaling, a paid app that is not included: import its Lossless.dll below. Adds input delay, and text and menus can smear. Top screen only. Turning this on turns off Frame interpolation."),
         number("Performance", "frame_generation_multiplier", "Pictures per game picture", 4, 2, 4, "4× runs the panel at 120 Hz. If Android holds the screen at 60 Hz, 4× switches itself to 2×, which stays at 60 Hz."),
         flag("Performance", "frame_generation_rest", "Frame generation: rest in 60 FPS scenes", true, "Where the game itself draws 60 pictures a second (titles, intros, some menus), show those and make none in between. Such scenes otherwise run slow at 4×. Requires restart."),
+        flag("Performance", "rest_added_pictures", "Pause added pictures when too slow", false, "Frame interpolation and frame generation pause for a while when the game can't keep its full speed with them. Not measured yet. Requires restart."),
         flag("Advanced", "frame_generation_prebuild", "Frame generation: prepare while the game loads", true, "Build frame generation before the game's first picture, so the game starts a moment later instead of stalling for about half a second in its intro. Off builds it at the first picture. Requires restart."),
         number("Performance", "frame_generation_flow", "Motion search size", 100, 25, 100, "Smaller costs the GPU less and follows motion less closely."),
         flag("Performance", "warm_before_start", "Finish shader warm-up before the game starts", false, "Hold the game's first frame (up to 30 s) until the remembered vertex programs and GPU pipelines are ready, so the intro and first battle don't stutter. The game starts later. Needs the two warm-up switches under Advanced. Requires restart."),
         flag("Advanced", "warm_vertex_programs", "Warm up vertex programs at launch", true, "Remember the CPU vertex programs this game used and compile them in the background when it starts, so attacks and cutscenes seen before don't stutter. Turn off only to compare. Requires restart."),
         flag("Advanced", "warm_pipelines", "Warm up GPU pipelines at launch", true, "Remember the GPU pipelines this game used and create them in the background when it starts. Turn off only to compare. Requires restart."),
+        flag("Advanced", "ready_fallbacks", "Wait for the fallback shaders at launch", false, "Hold the game's first frame (up to 30 s) until the general shaders that stand in for unfinished ones are ready, so no draw has to build one. The first launch may take longer. Requires restart."),
         flag("Performance", "custom_driver", "Use selected custom Vulkan driver", false, "Requires an imported ARM64 Android Vulkan driver and packaged native driver support. Restart after changing. Driver compatibility depends on your GPU."),
         flag("System", "resume_state", "Quick Resume", false, "Keeps your spot when you leave a game. Updating the app clears it. Saving inside the game is still the safe way."),
         number("System", "resume_keep", "Games kept", 3, 3, 10, "When there are more, the one played longest ago is dropped. Saves and save states are not touched."),
@@ -122,6 +125,7 @@ final class GameSettings {
         number("Controls", "slow_motion_speed", "Slow motion speed (%)", 50, 25, 90, "Game speed while Slow motion is on."),
         flag("Advanced", "latch_short_presses", "Never miss a quick tap", true, "A button or touch pressed and released within one frame still reaches the game for that frame. Turn off only to compare. Requires restart."),
         flag("Advanced", "raised_thread_priority", "Raised thread priority", false, "Experimental. Ask Android to run the emulation and the threads that help with each frame ahead of ordinary work. May even out frame times when something else is busy; may cost battery or sound smoothness. Not measured yet. Requires restart."),
+        flag("Advanced", "refill_vsync_queue", "Catch up further after a stutter", false, "With vsync pacing, run up to three frames at once after a slow one instead of one, so the next stutter shows less and the sound keeps its reserve. Not measured yet. Requires restart."),
         flag("Controls", "touch_controls", "On-screen console", true, "For phones and foldables: draws a handheld around the game with both screens, a Circle Pad, D-pad, C-stick and buttons. It fits itself to the device and how you hold it; Screen layout and Display orientation count only while it is hidden."),
         choice("Controls", "console_style", "Console style", "zakuroishi", "zakuroishi|classic|new|simple", "Zakuroishi: jewel buttons in your theme colour. Classic: like the first 3DS, without C-stick, ZL and ZR. New: like the New 3DS, with coloured buttons. Simple: only see-through buttons and bigger screens."),
         flag("Controls", "touch_auto_hide", "Hide it with a gamepad", true, "Hide the on-screen console while a gamepad or joystick is connected or built in."),
@@ -167,14 +171,19 @@ final class GameSettings {
         flag("Advanced", "pooled_uploads", "HD textures: pooled upload memory", true, "Reuse GPU memory for HD texture pictures instead of allocating it per picture. Reduces hitches when a battle starts. Turn off only to compare. Requires restart."),
         flag("Advanced", "upload_size_budget", "HD textures: limit upload size per frame", true, "Upload at most a frame's budget of HD picture data; the original texture shows for a frame or two meanwhile. Turn off only to compare. Requires restart."),
         flag("Advanced", "threaded_picture_copy", "HD textures: copy pictures in the background", true, "Copy HD pictures into upload memory on background threads instead of the emulation thread. Turn off only to compare. Requires restart."),
+        flag("Advanced", "pooled_textures", "Game textures: pooled memory", false, "Reuse GPU memory for the game's own textures too. May shorten hitches when a scene changes; holds a little more memory. Needs pooled upload memory. Requires restart."),
+        flag("Advanced", "background_state_save", "Save states in the background", false, "The game goes on while a save state is packed and written, instead of stopping until it is on the storage. Takes about 135 MB more memory for that moment. Not tried on a device yet. Requires restart."),
         flag("Advanced", "gpu_readback", "GPU screen readback", false, "Troubleshooting: copy the GPU screens back before presenting instead of sharing GPU images. Can reduce performance."),
         flag("Advanced", "turnip_sysmem", "Turnip: render in system memory", false, "Custom Mesa/Turnip drivers only (TU_DEBUG=sysmem). Testing option for a black block in a screen corner; may cost performance. Requires restart."),
+        flag("Audio", "keep_audio_stream", "Keep the sound output open", true, "Keep one sound output open over the menu, quick states and rewind, so the sound comes back whole and without a stall. It is still opened again when the output device changes. Off opens it anew each time, to compare. Requires restart."),
         // local wireless
         choice("Advanced", "room_mode", "Local wireless room", "off", "off|join|host", "Local wireless: join a room on another Zakuroishi or Zakuro, or host one. Both need the same game."),
         text("Advanced", "room_address", "Room address", "Join: the host's address, like 192.168.0.10:24873. Host: a port from 1024 up, or empty for 24873."),
         text("Advanced", "room_nickname", "Nickname", "The name others see. Empty is Player."),
         text("Advanced", "room_name", "Room name", "Host only: the name the room shows. Empty is \"<nickname>'s room\"."),
         text("Advanced", "room_password", "Room password", "Empty for none. Host and guests use the same one."),
+        flag("Advanced", "helper_threads_give_way", "Background work gives way to the game", true, "Shader and texture preparation in the background runs a little below the game's own threads and may use any processor core. Turn off only to compare. Requires restart."),
+        flag("Advanced", "read_ahead", "Read game data ahead", false, "Ask the storage for large game reads and for the recompiled code before they are used. Off until measured. Requires restart."),
     };
     /** Keys a running game takes without a restart: settings.rs live_settings! plus JAVA_LIVE (SettingsBridgeCheck compares them). Every other key restarts. */
     static final Set<String> LIVE = new LinkedHashSet<>(Arrays.asList(
@@ -345,6 +354,7 @@ final class GameSettings {
             String rest = key.substring(16);
             // A stored resolution stays: 1× may be a choice (battery), and following All games would silently make an old game heavier.
             if (rest.equals(".advanced.controller_bindings") && value instanceof Set<?> && ((Set<?>) value).isEmpty()) keys.add(key);
+            else if (rest.equals(".advanced.dual_display") && Boolean.FALSE.equals(value)) keys.add(key); // its initial as a switch
             else for (Setting setting : ALL)
                 // saves from before defaults wrote every value: English (1) was the language's initial then
                 if (rest.equals(".advanced." + setting.key) && value != null && setting.normalize(value).equals(setting.key.equals("language") ? Integer.valueOf(1) : setting.initial)) keys.add(key);
@@ -370,7 +380,8 @@ final class GameSettings {
         GameSettings result = new GameSettings(id); result.base = base; result.driver = driver; result.name = name; result.resolution = resolution; result.textures = textures;
         result.controllerBindings.putAll(controllerBindings); result.touchBindings.putAll(touchBindings); result.values.putAll(values); result.enhancements.addAll(enhancements); result.gameMods.addAll(gameMods); return result;
     }
-    boolean flag(String key) { return Boolean.TRUE.equals(values.get(key)); }
+    /** A switch that is on, or an auto|on|off choice set to On. */
+    boolean flag(String key) { Object value = values.get(key); return Boolean.TRUE.equals(value) || "on".equals(value); }
     float number(String key) { return ((Number) values.get(key)).floatValue(); }
     void save(Context context) {
         SharedPreferences.Editor edit = preferences(context).edit();
@@ -457,25 +468,21 @@ final class GameSettings {
     static String rgbHex(int r, int g, int b) {
         return String.format(Locale.ROOT, "#%02X%02X%02X", Math.max(0, Math.min(255, r)), Math.max(0, Math.min(255, g)), Math.max(0, Math.min(255, b)));
     }
+    /** All that low-performance mode reads of these (GameLaunch.lowPower); its own menu has the rest. */
+    private static final List<String> LOW_POWER_READS = Arrays.asList("low_power", "custom_driver", "orientation", "dual_display");
     /** Whether a setting's row shows: one that only matters under another choice hides without losing its value. */
-    /** Low-performance mode's engine reads none of these (nor the button bindings). */
-    private static final List<String> LOW_POWER_IGNORES = Arrays.asList("inset_corner", "inset_size", "inset_opacity",
-            "texture_upscale", "redraw_text", "anisotropy", "rewind", "rewind_seconds", "slow_motion_speed",
-            "performance_hints_helpers", "performance_hints_tight");
     static boolean visible(String key, Map<String, Object> values) {
-        if (Boolean.TRUE.equals(values.get("low_power")) && (LOW_POWER_IGNORES.contains(key) || key.startsWith("room_"))) return false; // no local wireless there either
+        if (Boolean.TRUE.equals(values.get("low_power")) && !LOW_POWER_READS.contains(key)) return false;
         switch (key) {
             case "top_x": case "top_y": case "top_size": case "bottom_x": case "bottom_y": case "bottom_size": return "custom".equals(values.get("layout"));
             case "background_hex": return "custom".equals(values.get("background"));
             case "custom_shader": return "custom".equals(values.get("picture_effect"));
             case "effect_strength": return !"none".equals(values.get("picture_effect"));
             case "inset_corner": case "inset_size": case "inset_opacity": return "inset".equals(values.get("layout"));
-            // low-performance mode is another engine without these; occlusion also needs the hardware renderer
-            case "field_of_view": return !Boolean.TRUE.equals(values.get("low_power"));
-            case "ambient_occlusion": return !Boolean.TRUE.equals(values.get("low_power")) && !Boolean.FALSE.equals(values.get("hardware_renderer"));
+            // occlusion needs the hardware renderer
+            case "ambient_occlusion": return !Boolean.FALSE.equals(values.get("hardware_renderer"));
             case "occlusion_strength": return visible("ambient_occlusion", values) && !"off".equals(values.get("ambient_occlusion"));
             case "resume_state": case "resume_keep": return false; // needs the official build: this one never keeps a spot
-            case "display_refresh": case "stereo": case "slider_3d": case "stereo_swap": return !Boolean.TRUE.equals(values.get("low_power")); // another engine
             case "rewind_seconds": return Boolean.TRUE.equals(values.get("rewind"));
             default: return true;
         }
@@ -518,6 +525,7 @@ final class GameSettings {
             quote(out, setting.key); out.append(':'); Object value = setting.normalize(values.get(setting.key));
             if (!nativeCode && setting.key.equals("aot")) value = false;
             if (weak != null && setting.key.equals("native_mods")) value = nativeCode && nativeMods(weak);
+            if (weak != null && setting.key.equals("dual_display")) value = !SecondScreen.OFF.equals(value); // Game picks the display; without one the engine shows both screens on the main one
             if (value instanceof String) quote(out, (String) value); else out.append(value);
         }
         // only a launch names the device: the settings draft and exports do not

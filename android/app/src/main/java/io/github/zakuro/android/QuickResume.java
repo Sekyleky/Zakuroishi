@@ -30,6 +30,25 @@ final class QuickResume {
     /** The game was writing its save when it was left: only resuming finishes that. */
     static boolean midSave(String header) { return header != null && header.matches("(?s).*\"mid_save\"\\s*:\\s*true.*"); }
 
+    private static final String LEFT_SAVING = "left.saving"; // in savedata/ID/, beside the saves
+    /** The player leaves although the game may still be saving, with or without a spot. The caller holds the save lock. */
+    static void leftSaving(File filesDir, String id) throws IOException {
+        Files.write(filesDir.toPath().resolve("savedata").resolve(id).resolve(LEFT_SAVING), new byte[]{1});
+    }
+    /** The saves may be half written: the game was saving when it was last left, and nothing in them changed since. */
+    static boolean unfinishedSave(File filesDir, String id) throws IOException {
+        Path left = filesDir.toPath().resolve("savedata").resolve(id).resolve(LEFT_SAVING);
+        long newest = Files.isRegularFile(left, NOFOLLOW) ? left.toFile().lastModified() : 0;
+        boolean saving = newest > 0;
+        for (Path file : files(filesDir).getOrDefault(id, Collections.emptyList())) {
+            // used: loaded once, and the game may have been killed before it went on with the save
+            if (!file.endsWith(SPOT) && !file.endsWith("resume.used")) continue;
+            String header = header(file.toFile()); long time = file.toFile().lastModified();
+            if (header != null && time >= newest) { newest = time; saving = midSave(header); }
+        }
+        return saving && newest >= SaveArchive.lastChange(filesDir, id)[0];
+    }
+
     /** Every Quick Resume file by title ID, whatever its import and mod selection. */
     private static Map<String, List<Path>> files(File filesDir) throws IOException {
         Map<String, List<Path>> found = new HashMap<>();

@@ -4923,7 +4923,8 @@ impl Gles {
         if self.programs.len() <= self.program_cap {
             return;
         }
-        let mut oldest: Vec<(u64, ProgramKey)> = self.programs.iter().filter(|(key, _)| *key != kept).map(|(key, program)| (self.program_used.get(program).copied().unwrap_or(0), key.clone())).collect();
+        // the stand-ins stay, a draw would wait for one to come back
+        let mut oldest: Vec<(u64, ProgramKey)> = self.programs.iter().filter(|(key, _)| *key != kept && key.0[29] == 0).map(|(key, program)| (self.program_used.get(program).copied().unwrap_or(0), key.clone())).collect();
         oldest.sort_unstable_by_key(|(at, _)| *at);
         let mut programs = Vec::new();
         for (at, key) in oldest.into_iter().take(self.programs.len() - self.program_cap * 4 / 5) {
@@ -6832,11 +6833,13 @@ impl Gles {
             let flags = enabled | split << 4 | sources.into_iter().enumerate().map(|(unit, source)| (source as u32) << (8 + unit)).sum::<u32>() | depth_flags << 12 | (writes_depth as u32) << 16 | (draw.lighting.is_some() as u32) << 17;
             let inputs = || std::iter::once(format!("{flags:x}")).chain(key_registers().filter(|&register| r[register] != 0).map(|register| format!("{register:x}={:x}", r[register]))).collect::<Vec<_>>().join(" ");
             let mut exact = true;
+            let ready = draw.small && self.programs.contains_key(&(generic_constants(&constants), writes_depth, Vec::new(), 0));
+            let wait = waits_for_own(draw.small, shadow_write, ready);
             // a stand-in takes a program of its own only when one was built,
             // its own vertex program comes first and makes it needless
-            let built = match draw.stand_in && !shadow_write {
+            let built = match draw.stand_in && !shadow_write && (!draw.small || ready) {
                 true => Ok(self.programs.get(&(constants, writes_depth, lighting.clone(), vertex)).copied()),
-                false => self.program(&constants, writes_depth, &lighting, vertex, draw.small || shadow_write, Some(&inputs)),
+                false => self.program(&constants, writes_depth, &lighting, vertex, wait, Some(&inputs)),
             };
             let program = match built {
                 Ok(Some(program)) => program,
@@ -6851,6 +6854,8 @@ impl Gles {
                 },
                 Ok(None) if draw.skippable => return Ok(()),
                 Ok(None) if shadow_write => return Ok(()),
+                // waited for even where it is still building: a target may be
+                // drawn only this once, and left out would stay missing
                 Ok(None) => {
                     exact = false;
                     self.program(&generic_constants(&constants), writes_depth, &[], 0, true, None)?.ok_or("no generic program")?
@@ -7248,6 +7253,13 @@ impl Gles {
         }
         (words, hash, inputs, count)
     }
+}
+
+/// whether a draw waits for its own program. A draw of a quad or two is never
+/// left out, but goes with a built stand-in rather than wait; a shadow map
+/// waits, as no stand-in writes one.
+fn waits_for_own(small: bool, shadow_write: bool, stand_in_ready: bool) -> bool {
+    shadow_write || small && !stand_in_ready
 }
 
 #[cfg(test)]
@@ -7972,6 +7984,14 @@ mod tests {
             delete_program(gl, tokens[1]);
             assert!(!held(stages[1].0) && !held(stages[1].1), "the last program takes its stages with it");
         });
+    }
+
+    #[test]
+    fn only_a_small_draw_without_a_stand_in_or_a_shadow_map_waits_for_its_own_program() {
+        assert!(!waits_for_own(false, false, false), "others are skipped or go with a stand-in");
+        assert!(waits_for_own(true, false, false), "a small draw is never left out");
+        assert!(!waits_for_own(true, false, true), "but goes with a built stand-in");
+        assert!(waits_for_own(false, true, true), "no stand-in writes a shadow map");
     }
 
     #[test]

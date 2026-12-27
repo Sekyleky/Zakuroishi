@@ -780,6 +780,10 @@ pub fn run_quads(
         });
         return;
     }
+    #[cfg(feature = "jit")]
+    if jit::pending(unit, program) {
+        crate::count(5, count.div_ceil(batch::LANES) as u64);
+    }
     // the interpreter takes two quads at a time
     let mut state = ShaderState::new();
     let uniforms = batch::Uniforms::new(unit);
@@ -876,6 +880,10 @@ pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) 
             triangles.extend(emitters.triangles.into_iter().take(inputs.len()));
         });
         return triangles;
+    }
+    #[cfg(feature = "jit")]
+    if jit::pending(unit, program) {
+        crate::count(5, inputs.len().div_ceil(batch::LANES) as u64);
     }
     let uniforms = batch::Uniforms::new(unit);
     for inputs in inputs.chunks(batch::LANES) {

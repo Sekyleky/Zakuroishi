@@ -306,42 +306,76 @@ pub fn decode_etc1_texture(data: &[u8], format: TextureFormat, width: u32, heigh
     if width % 8 != 0 || height % 8 != 0 || width == 0 || height == 0 {
         return None;
     }
-    let (w, alpha) = (width as usize, format == TextureFormat::Etc1A4);
-    let block_size = if alpha { 16 } else { 8 };
-    let mut out = vec![[0u8; 4]; w * height as usize];
+    let (w, h) = (width as usize, height as usize);
+    Some(match format {
+        TextureFormat::Etc1A4 => decode_etc1_tiles::<16>(data, w, h),
+        _ => decode_etc1_tiles::<8>(data, w, h),
+    })
+}
+
+/// BLOCK is 16 bytes with an alpha plane (ETC1A4), 8 without.
+fn decode_etc1_tiles<const BLOCK: usize>(data: &[u8], w: usize, h: usize) -> Vec<[u8; 4]> {
+    let mut out = vec![[0u8; 4]; w * h];
     // blocks the data is too short for stay clear, as sample_texel has it
-    for (tile, blocks) in data.chunks(4 * block_size).take(w * height as usize / 64).enumerate() {
+    for (tile, blocks) in data.chunks(4 * BLOCK).take(w * h / 64).enumerate() {
         let origin = tile_origin(tile, w);
-        for (sub_block, block) in blocks.chunks_exact(block_size).enumerate() {
+        for (sub_block, block) in blocks.chunks_exact(BLOCK).enumerate() {
             let corner = origin + sub_block / 2 * 4 * w + sub_block % 2 * 4;
-            let (alphas, color) = if alpha { (Some(&block[0..8]), &block[8..16]) } else { (None, &block[0..8]) };
-            let alphas = alphas.map(|a| u64::from_le_bytes(a.try_into().unwrap()));
-            let word = u64::from_le_bytes(color.try_into().unwrap());
-            let (low, high) = ((word & 0xFFFF_FFFF) as u32, (word >> 32) as u32);
-            let bases = etc1_bases(high);
-            let flip = high & 1 != 0;
-            let tables = [((high >> 5) & 0x7) as usize, ((high >> 2) & 0x7) as usize];
-            // each half's four colors, worked out once a block
-            let colors: [[[u8; 3]; 4]; 2] = std::array::from_fn(|half| {
-                std::array::from_fn(|modifier| {
-                    let delta = ETC1_MODIFIERS[tables[half]][modifier];
-                    bases[half].map(|c| (c as i32 + delta).clamp(0, 255) as u8)
-                })
-            });
-            for y in 0..4u32 {
-                let row = &mut out[corner + y as usize * w..][..4];
-                for (x, texel) in (0..4u32).zip(row) {
-                    let half = usize::from(!if flip { y < 2 } else { x < 2 });
-                    let pixel_index = x * 4 + y;
-                    let modifier = (((low >> (pixel_index + 16)) & 1) << 1 | ((low >> pixel_index) & 1)) as usize;
-                    let [r, g, b] = colors[half][modifier];
-                    let a = alphas.map_or(0xFF, |a| expand4(((a >> (pixel_index * 4)) & 0xF) as u8));
-                    *texel = [r, g, b, a];
-                }
+            let alphas = if BLOCK == 16 { u64::from_le_bytes(block[..8].try_into().unwrap()) } else { 0 };
+            let word = u64::from_le_bytes(block[BLOCK - 8..].try_into().unwrap());
+            let (low, high) = (word as u32, (word >> 32) as u32);
+            let colors = etc1_colors(high);
+            // the pixels of the second half, one bit a pixel index: the lower
+            // two rows of a flipped block, else the right two columns
+            let second: u32 = if high & 1 != 0 { 0xCCCC } else { 0xFF00 };
+            for y in 0..4 {
+                let row: &mut [[u8; 4]; 4] = (&mut out[corner + y * w..][..4]).try_into().unwrap();
+                *row = std::array::from_fn(|x| {
+                    // the index planes are column-major
+                    let i = x * 4 + y;
+                    let index = ((second >> i) & 1) << 2 | ((low >> (i + 16)) & 1) << 1 | ((low >> i) & 1);
+                    let mut texel = colors[(index & 7) as usize];
+                    if BLOCK == 16 {
+                        texel[3] = expand4(((alphas >> (i * 4)) & 0xF) as u8);
+                    }
+                    texel
+                });
             }
         }
     }
-    Some(out)
+    out
+}
+
+/// what each table's four modifiers add to, and take from, four RGBA colors.
+const ETC1_OFFSETS: [[[u8; 16]; 2]; 8] = {
+    let mut offsets = [[[0u8; 16]; 2]; 8];
+    let mut i = 0;
+    while i < 8 * 16 {
+        let (table, byte) = (i / 16, i % 16);
+        if byte % 4 != 3 {
+            let delta = ETC1_MODIFIERS[table][byte / 4];
+            offsets[table][(delta < 0) as usize][byte] = delta.unsigned_abs() as u8;
+        }
+        i += 1;
+    }
+    offsets
+};
+
+/// the eight opaque colors a block's texels pick from, four for each half.
+fn etc1_colors(high: u32) -> [[u8; 4]; 8] {
+    let bases = etc1_bases(high);
+    let tables = [(high >> 5) & 0x7, (high >> 2) & 0x7];
+    let mut colors = [[0u8; 4]; 8];
+    for half in 0..2 {
+        let [r, g, b] = bases[half];
+        let [add, subtract] = &ETC1_OFFSETS[tables[half] as usize];
+        // saturating bytes side by side, which compiles to vector clamps
+        let bytes: [u8; 16] = std::array::from_fn(|i| [r, g, b, 0xFF][i % 4].saturating_add(add[i]).saturating_sub(subtract[i]));
+        for (color, bytes) in colors[half * 4..][..4].iter_mut().zip(bytes.chunks_exact(4)) {
+            color.copy_from_slice(bytes);
+        }
+    }
+    colors
 }
 
 /// the two base colors of an ETC1 block's halves, from its high word.

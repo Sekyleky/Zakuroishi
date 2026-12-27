@@ -19,6 +19,7 @@ pub mod renderer;
 pub mod shader;
 pub mod state;
 pub mod tev;
+pub mod threads;
 pub mod texture;
 mod redraw;
 mod upscale;
@@ -40,16 +41,30 @@ pub static PIPELINES_COMPILED: std::sync::atomic::AtomicU32 = std::sync::atomic:
 pub static PROGRAMS_COMPILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// launch warm-up still to do and how much was queued, for CPU vertex programs [0]
-/// and GPU pipelines [1]. a program's left count is 1 while its file is still read.
-pub static WARM_LEFT: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)];
-pub static WARM_QUEUED: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)];
+/// and GPU pipelines [1], and the generic pipelines draws fall back on [2].
+/// a program's left count is 1 while its file is still read.
+pub static WARM_LEFT: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+pub static WARM_QUEUED: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+
+/// what draws waited for this session: pipelines compiled on the draw and
+/// their time in ns, then pipelines looked up in the driver's cache and theirs.
+pub static DRAW_PIPELINES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// emulation-thread time this frame, in ns: GPU command lists, texture
 /// decode, vertex processing, texture upload, batch submit, flush, and the
-/// HD pack lookup inside decode. The
+/// HD pack lookup inside decode. The last is writing what the GPU drew back
+/// to guest memory, with the wait for it. The
 /// runtime clears them each frame and prints them on a hitch line.
-pub static FRAME_NS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
-pub const FRAME_PARTS: [&str; 7] = ["gpu", "decode", "vertices", "upload", "submit", "flush", "pack"];
+pub static FRAME_NS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+pub const FRAME_PARTS: [&str; 8] = ["gpu", "decode", "vertices", "upload", "submit", "flush", "pack", "readback"];
+/// first-time work this frame, cleared and printed with `FRAME_NS`: textures
+/// decoded, uploaded as they are and as a pack's or an upscaled picture, with
+/// their bytes, and interpreter batches shaded while their program compiled.
+pub static FRAME_WORK: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+pub const FRAME_WORK_NAMES: [&str; 7] = ["decoded", "uploaded", "uploaded_bytes", "replaced", "replaced_bytes", "interpreted_batches", "readbacks"];
+fn count(slot: usize, add: u64) {
+    FRAME_WORK[slot].fetch_add(add, std::sync::atomic::Ordering::Relaxed);
+}
 /// adds the time until it drops to one `FRAME_NS` slot.
 pub struct Timed(usize, std::time::Instant);
 pub fn timed(slot: usize) -> Timed { Timed(slot, std::time::Instant::now()) }
@@ -57,6 +72,24 @@ impl Drop for Timed {
     fn drop(&mut self) {
         FRAME_NS[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// texture memory work since launch, see `texture_work`: textures uploaded,
+/// images destroyed, sweeps that left some for later, replaced textures gone
+/// early, decoded textures dropped to make room, memory allocated for one
+/// thing alone and the microseconds it took, the same for pooled blocks,
+/// pooled blocks freed, staging buffers made, and pictures copied and ready
+/// that waited for the next refresh.
+pub static TEXTURE_WORK: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+const TEXTURE_WORK_NAMES: [&str; 12] = ["uploaded", "destroyed", "sweeps_capped", "replaced_early", "cache_evicted", "own_allocs", "own_alloc_us", "block_allocs", "block_alloc_us", "block_frees", "staging_made", "copies_put_off"];
+fn tally(slot: usize, add: u64) {
+    TEXTURE_WORK[slot].fetch_add(add, std::sync::atomic::Ordering::Relaxed);
+}
+/// the counts above as a log line has them, two lines apart show what was
+/// done between them.
+pub fn texture_work() -> String {
+    let counts = TEXTURE_WORK_NAMES.iter().zip(&TEXTURE_WORK);
+    counts.map(|(name, n)| format!("{name}={}", n.load(std::sync::atomic::Ordering::Relaxed))).collect::<Vec<_>>().join(" ")
 }
 
 /// what the GPU drew, on its way: waits for it, on any thread, and gives the
@@ -751,6 +784,7 @@ impl Gpu {
         scout.immediate.vertices.clear();
         scout.run_command_list(memory, &mut SoftwareRenderer::default(), paddr, size);
         std::mem::swap(&mut self.ahead, &mut scout.ahead);
+        raster::Handed::start(&self.ahead);
         self.scout = Some(scout);
     }
 

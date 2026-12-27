@@ -17,6 +17,8 @@ const DRIFT: f64 = 0.005;
 /// how fast the trim below learns a steady difference between the rates,
 /// per frame queued and per TARGET off.
 const TRIM_GAIN: f64 = 3e-5;
+/// samples over which a join is blended, about 3 ms, so that it does not click.
+const JOIN: usize = 128;
 
 /// the console's samples waiting to be played.
 pub(crate) struct Queue {
@@ -38,13 +40,17 @@ pub(crate) struct Queue {
     /// sits off its target: a game paced by a 60.00 Hz display runs 0.3% fast,
     /// and DRIFT alone would balance that only 60% of TARGET over.
     trim: f64,
+    /// output samples still to blend in, after waiting to fill, from the level
+    /// the fade out had reached.
+    joining: usize,
+    from: [f32; 2],
 }
 
 impl Queue {
     /// an empty queue, waiting to fill a little before it plays, step being
     /// console samples per output sample.
     pub(crate) fn new(step: f64) -> Queue {
-        Queue { samples: VecDeque::new(), fraction: 0.0, step, starved: true, last: [0.0; 2], underruns: 0, refill: RESUME, trim: 0.0 }
+        Queue { samples: VecDeque::new(), fraction: 0.0, step, starved: true, last: [0.0; 2], underruns: 0, refill: RESUME, trim: 0.0, joining: 0, from: [0.0; 2] }
     }
 
     /// the next output sample, between two of the console's.
@@ -60,10 +66,16 @@ impl Queue {
             }
             self.starved = false;
             self.refill = RESUME;
+            (self.joining, self.from) = (JOIN, self.last);
         }
         let (a, b) = (self.samples[0], self.samples[1]);
         let t = self.fraction as f32;
-        let out = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        let mut out = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        if self.joining > 0 {
+            let gain = 1.0 - self.joining as f32 / JOIN as f32;
+            out = blend(self.from, out, gain);
+            self.joining -= 1;
+        }
         self.last = out;
         // a longer queue plays a little faster, a shorter one slower
         let error = (self.samples.len() as f64 - TARGET as f64) / TARGET as f64;
@@ -84,6 +96,20 @@ impl Queue {
         self.underruns = 0;
     }
 
+    /// drops the oldest of what is queued past the target, blending what
+    /// would have played next into what is left.
+    fn catch_up(&mut self) {
+        let excess = self.samples.len().saturating_sub(TARGET);
+        if excess == 0 {
+            return;
+        }
+        // from the far end, so nothing is read after it was written
+        for i in (0..JOIN.min(self.samples.len() - excess)).rev() {
+            self.samples[excess + i] = blend(self.samples[i], self.samples[excess + i], i as f32 / JOIN as f32);
+        }
+        self.samples.drain(..excess);
+    }
+
     /// drops what is queued, holding as above, fading out from what played
     /// last.
     pub(crate) fn clear(&mut self) {
@@ -93,14 +119,27 @@ impl Queue {
     }
 }
 
+/// from a to b, gain 0 to 1.
+fn blend(a: [f32; 2], b: [f32; 2], gain: f32) -> [f32; 2] {
+    [a[0] + (b[0] - a[0]) * gain, a[1] + (b[1] - a[1]) * gain]
+}
+
 /// the pieces of sound stretching moves around, about 16 ms, and how far
 /// apart they go out, half of that.
 const GRAIN: usize = 512;
 const HOP: usize = GRAIN / 2;
 /// how far a piece may shift, about 4 ms, to line up with the one before.
 const SEARCH: usize = 128;
-/// sound gets at most twice as long.
+/// sound gets at most twice as long as the game's speed asks, which itself
+/// asks for four times at most.
 const MOST_STRETCH: f64 = 2.0;
+const MOST_SLOWED: f64 = 4.0;
+
+/// how much longer sound made at speed percent must get to fill the time it
+/// plays in.
+fn slowed(speed: i32) -> f64 {
+    if speed <= 0 { 1.0 } else { (100.0 / f64::from(speed)).clamp(1.0, MOST_SLOWED) }
+}
 
 /// time stretching, sound made longer without its pitch changing, for when
 /// the emulation falls behind and the queue would run dry. overlapping
@@ -117,6 +156,8 @@ pub(crate) struct Stretch {
     tail: Vec<[f32; 2]>,
     /// how much longer sound comes out, eased toward what the queue asks.
     factor: f64,
+    /// the speed the last sound was made at, in percent.
+    speed: i32,
     window: Vec<f32>,
 }
 
@@ -124,7 +165,7 @@ impl Stretch {
     pub(crate) fn new() -> Stretch {
         // a periodic Hann window, whose halves add up to one
         let window = (0..GRAIN).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / GRAIN as f32).cos()).collect();
-        Stretch { input: Vec::new(), position: 0.0, last: None, tail: vec![[0.0; 2]; HOP], factor: 1.0, window }
+        Stretch { input: Vec::new(), position: 0.0, last: None, tail: vec![[0.0; 2]; HOP], factor: 1.0, speed: 100, window }
     }
 
     /// forgets what came in, to start over on other sound.
@@ -225,39 +266,52 @@ fn best_match(input: &[[f32; 2]], low: usize, high: usize, natural: usize) -> us
 /// queue has run down.
 pub(crate) fn enqueue(queue: &mut Queue, stretch: &mut Stretch, samples: &[[f32; 2]]) {
     let stretched = stretched_for(queue.samples.len(), stretch, samples);
-    append(queue, stretched);
+    append(queue, stretched, stretch.speed);
 }
 
 /// enqueue on a queue the output also locks, which it does not hold while
-/// stretching, so the output never waits on the search.
+/// stretching, so the output never waits on the search. the sound was made at
+/// speed percent, 0 as fast as it can; a new speed starts with the queue near
+/// its target: what fast-forward piled up would lag for long.
 #[allow(dead_code)] // the desktop's push uses enqueue
-pub(crate) fn enqueue_shared(queue: &Mutex<Queue>, stretch: &mut Stretch, samples: &[[f32; 2]]) {
-    let Ok(queued) = queue.lock().map(|queue| queue.samples.len()) else { return };
+pub(crate) fn enqueue_shared(queue: &Mutex<Queue>, stretch: &mut Stretch, samples: &[[f32; 2]], speed: i32) {
+    let changed = std::mem::replace(&mut stretch.speed, speed) != speed;
+    let queued = queue.lock().map(|mut queue| {
+        if changed {
+            queue.catch_up();
+        }
+        queue.samples.len()
+    });
+    let Ok(queued) = queued else { return };
+    if changed {
+        stretch.factor = slowed(speed);
+    }
     let stretched = stretched_for(queued, stretch, samples);
     if let Ok(mut queue) = queue.lock() {
-        append(&mut queue, stretched);
+        append(&mut queue, stretched, speed);
     }
 }
 
 /// samples, stretched as a queue holding queued samples asks.
 fn stretched_for(queued: usize, stretch: &mut Stretch, samples: &[[f32; 2]]) -> Vec<[f32; 2]> {
     let short = STRETCH_BELOW.saturating_sub(queued) as f64 / STRETCH_BELOW as f64;
-    let mut stretched = Vec::with_capacity(samples.len() * 2);
-    stretch.process(samples, (1.0 + short).min(MOST_STRETCH), &mut stretched);
+    let factor = slowed(stretch.speed) * (1.0 + short).min(MOST_STRETCH);
+    let mut stretched = Vec::with_capacity((samples.len() as f64 * factor.max(2.0)) as usize);
+    stretch.process(samples, factor, &mut stretched);
     stretched
 }
 
-fn append(queue: &mut Queue, stretched: Vec<[f32; 2]>) {
+fn append(queue: &mut Queue, stretched: Vec<[f32; 2]>, speed: i32) {
     queue.samples.extend(stretched);
-    if !queue.starved {
+    // at another speed how far off it is says nothing about the rates
+    if !queue.starved && speed == 100 {
         let error = (queue.samples.len() as f64 - TARGET as f64) / TARGET as f64;
         queue.trim = (queue.trim + error.clamp(-1.0, 1.0) * TRIM_GAIN).clamp(-DRIFT, DRIFT);
     }
     // far ahead, after a stall on the output side, it drops the oldest
     // rather than lag behind the picture
     if queue.samples.len() > TARGET * 4 {
-        let excess = queue.samples.len() - TARGET;
-        queue.samples.drain(..excess);
+        queue.catch_up();
     }
 }
 
@@ -275,7 +329,75 @@ mod tests {
             underruns: 0,
             refill: RESUME,
             trim: 0.0,
+            joining: 0,
+            from: [0.0; 2],
         }
+    }
+
+    /// the biggest step from one output sample to the next, from level on.
+    fn biggest_step(queue: &mut Queue, mut level: f32, count: usize) -> f32 {
+        let mut most = 0.0f32;
+        for _ in 0..count {
+            let next = queue.next()[0];
+            most = most.max((next - level).abs());
+            level = next;
+        }
+        most
+    }
+
+    /// after running dry it comes back in from where the fade out was.
+    #[test]
+    fn coming_back_after_running_dry_does_not_click() {
+        for faded_for in [0, 100, 2000] {
+            let mut queue = queue(0, 1.0);
+            queue.last = [0.5, 0.5];
+            for _ in 0..faded_for {
+                queue.next();
+            }
+            queue.starved = true;
+            let level = queue.last[0];
+            queue.samples.extend([[-0.5; 2]; TARGET]);
+            assert!(biggest_step(&mut queue, level, 1000) < 0.01, "after {faded_for} samples of fading");
+            assert_eq!(queue.last, [-0.5; 2], "and is all the way back");
+        }
+    }
+
+    /// dropping half a wave more than whole ones would jump from a crest to a
+    /// trough without the blend.
+    #[test]
+    fn catching_up_does_not_click() {
+        for excess in [1, 64, 1227, TARGET * 3 + 1227] {
+            let mut queue = queue(0, 1.0);
+            queue.samples.extend(tone(TARGET + excess));
+            // to a crest, where a cut is heard most
+            for _ in 0..19 {
+                queue.next();
+            }
+            let level = queue.last[0];
+            queue.samples.extend(tone(19));
+            queue.catch_up();
+            assert_eq!(queue.samples.len(), TARGET);
+            let most = biggest_step(&mut queue, level, 1000);
+            // the tone itself steps up to 0.043
+            assert!(most < 0.06, "{most} dropping {excess}");
+        }
+    }
+
+    /// held, as when the output is stopped under a menu, the queue keeps what it
+    /// had; cleared, as on a state load, it fades out and fills up to the target.
+    #[test]
+    fn a_cleared_queue_fades_out_and_fills_all_the_way() {
+        let mut queue = queue(0, 1.0);
+        queue.samples.extend([[0.5; 2]; TARGET]);
+        queue.next();
+        queue.clear();
+        queue.samples.extend([[-0.5; 2]; TARGET - 1]);
+        assert!(biggest_step(&mut queue, 0.5, 100) < 0.01, "fading, not playing");
+        assert_eq!(queue.samples.len(), TARGET - 1);
+        let level = queue.last[0];
+        queue.samples.push_back([-0.5; 2]);
+        assert!(biggest_step(&mut queue, level, 200) < 0.01);
+        assert_eq!((queue.last, queue.underruns), ([-0.5; 2], 0));
     }
 
     /// a tone at 440 Hz, the console's rate.
@@ -432,6 +554,14 @@ mod tests {
         assert_eq!(queue.next(), [1.0, -1.0]);
     }
 
+    /// the output sample once the sound is all the way back in.
+    fn joined(queue: &mut Queue) -> [f32; 2] {
+        for _ in 0..JOIN {
+            queue.next();
+        }
+        queue.next()
+    }
+
     #[test]
     fn a_queue_that_ran_dry_fades_and_waits_to_fill_up() {
         let mut queue = queue(1, 1.0);
@@ -441,7 +571,8 @@ mod tests {
         assert_eq!(queue.underruns, 1);
         assert!(faded[0] < 0.5 && faded[0] > 0.4, "it fades out rather than stopping short");
         queue.samples.extend((0..RESUME).map(|_| [1.0, 1.0]));
-        assert_eq!(queue.next(), [0.0, -0.0], "it starts again from where it stopped");
+        assert_eq!(queue.next(), faded, "it comes back in from where the fade out was");
+        assert!(queue.samples.len() >= RESUME, "with nothing skipped");
     }
 
     /// stopped while the game is, it does not count running dry, and plays
@@ -456,14 +587,14 @@ mod tests {
         queue.samples.extend((0..RESUME).map(|_| [1.0, 1.0]));
         assert!(queue.next()[0] < 0.5, "what is enough after running dry is not after a hold");
         queue.samples.extend((0..TARGET).map(|_| [1.0, 1.0]));
-        assert_eq!(queue.next(), [1.0, 1.0]);
+        assert_eq!(joined(&mut queue), [1.0, 1.0]);
         assert_eq!(queue.underruns, 0);
         // running dry later is counted, and waits for the usual amount
         queue.samples.clear();
         queue.next();
         assert_eq!(queue.underruns, 1);
         queue.samples.extend((0..RESUME).map(|_| [1.0, 1.0]));
-        assert_eq!(queue.next(), [1.0, 1.0]);
+        assert_eq!(joined(&mut queue), [1.0, 1.0]);
     }
 
     /// a game starting or stopping drops what the last one queued, and the
@@ -474,7 +605,7 @@ mod tests {
         queue.clear();
         queue.next();
         queue.samples.extend((0..TARGET).map(|_| [-1.0, -1.0]));
-        assert_eq!(queue.next(), [-1.0, -1.0]);
+        assert_eq!(joined(&mut queue), [-1.0, -1.0]);
         assert_eq!(queue.underruns, 0);
     }
 
@@ -558,6 +689,62 @@ mod tests {
         assert_eq!(queue.underruns, 0);
     }
 
+    /// runs a game at a speed in percent for so many of the output's 60ths of
+    /// a second, its sound coming a whole frame at a time.
+    fn play(queue: &Mutex<Queue>, stretch: &mut Stretch, speed: i32, ticks: usize) {
+        let tone = tone(546);
+        for tick in 0..ticks as i32 {
+            for _ in 0..(tick + 1) * speed / 100 - tick * speed / 100 {
+                enqueue_shared(queue, stretch, &tone, speed);
+            }
+            let mut queue = queue.lock().unwrap();
+            for _ in 0..800 {
+                queue.next();
+            }
+        }
+    }
+
+    /// wherever fast-forward is let go, the sound is back with the picture
+    /// within a second.
+    #[test]
+    fn sound_catches_up_after_fast_forward() {
+        for speed in [150, 200, 400] {
+            for ticks in (60..200).step_by(9) {
+                let shared = Mutex::new(Queue::new(546.0 / 800.0));
+                let mut stretch = Stretch::new();
+                play(&shared, &mut stretch, 100, 300);
+                play(&shared, &mut stretch, speed, ticks);
+                play(&shared, &mut stretch, 100, 60);
+                let queue = shared.lock().unwrap();
+                assert!(queue.samples.len() < TARGET * 5 / 4, "{} queued a second after {ticks} ticks at {speed}%", queue.samples.len());
+                assert_eq!(queue.underruns, 0, "{ticks} ticks at {speed}%");
+            }
+        }
+    }
+
+    /// slow motion makes half or a quarter of the sound the output plays, and
+    /// the stretcher all of the rest.
+    #[test]
+    fn slow_motion_does_not_run_the_sound_dry() {
+        for speed in [90, 75, 50, 33, 25] {
+            let shared = Mutex::new(Queue::new(546.0 / 800.0));
+            let mut stretch = Stretch::new();
+            play(&shared, &mut stretch, 100, 300);
+            play(&shared, &mut stretch, speed, 60 * 20);
+            {
+                let queue = shared.lock().unwrap();
+                assert_eq!(queue.underruns, 0, "at {speed}%");
+                // the last frame's sound, stretched, comes on top at once
+                let most = TARGET * 5 / 4 + 546 * 100 / speed as usize;
+                assert!(queue.samples.len() < most, "{} queued at {speed}%", queue.samples.len());
+            }
+            play(&shared, &mut stretch, 100, 60);
+            let queue = shared.lock().unwrap();
+            assert_eq!(queue.underruns, 0, "after {speed}%");
+            assert!(queue.samples.len() < TARGET * 5 / 4, "{} queued a second after {speed}%", queue.samples.len());
+        }
+    }
+
     /// with nothing playing meanwhile, both ways queue the same.
     #[test]
     fn a_shared_queue_gets_what_enqueue_gives() {
@@ -565,7 +752,7 @@ mod tests {
         let (mut a, mut b) = (Stretch::new(), Stretch::new());
         for chunk in noise_with_a_pause(20_000).chunks(546) {
             enqueue(&mut alone, &mut a, chunk);
-            enqueue_shared(&shared, &mut b, chunk);
+            enqueue_shared(&shared, &mut b, chunk, 100);
         }
         let shared = shared.lock().unwrap();
         assert_eq!(alone.samples, shared.samples);
@@ -597,7 +784,7 @@ mod tests {
             });
             let mut stretch = Stretch::new();
             for chunk in input.chunks(546) {
-                enqueue_shared(&shared, &mut stretch, chunk);
+                enqueue_shared(&shared, &mut stretch, chunk, 100);
             }
             done.store(true, Ordering::Relaxed);
             eprintln!("the output waited at most {:?}", output.join().unwrap());

@@ -1,7 +1,9 @@
 //! writable archives, kept as directories on the host.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use zakuro_common::result::{errors, ResultCode};
 
@@ -161,6 +163,7 @@ impl HostArchive {
         }
         changing();
         std::fs::File::create(&host).map_err(io_error)?;
+        wrote(&host);
         Ok(host)
     }
 
@@ -173,6 +176,7 @@ impl HostArchive {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
         changing();
+        wrote(&host);
         std::fs::File::create(&host).and_then(|file| file.set_len(size)).map_err(|error| {
             // none rather than one of the wrong size, which the title would
             // take for its save
@@ -187,7 +191,9 @@ impl HostArchive {
             return Err(errors::FS_FILE_NOT_FOUND);
         }
         changing();
-        std::fs::remove_file(host).map_err(io_error)
+        std::fs::remove_file(&host).map_err(io_error)?;
+        unsynced().remove(&host);
+        Ok(())
     }
 
     pub fn rename_file(&self, from: &str, to: &str) -> Result<(), ResultCode> {
@@ -199,7 +205,11 @@ impl HostArchive {
             return Err(errors::FS_FILE_ALREADY_EXISTS);
         }
         changing();
-        std::fs::rename(from, to).map_err(io_error)
+        std::fs::rename(&from, &to).map_err(io_error)?;
+        // the new name is a write too, the next flush of the file takes it along
+        unsynced().remove(&from);
+        wrote(&to);
+        Ok(())
     }
 
     pub fn create_directory(&self, path: &str) -> Result<(), ResultCode> {
@@ -238,7 +248,17 @@ impl HostArchive {
             return Err(errors::FS_DIRECTORY_ALREADY_EXISTS);
         }
         changing();
-        std::fs::rename(from, to).map_err(io_error)
+        std::fs::rename(&from, &to).map_err(io_error)?;
+        // the files still to be synced go along
+        let mut files = unsynced();
+        let moved: Vec<PathBuf> = files.iter().filter(|file| file.starts_with(&from)).cloned().collect();
+        for file in moved {
+            if let Ok(inside) = file.strip_prefix(&from) {
+                files.insert(to.join(inside));
+                files.remove(&file);
+            }
+        }
+        Ok(())
     }
 
     /// lists a directory, sorted by name so the order is stable.
@@ -303,6 +323,7 @@ fn changing() {
 /// writes data at offset, growing the file if needed.
 pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> Result<(), ResultCode> {
     changing();
+    wrote(path);
     std::fs::OpenOptions::new()
         .write(true)
         .open(path)
@@ -316,13 +337,32 @@ pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> Result<(), ResultCode>
         })
 }
 
+/// the files written since they were last synced, the only ones flush has
+/// anything to do for.
+static UNSYNCED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn unsynced() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+    UNSYNCED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// the file at path has changes the next flush of it has to sync.
+pub(crate) fn wrote(path: &Path) {
+    unsynced().insert(path.to_path_buf());
+}
+
 /// makes what was written to a file reach the storage, a handheld's power
-/// can go any moment after a save.
-pub fn flush(path: &Path) {
+/// can go any moment after a save. a sync takes milliseconds, so a file not
+/// written since its last one is left alone. true when it synced.
+pub fn flush(path: &Path) -> bool {
+    if !unsynced().remove(path) {
+        return false;
+    }
     // opened to write, which Windows flushes no file without
     if let Err(error) = std::fs::OpenOptions::new().write(true).open(path).and_then(|file| file.sync_all()) {
         log::warn!("fs: flushing {path:?} failed: {error}");
+        wrote(path);
     }
+    true
 }
 
 static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -338,6 +378,7 @@ pub fn size_of(path: &Path) -> u64 {
 
 pub fn set_size(path: &Path, size: u64) -> Result<(), ResultCode> {
     changing();
+    wrote(path);
     std::fs::OpenOptions::new()
         .write(true)
         .open(path)
@@ -357,6 +398,97 @@ fn io_error(error: std::io::Error) -> ResultCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// only what was written is synced, and every write that was is.
+    #[test]
+    fn flush_syncs_only_written_files() {
+        let root = std::env::temp_dir().join(format!("zakuro-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("save"), b"old").unwrap();
+        let archive = HostArchive::at(root.clone());
+
+        // opened, read, closed
+        let save = archive.open_file("/save", false).unwrap();
+        assert_eq!(read_at(&save, 0, &mut [0; 3]), 3);
+        assert!(!flush(&save));
+        // written, closed
+        write_at(&save, 0, b"new").unwrap();
+        assert!(flush(&save));
+        // written, flushed, closed
+        write_at(&save, 0, b"two").unwrap();
+        assert!(flush(&save));
+        assert!(!flush(&save));
+        set_size(&save, 1).unwrap();
+        assert!(flush(&save));
+
+        // made by the title, then moved before any flush
+        archive.create_file("/dir/a", 4).unwrap();
+        archive.rename_directory("/dir", "/moved").unwrap();
+        let a = archive.open_file("/moved/a", false).unwrap();
+        assert!(flush(&a));
+        archive.rename_file("/moved/a", "/moved/b").unwrap();
+        assert!(flush(&archive.open_file("/moved/b", false).unwrap()));
+        // made by opening it
+        assert!(flush(&archive.open_file("/moved/c", true).unwrap()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// a mark leaves a path only when the file did, or was synced.
+    #[test]
+    fn a_failed_operation_keeps_the_mark() {
+        let root = std::env::temp_dir().join(format!("zakuro-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        let archive = HostArchive::at(root.clone());
+        let a = archive.open_file("/dir/a", true).unwrap();
+        let marked = |path: &Path| unsynced().contains(path);
+
+        // renames into a folder that is not there
+        write_at(&a, 0, b"new").unwrap();
+        assert!(archive.rename_file("/dir/a", "/none/a").is_err());
+        assert!(marked(&a));
+        assert!(archive.rename_directory("/dir", "/none/dir").is_err());
+        assert!(marked(&a));
+
+        // a delete the system refuses
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&a).unwrap();
+            assert!(archive.delete_file("/dir/a").is_err());
+            drop(held);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |mode| std::fs::set_permissions(root.join("dir"), std::fs::Permissions::from_mode(mode)).unwrap();
+            set(0o555);
+            // root deletes all the same
+            let refused = std::fs::File::create(root.join("dir/probe")).is_err();
+            if refused {
+                assert!(archive.delete_file("/dir/a").is_err());
+            }
+            set(0o755);
+        }
+        assert!(marked(&a));
+        assert!(flush(&a));
+
+        // a sync that fails is tried again
+        let late = root.join("late");
+        wrote(&late);
+        assert!(flush(&late));
+        assert!(marked(&late));
+        std::fs::write(&late, b"x").unwrap();
+        assert!(flush(&late));
+        assert!(!flush(&late));
+
+        // a delete that works drops the mark
+        write_at(&a, 0, b"end").unwrap();
+        archive.delete_file("/dir/a").unwrap();
+        assert!(!marked(&a));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn sdmc_missing_files_use_the_libctru_errno_compatible_result() {

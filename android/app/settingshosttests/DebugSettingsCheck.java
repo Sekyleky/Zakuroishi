@@ -13,7 +13,7 @@ public final class DebugSettingsCheck {
     public static void main(String[] args) {
         GameSettings s = GameSettings.from(new HashMap<>(), "0004000000123400");
         String before = DebugSettings.json(s);
-        require(before.startsWith("{\"resolution\":1,\"textures\":true,\"driver\":\"\",\"game_mods\":\"\",\"advanced\":{\"dual_display\":false"));
+        require(before.startsWith("{\"resolution\":1,\"textures\":true,\"driver\":\"\",\"game_mods\":\"\",\"advanced\":{\"dual_display\":\"auto\""));
         require(!rejected(s, "game_mods", "fps60+wide169") && DebugSettings.json(s).contains("\"game_mods\":\"fps60+wide169\""));
         require(rejected(s, "game_mods", "fps120+unknown") && s.gameMods.contains("fps60"));
         require(!rejected(s, "game_mods", "") && before.equals(DebugSettings.json(s)));

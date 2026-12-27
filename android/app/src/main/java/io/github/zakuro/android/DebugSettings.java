@@ -139,6 +139,7 @@ public final class DebugSettings extends BroadcastReceiver {
     }
     private static Object typed(GameSettings.Setting setting, Object value) {
         String key = setting.key;
+        if (key.equals("dual_display") && value instanceof Boolean) return setting.normalize(value); // files and scripts from when it was a switch
         if (setting.initial instanceof Boolean) {
             if (!(value instanceof Boolean)) throw new IllegalArgumentException(key + " must be true or false");
             return value;

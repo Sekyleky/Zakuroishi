@@ -2,8 +2,9 @@ package io.github.zakuro.android;
 
 import android.app.Activity;
 import android.app.Presentation;
-import android.content.Context;
 import android.hardware.display.DisplayManager;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.view.Display;
 import android.view.MotionEvent;
@@ -31,30 +32,45 @@ public final class LowPowerScreen implements SurfaceHolder.Callback, View.OnTouc
     /** kept so that it is not collected while it shows. */
     private static Presentation shown;
 
-    /** the display it was asked for, so that it can come back after a stop. */
-    private static Display wanted;
+    /** whether the game asked for it, so that it can come back after a stop. */
+    private static boolean asked;
+
+    /** whether the activity is in front: a display that comes meanwhile waits for it. */
+    private static boolean front = true;
 
     /**
-     * shows the screen on the first display that is not the activity's, from
-     * the activity's own thread, and says whether there was such a display.
+     * shows the screen on the display the game's setting picks, from the
+     * activity's own thread, and says whether there was such a display.
      */
     public static boolean show(final Activity activity) {
-        DisplayManager displays = (DisplayManager) activity.getSystemService(Context.DISPLAY_SERVICE);
-        int own = activity.getWindowManager().getDefaultDisplay().getDisplayId();
-        Display other = null;
-        for (Display display : displays.getDisplays()) {
-            if (display.getDisplayId() != own) {
-                other = display;
-                break;
+        asked = true;
+        activity.getSystemService(DisplayManager.class).registerDisplayListener(new DisplayManager.DisplayListener() {
+            @Override
+            public void onDisplayAdded(int id) {
+                open(activity);
             }
-        }
+
+            @Override
+            public void onDisplayRemoved(int id) {
+                open(activity);
+            }
+
+            @Override
+            public void onDisplayChanged(int id) {
+            }
+        }, new Handler(Looper.getMainLooper())); // until the process ends, as every game of this mode does
+        Display other = pick(activity);
         if (other == null) {
             return false;
         }
         Log.i("Zakuro", "second screen on display " + other.getDisplayId() + ", " + other.getName());
-        wanted = other;
         open(activity);
         return true;
+    }
+
+    private static Display pick(Activity activity) {
+        String choice = activity.getIntent().getStringExtra("second_screen");
+        return SecondScreen.pick(activity, choice == null ? SecondScreen.AUTO : choice);
     }
 
     /** the activity went to the background: the window goes, its surface with it. */
@@ -62,6 +78,7 @@ public final class LowPowerScreen implements SurfaceHolder.Callback, View.OnTouc
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                front = false;
                 if (shown != null) {
                     shown.dismiss();
                     shown = null;
@@ -72,17 +89,28 @@ public final class LowPowerScreen implements SurfaceHolder.Callback, View.OnTouc
 
     /** the activity is back: the window comes up again if it was asked for. */
     public static void back(Activity activity) {
-        if (wanted != null) {
+        front = true;
+        if (asked) {
             open(activity);
         }
     }
 
     private static void open(final Activity activity) {
-        final Display target = wanted;
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (!front || activity.isFinishing() || activity.isDestroyed()) {
+                    return;
+                }
+                Display target = pick(activity);
                 if (shown != null) {
+                    if (target != null && shown.isShowing() && shown.getDisplay().getDisplayId() == target.getDisplayId()) {
+                        return;
+                    }
+                    shown.dismiss();
+                    shown = null;
+                }
+                if (target == null) {
                     return;
                 }
                 Presentation presentation = new Presentation(activity, target);

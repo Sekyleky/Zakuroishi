@@ -76,6 +76,29 @@ fn rests(rest: bool, gap: u32) -> bool {
     rest && gap <= 1
 }
 
+/// what goes up next, and whether the graph's last input is too old to blend with.
+#[derive(Default)]
+struct Queue {
+    waiting: VecDeque<Item>,
+    showing: Option<Item>,
+    /// the graph missed pictures, so its next result is not shown.
+    stale: bool,
+}
+
+impl Queue {
+    /// pictures went by the graph.
+    fn skipped(&mut self) {
+        (self.stale, self.showing) = (true, None);
+        self.waiting.clear();
+    }
+
+    /// the graph took a picture, its first or a later one.
+    fn took(&mut self, first: bool, generated: usize, gap: u32, current: usize) {
+        self.waiting = if first || self.stale { [Item::Real(current)].into() } else { schedule(generated, gap, current) };
+        self.stale = false;
+    }
+}
+
 type Init = unsafe extern "C" fn(vk::PFN_vkGetInstanceProcAddr, vk::Instance, vk::PhysicalDevice, vk::Device, u32, vk::Queue, f32, u64, *const std::ffi::c_char) -> i32;
 type Create = unsafe extern "C" fn(vk::Image, vk::Image, *const vk::Image, u32, u32, u32, vk::Format) -> i32;
 type Run = unsafe extern "C" fn(i32) -> i32;
@@ -160,11 +183,8 @@ pub(super) struct FrameGen {
     newest: Option<(vk::ImageView, u64)>,
     ticks_since_new: u32,
     gap: u32,
-    waiting: VecDeque<Item>,
-    showing: Option<Item>,
+    queue_up: Queue,
     rest: bool,
-    /// the graph missed pictures while resting, so its next result is not shown.
-    stale: bool,
     resting: bool,
 }
 
@@ -253,10 +273,8 @@ impl FrameGen {
             newest: None,
             ticks_since_new: 0,
             gap: 2,
-            waiting: VecDeque::new(),
-            showing: None,
+            queue_up: Queue::default(),
             rest: options.rest_at_refresh_rate,
-            stale: false,
             resting: false,
         })
     }
@@ -270,6 +288,11 @@ impl FrameGen {
         gpu.rect[2] == self.width && gpu.rect[3] == self.height
     }
 
+    /// a refresh went up without the graph, whose last input is old by its next one.
+    pub(super) fn skipped(&mut self) {
+        self.queue_up.skipped();
+    }
+
     /// one emulated refresh: starts on the screen's picture if it is new, and returns what to present,
     /// and whether each is a generated picture.
     pub(super) fn tick(&mut self, gpu: GpuScreen) -> Result<Vec<(GpuScreen, bool)>, String> {
@@ -280,20 +303,14 @@ impl FrameGen {
             self.ticks_since_new = 0;
             self.resting = rests(self.rest, self.gap);
             if self.resting {
-                (self.stale, self.showing) = (true, None);
-                self.waiting.clear();
+                self.queue_up.skipped();
             } else {
                 let current = (self.fed % 2) as usize;
                 self.generate(&gpu, current)?;
-                if self.waiting.iter().any(|item| matches!(item, Item::Real(_))) {
+                if self.queue_up.waiting.iter().any(|item| matches!(item, Item::Real(_))) {
                     REAL_DROPPED.fetch_add(1, Relaxed);
                 }
-                self.waiting = if self.fed == 1 || self.stale {
-                    [Item::Real(current)].into()
-                } else {
-                    schedule(self.images.len() - 2, self.gap, current)
-                };
-                self.stale = false;
+                self.queue_up.took(self.fed == 1, self.images.len() - 2, self.gap, current);
             }
         }
         if self.resting {
@@ -302,11 +319,11 @@ impl FrameGen {
         }
         let mut out = Vec::with_capacity(self.per_tick);
         for _ in 0..self.per_tick {
-            let popped = self.waiting.pop_front();
+            let popped = self.queue_up.waiting.pop_front();
             if let Some(item) = popped {
-                self.showing = Some(item);
+                self.queue_up.showing = Some(item);
             }
-            let Some(item) = self.showing else { continue };
+            let Some(item) = self.queue_up.showing else { continue };
             let (index, generated) = match item {
                 Item::Generated(i) => (2 + i, true),
                 Item::Real(i) => (i, false),
@@ -471,6 +488,24 @@ mod tests {
         std::fs::write(spv.join("last.spv"), b"").unwrap();
         assert!(shaders_ready(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_picture_after_a_pause_goes_up_alone() {
+        use Item::{Generated as G, Real as R};
+        let mut queue = Queue::default();
+        queue.took(true, 3, 2, 0);
+        assert_eq!(Vec::from(queue.waiting.clone()), [R(0)]);
+        queue.took(false, 3, 2, 1);
+        assert_eq!(Vec::from(queue.waiting.clone()), [G(0), G(1), G(2), R(1)]);
+        queue.showing = queue.waiting.pop_front();
+        // fast-forward, a picture in 3D or one the CPU drew
+        queue.skipped();
+        assert!(queue.waiting.is_empty() && queue.showing.is_none());
+        queue.took(false, 3, 2, 0);
+        assert_eq!(Vec::from(queue.waiting.clone()), [R(0)]);
+        queue.took(false, 3, 2, 1);
+        assert_eq!(Vec::from(queue.waiting.clone()), [G(0), G(1), G(2), R(1)]);
     }
 
     #[test]

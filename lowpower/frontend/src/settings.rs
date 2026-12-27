@@ -602,17 +602,6 @@ pub fn set_defaults(defaults: Defaults) {
     let _ = DEFAULTS.set(defaults);
 }
 
-/// whether GL's name for the GPU is an Adreno of a generation Turnip
-/// draws on, the 6xx, 7xx and 8xx in Mesa's freedreno_devices.py, as
-/// Drivers.java judges it too.
-pub fn turnip_draws_on(gpu: &str) -> bool {
-    let Some(at) = gpu.find("Adreno") else { return false };
-    let rest = gpu[at + "Adreno".len()..].trim_start();
-    let rest = rest.strip_prefix("(TM)").unwrap_or(rest).trim_start();
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    digits == 3 && matches!(rest.as_bytes()[0], b'6'..=b'8')
-}
-
 /// the PanVK Linux engines carry in engine/drivers.
 pub const PANVK: &str = "panvk";
 
@@ -993,13 +982,12 @@ pub fn drivers_dir() -> PathBuf {
     std::env::var_os("POCKET_NATIVE_DRIVERS").map_or_else(|| config_dir().join("drivers"), PathBuf::from)
 }
 
-/// the Turnip the Android app carries, its folder once unpacked and its
-/// version, as Drivers.java has them.
+/// a Turnip the app carries, its folder once unpacked and its version.
+/// Zakuroishi carries none: a driver is one the player added.
 pub const BUILT_IN: &str = "turnip";
 pub const TURNIP: &str = "26.3.2";
 
-/// the Vulkan drivers to pick from, by folder name and as shown, as
-/// Drivers.java lists them: the system's, the Turnip the app carries, then
+/// the Vulkan drivers to pick from, by folder name and as shown: the system's, the Turnip the app carries, then
 /// the folders in the drivers folder with a meta.json.
 pub fn drivers(dir: &Path, built_in: bool) -> Vec<(String, String)> {
     let listed = |dir: &Path| {
@@ -1143,7 +1131,7 @@ mod tests {
         assert_eq!(again, other);
     }
 
-    /// the drivers as Drivers.java lists them: the system's, the built-in
+    /// the drivers as listed: the system's, the built-in
     /// Turnip once, then folders with a meta.json by name, named by it or,
     /// when it does not read, by the folder.
     #[test]
@@ -1164,13 +1152,6 @@ mod tests {
         assert_eq!(listed(false)[4], "turnip: Turnip (Pocket Native) 26.3.2 (added)");
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(listed(false), ["system: System"]);
-    }
-
-    /// the built-in Turnip as Drivers.java has it, which build.sh packs.
-    #[test]
-    fn the_built_in_turnip_is_the_apps() {
-        let java = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../android/app/java/io/github/pocketnative/Drivers.java")).unwrap();
-        assert!(java.contains(&format!("String BUILT_IN = \"{BUILT_IN}\";")) && java.contains(&format!("String TURNIP = \"{TURNIP}\";")));
     }
 
     /// the renderer and driver go into settings.toml and back, as the
@@ -1195,35 +1176,25 @@ mod tests {
         assert_eq!((old.renderer, old.gpu_driver), (None, None));
     }
 
-    /// Vulkan with the built-in Turnip by default in the Android app on an
-    /// Adreno 6xx to 8xx, OpenGL ES on any other GPU, older or unknown
-    /// Adrenos, off Android, and after Vulkan crashed there by default.
+    /// OpenGL ES by default in the Android app on any GPU, as it carries no
+    /// Turnip, and off Android but where the carried PanVK draws better.
     #[test]
     fn the_defaults_go_by_platform_and_gpu() {
-        let (vulkan, gles, crashed) = (Defaults { renderer: Renderer::Vulkan, driver: BUILT_IN }, Defaults::default(), Defaults { renderer: Renderer::Gles, driver: BUILT_IN });
-        for (gpu, android) in [
-            ("Adreno (TM) 830 (OpenGL ES 3.2 V@0800.37)", vulkan),
-            ("Adreno (TM) 740", vulkan),
-            ("Adreno (TM) 642L", vulkan),
-            ("Adreno (TM) 610", vulkan),
-            ("Adreno (TM) 702", vulkan),
-            ("Adreno (TM) 540", gles),
-            ("Adreno (TM) 418", gles),
-            ("Adreno (TM) 950", gles),
-            ("Adreno (TM) 8300", gles),
-            ("Adreno X1-85", gles),
-            ("Adreno (TM) (OpenGL ES 3.2 V@0615.0)", gles),
-            ("Mali-G715-Immortalis MC11 (OpenGL ES 3.2 v1.r48p0)", gles),
-            ("Mali-G52 r1 (Panfrost)", gles),
-            ("PowerVR B-Series BXM-8-256", gles),
-            ("AMD Radeon RX 9070 XT (radeonsi, gfx1201, LLVM 20.1.2, DRM 3.64, 7.0.0-28-generic)", gles),
-            ("", gles),
+        let gles = Defaults::default();
+        for gpu in [
+            "Adreno (TM) 830 (OpenGL ES 3.2 V@0800.37)",
+            "Adreno (TM) 540",
+            "Mali-G715-Immortalis MC11 (OpenGL ES 3.2 v1.r48p0)",
+            "Mali-G52 r1 (Panfrost)",
+            "PowerVR B-Series BXM-8-256",
+            "AMD Radeon RX 9070 XT (radeonsi, gfx1201, LLVM 20.1.2, DRM 3.64, 7.0.0-28-generic)",
+            "",
         ] {
-            assert_eq!(Defaults::of(true, gpu, false), android, "{gpu}");
-            assert_eq!(Defaults::of(false, gpu, false), gles, "{gpu}");
-            assert_eq!(Defaults::of(true, gpu, true), if android == vulkan { crashed } else { gles }, "{gpu}");
+            for (android, crashed) in [(true, false), (true, true), (false, false)] {
+                assert_eq!(Defaults::of(android, gpu, crashed), gles, "{gpu}");
+            }
         }
-        assert_eq!(Defaults::with_vulkan(Some(BUILT_IN), false), vulkan);
+        assert_eq!(Defaults::with_vulkan(Some(BUILT_IN), false), Defaults { renderer: Renderer::Vulkan, driver: BUILT_IN });
         assert_eq!(Defaults::with_vulkan(Some(PANVK), true), Defaults { renderer: Renderer::Gles, driver: PANVK });
         assert!(panvk_draws_on("Mali-G52 r1 (Panfrost)"));
         // with the engine carrying PanVK
@@ -1242,8 +1213,8 @@ mod tests {
     /// else the device's; what starts by default and with which driver.
     #[test]
     fn chosen_values_go_over_the_defaults() {
-        let adreno = Defaults::of(true, "Adreno (TM) 830", false);
-        let crashed = Defaults::of(true, "Adreno (TM) 830", true);
+        let adreno = Defaults::with_vulkan(Some(BUILT_IN), false);
+        let crashed = Defaults::with_vulkan(Some(BUILT_IN), true);
         let turnip = Some(Some(drivers_dir().join(BUILT_IN)));
         let unchosen = Settings::default();
         assert_eq!((unchosen.renderer(adreno), unchosen.gpu_driver(adreno)), (Renderer::Vulkan, BUILT_IN));
@@ -1272,7 +1243,7 @@ mod tests {
         starting_in(&dir);
         // the process ends here, a picture never up
         assert_eq!(crashed_in(&dir), Crashed::LastTime);
-        assert_eq!(Defaults::of(true, "Adreno (TM) 830", crashed_in(&dir) != Crashed::No).renderer, Renderer::Gles);
+        assert_eq!(Defaults::with_vulkan(Some(BUILT_IN), crashed_in(&dir) != Crashed::No).renderer, Renderer::Gles);
         for _ in 0..2 {
             assert_eq!(crashed_in(&dir), Crashed::Before);
         }

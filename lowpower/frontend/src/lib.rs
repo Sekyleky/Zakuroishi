@@ -9,10 +9,8 @@
 //! saves/<title id> unless ZAKURO_DATA names another folder, its mods,
 //! cheats and texture pack, the amiibo and the filters.
 //!
-//! A tap of FN, or L3 and R2 together, opens the menu, FN+Start quits (Select+Start on the RG351P/M), a tap
-//! of L2 or FN+L1 swaps the screens, FN+R1 shows both or one big, FN+Select
-//! turns the d-pad into the circle pad or the touch cursor, L3 doing for FN
-//! in these, the right stick moves the touch cursor and R2 touches, or tilts
+//! A tap of FN opens the menu and a tap of L2 swaps the screens; button
+//! combinations are off (see input::combos). The right stick moves the touch cursor and R2 touches, or tilts
 //! the console with L2 held, and R3 makes it the C-stick with L2 and R2 as
 //! ZL and ZR, and back. Reset in the menu exits with 3, for the
 //! launcher to start the game again.
@@ -396,7 +394,7 @@ pub fn run(mut args: Vec<String>) {
         apply_power(game.power(&settings));
     }
 
-    let read_ahead = readahead::ReadAhead::start(&path, &data, advanced.read_ahead);
+    let mut read_ahead = readahead::ReadAhead::start(&path, &data, advanced.read_ahead);
     // the buttons from a program around the frontend, an Android activity's
     // events, or else from evdev
     let pad = match input::shared() {
@@ -630,6 +628,7 @@ pub fn run(mut args: Vec<String>) {
     loop {
         let began = Instant::now();
         let saving = zakuro_core::services::host_archive::saving(&data);
+        system.game_saving = saving;
         let (mut keys, mut axes, fingers, second_touch, pad_used, motion) = {
             let mut pad = pad.lock().unwrap();
             let keys: HashSet<u16> = pad.keys.union(&pad.let_go).copied().collect();
@@ -1486,7 +1485,7 @@ pub fn run(mut args: Vec<String>) {
             next = now - pace * 4;
         }
     }
-    read_ahead.save();
+    read_ahead.finish();
     // leaves the network and the room at once, rather than going quiet,
     // unless a Download Play child comes next and joins its host
     if exit_code != NEXT {
@@ -1558,7 +1557,15 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
         let pad = pad.lock().unwrap();
         (pad.keys.clone(), !pad.fingers.is_empty())
     };
-    while let (total, left @ 1..) = zakuro_gpu::preparing() {
+    let mut skipped: Option<Instant> = None;
+    loop {
+        let (total, left) = zakuro_gpu::preparing();
+        let stand_ins = zakuro_gpu::compiling_stand_ins();
+        match skipped {
+            None if left == 0 => break,
+            Some(at) if !holds_for_stand_ins(stand_ins.0, at.elapsed()) => break,
+            _ => {}
+        }
         let (keys, touching) = {
             let mut pad = pad.lock().unwrap();
             let keys: HashSet<u16> = pad.keys.union(&pad.let_go).copied().collect();
@@ -1570,11 +1577,12 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
         let pressed = [B, START].into_iter().find(|key| keys.contains(key) && !held.contains(key));
         let tapped = touching && !touched;
         (held, touched) = (keys, touching);
-        if pressed.is_some() || tapped {
+        if skipped.is_none() && (pressed.is_some() || tapped) {
             zakuro_gpu::skip_preparing();
+            skipped = Some(Instant::now());
             let by = pressed.map_or("a tap".to_owned(), |key| format!("key {key}"));
             log::info!("shaders skipped with {left} of {total} left, after {:.1} s, by {by}", started.elapsed().as_secs_f64());
-            return;
+            continue;
         }
         // the screens go up all along, the kit's list handed out as they do
         let elapsed = started.elapsed();
@@ -1585,13 +1593,28 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
         let screen = (elapsed >= Duration::from_millis(250)).then(|| {
             let remaining = from.filter(|&(_, then)| done > then).map(|(at, then)| (elapsed - at).mul_f64(left as f64 / (done - then) as f64));
             let mut canvas = Canvas::new(font, PANEL);
-            menu::preparing(&mut canvas, PANEL, done, total, remaining);
+            match skipped {
+                None => menu::preparing(&mut canvas, PANEL, done, total, remaining, false),
+                Some(_) => menu::preparing(&mut canvas, PANEL, stand_ins.1.saturating_sub(stand_ins.0), stand_ins.1, None, true),
+            }
             Arc::new(canvas.finish())
         });
         system.present_panel(layout::shown(settings), None, overlays(&screen, &None), settings.smooth, None);
         std::thread::sleep(Duration::from_millis(20));
     }
-    log::info!("prepared {} shaders in {:.1} s", zakuro_gpu::preparing().0, started.elapsed().as_secs_f64());
+    match skipped {
+        None => log::info!("prepared {} shaders in {:.1} s", zakuro_gpu::preparing().0, started.elapsed().as_secs_f64()),
+        Some(at) => log::info!("waited {:.1} s for the stand-ins, {} still building", at.elapsed().as_secs_f64(), zakuro_gpu::compiling_stand_ins().0),
+    }
+}
+
+/// how long a skip still waits for the stand-ins at most.
+const STAND_INS_WAIT: Duration = Duration::from_secs(60);
+
+/// whether the preparing screen stays up after a skip: a draw would wait for a
+/// stand-in still building, in the middle of the game.
+fn holds_for_stand_ins(building: usize, since_skip: Duration) -> bool {
+    building > 0 && since_skip < STAND_INS_WAIT
 }
 
 /// a save state slot's file beside the game's saves, slots from 0.
@@ -1725,4 +1748,17 @@ fn cheat_name_keyboard(keys: &HashSet<u16>, touching: bool) -> keyboard::Keyboar
         ..Default::default()
     };
     keyboard::Keyboard::new(request, keys, touching).taking_none_of(cheats.names())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_skip_waits_for_the_stand_ins_but_not_for_good() {
+        assert!(holds_for_stand_ins(8, Duration::ZERO));
+        assert!(holds_for_stand_ins(1, STAND_INS_WAIT - Duration::from_millis(1)));
+        assert!(!holds_for_stand_ins(0, Duration::ZERO), "built, the game starts");
+        assert!(!holds_for_stand_ins(8, STAND_INS_WAIT), "never hangs");
+    }
 }

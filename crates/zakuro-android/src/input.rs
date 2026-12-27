@@ -138,13 +138,46 @@ impl Heard {
 /// Opens the handheld's microphone into heard; it stays open until what it gives drops. None when it cannot.
 pub type Listen = fn(Arc<Mutex<Heard>>) -> Option<Box<dyn Send>>;
 
+/// The handheld's microphone while it is open, shared with the loop that runs the game, which closes it
+/// whenever the game does not run.
+#[derive(Default)]
+pub struct Line {
+    open: Option<Box<dyn Send>>,
+    /// the game samples, and the microphone is to be opened at the next read.
+    wanted: bool,
+    closed: bool,
+    /// a helper thread is opening it: an input takes too long to open for the game's thread.
+    opening: bool,
+    /// goes up when what is being opened is no longer wanted.
+    ticket: u64,
+}
+impl Line {
+    /// Closes the microphone, or lets the game's next read open it again.
+    #[cfg(any(test, target_os = "android"))]
+    pub fn close(&mut self, closed: bool) {
+        self.closed = closed;
+        if closed && self.let_go() {
+            self.wanted = true;
+        }
+    }
+    /// Closes it, on a helper thread too, or drops what is being opened. Whether there was either.
+    fn let_go(&mut self) -> bool {
+        let had = self.open.is_some() || std::mem::take(&mut self.opening);
+        self.ticket += 1;
+        if let Some(open) = self.open.take() {
+            std::thread::spawn(move || drop(open));
+        }
+        had
+    }
+}
+
 /// The game's microphone on Android: the handheld's own while the game samples when listen is given, else silence,
 /// and noise over it while the Blow key is held.
 pub struct BlowMicrophone {
     blowing: Arc<AtomicBool>,
     noise: Noise,
     listen: Option<Listen>,
-    open: Option<Box<dyn Send>>,
+    pub line: Arc<Mutex<Line>>,
     heard: Arc<Mutex<Heard>>,
     /// where between the first two samples heard the next one read falls.
     position: f64,
@@ -152,22 +185,49 @@ pub struct BlowMicrophone {
 impl BlowMicrophone {
     pub fn new(blowing: Arc<AtomicBool>, listen: Option<Listen>) -> Self {
         // a breath on a microphone is about as loud as it gets, as the desktop's
-        Self { blowing, noise: Noise::new(zakuro_core::clip::BREATH), listen, open: None, heard: Arc::default(), position: 0.0 }
+        Self { blowing, noise: Noise::new(zakuro_core::clip::BREATH), listen, line: Arc::default(), heard: Arc::default(), position: 0.0 }
+    }
+    /// Opens the microphone if the game waits for it and may have it, on nothing heard before. The game hears
+    /// silence until it is open.
+    fn open(&mut self) {
+        let Ok(mut line) = self.line.lock() else { return };
+        if line.wanted && !line.closed {
+            line.wanted = false;
+            let Some(listen) = self.listen else { return };
+            // its own, so one dropped meanwhile cannot be heard
+            self.heard = Arc::default();
+            self.position = 0.0;
+            line.opening = true;
+            let (ticket, shared, heard) = (line.ticket, self.line.clone(), self.heard.clone());
+            std::thread::spawn(move || {
+                let open = listen(heard);
+                let Ok(mut line) = shared.lock() else { return };
+                if line.ticket == ticket {
+                    (line.opening, line.open) = (false, open);
+                }
+            });
+        }
     }
 }
 impl Microphone for BlowMicrophone {
     fn sampling(&mut self, on: bool) {
-        if !on {
-            self.open = None;
+        if let Ok(mut line) = self.line.lock() {
+            if !on {
+                line.let_go();
+            }
+            line.wanted = on && line.open.is_none() && !line.opening;
+        }
+        if on {
+            self.open();
+        } else {
             if let Ok(mut heard) = self.heard.lock() {
                 *heard = Heard::default();
             }
             self.position = 0.0;
-        } else if self.open.is_none() {
-            self.open = self.listen.and_then(|listen| listen(self.heard.clone()));
         }
     }
     fn read(&mut self, rate: f64, out: &mut [f32]) {
+        self.open();
         // taken while blowing too, so the microphone does not fall behind meanwhile
         match self.heard.lock() {
             Ok(mut heard) => self.position = heard.take(self.position, rate, out),
@@ -200,6 +260,7 @@ pub struct VirtualInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
     #[test]
     fn the_edge_swipe_opens_only_on_a_clear_drag_from_the_edge_off_the_bottom_screen() {
         const ON: (f32, f32) = (24.0, 48.0);
@@ -306,6 +367,44 @@ mod tests {
         // the toggle key never reaches the guest
         input.keys.insert(106);
         assert!(input.configured(&settings,&virtual_input,None).buttons.is_empty());
+    }
+    #[test]
+    fn what_a_press_switched_on_outlasts_a_pause_and_what_is_held_does_not() {
+        let settings = Advanced::parse(r#"{"controller_bindings":{"106":"fast_forward_toggle","107":"fast_forward","99":"enlarge_screen"}}"#).unwrap();
+        let none = VirtualInput::default();
+        let start = Instant::now();
+        let mut input = Input::default();
+        input.keys.insert(106);
+        assert_eq!(input.toggle_fast_forward(&settings, &none), Some(true));
+        // a tap leaves the screen big
+        input.keys.insert(99);
+        assert!(input.enlarge(&settings, &none, start));
+        input.keys.clear();
+        assert!(input.enlarge(&settings, &none, start + Duration::from_millis(80)));
+        input.let_go_all();
+        assert_eq!(input.toggle_fast_forward(&settings, &none), None);
+        assert_eq!(input.speed(&settings, &none), settings.fast_forward_speed);
+        assert!(input.enlarge(&settings, &none, start + Duration::from_secs(1)));
+        // the keys were bound anew under the menu, or given a touch spot
+        assert!(!input.drop_unbound(&settings));
+        for json in [r#"{}"#, r#"{"controller_bindings":{"106":"fast_forward_toggle","99":"enlarge_screen"},"touch_bindings":{"106":[1,2],"99":[3,4]}}"#] {
+            let mut input = Input { toggled: true, enlarged: true, ..Input::default() };
+            let settings = Advanced::parse(json).unwrap();
+            assert!(input.drop_unbound(&settings) && !input.drop_unbound(&settings));
+            assert_eq!(input.speed(&settings, &none), settings.speed_limit);
+            assert!(!input.enlarge(&settings, &none, start));
+        }
+        // held while it pauses: as before the press
+        input.keys.insert(99);
+        assert!(!input.enlarge(&settings, &none, start + Duration::from_secs(2)));
+        input.let_go_all();
+        assert!(input.enlarge(&settings, &none, start + Duration::from_secs(3)));
+        // and held fast-forward ends with the key
+        let mut held = Input::default();
+        held.keys.insert(107);
+        assert!(held.fast_forward(&settings, &none));
+        held.let_go_all();
+        assert!(!held.fast_forward(&settings, &none));
     }
     #[test]
     fn hotkeys_fire_once_per_press_and_never_reach_the_guest() {
@@ -569,7 +668,7 @@ mod tests {
         microphone.read(16000.0, &mut out);
         assert_eq!(out, [0.0; 4], "nothing heard before sampling");
         microphone.sampling(true);
-        assert!(microphone.open.is_some());
+        until(|| microphone.line.lock().unwrap().open.is_some());
         microphone.read(16000.0, &mut out);
         assert_eq!(out, [0.5, -0.5, 0.25, 0.0], "16-bit samples as -1..1, the last waits for its successor");
         microphone.heard.lock().unwrap().push(16000.0, &[16384, -16384, 8192, 0]);
@@ -585,9 +684,90 @@ mod tests {
         assert_eq!(blown, noise, "Blow replaces what the microphone heard");
         blowing.store(false, Ordering::Relaxed);
         microphone.sampling(false);
-        assert!(microphone.open.is_none());
+        assert!(microphone.line.lock().unwrap().open.is_none());
         microphone.read(16000.0, &mut out);
         assert_eq!(out, [0.0; 4], "what was heard goes when sampling stops");
+    }
+
+    /// waits for the helper thread.
+    fn until(done: impl Fn() -> bool) {
+        let since = Instant::now();
+        while !done() {
+            assert!(since.elapsed() < Duration::from_secs(5), "the helper thread did not get there");
+            std::thread::yield_now();
+        }
+    }
+
+    /// (microphones open now, all there were), and whether opening one may return.
+    static OPEN: (AtomicU32, AtomicU32, AtomicBool) = (AtomicU32::new(0), AtomicU32::new(0), AtomicBool::new(true));
+    struct Counted;
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            OPEN.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    fn counted(heard: Arc<Mutex<Heard>>) -> Option<Box<dyn Send>> {
+        while !OPEN.2.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        heard.lock().unwrap().push(16000.0, &[8192; 4]);
+        OPEN.0.fetch_add(1, Ordering::SeqCst);
+        OPEN.1.fetch_add(1, Ordering::SeqCst);
+        Some(Box::new(Counted))
+    }
+
+    #[test]
+    fn the_handheld_microphone_is_closed_while_the_game_does_not_run() {
+        let mut microphone = BlowMicrophone::new(Arc::default(), Some(counted));
+        let line = microphone.line.clone();
+        let close = |closed| line.lock().unwrap().close(closed);
+        let counts = |open, all| until(|| (OPEN.0.load(Ordering::SeqCst), OPEN.1.load(Ordering::SeqCst)) == (open, all));
+        let is_open = || line.lock().unwrap().open.is_some();
+        let mut out = [1.0; 2];
+        // a game that does not sample never opens it
+        close(true);
+        close(false);
+        microphone.read(16000.0, &mut out);
+        assert!(!line.lock().unwrap().opening);
+        counts(0, 0);
+        microphone.sampling(true);
+        until(is_open);
+        counts(1, 1);
+        close(true);
+        assert!(!is_open(), "closed under the menu");
+        counts(0, 1);
+        // a state loaded there starts the sampling again
+        microphone.sampling(true);
+        assert!(!is_open() && !line.lock().unwrap().opening, "and stays closed");
+        microphone.heard.lock().unwrap().push(16000.0, &[-8192; 4]);
+        close(false);
+        microphone.read(16000.0, &mut out);
+        until(is_open);
+        counts(1, 2);
+        microphone.read(16000.0, &mut out);
+        assert_eq!(out, [0.25; 2], "open again, with nothing from before");
+        close(true);
+        microphone.sampling(false);
+        close(false);
+        microphone.read(16000.0, &mut out);
+        assert!(!line.lock().unwrap().opening, "the game stopped sampling meanwhile");
+        counts(0, 2);
+        // the menu comes up while a slow one is still opening: the game's thread does not wait, and it
+        // is closed as soon as it is there
+        OPEN.2.store(false, Ordering::SeqCst);
+        microphone.sampling(true);
+        microphone.sampling(true);
+        microphone.read(16000.0, &mut out);
+        assert_eq!((out, is_open()), ([0.0; 2], false), "silence while it opens");
+        close(true);
+        OPEN.2.store(true, Ordering::SeqCst);
+        counts(0, 3);
+        assert!(!is_open());
+        // and the game still waits for it
+        close(false);
+        microphone.read(16000.0, &mut out);
+        until(is_open);
+        counts(1, 4);
     }
 
     #[test]
@@ -893,10 +1073,26 @@ impl Default for Input {
     }
 }
 impl Input {
-    /// Everything let go, as when the game pauses; only the finger that swiped the menu in stays no touch until it lifts.
+    /// Everything let go, as when the game pauses. The finger that swiped the menu in stays no touch until it lifts,
+    /// and what a press switched on stays on; a screen only held big goes back.
     #[cfg(any(test, target_os = "android"))]
     pub fn let_go_all(&mut self) {
-        *self = Self { edge: std::mem::take(&mut self.edge), ..Self::default() };
+        *self = Self {
+            edge: std::mem::take(&mut self.edge),
+            toggled: self.toggled,
+            enlarged: self.enlarged != self.enlarge_since.is_some(),
+            ..Self::default()
+        };
+    }
+    /// What a press switched on goes when no key is left to switch it off, as after new bindings from the menu.
+    /// Whether that ended fast-forward.
+    #[cfg(any(test, target_os = "android"))]
+    pub fn drop_unbound(&mut self, settings: &Advanced) -> bool {
+        let bound = |binding| settings.controller_bindings.keys().filter_map(|key| key.parse().ok()).any(|code| settings.binding(code) == Some(binding));
+        self.enlarged &= bound(Binding::EnlargeScreen);
+        let ended = self.toggled && !bound(Binding::FastForwardToggle);
+        self.toggled &= !ended;
+        ended
     }
     /// The paused game goes on: a touch made and lifted under the menu was not for it. One from before the
     /// pause is gone already, let_go_all took it.

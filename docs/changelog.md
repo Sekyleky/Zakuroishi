@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.11.0 — Menu music, safer saves and fewer stutters (2026-12-27)
+
+Release notes: [0.11.0](releases/android-0.11.0.md). Installs over 0.10.4 and keeps games, settings and saves.
+
+**When you update:** Quick Resume spots kept by 0.10.4 are cleared, and low-performance mode does not accept save states made by an older version. Saves made inside a game are not affected, but save inside your game before you update.
+
+- **Menu music** in the library: four built-in tracks or your own song, with a volume setting. It is on by default; turn it off in Appearance.
+- **Leaving a game while it saves:** the app lets the save finish first, for up to four seconds, and warns you if it may still be running.
+- Saving or loading a state, and rewinding, are refused while the game writes its own save. A refused state save keeps the slot's old picture.
+- **Save states in the background** (new option, off by default): the game goes on while a state is packed and written. "Saved" shows once the state is on the storage.
+- While a kept spot is still loading, loading a state or starting a clip is refused, and leaving keeps the spot, so it is not lost.
+- Changing a game's mods drops its kept Quick Resume spot, which belonged to the old mods.
+- **Export ZIP** checks the written file and no longer deletes a file you already had when an export fails. Automatic export keeps the older ZIP when a game was left in the middle of saving.
+- **Export settings** now includes the All games settings and the menu music choice.
+- The handheld's microphone is closed while the game is paused.
+- Fast-forward (toggle) and Enlarge small screen stay on after a pause.
+- **Sound** catches up within a second after fast-forward and no longer runs dry in slow motion.
+- **Low-performance mode:** play time and last played show in the library, and the app shows only the settings this mode uses. Saving or loading a state is refused while the game saves, and an error that ends the game is now reported. Button combinations are off; shortcuts use one button.
+- **Two screens:** on devices with a built-in second screen, games now show the bottom screen there without any setup. The game setting **Bottom screen on second display** has the choices Auto (the default), On, which also uses a TV or other display, and Off. Games in low-performance mode follow it too. The library keeps its own **Bottom screen** setting.
+- **Smoother at 120 Hz:** with Screen refresh rate on Auto, 60 FPS games that hold full speed now show every picture evenly on a 120 Hz screen. On an AYN Thor, 2,917 pictures came late in three minutes of one tested game before, and none now. A game that cannot hold full speed this way goes back to the old, less even way, and the app tries again later.
+- **Fewer stutters:** a stall of 20 to 50 ms, about every 5 seconds in one tested game on a 60 Hz screen, is gone (32 and 37 in two three-minute runs on an AYN Thor before, none now). Emulation work per frame in that game fell by about 10%.
+- Shaders a game needed once are prepared at its next launch. Texture memory is freed and reused in smaller steps, and shader and texture work in the background gives way to the game.
+- The sound output stays open over the menu and state loads, instead of being opened again each time.
+- Save files are synced to the storage only when the game wrote to them. Window events that change nothing no longer rebuild the picture output.
+- **Low-performance mode, smoother play:** fewer writes to the storage while you play, and small draws no longer wait for a shader. If you skip the preparing screen, it stays a little longer until the basic shaders are ready.
+- New options to try, all off by default, are described in the [Android guide](android.md): Wait for the fallback shaders at launch, Catch up further after a stutter, Pause added pictures when too slow, Game textures: pooled memory, and Read game data ahead.
+- **Picture:** fixes for rare cases of a stale picture or tearing.
+- The home screen redraws less during an import, and a video background pauses when the library is idle.
+- The app is smaller: about 40 MB instead of 51.9 MB.
+
+Known issue: on a 60 Hz screen, one picture is shown twice about every 4 to 5 seconds. If your screen has a 120 Hz mode, use that.
+
 ## 0.10.4 — Quick Resume and speed (2026-12-26)
 
 Release notes: [0.10.4](releases/android-0.10.4.md). Installs over 0.10.3 and keeps games, settings and saves.

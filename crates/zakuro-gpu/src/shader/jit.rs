@@ -301,6 +301,12 @@ fn codes() -> std::sync::MutexGuard<'static, HashMap<(u64, u32), Slot>> {
     KEPT.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// whether the unit's program is still on its way, so that the interpreter
+/// shading it is first-time work.
+pub(super) fn pending(unit: &ShaderUnit, program: &Program) -> bool {
+    enabled() && matches!(codes().get(&(program.fingerprint, unit.entry_point)), Some(Slot::Compiling))
+}
+
 /// the unit's program compiled for its entry point, none while it compiles,
 /// where it can't be, or where it gave up. the first time it is asked for
 /// it starts compiling on a thread of its own, a big program takes long
@@ -325,7 +331,11 @@ pub(super) fn compiled(unit: &ShaderUnit, program: &Arc<Program>) -> Option<Arc<
             }
             return Some(found);
         }
-        Some(Slot::Compiling) => return None,
+        Some(Slot::Compiling) => {
+            drop(kept);
+            queue().promote(key);
+            return None;
+        }
         None => {}
     }
     if kept.len() >= KEPT {
@@ -393,6 +403,18 @@ impl Queue {
         self.ready.notify_all();
     }
 
+    /// a warm-up job a draw is waiting for goes before every other, compiled
+    /// quickly like any of the game's; it stays warm, to be counted.
+    fn promote(&self, key: (u64, u32)) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(at) = jobs[2].iter().position(|job| job.key == key) else { return };
+        let Some(mut job) = jobs[2].remove(at) else { return };
+        job.tier = Tier::Quick;
+        jobs[0].push_front(job);
+        drop(jobs);
+        self.ready.notify_all();
+    }
+
     /// the next job, the game's before any other, waiting for one.
     fn take(&self, warms: bool) -> Job {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -417,6 +439,12 @@ fn queue() -> &'static Arc<Queue> {
         for worker in 0..WORKERS {
             let queue = queue.clone();
             let spawned = std::thread::Builder::new().name("shader jit".to_owned()).spawn(move || loop {
+                // the one that warms up and recompiles; the other, which only
+                // compiles what the game waits for, keeps its priority
+                if worker == 0 {
+                    static GIVEN_WAY: std::sync::Once = std::sync::Once::new();
+                    GIVEN_WAY.call_once(crate::threads::give_way);
+                }
                 // the lock is held only to take the next program, not while compiling it
                 let Job { source, key, record, warm, tier, quick } = queue.take(worker == 0);
                 let program = match source {
@@ -2057,6 +2085,9 @@ pub(crate) fn start_title(path: Option<std::path::PathBuf>) {
         }
     });
     let spawned = std::thread::Builder::new().name("shader warm-up".to_owned()).spawn(move || {
+        // the compilers start first, else they would inherit this thread's priority
+        queue();
+        crate::threads::give_way();
         let bytes = match std::fs::metadata(&path) {
             Ok(meta) if meta.len() as usize <= MAX_FILE => std::fs::read(&path).unwrap_or_default(),
             _ => Vec::new(),
@@ -2148,6 +2179,32 @@ mod saved_tests {
         for cut in 0..good.len() {
             decode(&good[..cut]);
         }
+    }
+
+    #[test]
+    fn a_queued_program_a_draw_asks_for_is_compiled_first() {
+        let queue = Queue::new();
+        let mut unit = ShaderUnit::new();
+        unit.program[0] = 0x22 << 26;
+        let program = Arc::new(Program::decode(&unit));
+        let job = |fingerprint, warm| Job {
+            source: Source::Ready(program.clone()),
+            key: (fingerprint, 0),
+            record: None,
+            warm,
+            tier: if warm { Tier::Full } else { Tier::Quick },
+            quick: None,
+        };
+        queue.push(job(1, true));
+        queue.push(job(2, true));
+        queue.push(job(3, false));
+        queue.promote((2, 0));
+        queue.promote((9, 0));
+        // the worker kept for the game takes it too
+        let first = queue.take(false);
+        assert_eq!((first.key.0, first.warm, first.tier), (2, true, Tier::Quick));
+        let order: Vec<u64> = (0..2).map(|_| queue.take(true).key.0).collect();
+        assert_eq!(order, [3, 1]);
     }
 
     #[test]

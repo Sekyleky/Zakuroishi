@@ -408,11 +408,15 @@ final class GameImport {
         try {
             File archive = new File(stage, "mod.zip");
             ModArchive.receive(in, archive, Math.min(ModArchive.MAX_TOTAL, stage.getUsableSpace() - ModArchive.MARGIN), origin);
+            QuickResume.removeOrStop(context.getFilesDir(), id); // its spot was kept with the mods as they were
             File installed = ModArchive.install(archive, stage, modsDir(version, id), id, displayName, origin, stage.getUsableSpace());
             if (!active(context, id).equals(version)) { remove(installed); throw new IOException("The game changed while installing. Add the mod again."); }
             return installed.getName();
         } finally { remove(stage); }
     }
+    /** Switches one added mod on or off, or deletes it. Off the UI thread; the game's kept spot goes first, or nothing changes. */
+    static void switchMod(File filesDir, String id, File mod, boolean on) throws IOException { QuickResume.removeOrStop(filesDir, id); ModArchive.setOn(mod, on); }
+    static void deleteMod(File filesDir, String id, File mod) throws IOException { QuickResume.removeOrStop(filesDir, id); ModArchive.delete(mod); }
     /** installModArchive for a file picked with the system picker. */
     static String installModArchive(android.content.Context context, String id, Uri uri) throws Exception {
         ContentResolver resolver = context.getContentResolver(); String picked = "";
@@ -445,6 +449,7 @@ final class GameImport {
     /** Remove some parts of a game's mods, the same way: e.g. drop a code patch and keep the romfs changes. */
     static String removeMods(android.content.Context context, String id, String... parts) throws Exception {
         validId(id); File version = active(context, id);
+        QuickResume.removeOrStop(context.getFilesDir(), id);
         synchronized (POINTER_LOCK) {
             if (!active(context, id).equals(version)) throw new IOException("The game changed. Open its settings again.");
             dropModParts(modsDir(version, id), parts);
@@ -480,6 +485,15 @@ final class GameImport {
         String[] names = addonsDir(context, id).list((dir, name) -> name.toLowerCase(Locale.ROOT).endsWith(".cia"));
         List<String> sorted = new ArrayList<>(names == null ? Collections.<String>emptyList() : Arrays.asList(names)); Collections.sort(sorted); return sorted;
     }
+    private static final String ADDON_TEMP = ".import-";
+    /** What killed imports of updates and DLC left behind, for sweep(). */
+    static List<File> unfinishedAddons(File filesDir) {
+        List<File> found = new ArrayList<>(); File[] games = new File(filesDir, "addons").listFiles();
+        if (games != null) for (File game : games) {
+            File[] left = game.listFiles((dir, name) -> name.startsWith(ADDON_TEMP)); if (left != null) found.addAll(Arrays.asList(left));
+        }
+        return found;
+    }
     /** Copies one picked .cia into the game's addons folder through a temp file; the same name replaces the older copy. */
     static String importAddon(android.content.Context context, String id, Uri uri, Progress progress) throws Exception {
         validId(id); ContentResolver resolver = context.getContentResolver(); String picked = "";
@@ -487,7 +501,7 @@ final class GameImport {
             if (cursor != null && cursor.moveToFirst()) picked = cursor.getString(0);
         } catch (Exception ignored) { }
         File dir = addonsDir(context, id); mkdir(dir);
-        File target = new File(dir, addonFileName(picked)), temp = new File(dir, ".import-" + UUID.randomUUID()); // no .cia: the core skips it
+        File target = new File(dir, addonFileName(picked)), temp = new File(dir, ADDON_TEMP + UUID.randomUUID()); // no .cia: the core skips it
         try (InputStream input = resolver.openInputStream(uri)) {
             if (input == null) throw new IOException("Cannot read the selected file.");
             byte[] head = readUpTo(input, 4);
@@ -852,7 +866,7 @@ final class GameImport {
         if (files != null) for (File file : files) if (file.getName().matches("[0-9A-F]{16}\\.active(\\.bak)?")) found.add(file.getName().substring(0, 16));
         return found;
     }
-    /** Written into a new import or build folder, and taken out before an import can be activated. The only reason sweep() deletes. */
+    /** Written into a new import or build folder, and taken out before an import can be activated. The only reason sweep() deletes an import. */
     static final String UNFINISHED = ".unfinished";
     /**
      * What a killed import or build left behind: a folder still carrying the marker that no pointer names. Anything else is
@@ -877,11 +891,10 @@ final class GameImport {
     }
     /** Call only while no import or build runs. Lists at once, so a later import is never touched, and deletes off the main thread. */
     static void sweep(File filesDir) {
-        try {
-            List<File> left = unfinished(filesDir);
-            // the lock holds back buildCode, whose workspace keeps its name
-            if (!left.isEmpty()) new Thread(() -> { synchronized (GameImport.class) { left.forEach(GameImport::remove); } }, "sweep").start();
-        } catch (IOException unsure) { } // an unreadable pointer: keep everything
+        List<File> left = unfinishedAddons(filesDir);
+        try { left.addAll(unfinished(filesDir)); } catch (IOException unsure) { } // an unreadable pointer: keep every import
+        // the lock holds back buildCode, whose workspace keeps its name
+        if (!left.isEmpty()) new Thread(() -> { synchronized (GameImport.class) { left.forEach(GameImport::remove); } }, "sweep").start();
     }
     static void remove(File file) {
         if (file.isDirectory() && !Files.isSymbolicLink(file.toPath())) {

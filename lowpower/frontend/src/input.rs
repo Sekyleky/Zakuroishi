@@ -1103,18 +1103,25 @@ pub fn osh_pb() -> bool {
 /// a shortcut's combos, as the settings have them or else its defaults;
 /// the menu's are never none.
 pub fn combos(settings: &Settings, shortcut: Shortcut, osh: bool) -> Vec<Vec<u16>> {
-    match settings.shortcuts.get(shortcut.name()) {
-        Some(words) => {
-            let combos: Vec<Vec<u16>> = words.iter().filter_map(|words| parse_combo(words)).collect();
-            if combos.is_empty() && shortcut == Shortcut::Menu { shortcut.defaults(osh) } else { combos }
+    // Button combinations are off: a stored one is not set here; the file
+    // keeps it. The code that runs them stays for the day they are back.
+    let single = |combos: Vec<Vec<u16>>| combos.into_iter().filter(|combo| combo.len() == 1).collect::<Vec<_>>();
+    if let Some(words) = settings.shortcuts.get(shortcut.name()) {
+        let set = single(words.iter().filter_map(|words| parse_combo(words)).collect());
+        // turned off, which the menu's can't be
+        if !set.is_empty() || words.is_empty() && shortcut != Shortcut::Menu {
+            return set;
         }
-        None => shortcut.defaults(osh),
     }
+    single(shortcut.defaults(osh))
 }
 
 /// a shortcut changed to one combo, taken from any other that has it, which
 /// the menu's keep: none of its combos can go.
 pub fn set_shortcut(settings: &mut Settings, shortcut: Shortcut, combo: &[u16], osh: bool) -> Result<(), &'static str> {
+    if combo.len() != 1 {
+        return Err("Button combinations are off. Use one button.");
+    }
     let same = |other: &Vec<u16>| other.len() == combo.len() && other.iter().all(|key| combo.contains(key));
     for other in Shortcut::ALL.into_iter().filter(|&other| other != shortcut) {
         let mut theirs = combos(settings, other, osh);
@@ -1174,7 +1181,7 @@ impl Hotkeys {
     pub fn update(&mut self, keys: &HashSet<u16>, now: Instant, combos: &Combos, settings: &Settings, mapping: &BTreeMap<String, Key>, tilting: bool) -> Vec<Shortcut> {
         let cursor = cursor_mode(settings);
         let taken = |key: u16| (0..MAPPED.len()).any(|index| bound(index, settings, mapping, cursor) == Some(key));
-        let modifier = |key: u16| (key == FN || key == L3) && !taken(key);
+        let modifier = |key: u16| (key == FN || key == L3) && !taken(key) && combos.0.iter().any(|(_, combo)| combo[..combo.len().saturating_sub(1)].contains(&key));
         // a key that starts a longer combo, or that L2 tilts while held, goes
         // off alone only on a tap
         let on_tap = |key: u16| key == FN || cursor && key == L2 || combos.0.iter().any(|(_, combo)| combo[..combo.len().saturating_sub(1)].contains(&key));
@@ -1457,18 +1464,7 @@ mod tests {
         // a tap of FN, however long, and FN with another key no tap
         assert_eq!(fired(&[(0, &[FN]), (2000, &[])]), [Menu]);
         assert_eq!(fired(&[(0, &[FN]), (10, &[FN, A]), (20, &[])]), []);
-        // L3 and R2 in either order, the moment both are down
-        assert_eq!(fired(&[(0, &[L3]), (500, &[L3, R2])]), [Menu]);
-        assert_eq!(fired(&[(0, &[R2]), (40, &[R2, L3])]), [Menu]);
-        assert_eq!(fired(&[(0, &[FN]), (100, &[FN, START])]), [Quit]);
-        assert_eq!(fired(&[(0, &[L3]), (100, &[L3, START])]), [Quit]);
-        // Start held a while, then FN: the menu, never quitting
-        assert_eq!(fired(&[(0, &[START]), (800, &[START, FN]), (900, &[START])]), [Menu]);
-        assert_eq!(fired(&[(0, &[FN]), (50, &[FN, L1])]), [Swap]);
-        assert_eq!(fired(&[(0, &[L3]), (50, &[L3, R1])]), [OneScreen]);
-        assert_eq!(fired(&[(0, &[FN]), (50, &[FN, SELECT])]), [Dpad]);
         assert_eq!(fired(&[(0, &[R3])]), [RightStick]);
-        assert_eq!(fired(&[(0, &[FN]), (50, &[FN, R3])]), []);
         // a quick tap of L2 swaps, a long one or one that tilts does not
         assert_eq!(fired(&[(0, &[L2]), (200, &[])]), [Swap]);
         assert_eq!(fired(&[(0, &[L2]), (400, &[])]), []);
@@ -1480,14 +1476,38 @@ mod tests {
         // L2 is ZL with the right stick the C-stick
         let settings = Settings { right_stick: RightStick::CStick, ..Settings::default() };
         assert_eq!(shortcuts_over(&settings, &none, &[(0, &[L2]), (100, &[])]).concat(), []);
-        // FN or L3 held keeps every key from the game
-        let mut hotkeys = super::Hotkeys::default();
-        hotkeys.update(&keys(&[L3, A]), start, &combos, &settings, &none, false);
-        assert!(hotkeys.holding() && hotkeys.for_game(&keys(&[L3, A])).is_empty());
     }
 
-    /// fast forward starts off, every other shortcut's combos as they were,
-    /// and goes off once given one.
+    /// button combinations are off: the old defaults and a stored one do
+    /// nothing, keep no key from the game and take no button's action away.
+    #[test]
+    fn a_stored_combination_does_nothing_and_takes_no_action_away() {
+        use super::Shortcut::*;
+        use crate::settings::Settings;
+        let none = Default::default();
+        let mut settings = Settings::default();
+        settings.shortcuts.insert("Swap".into(), vec!["Select+R1".into()]);
+        settings.shortcuts.insert("FastForward".into(), vec!["FN+R2".into(), "Y".into()]);
+        for osh in [false, true] {
+            assert!(super::Combos::of(&settings, osh).0.iter().all(|(_, combo)| combo.len() == 1));
+        }
+        // the stored combination is not set here, so the default is
+        assert_eq!(super::combos(&settings, Swap, false), [vec![L2]]);
+        assert_eq!(super::combos(&settings, FastForward, false), [vec![Y]]);
+        assert_eq!(super::combos(&settings, Menu, false), [vec![FN]]);
+        for held in [[L3, R2], [L3, START], [FN, START], [SELECT, R1], [FN, L1]] {
+            assert_eq!(shortcuts_over(&settings, &none, &[(0, &held[..1]), (50, &held)]).concat(), [], "{held:?}");
+        }
+        let (mut hotkeys, combos) = (super::Hotkeys::default(), super::Combos::of(&settings, false));
+        let keys: HashSet<u16> = [L3, A, START].into();
+        hotkeys.update(&keys, std::time::Instant::now(), &combos, &settings, &none, false);
+        assert!(!hotkeys.holding() && hotkeys.for_game(&keys).len() == 3);
+        // and no new one can be set
+        assert!(super::set_shortcut(&mut settings, Swap, &[SELECT, R1], false).is_err());
+        assert_eq!(settings.shortcuts.get("Swap"), Some(&vec!["Select+R1".to_owned()]));
+    }
+
+    /// fast forward starts off and goes off once given a button.
     #[test]
     fn fast_forward_starts_off() {
         use super::Shortcut::*;
@@ -1495,48 +1515,33 @@ mod tests {
         let mut settings = Settings::default();
         for osh in [false, true] {
             assert!(super::combos(&settings, FastForward, osh).is_empty());
-            let combos = super::Combos::of(&settings, osh);
-            assert!(combos.0.iter().all(|(shortcut, _)| *shortcut != FastForward));
-            let others: Vec<_> = super::Shortcut::ALL.into_iter().filter(|&shortcut| shortcut != FastForward).flat_map(|shortcut| super::combos(&settings, shortcut, osh).into_iter().map(move |combo| (shortcut, combo))).collect();
-            assert_eq!(combos.0, others);
         }
-        super::set_shortcut(&mut settings, FastForward, &[FN, R2], false).unwrap();
-        assert_eq!(settings.shortcuts.get("FastForward"), Some(&vec!["FN+R2".to_owned()]));
-        assert_eq!(shortcuts_over(&settings, &Default::default(), &[(0, &[FN]), (50, &[FN, R2])]).concat(), [FastForward]);
+        super::set_shortcut(&mut settings, FastForward, &[R3], false).unwrap();
+        assert_eq!(settings.shortcuts.get("FastForward"), Some(&vec!["R3".to_owned()]));
+        assert_eq!(shortcuts_over(&settings, &Default::default(), &[(0, &[R3])]).concat(), [FastForward]);
     }
 
-    /// a combo the player sets goes off instead of the ones before, its keys
-    /// kept from the game until let go.
+    /// a button the player sets goes off instead of the one before, kept
+    /// from the game until let go.
     #[test]
     fn a_shortcut_set_takes_over() {
         use super::Shortcut::*;
         use crate::settings::Settings;
         let mut settings = Settings::default();
-        super::set_shortcut(&mut settings, Swap, &[SELECT, R1], false).unwrap();
-        assert_eq!(settings.shortcuts.get("Swap"), Some(&vec!["Select+R1".to_owned()]));
+        super::set_shortcut(&mut settings, Swap, &[SELECT], false).unwrap();
+        assert_eq!(settings.shortcuts.get("Swap"), Some(&vec!["Select".to_owned()]));
         let none = Default::default();
-        assert_eq!(shortcuts_over(&settings, &none, &[(0, &[FN]), (50, &[FN, L1])]).concat(), []);
         assert_eq!(shortcuts_over(&settings, &none, &[(0, &[L2]), (100, &[])]).concat(), []);
-        let (mut hotkeys, combos, start) = (super::Hotkeys::default(), super::Combos::of(&settings, false), std::time::Instant::now());
-        let keys = |held: &[u16]| held.iter().copied().collect::<HashSet<u16>>();
-        assert_eq!(hotkeys.update(&keys(&[SELECT]), start, &combos, &settings, &none, false), []);
-        assert_eq!(hotkeys.for_game(&keys(&[SELECT])).len(), 1);
-        assert_eq!(hotkeys.update(&keys(&[SELECT, R1]), start, &combos, &settings, &none, false), [Swap]);
-        assert!(hotkeys.for_game(&keys(&[SELECT, R1, A])).iter().eq([A].iter()));
-        hotkeys.update(&keys(&[]), start, &combos, &settings, &none, false);
-        assert_eq!(hotkeys.for_game(&keys(&[R1])).len(), 1);
         // taken from another that had it, turned off and back
-        super::set_shortcut(&mut settings, Fps, &[L1, FN], false).unwrap();
-        assert_eq!(super::combos(&settings, Swap, false), [vec![SELECT, R1]]);
-        super::set_shortcut(&mut settings, Fps, &[FN, START], false).unwrap();
-        assert_eq!(super::combos(&settings, Quit, false), [vec![L3, START]]);
-        super::clear_shortcut(&mut settings, Quit);
-        assert!(super::combos(&settings, Quit, false).is_empty());
-        super::clear_shortcut(&mut settings, Quit);
-        assert_eq!(super::combos(&settings, Quit, false), [vec![FN, START], vec![L3, START]]);
+        super::set_shortcut(&mut settings, Fps, &[SELECT], false).unwrap();
+        assert!(super::combos(&settings, Swap, false).is_empty());
+        super::clear_shortcut(&mut settings, Swap);
+        assert_eq!(super::combos(&settings, Swap, false), [vec![L2]]);
+        super::clear_shortcut(&mut settings, Swap);
+        assert!(super::combos(&settings, Swap, false).is_empty());
     }
 
-    /// the menu stays in reach: never off, its combos never taken, a tap of
+    /// the menu stays in reach: never off, its button never taken, a tap of
     /// FN opening it whatever it was set to, and a key alone opening it even
     /// when the key is a 3DS button's.
     #[test]
@@ -1545,13 +1550,12 @@ mod tests {
         use crate::settings::{Key, Settings};
         let mut settings = Settings::default();
         super::clear_shortcut(&mut settings, Menu);
-        assert_eq!(super::combos(&settings, Menu, false), [vec![FN], vec![L3, R2]]);
+        assert_eq!(super::combos(&settings, Menu, false), [vec![FN]]);
         settings.shortcuts.insert("Menu".into(), Vec::new());
-        assert_eq!(super::combos(&settings, Menu, false), [vec![FN], vec![L3, R2]]);
-        assert!(super::set_shortcut(&mut settings, Swap, &[R2, L3], false).is_err());
+        assert_eq!(super::combos(&settings, Menu, false), [vec![FN]]);
+        assert!(super::set_shortcut(&mut settings, Swap, &[FN], false).is_err());
         super::set_shortcut(&mut settings, Menu, &[Y], false).unwrap();
         let none = Default::default();
-        assert_eq!(shortcuts_over(&settings, &none, &[(0, &[L3]), (50, &[L3, R2])]).concat(), []);
         assert_eq!(shortcuts_over(&settings, &none, &[(0, &[Y]), (100, &[])]).concat(), [Menu]);
         assert_eq!(shortcuts_over(&settings, &none, &[(0, &[FN]), (100, &[])]).concat(), [Menu]);
         // a shortcut's key alone does nothing once a 3DS button has it

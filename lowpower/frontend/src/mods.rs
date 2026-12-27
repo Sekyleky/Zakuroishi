@@ -1,12 +1,13 @@
 //! mods in mods/<title id>/, a folder each: its romfs folder laid over
 //! the game's, its code.bin, code.ips or code.bps put in the code. A file
-//! named off in a mod's folder turns it off.
+//! named off in a mod's folder turns it off. a mod's files put
+//! straight into mods/<title id>/ are one more, applied first.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use zakuro_core::folders::{self, Folders};
-use zakuro_core::mods::{child, code_patch, root};
+use zakuro_core::mods::{child, code_patch, dirs, root};
 
 pub struct Mod {
     pub name: String,
@@ -27,16 +28,12 @@ impl Mods {
     /// the title's mods, in name order.
     pub fn load(folders: &Folders, program_id: u64) -> Mods {
         let folder = &folders.mods(&folders::id(program_id));
-        let mut list: Vec<Mod> = std::fs::read_dir(folder)
+        let list: Vec<Mod> = dirs(folder)
+            .unwrap_or_default()
             .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir() && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')))
-            .filter(|path| root(path, program_id).is_some() || { log::warn!("mods: {} left out, there is no romfs folder, code.bin, code.ips or code.bps in it", path.display()); false })
-            .map(|path| Mod { name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), on: !path.join("off").exists(), code: root(&path, program_id).and_then(|root| code_patch(&root)).is_some(), path })
+            .filter(|(_, path)| root(path, program_id).is_some() || { log::warn!("mods: {} left out, there is no romfs folder, code.bin, code.ips or code.bps in it", path.display()); false })
+            .map(|(name, path)| Mod { name, on: !path.join("off").exists(), code: root(&path, program_id).and_then(|root| code_patch(&root)).is_some(), path })
             .collect();
-        list.sort_by(|a, b| a.name.cmp(&b.name));
         Mods { folder: folder.to_string_lossy().into_owned(), list, program_id }
     }
 
@@ -99,6 +96,28 @@ mod tests {
         assert_eq!(Mods::load(&top, 0x0004_0000_0005_5D00).romfs().len(), 1);
         mods.switch(0);
         assert!(Mods::load(&top, 0x0004_0000_0005_5D00).list[0].on);
+        let _ = std::fs::remove_dir_all(top.root());
+    }
+
+    /// Import mod folder puts romfs/ and code.ips straight into the title's
+    /// mods folder.
+    #[test]
+    fn a_mod_put_straight_into_the_titles_folder_is_used() {
+        const ID: u64 = 0x0004_0000_0005_5E00;
+        let top = Folders::new(std::env::temp_dir().join(format!("pn-flat-mod-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(top.root());
+        let folder = top.mods("0004000000055E00");
+        std::fs::create_dir_all(folder.join("romfs")).unwrap();
+        std::fs::create_dir_all(folder.join("textures")).unwrap();
+        std::fs::write(folder.join("code.ips"), b"PATCHEOF").unwrap();
+        std::fs::create_dir_all(folder.join("Added").join("romfs")).unwrap();
+
+        let mut mods = Mods::load(&top, ID);
+        assert_eq!(mods.list.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Imported folder", "Added"]);
+        assert_eq!(mods.romfs(), [folder.join("romfs"), folder.join("Added").join("romfs")]);
+        assert_eq!(zakuro_core::mods::patches(&top, ID).unwrap(), [("Imported folder".to_owned(), b"PATCHEOF".to_vec())]);
+        mods.switch(0);
+        assert!(zakuro_core::mods::patches(&top, ID).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(top.root());
     }
 }

@@ -9,7 +9,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * Per-game settings, controller mappings and enhancements as one JSON file. A file to import is untrusted: only known keys with
+ * Per-game and All games settings, controller mappings and enhancements as one JSON file. A file to import is untrusted: only known keys with
  * valid values are accepted (the validation of {@link DebugSettings#apply}), and the whole file is refused on the first problem.
  * Driver choices, driver files, saves and ROMs are never part of it.
  */
@@ -38,15 +38,16 @@ final class SettingsTransfer {
 
     /** Validates everything and returns the new settings per game; throws IllegalArgumentException and returns nothing otherwise. */
     static Map<String, GameSettings> parse(Map<String, Object> root, Function<String, GameSettings> current) {
-        only(root, "settings file", "format", "version", "games");
+        only(root, "settings file", "format", "version", "games", "menu_music");
+        if (root.containsKey("menu_music")) MenuMusic.parse(root.get("menu_music")); // files from before it have none
         if (!FORMAT.equals(root.get("format"))) throw new IllegalArgumentException("This is not a Zakuroishi settings file.");
         if (!(root.get("version") instanceof Number) || ((Number) root.get("version")).doubleValue() != 1) throw new IllegalArgumentException("This settings file has an unsupported version.");
         Map<String, Object> games = object(root.get("games"), "games");
-        if (games.size() > MAX_GAMES) throw new IllegalArgumentException("Too many games in the settings file.");
+        if (games.size() - (games.containsKey(GameSettings.DEFAULTS) ? 1 : 0) > MAX_GAMES) throw new IllegalArgumentException("Too many games in the settings file.");
         Map<String, GameSettings> result = new LinkedHashMap<>();
         for (Map.Entry<String, Object> entry : games.entrySet()) {
             String id = entry.getKey();
-            if (!id.matches("[0-9A-F]{16}") || id.equals(GameSettings.DEFAULTS)) throw new IllegalArgumentException("Invalid game ID " + id);
+            if (!id.matches("[0-9A-F]{16}")) throw new IllegalArgumentException("Invalid game ID " + id);
             Map<String, Object> game = object(entry.getValue(), id);
             only(game, id, "resolution", "textures", "advanced", "controller_bindings", "touch_bindings", "enhancements");
             GameSettings s = current.apply(id).copy();
@@ -56,7 +57,9 @@ final class SettingsTransfer {
                 boolean known = false;
                 for (GameSettings.Setting candidate : GameSettings.ALL) known |= candidate.key.equals(setting.getKey());
                 if (!known || setting.getKey().equals("custom_driver")) throw new IllegalArgumentException("Unknown setting " + setting.getKey());
-                changes.put(setting.getKey(), setting.getValue());
+                // files from before 0.11.0 hold every value: this one's false was its default, so it is no choice
+                boolean old = setting.getKey().equals("dual_display") && Boolean.FALSE.equals(setting.getValue());
+                changes.put(setting.getKey(), old ? SecondScreen.AUTO : setting.getValue());
             }
             if (game.containsKey("touch_bindings")) changes.put("touch_bindings", object(game.get("touch_bindings"), "touch_bindings"));
             DebugSettings.apply(s, changes);
@@ -96,18 +99,28 @@ final class SettingsTransfer {
     // JSON edges. org.json is a stub on the host JVM, so these are not covered by the host check.
     static String export(Context context) throws JSONException {
         List<GameSettings> games = new ArrayList<>();
+        games.add(GameSettings.load(context, GameSettings.DEFAULTS)); // All games
         for (String id : GameImport.importedIds(context.getFilesDir())) games.add(GameSettings.load(context, id));
-        return ((JSONObject) wrap(toMap(games))).toString(2);
+        Map<String, Object> root = toMap(games);
+        root.put("menu_music", MenuMusic.exported(context));
+        return ((JSONObject) wrap(root)).toString(2);
     }
-    /** Returns how many games were changed. Nothing is written unless the whole file is valid. */
+    /** Returns how many games were changed, All games not counted. Nothing is written unless the whole file is valid. */
     static int importJson(Context context, String text) throws IOException {
-        Map<String, GameSettings> parsed;
-        try { parsed = parse(object(unwrap(new JSONObject(text)), "file"), id -> GameSettings.load(context, id)); }
+        try { return save(context, object(unwrap(new JSONObject(text)), "file")); }
         catch (JSONException | IllegalArgumentException e) {
             throw new IOException("Nothing was changed. " + (e instanceof JSONException ? "This is not a valid settings file." : e.getMessage()), e);
         }
+    }
+    static int save(Context context, Map<String, Object> root) {
+        Function<String, GameSettings> stored = id -> GameSettings.load(context, id);
+        Map<String, GameSettings> parsed = parse(root, stored);
+        GameSettings all = parsed.remove(GameSettings.DEFAULTS);
+        // a game stores only what differs from All games, so the games are read again on top of the new ones
+        if (all != null) { all.save(context); parsed = parse(root, stored); parsed.remove(GameSettings.DEFAULTS); }
         // ponytail: games save one by one; a storage failure midway leaves the earlier games updated. One shared editor if it ever matters.
         for (GameSettings s : parsed.values()) s.save(context);
+        if (root.containsKey("menu_music")) MenuMusic.restore(context, root.get("menu_music"));
         return parsed.size();
     }
     private static Object wrap(Object value) throws JSONException {

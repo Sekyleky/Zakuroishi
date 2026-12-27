@@ -422,6 +422,10 @@ pub fn game_drawn(app: &AndroidApp) {
 pub fn state_key(app: &AndroidApp, key: &str) {
     java_text(app, "setModStateKey", key);
 }
+/// the state is written, so the slot may get its new picture.
+pub fn state_saved(app: &AndroidApp, slot: u8) {
+    let _ = with_activity(app, |env, activity| env.call_method(activity, "stateSaved", "(I)V", &[JValue::Int(slot.into())]).map(|_| ()));
+}
 pub fn message(app: &AndroidApp, text: &str) {
     log::info!("{text}");
     java_text(app, "showNativeMessage", text);

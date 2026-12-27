@@ -15,7 +15,7 @@ public final class ModArchiveCheck {
     public static void main(String[] args) throws Exception {
         top = Files.createTempDirectory("zakuro-mod-zip-");
         mods = top.resolve("mods");
-        try { layouts(); hostile(); installs(); origins(); } finally { SaveArchive.deleteTree(top); }
+        try { layouts(); hostile(); installs(); origins(); spots(); } finally { SaveArchive.deleteTree(top); }
         System.out.println("Mod archive checks passed");
     }
 
@@ -145,6 +145,29 @@ public final class ModArchiveCheck {
         check(!ModArchive.textured(mods.toFile()), "textured off");
         ModArchive.delete(plain);
         check(!plain.exists() && ModArchive.list(mods.toFile()).size() == 3 && mods.toFile().list().length == 5, "delete");
+    }
+
+    /** Changing a mod drops the game's kept spot, and while a game holds its saves nothing changes. */
+    private static void spots() throws Exception {
+        File files = Files.createTempDirectory("mod-spots").toFile(); String id = "0004000000123400";
+        try {
+            Path spot = files.toPath().resolve("imports/01234567-89ab-cdef-0123-456789abcdef/data/states/" + id + "/resume.state");
+            File mod = new File(files, "mod"); Files.createDirectories(spot.getParent()); Files.createDirectory(mod.toPath());
+            Files.write(spot, new byte[1]); GameImport.switchMod(files, id, mod, false); check(!Files.exists(spot) && new File(mod, "off").isFile(), "spot after switching");
+            Files.write(spot, new byte[1]);
+            try (SaveArchive.Guard playing = SaveArchive.lock(files, id)) {
+                boolean stopped = false;
+                try { GameImport.deleteMod(files, id, mod); } catch (java.io.IOException inUse) { stopped = true; }
+                check(stopped && mod.isDirectory() && Files.exists(spot), "nothing changes under a running game");
+            }
+            GameImport.deleteMod(files, id, mod); check(!Files.exists(spot) && !mod.exists(), "spot after deleting");
+            // what a killed update import left goes at the next start, the add-ons stay
+            Path addons = files.toPath().resolve("addons/" + id); Files.createDirectories(addons);
+            Files.write(addons.resolve(".import-1"), new byte[1]); Files.write(addons.resolve("update.cia"), new byte[1]);
+            GameImport.sweep(files);
+            for (int i = 0; i < 200 && Files.exists(addons.resolve(".import-1")); i++) Thread.sleep(10);
+            check(!Files.exists(addons.resolve(".import-1")) && Files.exists(addons.resolve("update.cia")), "stale import swept");
+        } finally { SaveArchive.deleteTree(files.toPath()); }
     }
 
     /** The downloader's path: size and MD5 checked before unpacking, source and version kept with the mod. */

@@ -141,6 +141,10 @@ impl System {
         if self.services.apt.library_applet.is_some() || self.services.apt.keyboard.is_some() {
             return Some("Not while a keyboard or applet is open");
         }
+        // a state made or loaded now would cut the save being written in two
+        if self.game_saving {
+            return Some("The game is saving, try again in a moment");
+        }
         None
     }
 
@@ -230,11 +234,11 @@ impl System {
             return Err("Not a save state".into());
         }
         if reader.u32()? != FORMAT {
-            return Err("A state from another version of Pocket Native".into());
+            return Err("It was made by another version of Zakuroishi".into());
         }
         let len = reader.u32()? as usize;
         if reader.take(len)? != engine().as_bytes() {
-            return Err("A state from another build of Pocket Native".into());
+            return Err("It was made by another version of Zakuroishi".into());
         }
         if reader.u64()? != self.kernel.program_id {
             return Err("A state of another game".into());
@@ -315,5 +319,21 @@ impl System {
         self.flushed = clock.flushed;
         (self.showing, self.panel) = ([None, None], (None, 0));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// a state made while the game writes its save would bring the second
+    /// half of that save back over a later one, and one loaded then cuts it.
+    #[test]
+    fn no_state_is_saved_or_loaded_while_the_game_saves() {
+        let (mut system, _) = crate::services::tests::system_with_thread();
+        system.game_saving = true;
+        let refused = Some("The game is saving, try again in a moment");
+        assert_eq!(system.save_state().err().as_deref(), refused);
+        assert_eq!(system.load_state(&[]).err().as_deref(), refused);
+        system.game_saving = false;
+        assert_eq!(system.state_refused(), None);
     }
 }

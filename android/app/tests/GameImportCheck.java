@@ -218,6 +218,9 @@ public final class GameImportCheck {
         require(a2.resolution == 3 && !a2.textures && a2.values.equals(a.values) && a2.controllerBindings.equals(a.controllerBindings) && a2.enhancements.equals(a.enhancements));
         require(a2.driver.isEmpty() && !back.get("00040000001B5200").flag("custom_driver"));
         require(SettingsTransfer.toMap(back.values()).equals(exported));
+        // All games goes along, and like a game it is checked
+        java.util.Map<String, Object> withAll = SettingsTransfer.toMap(java.util.Arrays.asList(fresh.apply(GameSettings.DEFAULTS), a));
+        require(SettingsTransfer.parse(withAll, fresh).keySet().equals(new java.util.HashSet<>(java.util.Arrays.asList(GameSettings.DEFAULTS, a.id))));
         // the importing device keeps what the file does not say
         java.util.Map<String, Object> small = new java.util.LinkedHashMap<>(), games = new java.util.LinkedHashMap<>(), game = new java.util.LinkedHashMap<>(), advanced = new java.util.LinkedHashMap<>();
         advanced.put("volume", 0.5); game.put("advanced", advanced); games.put("00040000001B5100", game); small.put("format", "zakuroishi-settings"); small.put("version", 1); small.put("games", games);

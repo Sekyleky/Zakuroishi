@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- written by the menu music encode script: frames of each loop -->
+<resources>
+    <integer name="music_gadget_frames">3628800</integer>
+    <integer name="music_galaxy_frames">3528000</integer>
+    <integer name="music_lofi_frames">3386880</integer>
+    <integer name="music_spring_frames">3367636</integer>
+</resources>

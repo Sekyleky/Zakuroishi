@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -159,6 +160,7 @@ impl HostArchive {
             return Err(self.missing_file);
         }
         std::fs::File::create(&host).map_err(io_error)?;
+        unsynced().insert(host.clone());
         Ok(host)
     }
 
@@ -176,7 +178,9 @@ impl HostArchive {
             // take for its save
             let _ = std::fs::remove_file(&host);
             io_error(error)
-        })
+        })?;
+        unsynced().insert(host);
+        Ok(())
     }
 
     pub fn delete_file(&self, path: &str) -> Result<(), ResultCode> {
@@ -197,7 +201,9 @@ impl HostArchive {
         if to.exists() {
             return Err(errors::FS_FILE_ALREADY_EXISTS);
         }
-        std::fs::rename(from, to).map_err(io_error)
+        std::fs::rename(&from, &to).map_err(io_error)?;
+        renamed(&from, &to);
+        Ok(())
     }
 
     pub fn create_directory(&self, path: &str) -> Result<(), ResultCode> {
@@ -236,7 +242,9 @@ impl HostArchive {
         if to.exists() {
             return Err(errors::FS_DIRECTORY_ALREADY_EXISTS);
         }
-        std::fs::rename(from, to).map_err(io_error)
+        std::fs::rename(&from, &to).map_err(io_error)?;
+        renamed(&from, &to);
+        Ok(())
     }
 
     /// lists a directory, sorted by name so the order is stable.
@@ -339,6 +347,7 @@ pub fn storage_full() -> bool {
 /// writes data at offset, growing the file if needed.
 pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> Result<(), ResultCode> {
     wrote();
+    unsynced().insert(path.to_owned());
     std::fs::OpenOptions::new()
         .write(true)
         .open(path)
@@ -352,11 +361,38 @@ pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> Result<(), ResultCode>
         })
 }
 
-/// makes what was written to a file reach the card.
-pub fn flush(path: &Path) {
+/// the files changed since they last reached the card.
+static UNSYNCED: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
+
+fn unsynced() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
+    UNSYNCED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// a changed file, or those under a changed directory, keep that under their new name.
+fn renamed(from: &Path, to: &Path) {
+    let mut files = unsynced();
+    let moved: Vec<PathBuf> = files.iter().filter(|file| file.starts_with(from)).cloned().collect();
+    for old in moved {
+        files.remove(&old);
+        if let Ok(rest) = old.strip_prefix(from) {
+            files.insert(if rest.as_os_str().is_empty() { to.to_owned() } else { to.join(rest) });
+        }
+    }
+}
+
+/// makes what was written to a file reach the card. a file nothing changed
+/// since the last time is left alone, a sync can take a tenth of a second
+/// on the title's thread. whether it was synced.
+pub fn flush(path: &Path) -> bool {
+    if !unsynced().remove(path) {
+        return false;
+    }
     if let Err(error) = std::fs::File::open(path).and_then(|file| file.sync_all()) {
         log::warn!("fs: flushing {path:?} failed: {error}");
+        unsynced().insert(path.to_owned());
+        return false;
     }
+    true
 }
 
 pub fn size_of(path: &Path) -> u64 {
@@ -365,6 +401,7 @@ pub fn size_of(path: &Path) -> u64 {
 
 pub fn set_size(path: &Path, size: u64) -> Result<(), ResultCode> {
     wrote();
+    unsynced().insert(path.to_owned());
     std::fs::OpenOptions::new()
         .write(true)
         .open(path)
@@ -431,6 +468,36 @@ mod tests {
         // The result expected by existing retail save-archive callers stays.
         let retail = HostArchive::at(base.join("sdmc"));
         assert_eq!(retail.open_file("/absent", false), Err(errors::FS_FILE_NOT_FOUND));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn only_a_changed_file_is_synced() {
+        let base = scratch("unsynced");
+        let archive = HostArchive::ext_data(&base, 0x11C6, false);
+        archive.format(FormatInfo::default()).unwrap();
+        archive.create_directory("/dir").unwrap();
+        let existing = base.join("there-before");
+        std::fs::write(&existing, b"old").unwrap();
+        assert_eq!(read_at(&existing, 0, &mut [0; 3]), 3);
+        assert!(!flush(&existing), "read only, nothing to sync");
+
+        archive.create_file("/dir/save", 4).unwrap();
+        let host = archive.open_file("/dir/save", false).unwrap();
+        assert!(flush(&host), "a new file is synced");
+        assert!(!flush(&host));
+        assert_eq!(write_at(&host, 0, b"abcd"), Ok(()));
+        assert!(flush(&host), "a write is synced");
+        assert!(!flush(&host));
+        assert_eq!(set_size(&host, 2), Ok(()));
+        assert!(flush(&host), "so is a new size");
+
+        assert_eq!(write_at(&host, 0, b"e"), Ok(()));
+        archive.rename_file("/dir/save", "/dir/moved").unwrap();
+        archive.rename_directory("/dir", "/new").unwrap();
+        assert!(flush(&archive.open_file("/new/moved", false).unwrap()), "a rename keeps it");
+        let made = archive.open_file("/new/made", true).unwrap();
+        assert!(flush(&made), "one made by opening is synced");
         let _ = std::fs::remove_dir_all(base);
     }
 

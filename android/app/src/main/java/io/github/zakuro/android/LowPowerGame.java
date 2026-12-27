@@ -2,10 +2,13 @@ package io.github.zakuro.android;
 
 import android.app.NativeActivity;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
-import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Display;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -23,7 +26,7 @@ public final class LowPowerGame extends NativeActivity {
     protected void onCreate(Bundle state) {
         String orientation = getIntent().getStringExtra("orientation"), id = getIntent().getStringExtra("game_id");
         // with a second screen built in, the sensor is in the other half
-        boolean hinged = getSystemService(DisplayManager.class).getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION).length > 0;
+        boolean hinged = SecondScreen.pick(this, SecondScreen.AUTO) != null;
         setRequestedOrientation("portrait".equals(orientation) ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                 : hinged ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
                 : "landscape".equals(orientation) ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR);
@@ -55,6 +58,46 @@ public final class LowPowerGame extends NativeActivity {
         super.onNewIntent(next);
         if (!java.util.Objects.equals(getIntent().getStringExtra("game_id"), next.getStringExtra("game_id")))
             Toast.makeText(this, "Quit this game from its menu first.", Toast.LENGTH_LONG).show();
+    }
+
+    /** when the play time not yet recorded began, 0 while not in front. */
+    private long playStart;
+    private final Handler playClock = new Handler(Looper.getMainLooper());
+    // a game that is killed loses at most the last minute of play time
+    private final Runnable playCheckpoint = new Runnable() {
+        @Override
+        public void run() {
+            recordPlay(false);
+            playClock.postDelayed(this, 60_000);
+        }
+    };
+
+    /** Play time and last played for the library, in a file only this process writes: the normal game's "played" has its own. */
+    private void recordPlay(boolean now) {
+        String id = getIntent().getStringExtra("game_id");
+        if (id == null || playStart == 0) return;
+        long time = SystemClock.elapsedRealtime();
+        SharedPreferences played = getSharedPreferences("played_low", MODE_MULTI_PROCESS);
+        SharedPreferences.Editor edit = played.edit().putLong(id + ".ms", played.getLong(id + ".ms", 0) + time - playStart)
+                .putLong(id + ".last", System.currentTimeMillis());
+        if (now) edit.commit(); else edit.apply();
+        playStart = time;
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (getIntent().getStringExtra("rom") == null) return; // no game started
+        playStart = SystemClock.elapsedRealtime();
+        playClock.postDelayed(playCheckpoint, 60_000);
+    }
+
+    @Override
+    protected void onPause() {
+        playClock.removeCallbacks(playCheckpoint);
+        recordPlay(true);
+        playStart = 0;
+        super.onPause();
     }
 
     @Override
@@ -127,6 +170,9 @@ public final class LowPowerGame extends NativeActivity {
     public void finishWith(int code) {
         CountDownLatch done = new CountDownLatch(1);
         runOnUiThread(() -> {
+            recordPlay(true); // the process ends right after, maybe before onPause
+            // 1: the engine stopped on an error of its own
+            if (code == 1) Toast.makeText(this, "The game stopped because of an error. Unsaved progress is lost.", Toast.LENGTH_LONG).show();
             // FrontendLaunch, in the app's own process, waits for this one to let go of the saves
             if (code == 3) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("zakuro://game/" + getIntent().getStringExtra("game_id")), this, FrontendLaunch.class).putExtra("again", true));
             // the engine found the code is for another version of the game

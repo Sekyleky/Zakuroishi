@@ -182,6 +182,19 @@ public final class GameSettingsCheck {
         GameSettings touched = GameSettings.from(persisted, "0004000000123400");
         require(touched.touchBindings.equals(Collections.singletonMap("96", Arrays.asList(319, 0))) && touched.json().contains("\"touch_bindings\":{\"96\":[319,0]}"));
         require(SettingsTransfer.parse(SettingsTransfer.toMap(Collections.singletonList(touched)), key -> GameSettings.from(new HashMap<>(), key)).get("0004000000123400").touchBindings.equals(touched.touchBindings));
+        // an import of All games and a game: the game keeps its own value although it is what All games had before
+        persisted = new HashMap<>();
+        GameSettings shared = GameSettings.from(new HashMap<>(), GameSettings.DEFAULTS), own = GameSettings.from(new HashMap<>(), "0004000000123400");
+        shared.values.put("volume", 0.5f); // own stays at 1, the initial
+        require(SettingsTransfer.save(context, SettingsTransfer.toMap(Arrays.asList(shared, own))) == 1);
+        require(GameSettings.from(persisted, GameSettings.DEFAULTS).number("volume") == 0.5f && GameSettings.from(persisted, "0004000000123400").number("volume") == 1f);
+        require(GameSettings.from(persisted, "0004000000123500").number("volume") == 0.5f);
+        // an older file has no All games: that stays as it is
+        require(SettingsTransfer.save(context, SettingsTransfer.toMap(Collections.singletonList(own))) == 1 && GameSettings.from(persisted, GameSettings.DEFAULTS).number("volume") == 0.5f);
+        // what the question before leaving promises
+        long most = GameLaunch.MOST_KEPT_SAVES;
+        require(GameLaunch.leaving(true, most, false, "lost").startsWith("Your spot is kept") && GameLaunch.leaving(true, most + 1, false, "lost").equals("lost") && GameLaunch.leaving(false, 0, false, "lost").equals("lost"));
+        require(GameLaunch.leaving(true, most, true, "lost").contains("Your spot is kept") && GameLaunch.leaving(true, most + 1, true, "lost").contains("can damage") && GameLaunch.leaving(false, 0, true, "lost").contains("can damage"));
         // resume: offered only when the state is newer than everything in the game's saves; hidden in low-performance mode
         File root = Files.createTempDirectory("resume").toFile(), saves = new File(root, "user"), save = new File(saves, "savedata/main"), state = new File(root, "resume.state");
         save.getParentFile().mkdirs(); Files.write(save.toPath(), new byte[1]);
@@ -207,6 +220,28 @@ public final class GameSettingsCheck {
                 "room_mode", "room_address", "room_nickname", "room_name", "room_password"}) {
             Map<String,Object> on = new HashMap<>(onValues); on.put("layout", "inset"); on.put("rewind", true); on.put("low_power", false);
             require(GameSettings.visible(key, on)); on.put("low_power", true); require(!GameSettings.visible(key, on)); }
+        // "dual_display" was a switch: true is On, false a choice only where one is stored now, and the engine still gets true/false
+        { String game = "0004000000123400", key = ".advanced.dual_display"; Map<String,Object> stored = new HashMap<>();
+            java.util.function.Supplier<Object> second = () -> GameSettings.from(stored, game).values.get("dual_display");
+            require(second.get().equals("auto"));
+            stored.put(game + key, true); require(second.get().equals("on") && GameSettings.stale(stored).isEmpty());
+            stored.put(game + key, false); require(second.get().equals("off") && GameSettings.stale(stored).equals(Collections.singletonList(game + key)));
+            stored.clear(); stored.put(GameSettings.DEFAULTS + key, true); require(second.get().equals("on"));
+            GameSettings two = GameSettings.from(new HashMap<>(), game);
+            for (String choice : new String[]{"auto", "on", "off"}) { two.values.put("dual_display", choice);
+                require(two.flag("dual_display") == choice.equals("on"));
+                require(two.json(true, false).contains("\"dual_display\":" + !choice.equals("off")) && two.json().contains("\"dual_display\":\"" + choice + "\"")); }
+            // an old settings file: true is On, false was only the default
+            for (boolean on : new boolean[]{true, false}) {
+                Map<String,Object> file = SettingsTransfer.toMap(Collections.singletonList(two));
+                @SuppressWarnings("unchecked") Map<String,Object> advanced = (Map<String,Object>) ((Map<String,Map<String,Object>>) file.get("games")).get(game).get("advanced");
+                advanced.put("dual_display", on);
+                require(SettingsTransfer.parse(file, one -> GameSettings.from(new HashMap<>(), one)).get(game).values.get("dual_display").equals(on ? "on" : "auto"));
+            } }
+        // low-performance mode shows only what it reads: every other row of the page and the resolution and HD pack
+        { Map<String,Object> low = new HashMap<>(fresh.values); low.put("low_power", true);
+            for (GameSettings.Setting setting : GameSettings.ALL) require(GameSettings.visible(setting.key, low) == Arrays.asList("low_power", "custom_driver", "orientation", "dual_display").contains(setting.key));
+            require(!GameSettings.visible("resolution", low) && !GameSettings.visible("texture_packs", low)); }
         persisted = kept;
         // clips: only files with the 20-byte first line are listed; length, rename and delete take the picture along
         File clips = Files.createTempDirectory("clips").toFile();

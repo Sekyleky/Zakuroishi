@@ -160,6 +160,9 @@ pub struct System {
     /// when the frame about to run was due, none when nothing holds it to
     /// real time.
     pub frame_due: Option<std::time::Instant>,
+    /// what the title changed in its saves has yet to reach the card, as the
+    /// frontend says each frame: no state is made or loaded then.
+    pub game_saving: bool,
     /// the scaled picture each screen had at the last presentation, which
     /// goes up at the next, once the GPU had a frame's time to draw it.
     showing: [Option<zakuro_gpu::ScreenRef>; 2],
@@ -304,6 +307,7 @@ impl System {
             frame_cycles: CYCLES_PER_FRAME,
             frame_began: 0,
             frame_due: None,
+            game_saving: false,
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
             next_preempt: PREEMPT_INTERVAL,
             core1_cycles: 0,
