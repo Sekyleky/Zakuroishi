@@ -18,8 +18,8 @@ RUN curl -sSfL "https://dl.google.com/android/repository/android-ndk-${NDK_VERSI
 ARG CMDLINE_TOOLS=11076708
 # Google SHA-1 d313adb7... matched; sdkmanager then checks every package it installs.
 ARG CMDLINE_TOOLS_SHA256=2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258
-ARG SDK_PLATFORM=35
-ARG BUILD_TOOLS=35.0.0
+ARG SDK_PLATFORM=37.0
+ARG BUILD_TOOLS=36.0.0
 RUN curl -sSfL "https://dl.google.com/android/repository/commandlinetools-linux-${CMDLINE_TOOLS}_latest.zip" -o /tmp/tools.zip \
     && echo "${CMDLINE_TOOLS_SHA256}  /tmp/tools.zip" | sha256sum -c - \
     && mkdir -p /opt/sdk/cmdline-tools \
