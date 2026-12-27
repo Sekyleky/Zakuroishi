@@ -4,7 +4,7 @@ use zakuro_common::memory_map::{FCRAM_PADDR, PAGE_SIZE};
 use zakuro_cpu::Bus;
 
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
-use crate::kernel::object::{KObject, SharedMemory};
+use crate::kernel::object::{KObject, ObjectId, SharedMemory};
 use crate::System;
 
 /// size of the GSP shared memory block.
@@ -50,6 +50,8 @@ pub struct GxCommand {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct GspState {
+    /// the service's own handle to the shared memory block, which keeps the
+    /// block alive. the game gets another one each time it registers.
     pub shared_memory_handle: Option<u32>,
     pub shared_memory_address: u32,
     /// event the client waits on for relayed interrupts.
@@ -299,7 +301,14 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 system.kernel.objects.release(old);
             }
 
-            let handle = ensure_shared_memory(system);
+            let object = ensure_shared_memory(system);
+            // a new handle per registration, as the kernel copies one into each
+            // reply. a title may close its handle, shut the library down and
+            // register again, and a closed handle no longer maps.
+            let handle = system
+                .kernel
+                .handles
+                .create(&mut system.kernel.objects, object, "GSP shared memory");
             let index = system.services.gsp.thread_index;
             log::debug!("gsp: registered interrupt relay queue, slot {index}");
             // 0x2A07 alongside success tells the caller the GPU was already
@@ -424,10 +433,22 @@ fn fill_width(control: u32) -> u32 {
     }
 }
 
-/// creates the shared memory block on first use and maps it for the client.
-fn ensure_shared_memory(system: &mut System) -> u32 {
-    if let Some(handle) = system.services.gsp.shared_memory_handle {
-        return handle;
+/// the label of the handle the service keeps for itself, see
+/// GspState::shared_memory_handle.
+const SERVICE_HANDLE: &str = "GSP service";
+
+/// the shared memory block, created on first use.
+fn ensure_shared_memory(system: &mut System) -> ObjectId {
+    let kernel = &mut system.kernel;
+    let kept = system.services.gsp.shared_memory_handle;
+    if let Some((handle, object)) = kept.and_then(|handle| Some((handle, kernel.handles.resolve(handle)?))) {
+        // a state saved by an earlier version names the game's own handle
+        // here: take one of the service's own while the block is still there.
+        if kernel.handles.label(handle) != SERVICE_HANDLE {
+            let own = kernel.handles.create(&mut kernel.objects, object, SERVICE_HANDLE);
+            system.services.gsp.shared_memory_handle = Some(own);
+        }
+        return object;
     }
 
     let block = system
@@ -449,9 +470,9 @@ fn ensure_shared_memory(system: &mut System) -> u32 {
     let handle = system
         .kernel
         .handles
-        .create(&mut system.kernel.objects, object, "GSP shared memory");
+        .create(&mut system.kernel.objects, object, SERVICE_HANDLE);
     system.services.gsp.shared_memory_handle = Some(handle);
-    handle
+    object
 }
 
 /// address of this client's interrupt queue inside the shared block.
@@ -669,9 +690,7 @@ mod tests {
     /// can write into the FrameBufferInfo table the way a game would.
     fn system_with_mapped_gsp_shm() -> (System, u32) {
         let mut system = System::new(Config::default());
-        ensure_shared_memory(&mut system);
-        let handle = system.services.gsp.shared_memory_handle.unwrap();
-        let object = system.kernel.resolve(handle).unwrap();
+        let object = ensure_shared_memory(&mut system);
         let paddr = match system.kernel.objects.get(object) {
             Some(KObject::SharedMemory(block)) => block.paddr,
             _ => panic!("expected the GSP block to exist"),
@@ -686,6 +705,53 @@ mod tests {
         );
         system.services.gsp.shared_memory_address = vaddr;
         (system, vaddr)
+    }
+
+    /// RegisterInterruptRelayQueue, giving the handle in its reply.
+    fn register(system: &mut System, vaddr: u32) -> u32 {
+        let buffer = CommandBuffer::new(vaddr);
+        let header = Header::new(command::REGISTER_INTERRUPT_RELAY_QUEUE, 1, 2);
+        buffer.set(&mut system.memory, 0, header.0);
+        buffer.set(&mut system.memory, 3, 0);
+        assert!(handle(system, &buffer, header));
+        buffer.get(&mut system.memory, 4)
+    }
+
+    fn close(system: &mut System, handle: u32) {
+        assert!(system.kernel.handles.close(&mut system.kernel.objects, handle));
+    }
+
+    #[test]
+    fn registering_again_after_closing_the_block_hands_out_a_live_handle() {
+        let (mut system, vaddr) = system_with_mapped_gsp_shm();
+        let first = register(&mut system, vaddr);
+        let block = system.kernel.resolve(first).unwrap();
+        close(&mut system, first);
+        let second = register(&mut system, vaddr);
+        assert_ne!(second, first);
+        assert_eq!(system.kernel.resolve(second), Some(block));
+    }
+
+    /// a state saved before the service kept a handle of its own: the same
+    /// fields, the one in GspState naming the handle the game was given.
+    #[test]
+    fn a_state_of_an_earlier_version_keeps_its_block() {
+        let (mut system, vaddr) = system_with_mapped_gsp_shm();
+        let service = system.services.gsp.shared_memory_handle.unwrap();
+        let block = system.kernel.resolve(service).unwrap();
+        let games = system.kernel.handles.create(&mut system.kernel.objects, block, "GSP shared memory");
+        system.services.gsp.shared_memory_handle = Some(games);
+        close(&mut system, service);
+
+        let state = system.save_state().unwrap();
+        system.services.gsp.shared_memory_handle = None;
+        system.load_state(&state).unwrap();
+
+        let second = register(&mut system, vaddr);
+        close(&mut system, games);
+        close(&mut system, second);
+        let third = register(&mut system, vaddr);
+        assert_eq!(system.kernel.resolve(third), Some(block));
     }
 
     /// SetLcdForceBlack's flag is a u8. OoT3D sends false in a word whose top

@@ -564,6 +564,11 @@ sound/tap latching (Audio/Controls):
   restores 0.1.8's mailbox presentation (more 33 ms hitches on the Thor).
 - **Guard GPU vertex shaders on the system driver**, on: starts on Auto instead
   of crashing the stock Qualcomm driver. Turn off only to test GPU shaders.
+- **Stock driver: safer resource binding** (`stock_driver_descriptor_sets`), Auto: gives the GPU
+  its textures and buffers through descriptor sets on the stock Qualcomm driver, which can write
+  to memory it already freed when they are pushed. Turnip keeps pushing. **On** and **Off** force
+  one way on any driver, to compare. A precaution, not shown to fix a particular crash. On an AYN
+  Thor it cost less than 0.1 ms per frame on two title screens; longer play was not compared.
 - **Turnip: render in system memory**, off: custom Turnip drivers only
   (`TU_DEBUG=sysmem`); try it if a black block appears in a screen corner.
 - **Frame generation** (`frame_generation`, Performance, off by default, experimental): whole
@@ -614,6 +619,13 @@ sound/tap latching (Audio/Controls):
 - **Game textures: pooled memory** (`pooled_textures`), off: the game's own textures share
   memory blocks as HD pictures do. An earlier try made no difference at battle start; scene
   changes are not measured yet.
+
+- **Skip the unseen right eye** (`skip_unseen_right_eye`), off, experimental: some games draw a
+  second picture for the right eye even with 3D off. With every 3D output off, this leaves those
+  draws out. It does nothing in games on a short built-in list whose second picture is something
+  else, with frame interpolation or run-ahead on, or once a game reads the right eye's picture
+  back. A wrong guess can drop a picture. In one title demo on an AYN Thor, draws per
+  frame went from 150 to 84 and the work per frame from 6.10 to 5.12 ms. Not tried in play.
 
 - **Warm up vertex programs / GPU pipelines at launch**, on: compiles what earlier
   sessions used in the background at start; battle-start worst frame 66.7 → 41.3 ms.

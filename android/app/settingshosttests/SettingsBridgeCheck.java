@@ -119,11 +119,16 @@ public final class SettingsBridgeCheck {
         String[][] choices={{"inset_corner","top_right|top_left|bottom_right|bottom_left","InsetCorner, TopRight, TopRight, TopLeft, BottomRight, BottomLeft"},
             {"right_stick","c_stick|cursor|stylus_drag","RightStick, CStick, CStick, Cursor, StylusDrag"},
             {"texture_upscale","off|smooth|crisp|crisp_4x","TextureUpscale, Off, Off, Smooth, Crisp, #[serde(rename = \"crisp_4x\")] Crisp4x"},
-            {"ambient_occlusion","off|low|high","AmbientOcclusion, Off, Off, Low, High"}};
+            {"ambient_occlusion","off|low|high","AmbientOcclusion, Off, Off, Low, High"},
+            {"stock_driver_descriptor_sets","auto|on|off","DescriptorSets, Auto, Auto, On, Off"}};
         for(String[] choice:choices)
             if(Arrays.stream(GameSettings.ALL).noneMatch(setting->setting.key.equals(choice[0]) && String.join("|",setting.choices).equals(choice[1])) || !settings.contains("choice!("+choice[2]+");"))
                 throw new AssertionError(choice[0]+" choices differ from Rust");
+        if(!settings.contains("descriptor_sets: match self.stock_driver_descriptor_sets {") || !hardware.contains("uses_sets(chosen, driver.driver_id)"))
+            throw new AssertionError("stock_driver_descriptor_sets is not given to the renderer");
         if(!settings.contains("pub redraw_text: bool,")) throw new AssertionError("redraw_text is not a Rust setting");
+        if(!settings.contains("skip_unseen_right_eye: false,") || !runtime.contains("skip_unseen_right_eye = settings.skip_unseen_right_eye;"))
+            throw new AssertionError("skip_unseen_right_eye is not off by default and given to the GPU");
         if(!settings.contains("pooled_textures: self.pooled_textures,")) throw new AssertionError("pooled_textures is not given to the renderer");
         if(!settings.contains("pub ready_fallbacks: bool,") || !runtime.contains("settings.warm_before_start || settings.ready_fallbacks"))
             throw new AssertionError("ready_fallbacks is not a Rust setting or does not hold the first frame");

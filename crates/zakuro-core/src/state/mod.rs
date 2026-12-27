@@ -254,6 +254,10 @@ impl System {
             }
         }
 
+        if !saved.services.fs.keep_inside(&mut files, &self.services.fs.user_dir) {
+            return Err("the state names a file outside this game's save data".into());
+        }
+
         // all of it read and checked, the console takes it
         self.forget_loops();
         self.forget_points();
@@ -712,6 +716,31 @@ mod tests {
         new.read_state(&state, None).unwrap();
         assert!(saved == (everything(&new), new.memory.write_map(Vec::new()).unwrap(), postcard::to_allocvec(&new.gpu.save_state()).unwrap()));
         play(&mut new, 60..70);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn a_state_with_a_path_outside_the_saves_is_refused() {
+        use crate::clip::tests::game;
+        use crate::services::fs::{FileBacking, OpenArchive};
+        use crate::services::host_archive::HostArchive;
+        let (mut source, data) = game("outside");
+        let user = data.join("user");
+        let good = source.write_state().unwrap();
+        let outside = [data.join("elsewhere"), user.join("savedata/../../elsewhere"), user.clone()];
+        for path in &outside {
+            let (mut source, _) = game("outside");
+            source.services.fs.files.get_mut(&1).unwrap().backing = FileBacking::Host(path.clone());
+            let as_file = source.write_state().unwrap();
+            let (mut source, _) = game("outside");
+            source.services.fs.archives.insert(1, OpenArchive { id: 4, ncch_path: None, host: Some(HostArchive::at(path)) });
+            let as_archive = source.write_state().unwrap();
+            let (mut target, _) = game("outside");
+            refused(&mut target, &as_file, "outside this game's save data", "a file");
+            refused(&mut target, &as_archive, "outside this game's save data", "an archive");
+        }
+        let (mut target, _) = game("outside");
+        target.read_state(&good, None).unwrap();
         let _ = std::fs::remove_dir_all(data);
     }
 

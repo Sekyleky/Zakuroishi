@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.11.2 — Driver workaround and safer storage (2026-12-27)
+
+Release notes: [0.11.2](releases/android-0.11.2.md). Installs over 0.11.1 and keeps games, settings and saves. Checked with automated tests on a PC. A test build was run on an AYN Thor: six games start, saves load in three games, save states made by the previous version load, and a save survived a forced stop.
+
+- **Stock Qualcomm driver:** it can write to memory it already freed, which may crash a game or garble its picture. The new setting **Stock driver: safer resource binding** (Advanced) is a precaution against that; it is not shown to fix a particular crash. Auto uses it on that driver only; On and Off are for comparing. The default is Auto. On an AYN Thor, on two title screens, the work per frame was 4.13 ms with it and 4.06 ms without, and 5.83 and 5.75 ms, with the same picture and no driver errors. Longer play was not compared.
+- **Storage errors:** when the device cannot read or check a save or a mod file, the game now gets an error. Before, it could look like an empty, damaged or missing save.
+- **Second display:** if it is lost, the app tries again after 1, 2, 4, 8 and 16 seconds, and when a display is connected or you return to the game. The message shows once. On an AYN Thor the second screen stayed after going Home and back; turning the screen off and on was not tried.
+- **Starting games:** fixes for games that waited forever at the start, or lost their picture memory when they set up the graphics a second time.
+- **Sound:** a voice that a game resets keeps its volume and other settings. Without this, some music or sounds could stay silent.
+- **Motion controls** now also calibrate on handhelds whose sensor reads up to 15% too high or too low while lying still. On an AYN Thor, where this did not work before, it took about a second in four games.
+- **120 Hz screens:** a slow first 15 seconds, or 5 after loading a state, no longer makes the app fall back to the older frame timing. On an AYN Thor, two heavy games still fell back later, after 17.7 and 25.8 seconds; a light one never did.
+- **Skip the unseen right eye** (new setting, Advanced, off by default, experimental): with 3D off, leaves out the second picture some games still draw. It can drop pictures or make them flicker. In one game's title demo on an AYN Thor, draws per frame went from 150 to 84 and the work per frame from 6.10 to 5.12 ms, with the same top picture. It was not tried in play.
+- **Save states** that point to files outside the app's save data are refused.
+- Some fixes in 0.11.2 are adapted from MIT-licensed forks of this project; thanks to their authors.
+
 ## 0.11.1 — Save copies and clearer warnings (2026-12-27)
 
 Release notes: [0.11.1](releases/android-0.11.1.md). Installs over 0.11.0 and keeps games, settings and saves. The changes were checked with automated tests on a PC; none of them was run on a device.

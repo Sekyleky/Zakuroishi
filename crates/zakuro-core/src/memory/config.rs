@@ -76,6 +76,10 @@ pub fn init_shared_page(page: &mut [u8], model: ConsoleModel, slider_3d: f32, cl
     set_slider_3d(page, slider_3d);
     // battery, on the adapter, full and no longer charging
     page[0x85] = 1 | 5 << 2;
+    // set once the system has the page ready. some titles sleep in a loop
+    // until bit 0 is set before they read the running hardware at 0x04, and
+    // wait forever at startup without it.
+    page[0x86] = 1;
     page[0xC0] = 0; // no headset
 }
 
@@ -131,6 +135,17 @@ mod tests {
         let (date_time, updated, rate) = (read(slot, 8), read(slot + 8, 8), read(slot + 0x10, 4) as i32 as i64);
         let per_tick = (1000i64 << 32) / rate;
         date_time + (((tick - updated) as i128 * per_tick as i128) >> 32) as u64
+    }
+
+    #[test]
+    fn the_shared_page_says_it_is_ready() {
+        for model in [ConsoleModel::Old3ds, ConsoleModel::New3ds] {
+            let mut page = vec![0u8; SHARED_PAGE_SIZE as usize];
+            init_shared_page(&mut page, model, 0.0, 3_900_000_000_000);
+            assert_eq!(page[0x86], 1, "{model:?}");
+            set_slider_3d(&mut page, 1.0);
+            assert_eq!(page[0x86], 1, "{model:?} after the slider moved");
+        }
     }
 
     /// a title reads a clock that only ever goes forward, at the same pace

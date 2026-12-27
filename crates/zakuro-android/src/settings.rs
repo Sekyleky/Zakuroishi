@@ -78,6 +78,7 @@ choice!(RightStick, CStick, CStick, Cursor, StylusDrag);
 choice!(ShaderMode, Auto, Auto, Gpu, Cpu);
 choice!(ShaderExecution, Compiled, Compiled, Interpreted);
 choice!(ShaderCompilation, Async, Async, Wait);
+choice!(DescriptorSets, Auto, Auto, On, Off);
 choice!(TiltButton, L3, Always, L1, L2, R1, R2, L3, R3);
 choice!(RoomMode, Off, Off, Join, Host);
 choice!(MicrophoneSource, Off, Off, Device);
@@ -358,10 +359,15 @@ pub struct Advanced {
     pub safe_gpu_shaders: bool,
     /// Mesa Turnip `TU_DEBUG=sysmem` for custom drivers (tests the corner artifact).
     pub turnip_sysmem: bool,
+    /// Descriptor sets instead of pushes, whose memory Qualcomm's stock driver writes to after
+    /// freeing it. Auto: on that driver only, by the id Vulkan gives.
+    pub stock_driver_descriptor_sets: DescriptorSets,
     /// HD picture upload fixes for battle-start hitches (0.1.9); each can be turned off to compare.
     pub pooled_uploads: bool,
     pub upload_size_budget: bool,
     pub threaded_picture_copy: bool,
+    /// experimental: leave out the right eye's draws while no 3D is shown.
+    pub skip_unseen_right_eye: bool,
     pub fast_texture_decode: bool,
     pub async_pack_lookup: bool,
     /// shader warm-up at launch from earlier sessions (0.1.9).
@@ -528,9 +534,11 @@ impl Default for Advanced {
             vsync_pacing: true,
             safe_gpu_shaders: true,
             turnip_sysmem: false,
+            stock_driver_descriptor_sets: DescriptorSets::Auto,
             pooled_uploads: true,
             upload_size_budget: true,
             threaded_picture_copy: true,
+            skip_unseen_right_eye: false,
             fast_texture_decode: true,
             async_pack_lookup: true,
             warm_vertex_programs: true,
@@ -605,6 +613,11 @@ impl Advanced {
             },
             frame_generation: self.frame_generation,
             pooled_textures: self.pooled_textures,
+            descriptor_sets: match self.stock_driver_descriptor_sets {
+                DescriptorSets::Auto => None,
+                DescriptorSets::On => Some(true),
+                DescriptorSets::Off => Some(false),
+            },
         }
     }
     /// samples a pixel of ambient occlusion, 0 for none.
@@ -1017,8 +1030,12 @@ mod tests {
         let hints = Advanced::parse(r#"{"performance_hints_helpers":true,"performance_hints_tight":true}"#).unwrap();
         assert!(hints.performance_hints_helpers && hints.performance_hints_tight);
         assert!(settings.vsync_pacing && settings.safe_gpu_shaders && !settings.turnip_sysmem);
+        assert!(!settings.skip_unseen_right_eye && Advanced::parse(r#"{"skip_unseen_right_eye":true}"#).unwrap().skip_unseen_right_eye);
         let off = Advanced::parse(r#"{"vsync_pacing":false,"safe_gpu_shaders":false,"turnip_sysmem":true}"#).unwrap();
         assert!(!off.vsync_pacing && !off.safe_gpu_shaders && off.turnip_sysmem);
+        for (json, sets) in [("{}", None), (r#"{"stock_driver_descriptor_sets":"on"}"#, Some(true)), (r#"{"stock_driver_descriptor_sets":"off"}"#, Some(false))] {
+            assert_eq!(Advanced::parse(json).unwrap().renderer_options().descriptor_sets, sets);
+        }
         assert!(settings.audio_queue_managed && !settings.low_latency_audio);
         assert!(Advanced::parse(r#"{"low_latency_audio":true}"#).unwrap().low_latency_audio);
         assert!(settings.latch_short_presses);

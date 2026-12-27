@@ -99,10 +99,12 @@ impl Layered {
     }
 
     /// reads the layered image from offset into out, image being the ROM's
-    /// bytes. how many bytes there were to read.
-    pub fn read(&self, image: &[u8], offset: u64, out: &mut [u8]) -> usize {
+    /// bytes. how many bytes there were to read. a mod's file that is gone,
+    /// shorter than it was or unreadable fails the read, rather than giving
+    /// the game zeros as its data.
+    pub fn read(&self, image: &[u8], offset: u64, out: &mut [u8]) -> std::io::Result<usize> {
         if offset >= self.size {
-            return 0;
+            return Ok(0);
         }
         let count = (out.len() as u64).min(self.size - offset) as usize;
         let out = &mut out[..count];
@@ -133,10 +135,10 @@ impl Layered {
                     }
                 }
                 Source::Memory(data) => dest.copy_from_slice(&data[within as usize..within as usize + dest.len()]),
-                Source::Host(path) => read_host(path, within, dest),
+                Source::Host(path) => read_host(path, within, dest)?,
             }
         }
-        count
+        Ok(count)
     }
 
     /// the files the mod put in, replacing, patching or adding them, whose
@@ -172,7 +174,8 @@ impl Layered {
         match &piece.source {
             Source::Image(_) => return None,
             Source::Memory(data) => bytes.copy_from_slice(data),
-            Source::Host(path) => read_host(path, 0, &mut bytes),
+            // the game's own file then stands for it
+            Source::Host(path) => read_host(path, 0, &mut bytes).map_err(|error| log::warn!("mods: {error}")).ok()?,
         }
         Some(bytes)
     }
@@ -396,23 +399,15 @@ fn entries(host: &Path) -> Result<Vec<(PathBuf, String)>, FsError> {
     Ok(entries)
 }
 
-/// reads a mod's file from at into out, as much of it as there is.
-fn read_host(path: &Path, at: u64, out: &mut [u8]) {
+/// fills out from a mod's file at at, all of it or an error naming the file.
+fn read_host(path: &Path, at: u64, out: &mut [u8]) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
-        log::warn!("mods: {} can't be read", path.display());
-        return;
-    };
-    if file.seek(SeekFrom::Start(at)).is_err() {
-        return;
-    }
-    let mut filled = 0;
-    while filled < out.len() {
-        match file.read(&mut out[filled..]) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => filled += read,
-        }
-    }
+    std::fs::File::open(path)
+        .and_then(|mut file| {
+            file.seek(SeekFrom::Start(at))?;
+            file.read_exact(out)
+        })
+        .map_err(|error| std::io::Error::new(error.kind(), format!("{} can't be read: {error}", path.display())))
 }
 
 #[cfg(test)]
@@ -443,7 +438,7 @@ mod tests {
     /// the whole layered image, read the way a game reads it.
     fn whole(layered: &Layered, image: &[u8]) -> Vec<u8> {
         let mut out = vec![0xAA; layered.len() as usize];
-        assert_eq!(layered.read(image, 0, &mut out), out.len());
+        assert_eq!(layered.read(image, 0, &mut out).unwrap(), out.len());
         out
     }
 
@@ -452,6 +447,25 @@ mod tests {
         let entry = romfs.lookup(path).ok()?;
         let start = romfs.file_data_offset(&entry) as usize;
         Some(image[start..start + entry.data_size as usize].to_vec())
+    }
+
+    #[test]
+    fn a_mod_file_that_is_gone_or_cut_short_fails_the_read() {
+        let image = game(&[("kept.bin", b"kept"), ("swapped.bin", b"old")]);
+        let mods = folder("gone");
+        put(&mods, "romfs/swapped.bin", b"new bytes");
+        let layered = Layered::new(&RomFs::parse_level3(&image, 0).unwrap(), &image, &mods).unwrap().unwrap();
+        let mut out = vec![0; layered.len() as usize];
+        assert_eq!(layered.read(&image, 0, &mut out).unwrap(), out.len());
+        let file = mods.join("romfs/swapped.bin");
+        std::fs::write(&file, b"new").unwrap();
+        assert!(layered.read(&image, 0, &mut out).is_err());
+        std::fs::remove_file(&file).unwrap();
+        assert!(layered.read(&image, 0, &mut out).is_err());
+        assert!(layered.modded_files(|_| true).is_empty());
+        // what the mod doesn't touch still reads
+        assert!(layered.read(&image, 0, &mut out[..16]).is_ok());
+        std::fs::remove_dir_all(&mods).unwrap();
     }
 
     #[test]
@@ -518,7 +532,7 @@ mod tests {
         for start in 0..all.len() {
             for len in [1, 7, 16, 64] {
                 let mut out = vec![0xAA; len];
-                let read = layered.read(&image, start as u64, &mut out);
+                let read = layered.read(&image, start as u64, &mut out).unwrap();
                 assert_eq!(&out[..read], &all[start..(start + len).min(all.len())]);
             }
         }

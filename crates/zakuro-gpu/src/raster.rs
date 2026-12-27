@@ -20,7 +20,7 @@ use crate::shader::{self, ShaderUnit, Vec4};
 use crate::{format::ColorFormat, GpuMemory};
 
 /// reads a float24-encoded viewport register.
-fn read_float24(registers: &[u32], index: usize) -> f32 {
+pub(crate) fn read_float24(registers: &[u32], index: usize) -> f32 {
     crate::shader::isa::decode_float24(registers[index])
 }
 

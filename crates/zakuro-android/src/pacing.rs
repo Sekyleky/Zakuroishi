@@ -94,6 +94,11 @@ impl SlowWatch {
         self.slow = 0;
     }
 
+    /// Whether `now` is still in that time.
+    pub(crate) fn waits(&self, now: Instant) -> bool {
+        self.calm.is_some_and(|calm| now < calm)
+    }
+
     /// Takes one stats window. A long one held a load, shader compiles stall any device, and a
     /// speed setting other than 100 % is the player's choice: each starts the count over.
     pub(crate) fn drops_to_60(&mut self, start: Instant, elapsed: Duration, setting: i32, compiled: bool, speed: f64) -> bool {
@@ -228,7 +233,8 @@ impl Doubling {
     /// second present costs ticks of 33 to 50 ms, with short ones after that make up for a part.
     const STALL: Duration = Duration::from_millis(100);
 
-    /// Takes the end of a tick, whether it presented twice, and what it emulated of a game with
+    /// Takes the end of a tick, whether it presented twice (and counts: not just after a start or a
+    /// load, see `SlowWatch::waits`), and what it emulated of a game with
     /// `frame_cycles` a frame. The speed, percent, as the benchmark line has it, and the seconds of
     /// rest when one starts.
     pub(crate) fn tick(&mut self, now: Instant, doubled: bool, cycles: u64, frame_cycles: u64) -> Option<(f64, u64)> {
@@ -254,8 +260,7 @@ impl Doubling {
         }
         // measured: 84 to 93% where two presents cost speed, 99.7% where they do not (a panel at 119.3 Hz)
         let since_retry = self.until.map(|until| now.saturating_duration_since(until));
-        let retried = since_retry.is_some_and(|since| since < Duration::from_secs(10));
-        self.slow = if speed >= 99.0 { 0 } else if speed < 97.0 || retried { 2 } else { self.slow + 1 };
+        self.slow = if speed >= 99.0 { 0 } else if speed < 97.0 { 2 } else { self.slow + 1 };
         if self.slow < 2 {
             return None;
         }
@@ -405,6 +410,29 @@ mod tests {
     }
 
     #[test]
+    fn a_start_or_a_load_does_not_count_against_the_second_present() {
+        let cycles = zakuro_core::CYCLES_PER_FRAME;
+        // a start, slow for its first seconds as measured, and a state load, which is given less
+        for grace in [15, 5] {
+            let (mut doubling, mut watch, mut now) = (Doubling::default(), SlowWatch::default(), Instant::now());
+            let calm = now + Duration::from_secs(grace);
+            watch.ignore_until(calm);
+            let mut run = |until: Instant, tick_ms: f64| loop {
+                now += Duration::from_secs_f64(tick_ms / 1000.0);
+                let dropped = doubling.tick(now, !watch.waits(now), cycles, cycles);
+                if dropped.is_some() || now >= until {
+                    return dropped.map(|_| now);
+                }
+            };
+            assert_eq!(run(calm, 1671.4 / 91.7), None);
+            assert_eq!(run(calm + Duration::from_secs(10), 16.76), None);
+            // from then on a loss counts, within two windows
+            let dropped = run(calm + Duration::from_secs(20), 19.0).unwrap();
+            assert!(dropped - calm < Duration::from_millis(14_600), "{:?}", dropped - calm);
+        }
+    }
+
+    #[test]
     fn each_retry_that_fails_waits_longer() {
         let (mut doubling, mut now) = (Doubling::default(), Instant::now());
         for wait in [60, 120, 240, 480, 480] {
@@ -413,8 +441,13 @@ mod tests {
             assert!(doubling.allowed(now));
             assert_eq!(doubling.tick(now, false, 0, 1), None);
         }
-        // right after a retry one window is enough, even for a small loss
-        assert!(doubled(&mut doubling, &mut now, &[17.0]).is_some());
+        // one window a little slow after a retry, as measured (98.0%; those around it are made up)
+        for speed in [99.7, 99.3, 99.3, 98.0, 99.7] {
+            assert_eq!(doubled(&mut doubling, &mut now, &[1671.4 / speed]), None, "{speed}");
+        }
+        // another one, where the scene does turn heavy
+        assert_eq!(doubled(&mut doubling, &mut now, &[1671.4 / 98.4]), None);
+        assert_eq!(doubled(&mut doubling, &mut now, &HEAVY).map(|(_, rest)| rest), Some(480));
         // held for five minutes: the next one starts over
         now += Duration::from_secs(480 + 300);
         doubling.tick(now, false, 0, 1);

@@ -19,6 +19,13 @@ final class SecondScreen {
     static final int UNREADABLE = -1, INTERNAL = 1;
     private SecondScreen() {}
 
+    /** A second display that stood this long before it failed starts the tries anew. */
+    static final long STOOD_MS = 60_000;
+    /** The failures in a row, this one included, for a display that stood this long. */
+    static int failures(int before, long stoodMs) { return stoodMs >= STOOD_MS ? 1 : before + 1; }
+    /** When to try again after so many failures: 1, 2, 4, 8, 16 s, then -1: not before a display comes or goes, or a resume. */
+    static long retryDelay(int failures) { return failures <= 5 ? 1000L << (failures - 1) : -1; }
+
     /** The display to use besides the activity's own, or null: a built-in one first, any other only for ON. */
     static Display pick(Activity activity, String choice) {
         if (OFF.equals(choice)) return null;

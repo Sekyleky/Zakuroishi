@@ -149,8 +149,9 @@ fn settings_line(settings: &Advanced, resolution: u32) -> String {
         ($($name:ident)*) => { $(line += &format!(" {}={:?}", stringify!($name), settings.$name);)* };
     }
     add!(hardware_renderer custom_driver gpu_readback shader_mode shader_execution shader_compilation
-        cpu_shader_jit shade_ahead kept_arrays tile_passes safe_gpu_shaders turnip_sysmem vsync_pacing
-        short_vsync_queue pooled_uploads upload_size_budget threaded_picture_copy fast_texture_decode
+        cpu_shader_jit shade_ahead kept_arrays tile_passes safe_gpu_shaders turnip_sysmem
+        stock_driver_descriptor_sets vsync_pacing
+        short_vsync_queue pooled_uploads upload_size_budget threaded_picture_copy fast_texture_decode skip_unseen_right_eye
         async_pack_lookup texture_upscale anisotropy warm_vertex_programs warm_pipelines interpolate
         frame_generation run_ahead rewind skip_idle_loops aot native_mods new_3ds request_wait_idle
         speed_limit frame_cap);

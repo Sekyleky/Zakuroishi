@@ -15,6 +15,7 @@ pub mod lighting;
 pub mod pack;
 pub mod raster;
 pub mod registers;
+mod right_eye;
 pub mod renderer;
 pub mod shader;
 pub mod state;
@@ -259,6 +260,15 @@ pub struct Gpu {
 
     /// one config per screen, index 0 is the top screen, 1 the bottom.
     pub framebuffers: [FramebufferConfig; 2],
+    /// leave out the right eye's draws while nothing shows the right eye, see right_eye.rs. experimental.
+    pub skip_unseen_right_eye: bool,
+    /// whether any 3D output is on, nothing is left out while one is.
+    pub right_eye_shown: bool,
+    /// draws left out for the right eye since the start.
+    pub right_eye_skipped: u64,
+    right_eye: right_eye::RightEye,
+    /// the title is one whose second top picture is not the right eye's.
+    right_eye_listed: bool,
 
     /// counters for the diagnostics overlay.
     pub command_lists: u64,
@@ -308,6 +318,11 @@ impl Gpu {
             immediate: Immediate::default(),
             pending_jump: None,
             framebuffers: [FramebufferConfig::default(); 2],
+            skip_unseen_right_eye: false,
+            right_eye_shown: true,
+            right_eye_skipped: 0,
+            right_eye: right_eye::RightEye::default(),
+            right_eye_listed: false,
             command_lists: 0,
             draw_calls: 0,
             fills: 0,
@@ -393,6 +408,14 @@ impl Gpu {
             1 => LCD_BOTTOM_BASE,
             _ => return,
         };
+        if self.skip_unseen_right_eye {
+            let lines = if screen == 0 { 400 } else { 320 };
+            self.right_eye.given(screen == 0, left, right, stride.saturating_mul(lines));
+            // the picture meant for this buffer was left undrawn: the screen stays on the one it shows
+            if screen == 0 && self.right_eye.holds_no_picture(left) {
+                return;
+            }
+        }
         let (left_offset, right_offset) = if active == 0 {
             (LCD_FB_A_LEFT, LCD_FB_A_RIGHT)
         } else {
@@ -411,6 +434,39 @@ impl Gpu {
             }
             self.on_external_write(base + offset, value);
         }
+    }
+
+    /// the title running, some have the right eye drawn always.
+    pub fn set_right_eye_title(&mut self, program_id: u64) {
+        self.right_eye_listed = right_eye::always_drawn(program_id);
+    }
+
+    /// the title asked where the screens' pictures are, to capture them.
+    pub fn right_eye_captured(&mut self) {
+        self.right_eye.pause();
+    }
+
+    /// Whether the draw the registers describe is left out for the right eye's.
+    fn skips_draw<M: GpuMemory>(&mut self, memory: &M) -> bool {
+        if !self.skip_unseen_right_eye {
+            return false;
+        }
+        // a texture can be a right eye's buffer read back
+        for (unit, base) in [0x081, 0x091, 0x099].into_iter().enumerate() {
+            if self.internal[REG_TEXTURE_CONFIG] & (1 << unit) != 0 {
+                let size = self.internal[base + 1];
+                let bytes = (size & 0x7FF) * ((size >> 16) & 0x7FF) * 2;
+                let address = (self.internal[base + 4] & 0x0FFF_FFFF) << 3;
+                self.right_eye.read(address..address.saturating_add(bytes));
+            }
+        }
+        let target = memory.translate((self.internal[REG_COLOR_BUFFER_ADDRESS] & 0x0FFF_FFFF) << 3);
+        let lines = (raster::read_float24(&self.internal, REG_VIEWPORT_HEIGHT) * 2.0).round();
+        // frame interpolation matches draws from one picture to the next, so it needs them all
+        let unshown = !self.right_eye_shown && !self.right_eye_listed && self.interpolation.is_none();
+        let skip = self.right_eye.skips_draw(target, lines, unshown);
+        self.right_eye_skipped += u64::from(skip);
+        skip
     }
 
     // -- fill and transfer engines -----------------------------------------
@@ -477,6 +533,15 @@ impl Gpu {
         output_dimensions: u32,
         flags: u32,
     ) {
+        if self.skip_unseen_right_eye {
+            let size = |dimensions: u32, format: u32| (dimensions & 0xFFFF) * (dimensions >> 16) * ColorFormat::from_raw(format & 7).bytes_per_pixel() as u32;
+            self.right_eye.read(input_paddr..input_paddr.saturating_add(size(input_dimensions, flags >> 8)));
+            let output = output_paddr..output_paddr.saturating_add(size(output_dimensions, flags >> 12));
+            if self.right_eye.transferred(memory.translate(input_paddr), output) {
+                log::debug!("display transfer of a picture left undrawn for the right eye's left out");
+                return;
+            }
+        }
         let input_width = input_dimensions & 0xFFFF;
         let input_height = input_dimensions >> 16;
 
@@ -677,6 +742,10 @@ impl Gpu {
         let input_skip = (input_gap >> 16) * 16;
         // every line and the gaps between them
         let span = |width: u32, skip: u32| if width == 0 { size } else { size + size.div_ceil(width) * skip };
+        if self.skip_unseen_right_eye {
+            self.right_eye.read(input_paddr..input_paddr.saturating_add(span((input_gap & 0xFFFF) * 16, (input_gap >> 16) * 16)));
+            self.right_eye.written(&(output_paddr..output_paddr.saturating_add(span((output_gap & 0xFFFF) * 16, (output_gap >> 16) * 16))));
+        }
         let (input, output) = (memory.translate(input_paddr), memory.translate(output_paddr));
         let output_width = (output_gap & 0xFFFF) * 16;
         let output_skip = (output_gap >> 16) * 16;
@@ -1306,6 +1375,11 @@ impl Gpu {
             self.ahead.push_back(handed);
             return;
         }
+        if self.skips_draw(memory) {
+            // the walk ahead's work for it is left undone
+            self.ahead.pop_front();
+            return;
+        }
         self.draw_calls += 1;
         renderer.draw(DrawCall {
             indexed,
@@ -1365,6 +1439,9 @@ impl Gpu {
         let vertices = std::mem::take(&mut self.immediate.vertices);
         if self.scouting {
             // the real walk draws them, nothing is handed out for them
+            return;
+        }
+        if self.skips_draw(memory) {
             return;
         }
         self.draw_calls += 1;
@@ -2721,6 +2798,47 @@ mod tests {
                 assert_eq!(bits >> (byte * 8) & 0xFF, if mask & (1 << byte) != 0 { 0xFF } else { 0 }, "mask {mask:X}");
             }
         }
+    }
+
+    /// the whole path: draws the GPU gets for a frame of both eyes and the bottom screen.
+    fn right_eye_frames(shown: bool, read_back: bool) -> (u64, u64) {
+        const LINEAR: [u32; 3] = [0x100_0000, 0x110_0000, 0x120_0000];
+        let mut gpu = Gpu::new();
+        gpu.skip_unseen_right_eye = true;
+        gpu.right_eye_shown = shown;
+        let mut memory = FlatMemory(vec![0; 0x400]);
+        gpu.internal[REG_COLOR_BUFFER_ADDRESS] = 0x20_0000;
+        gpu.set_framebuffer(0, 0, LINEAR[0], LINEAR[1], 720, 1);
+        gpu.set_framebuffer(1, 0, LINEAR[2], 0, 720, 1);
+        let target = 0x20_0000 << 3;
+        for frame in 0..10 {
+            if read_back && frame == 7 {
+                // a draw textures from the right eye's buffer
+                gpu.internal[REG_TEXTURE_CONFIG] = 1;
+                gpu.internal[0x082] = 8 | (8 << 16);
+                gpu.internal[0x085] = LINEAR[1] >> 3;
+            }
+            for (lines_half, output) in [(200.0f32, LINEAR[0]), (200.0, LINEAR[1]), (160.0, LINEAR[2])] {
+                gpu.internal[REG_VIEWPORT_HEIGHT] = float24(lines_half);
+                if !gpu.skips_draw(&memory) {
+                    gpu.draw_calls += 1;
+                }
+                // one pixel, its output where the screen's buffer is
+                gpu.right_eye.transferred(memory.translate(target), output..output + 0x100);
+            }
+        }
+        (gpu.draw_calls, gpu.right_eye_skipped)
+    }
+
+    #[test]
+    fn with_a_3d_output_on_the_right_eye_is_never_skipped() {
+        assert_eq!(right_eye_frames(true, false), (30, 0));
+        assert_eq!(right_eye_frames(false, false), (25, 5));
+    }
+
+    #[test]
+    fn reading_the_right_eyes_buffer_back_stops_the_skipping() {
+        assert_eq!(right_eye_frames(false, true), (28, 2));
     }
 
     #[test]

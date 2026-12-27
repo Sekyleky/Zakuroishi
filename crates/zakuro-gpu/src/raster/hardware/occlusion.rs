@@ -356,7 +356,7 @@ impl Hardware {
             }
         }
         let (Some(compute), Some((open, ..))) = (&occlusion.compute, &occlusion.open) else { return Ok(()) };
-        let (layout, pipeline, open) = (compute.layout, compute.pipeline, open.view);
+        let (Compute { layout, set_layout, pipeline, .. }, open) = (*compute, open.view);
 
         let offset = self.stage(HAZE, self.storage_alignment)?;
         self.ring(offset, HAZE).copy_from_slice(&haze);
@@ -375,7 +375,7 @@ impl Hardware {
             occlusion.retired.push((self.batch, depths, None));
             let views = [depths, open, self.surface_view(color, twin)];
             let infos = views.map(|view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)]);
-            let writes: [_; 4] = std::array::from_fn(|binding| {
+            let mut writes: [_; 4] = std::array::from_fn(|binding| {
                 let write = vk::WriteDescriptorSet::default().dst_binding(binding as u32);
                 match binding {
                     0 => write.descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&infos[0]),
@@ -392,7 +392,7 @@ impl Hardware {
                 // general layout made for what the shader does with them
                 unsafe {
                     self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
-                    self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
+                    self.bind(vk::PipelineBindPoint::COMPUTE, layout, set_layout, &mut writes)?;
                     self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
                     self.device.cmd_dispatch(self.commands, size.0.div_ceil(8), size.1.div_ceil(8), 1);
                 }

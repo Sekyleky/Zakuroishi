@@ -6,7 +6,7 @@ Entries that name an older version describe the build tested at the time.
 
 ## Known risks and limits
 
-As of 0.11.1. Zakuroishi comes [without warranty](../README.md#no-warranty), and you use it at your own risk.
+As of 0.11.2. Zakuroishi comes [without warranty](../README.md#no-warranty), and you use it at your own risk.
 Each line says what can happen and what you can do about it.
 
 ### Saves
@@ -82,6 +82,9 @@ Each line says what can happen and what you can do about it.
 
 - **60 Hz screens:** on some, one picture is shown twice every few seconds. This comes from the system's timing. If
   your screen has a 120 Hz mode, use it.
+- **Stock Qualcomm driver:** it can write to memory it already freed, which may crash a game or garble its picture. The
+  setting "Stock driver: safer resource binding" is a precaution against that. Its default is Auto, which uses it on that driver.
+- **Skip the unseen right eye** (off by default) can drop pictures or make them flicker. Turn it off if you see that.
 - **120 Hz screens:** a game too heavy to hold full speed falls back to the older frame timing and can look less even.
   Lower the resolution or turn off extra effects.
 

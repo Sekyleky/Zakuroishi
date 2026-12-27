@@ -248,11 +248,17 @@ impl FsState {
     /// has the archives and files open in the save data under from be the
     /// same ones under to, false when one is anywhere else.
     pub(crate) fn move_saves(&mut self, files: &mut HashMap<u32, OpenFile>, from: &Path, to: &Path) -> bool {
-        let moved = |path: &Path| {
-            let inside = path.strip_prefix(from).ok().filter(|inside| inside.components().next().is_some())?;
-            inside.components().all(|part| matches!(part, Component::Normal(_))).then(|| to.join(inside))
-        };
-        self.archives.values_mut().filter_map(|archive| archive.host.as_mut()).all(|host| host.move_to(moved))
+        self.move_paths(files, |path| below(from, path).map(|inside| to.join(inside)))
+    }
+
+    /// has every archive and file open be in the save data under user_dir,
+    /// false when one is not: a saved state's paths are only its word.
+    pub(crate) fn keep_inside(&mut self, files: &mut HashMap<u32, OpenFile>, user_dir: &Path) -> bool {
+        self.move_paths(files, |path| own_path(user_dir, path))
+    }
+
+    fn move_paths(&mut self, files: &mut HashMap<u32, OpenFile>, moved: impl Fn(&Path) -> Option<PathBuf>) -> bool {
+        self.archives.values_mut().filter_map(|archive| archive.host.as_mut()).all(|host| host.move_to(&moved))
             && files.values_mut().all(|file| match &mut file.backing {
                 FileBacking::Host(path) => moved(path).map(|to| *path = to).is_some(),
                 _ => true,
@@ -279,6 +285,39 @@ impl FsState {
         self.directories.insert(id, directory);
         id
     }
+}
+
+/// path without dir before it, when it is below dir with nothing that leads
+/// back out.
+fn below<'a>(dir: &Path, path: &'a Path) -> Option<&'a Path> {
+    let inside = path.strip_prefix(dir).ok()?;
+    let mut parts = inside.components().peekable();
+    parts.peek()?;
+    parts.all(|part| matches!(part, Component::Normal(_))).then_some(inside)
+}
+
+/// path with the links of what of it exists followed.
+fn real(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|there| Some(there.canonicalize().ok()?.join(path.strip_prefix(there).ok()?)))
+}
+
+/// a saved state's path as this run has it, none when it is not in the save
+/// data under user_dir.
+fn own_path(user_dir: &Path, path: &Path) -> Option<PathBuf> {
+    // as this run writes it, links the player made inside stay
+    if below(user_dir, path).is_some() {
+        return Some(path.to_owned());
+    }
+    // the same folder by another name, as Android's /data/user/0 is
+    if let Some(inside) = below(&real(user_dir)?, &real(path)?) {
+        return Some(user_dir.join(inside));
+    }
+    // an Android import since replaced, imports/<one>/data/user, which led
+    // to the save data this one does
+    let imports = user_dir.ancestors().nth(3).filter(|imports| imports.ends_with("imports") && user_dir.ends_with("data/user"))?;
+    let mut parts = below(imports, path)?.components();
+    parts.next()?;
+    below(Path::new("data/user"), parts.as_path()).map(|inside| user_dir.join(inside))
 }
 
 pub fn handle(
@@ -374,12 +413,12 @@ fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<Ho
     }
     let id = path.get(4..8).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
     if archive_id == ARCHIVE_SHARED_EXTDATA && id == PLAY_COINS {
-        if !archive.exists() {
+        if !archive.exists()? {
             make_play_coins(&archive)?;
         }
         make_mii_database(&archive, &system.config.username)?;
     }
-    if archive.exists() {
+    if archive.exists()? {
         return Ok(archive);
     }
     Err(match archive_id {
@@ -770,13 +809,17 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let path_size = buffer.get(&mut system.memory, 3);
             let path_ptr = buffer.get(&mut system.memory, 5);
             let path = path_bytes(system, path_size, path_ptr);
-            match host_archive_for(system, archive_id, &path).and_then(|a| a.format_info()) {
-                Some(info) => buffer.reply(
+            match host_archive_for(system, archive_id, &path).map_or(Ok(None), |a| a.format_info()) {
+                Ok(Some(info)) => buffer.reply(
                     &mut system.memory,
                     command,
                     &[info.total_size, info.directories, info.files, info.duplicate_data as u32],
                 ),
-                None => {
+                Err(code) => {
+                    qa_archive_failure(command, archive_id, code);
+                    buffer.reply_error(&mut system.memory, command, code.0);
+                }
+                Ok(None) => {
                     log::debug!("fs: format info of archive 0x{archive_id:08X}: not formatted");
                     qa_archive_failure(command, archive_id, errors::FS_NOT_FORMATTED);
                     buffer.reply_error(&mut system.memory, command, errors::FS_NOT_FORMATTED.0);
@@ -805,8 +848,11 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let result = match host_archive_for(system, ARCHIVE_EXTDATA, &path) {
                 // creating extra data that is already there leaves its
                 // contents alone.
-                Some(archive) if archive.exists() => Ok(()),
-                Some(archive) => archive.format(info),
+                Some(archive) => match archive.exists() {
+                    Ok(true) => Ok(()),
+                    Ok(false) => archive.format(info),
+                    Err(code) => Err(code),
+                },
                 None => Err(errors::FS_INVALID_PATH),
             };
             log::debug!("fs: create extra data {path:02X?} -> {result:?}");
@@ -969,10 +1015,13 @@ fn file_command(
             let dest = buffer.get(&mut system.memory, 5);
             log::trace!("fs: file {file_id} read offset 0x{offset:X} size 0x{size:X}");
 
-            let read = read_file(system, file_id, offset, size, dest);
-            qa_session(command, file_id, backing.as_ref(), offset, read.into(), 0);
+            let (result, read) = match read_file(system, file_id, offset, size, dest) {
+                Ok(read) => (0, read),
+                Err(code) => (code.0, 0),
+            };
+            qa_session(command, file_id, backing.as_ref(), offset, read.into(), result);
             buffer.set(&mut system.memory, 0, Header::new(command, 2, 2).0);
-            buffer.set(&mut system.memory, 1, 0);
+            buffer.set(&mut system.memory, 1, result);
             buffer.set(&mut system.memory, 2, read);
             buffer.set(&mut system.memory, 3, (size << 4) | 0xC);
             buffer.set(&mut system.memory, 4, dest);
@@ -1019,6 +1068,13 @@ fn file_command(
         }
         // GetSize -> u64
         0x0804 => {
+            // a size of zero would pass for an emptied save
+            if let Some(FileBacking::Host(path)) = &backing {
+                if let Err(code) = host_archive::stat_size(path) {
+                    buffer.reply_error(&mut system.memory, command, code.0);
+                    return true;
+                }
+            }
             let size = backing.map_or(0, |b| b.size());
             buffer.reply(
                 &mut system.memory,
@@ -1345,25 +1401,26 @@ fn read_delay(length: u32) -> u64 {
     (u64::from(length) * 94 + 582_778).max(663_124)
 }
 
-fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u32) -> u32 {
+/// the bytes put at dest; a host file or a mod's that can't be read is an error, and dest is left as it was.
+fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u32) -> Result<u32, ResultCode> {
     let Some(file) = system.services.fs.files.get(&file_id).cloned() else {
-        return 0;
+        return Ok(0);
     };
 
-    match file.backing {
+    Ok(match file.backing {
         FileBacking::RomImage {
             image,
             offset: base,
             size: total,
         } => {
             if offset >= total {
-                return 0;
+                return Ok(0);
             }
             let count = (size as u64).min(total - offset) as usize;
             let start = (base + offset) as usize;
             let Some(slice) = image.data().get(start..start + count) else {
                 log::warn!("fs: read past the end of the ROM image");
-                return 0;
+                return Ok(0);
             };
             image.will_need(start, count);
             system.write_from_service(dest, slice);
@@ -1371,13 +1428,13 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
         }
         FileBacking::Host(path) => {
             let mut data = vec![0u8; size as usize];
-            let count = host_archive::read_at(&path, offset, &mut data);
+            let count = host_archive::read_at(&path, offset, &mut data)?;
             system.write_from_service(dest, &data[..count]);
             count as u32
         }
         FileBacking::Memory(data) => {
             if offset >= data.len() as u64 {
-                return 0;
+                return Ok(0);
             }
             let start = offset as usize;
             let count = (size as usize).min(data.len() - start);
@@ -1386,11 +1443,14 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
         }
         FileBacking::Layered(layered, image) => {
             let mut data = vec![0u8; (size as u64).min(layered.len().saturating_sub(offset)) as usize];
-            let count = layered.read(image.data(), offset, &mut data);
+            let count = layered.read(image.data(), offset, &mut data).map_err(|error| {
+                log::error!("fs: reading a mod file failed: {error}");
+                errors::FS_NOT_IMPLEMENTED
+            })?;
             system.write_from_service(dest, &data[..count]);
             count as u32
         }
-    }
+    })
 }
 
 fn decode_path(system: &mut System, path_type: u32, path_size: u32, path_ptr: u32) -> String {
@@ -1422,6 +1482,40 @@ pub const _MAPPED_BUFFER_RW: u32 = Descriptor::static_buffer(0, 0);
 
 #[cfg(test)]
 mod tests {
+    /// the same saves by another name, and by an import since replaced, are
+    /// this run's, a link out of them is not.
+    #[test]
+    fn a_states_path_is_found_in_the_saves_or_refused() {
+        let root = std::env::temp_dir().join(format!("zakuro-own-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let link = |to: &Path, at: &Path| {
+            // mklink takes no forward slashes
+            let (to, at): (PathBuf, PathBuf) = (to.components().collect(), at.components().collect());
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(to, at).unwrap();
+            #[cfg(windows)]
+            assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(to).output().unwrap().status.success());
+        };
+        let files = root.join("0");
+        std::fs::create_dir_all(files.join("savedata/user/sdmc")).unwrap();
+        std::fs::create_dir_all(files.join("imports/new/data")).unwrap();
+        // as /data/user/0 names /data/data, and an import's data/user the saves
+        link(&files, &root.join("alias"));
+        link(&files.join("savedata/user"), &files.join("imports/new/data/user"));
+        let user = root.join("alias").join("imports").join("new").join("data").join("user");
+        let own = user.join("sdmc").join("a");
+        assert_eq!(own_path(&user, &own), Some(own.clone()));
+        for other_name in [files.join("imports/new/data/user/sdmc/a"), files.join("savedata/user/sdmc/a"), root.join("alias/imports/old/data/user/sdmc/a")] {
+            assert_eq!(own_path(&user, &other_name), Some(own.clone()), "{other_name:?}");
+        }
+        link(&root, &files.join("savedata/user/out"));
+        for outside in ["alias/imports/old/data/other", "0/savedata/a", "alias/imports/old/data/user/../../a", "alias/imports/old/data/user"] {
+            assert_eq!(own_path(&user, &root.join(outside)), None, "{outside}");
+        }
+        assert_eq!(own_path(&user, &files.join("savedata/user/out/a")), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// cargo test --release -p zakuro-core --lib rom_read_speed -- --ignored --nocapture
     /// what a ROM read cost with its copy on the way and without.
     #[test]
@@ -1449,6 +1543,73 @@ mod tests {
             let (before, after) = (each(true), each(false));
             eprintln!("rom read of {} KB: {before:.2} us before, {after:.2} us after", size >> 10);
         }
+    }
+
+    /// a save the host can't stat: neither "not formatted" nor "not found", and it is left as it was.
+    #[test]
+    fn a_failing_stat_answers_an_io_error_and_keeps_the_save() {
+        use crate::services::host_archive::UNREADABLE;
+        let (mut system, buffer) = crate::services::tests::system_with_thread();
+        let user = std::env::temp_dir().join(format!("zakuro-stat-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&user);
+        system.services.fs.user_dir = user.clone();
+        let archive = HostArchive::save_data(&user, system.kernel.program_id);
+        archive.format(FormatInfo::default()).unwrap();
+        let root = archive.resolve("").unwrap();
+        std::fs::write(root.join("main"), b"kept").unwrap();
+        let failed = errors::FS_NOT_IMPLEMENTED;
+
+        UNREADABLE.set(Some(root.clone()));
+        // OpenArchive, GetFormatInfo
+        for command in [0x080C, 0x0845] {
+            buffer.set(&mut system.memory, 0, Header::new(command, 3, 2).0);
+            for (i, word) in [ARCHIVE_SAVEDATA, PATH_EMPTY, 0, 0, 0].into_iter().enumerate() {
+                buffer.set(&mut system.memory, 1 + i as u32, word);
+            }
+            let header = Header(buffer.get(&mut system.memory, 0));
+            assert!(user_command(&mut system, &buffer, header));
+            assert_eq!(buffer.get(&mut system.memory, 1), failed.0);
+        }
+        UNREADABLE.set(Some(root.join("main")));
+        assert_eq!(archive.open_file("/main", true), Err(failed));
+        UNREADABLE.set(None);
+        assert_eq!(std::fs::read(root.join("main")).unwrap(), b"kept");
+        std::fs::remove_dir_all(&user).unwrap();
+    }
+
+    /// a host file the storage fails: the title gets an error and no bytes, not success over zeros.
+    #[test]
+    fn a_failing_save_file_fails_its_commands() {
+        let (mut system, buffer) = crate::services::tests::system_with_thread();
+        // a directory where the file was opened
+        let broken = std::env::temp_dir().join(format!("zakuro-broken-save-{}", std::process::id()));
+        std::fs::create_dir_all(&broken).unwrap();
+        let gone = broken.join("gone");
+        for (path, size_fails) in [(broken.clone(), false), (gone, true)] {
+            let file = system.services.fs.add_file(OpenFile { path: "/save".into(), backing: FileBacking::Host(path) });
+            let dest = system.kernel.thread(system.kernel.current_thread.unwrap()).tls + 0x200;
+            let send = |system: &mut System, id: u16, words: &[u32]| {
+                buffer.set(&mut system.memory, 0, Header::new(id, words.len() as u32, 0).0);
+                for (i, word) in words.iter().enumerate() {
+                    buffer.set(&mut system.memory, 1 + i as u32, *word);
+                }
+                let header = Header(buffer.get(&mut system.memory, 0));
+                assert!(file_command(system, &buffer, header, file));
+                (buffer.get(&mut system.memory, 1), buffer.get(&mut system.memory, 2))
+            };
+            let failed = errors::FS_NOT_IMPLEMENTED.0;
+            system.memory.write_bytes(dest, &[0x5A; 4]);
+            assert_eq!(send(&mut system, 0x0802, &[0, 0, 4, (4 << 4) | 0xC, dest]), (failed, 0));
+            let mut left = [0; 4];
+            system.memory.read_bytes(dest, &mut left);
+            assert_eq!(left, [0x5A; 4]);
+            assert_eq!(send(&mut system, 0x0803, &[0, 0, 4, 0, (4 << 4) | 0xA, dest]), (failed, 0));
+            assert_eq!(send(&mut system, 0x0805, &[1, 0]).0, failed);
+            assert_eq!(send(&mut system, 0x0804, &[]).0 == failed, size_fails);
+            // a failed sync at close stays the host's business
+            assert_eq!(send(&mut system, 0x0808, &[]).0, 0);
+        }
+        std::fs::remove_dir_all(&broken).unwrap();
     }
 
     use super::*;
@@ -1502,11 +1663,11 @@ mod tests {
         buffer.set(&mut system.memory, 3, 0xDEAD);
         call(&mut system, &[Header::new(0x0835, 2, 0).0, 1, 0xAE4]);
         assert_eq!(call(&mut system, &[Header::new(0x0830, 6, 2).0, 1, 0xAE4, 0, 0x36C0, 0x40, 0x40, 0x36C0 << 4 | 0xA, 0x1000]), 0);
-        assert!(archive.exists());
+        assert_eq!(archive.exists(), Ok(true));
         assert_eq!(buffer.get(&mut system.memory, 3), 0x1000);
         buffer.set(&mut system.memory, 3, 0xDEAD);
         assert_eq!(call(&mut system, &[Header::new(0x0835, 2, 0).0, 1, 0xAE4]), 0);
-        assert!(!archive.exists());
+        assert_eq!(archive.exists(), Ok(false));
         assert!(system.services.unimplemented.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }

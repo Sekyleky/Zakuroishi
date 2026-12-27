@@ -101,7 +101,7 @@ What can go wrong, and what you can do about it, is listed under [known risks an
 
 ## Licence and credits
 
-[MIT licence](LICENSE). Zakuroishi is an unofficial community fork of [Zakuro](https://github.com/fearkov/zakuro), not a release from the Zakuro developers. Low-performance mode comes from [Pocket Native](https://github.com/whovian64/pocket-native), with its authors listed in [credits](lowpower/CREDITS.md). Thanks also to the 3dsrecomp, libadrenotools, lsfg-vk, DXVK, pe-parse and volk projects. Sources are in the [feature matrix](docs/feature-parity.md#sources-and-counting). Desktop game reports from upstream are in [COMPATIBILITY.md](COMPATIBILITY.md); they are not Android test results.
+[MIT licence](LICENSE). Zakuroishi is an unofficial community fork of [Zakuro](https://github.com/fearkov/zakuro), not a release from the Zakuro developers. Low-performance mode comes from [Pocket Native](https://github.com/whovian64/pocket-native), with its authors listed in [credits](lowpower/CREDITS.md). Some fixes in 0.11.2 are adapted from MIT-licensed forks of this project; thanks to their authors. Thanks also to the 3dsrecomp, libadrenotools, lsfg-vk, DXVK, pe-parse and volk projects. Sources are in the [feature matrix](docs/feature-parity.md#sources-and-counting). Desktop game reports from upstream are in [COMPATIBILITY.md](COMPATIBILITY.md); they are not Android test results.
 
 ### Name, icon and artwork
 

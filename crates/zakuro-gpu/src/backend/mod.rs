@@ -45,6 +45,8 @@ pub struct RendererOptions {
     pub redraw_text: bool,
     /// Carve the game's own textures from pooled blocks too, with pooled_uploads.
     pub pooled_textures: bool,
+    /// Write descriptors into sets rather than push them, None where the driver is Qualcomm's own.
+    pub descriptor_sets: Option<bool>,
 }
 impl RendererOptions {
     fn encode(self) -> u32 {
@@ -61,6 +63,7 @@ impl RendererOptions {
             | ((self.tile_passes as u32) << 19) | (self.anisotropy.clamp(1, 16).ilog2() << 20)
             | ((self.texture_upscale as u32) << 23) | ((self.redraw_text as u32) << 25)
             | ((self.pooled_textures as u32) << 28)
+            | (match self.descriptor_sets { None => 0, Some(false) => 1, Some(true) => 2 } << 29)
     }
     fn decode(bits: u32) -> Option<Self> {
         if bits & (1 << 31) == 0 { return None; }
@@ -79,6 +82,7 @@ impl RendererOptions {
             texture_upscale: match bits >> 23 & 3 { 1 => TextureUpscale::Smooth, 2 => TextureUpscale::Crisp, 3 => TextureUpscale::Crisp4x, _ => TextureUpscale::Off },
             redraw_text: bits & (1 << 25) != 0,
             pooled_textures: bits & (1 << 28) != 0,
+            descriptor_sets: match bits >> 29 & 3 { 1 => Some(false), 2 => Some(true), _ => None },
         })
     }
 }
@@ -734,6 +738,7 @@ mod tests {
                     texture_upscale: [TextureUpscale::Off, TextureUpscale::Smooth, TextureUpscale::Crisp, TextureUpscale::Crisp4x][flags as usize % 4],
                     redraw_text: flags & 262144 != 0,
                     pooled_textures: flags & 5 == 5,
+                    descriptor_sets: [None, Some(false), Some(true)][flags as usize % 3],
                 };
                 assert_eq!(RendererOptions::decode(options.encode()), Some(options));
             }

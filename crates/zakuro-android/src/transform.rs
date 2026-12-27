@@ -1,6 +1,10 @@
 //! Platform-independent transforms; also testable with `rustc --test`.
 use std::path::{Path, PathBuf};
 
+/// How far from 1 g a handheld at rest may read. Accelerometers can be off by more than a few percent (one handheld
+/// reads 1.11 g lying still). That it stays put is told by the gyro and by gravity keeping its direction and size.
+const REST_TOLERANCE_G: f32 = 0.15;
+
 /// Calibrate once per sensor enable, only after half a second held still.
 #[derive(Default)]
 pub struct GyroCalibration {
@@ -28,7 +32,7 @@ impl GyroCalibration {
             .iter()
             .chain(gyro.iter())
             .all(|v| v.is_finite())
-            && (norm(acceleration) - 1.0).abs() <= 0.03
+            && (norm(acceleration) - 1.0).abs() <= REST_TOLERANCE_G
             && norm(gyro) <= 0.5
             && self
                 .gravity
@@ -165,6 +169,28 @@ mod tests {
         calibration.observe([0.0, 1.0, 0.0], [0.1; 3], 4_000_000_000);
         assert_eq!(calibration.bias, None);
         assert_eq!(calibration.count, 0);
+    }
+    #[test]
+    fn calibrates_on_a_sensor_that_reads_high_at_rest_but_not_while_moved() {
+        let bias = [0.1, 0.2, -0.3];
+        let mut calibration = GyroCalibration::default();
+        for i in 0..=50 {
+            calibration.observe([0.0, 0.0, 1.11], bias, i * 10_000_000);
+        }
+        assert_eq!(calibration.bias, Some(bias));
+        // shaken within the magnitude tolerance, gravity changes
+        let mut calibration = GyroCalibration::default();
+        for i in 0..100 {
+            let z = if i % 20 < 10 { 1.11 } else { 1.05 };
+            calibration.observe([0.0, 0.0, z], bias, i * 10_000_000);
+        }
+        assert_eq!(calibration.bias, None);
+        // turned slowly, gravity changes direction
+        for i in 100..200 {
+            let angle = (i - 100) as f32 * 0.002;
+            calibration.observe([0.0, 1.11 * angle.sin(), 1.11 * angle.cos()], bias, i * 10_000_000);
+            assert_eq!(calibration.bias, None);
+        }
     }
     #[test]
     fn rotates_all_three_sensor_axes_without_losing_yaw() {

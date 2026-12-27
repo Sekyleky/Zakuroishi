@@ -34,6 +34,10 @@ public final class SecondScreenCheck {
         require(choose(false, 0, new int[]{0, 2}, true, false) == -1 && choose(true, 0, new int[]{0, 2}, true, false) == 1 && choose(false, 2, new int[]{0, 2}, true, false) == 0);
         require(choose(true, 0, new int[]{0}, true) == -1);
         require(SecondScreen.choose(true, 0, new int[]{0, 5, 6}, new boolean[]{true, false, false}, new boolean[]{false, false, true}) == 2); // a TV before another app's display
+        // a failed display is tried again after 1, 2, 4, 8 and 16 s and then not; one that stood a minute starts over
+        int failures = 0;
+        for (long wait : new long[]{1000, 2000, 4000, 8000, 16000, -1, -1}) require(SecondScreen.retryDelay(failures = SecondScreen.failures(failures, 0)) == wait);
+        require(SecondScreen.failures(failures, SecondScreen.STOOD_MS - 1) == failures + 1 && SecondScreen.failures(failures, SecondScreen.STOOD_MS) == 1);
         System.out.println("Second screen checks passed");
     }
 }

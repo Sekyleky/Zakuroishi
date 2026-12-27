@@ -656,6 +656,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     }
     let mut surface: Option<Surface> = None;
     let mut second: Option<Surface> = None;
+    // Java tries a failed second display again; the player is told of the first failure only, until one draws.
+    let mut second_failed = false;
     // The device the renderer draws on, once a game loaded and its screens can be shown from it.
     let mut renderer_device: Option<Arc<SharedDevice>> = None;
     // The main presenter while Android has taken its window away (app switch).
@@ -746,6 +748,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     // Benchmark window baselines: game pictures, distinct pictures, interpolation counts (between, rough, off beat).
     let (mut bench_game, mut bench_distinct, mut bench_counts) = (hud_game, hud_distinct, (0u64, 0u64, 0u64));
     let mut bench_instructions = (0u64, 0u64);
+    let mut bench_draws = (0u64, 0u64);
     platform::start_performance_hints(app, &settings, emulation_interval, frame_time);
     if settings.raised_thread_priority {
         platform::raise_thread_priority();
@@ -1445,7 +1448,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                             second = Some(external);
                         }
                         Err(error) => {
-                            platform::message(app, &format!("Second display unavailable: {error}"));
+                            log::warn!("second display unavailable: {error}");
+                            if !std::mem::replace(&mut second_failed, true) {
+                                platform::message(app, &format!("Second display unavailable: {error}"));
+                            }
                             platform::close_second_display(app);
                         }
                     }
@@ -1843,9 +1849,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             if option_env!("ZAKURO_QA_TRACE").is_some() { qa_prediction_counts = [0; 4]; }
             benchmark_start = Instant::now();
             bench_instructions = system.instruction_counts();
+            bench_draws = (system.gpu.draw_calls, system.gpu.right_eye_skipped);
         }
         let core_start = Instant::now();
         let faults_before = major_faults();
+        // the right eye's draws are left out only with every 3D output off
+        system.gpu.skip_unseen_right_eye = settings.skip_unseen_right_eye;
+        system.gpu.right_eye_shown = settings.stereo != crate::settings::StereoMode::Off;
+        let skipped_before = system.gpu.right_eye_skipped;
         for part in zakuro_gpu::FRAME_NS.iter().chain(&zakuro_gpu::FRAME_WORK) {
             part.store(0, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2050,12 +2061,17 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     next_secondary = (next_secondary + Duration::from_secs_f64(1.0 / 60.0)).max(present_start);
                 }
                 // on the renderer's device where it can be, else its screens are read back
-                if let Err(error) = external.present(
+                let presented = external.present(
                     system,
                     (settings.right_stick == RightStick::Cursor).then_some(input.cursor),
-                ) {
+                );
+                second_failed &= presented.is_err();
+                if let Err(error) = presented {
                     if !matches!(error, PresentError::OutOfDate) {
-                        platform::message(app, &format!("Second display disconnected: {error}"));
+                        log::warn!("second display disconnected: {error}");
+                        if !std::mem::replace(&mut second_failed, true) {
+                            platform::message(app, &format!("Second display disconnected: {error}"));
+                        }
                         second = None;
                         s.configure(&main_view(&settings, false));
                         bridge::clear_input();
@@ -2083,10 +2099,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             let now = compiles();
             let since = (now.0.wrapping_sub(hitch_compiles.0), now.1.wrapping_sub(hitch_compiles.1));
             hitch_compiles = now;
-            log::info!("frame hitch timestamp_ms={timestamp_ms} core_ms={:.2} present_ms={:.2} total_ms={:.2} core_over_budget={} present_over_budget={} pipelines_compiled={} programs_compiled={} major_faults={}",
+            log::info!("frame hitch timestamp_ms={timestamp_ms} core_ms={:.2} present_ms={:.2} total_ms={:.2} core_over_budget={} present_over_budget={} pipelines_compiled={} programs_compiled={} major_faults={} right_eye_skipped={}",
                 work.as_secs_f64() * 1000.0, present.as_secs_f64() * 1000.0, frame.as_secs_f64() * 1000.0,
                 work > frame_time, present > frame_time,
-                since.0, since.1, major_faults() - faults_before);
+                since.0, since.1, major_faults() - faults_before, system.gpu.right_eye_skipped.wrapping_sub(skipped_before));
             log::info!("texture work at hitch {}", zakuro_gpu::texture_work());
             // where this frame's emulation time went (nested: gpu holds decode/vertices/upload/submit)
             let parts: Vec<String> = zakuro_gpu::FRAME_PARTS.iter().zip(&zakuro_gpu::FRAME_NS)
@@ -2185,7 +2201,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 mod_code_missing = false;
                 platform::message(app, "This mod runs slowly until its code is built. Exit the game, then: Settings > Mods > Build mod code.");
             }
-            log::info!("benchmark frames=300 fps={:.2} speed_percent={:.1} presented_fps={:.2} speed_limit={} core_ms={:.3} present_ms={:.3} worst_core_ms={:.1} worst_frame_ms={:.1} slow={} vsync={} cpu_top={} cpu_bottom={} resolution={} textures={} shared={} gpu_waits={:.2} gpu_wait_ms={:.3} readbacks={:.2} readback_ms={:.3} wb[sync={} fill={} rows={} read={} flush={} pic={} room={}] audio_queue_ms={:.0} audio_underruns={} short_presses={} game_fps={:.2} distinct_fps={:.2} between={} rough={} off_beat={} fg_gpu_ms={:.2} fg_cpu_ms={:.2} fg_passes={} interpreted_pct={:.2} refresh_ms={:.3} held_p50_ms={:.2} held_p95_ms={:.2} held_max_ms={:.2} on_time_pct={:.1} session_shown={} session_late={} session_worst_gap_ms={:.2}",
+            log::info!("benchmark frames=300 fps={:.2} speed_percent={:.1} presented_fps={:.2} speed_limit={} core_ms={:.3} present_ms={:.3} worst_core_ms={:.1} worst_frame_ms={:.1} slow={} vsync={} cpu_top={} cpu_bottom={} resolution={} textures={} shared={} gpu_waits={:.2} gpu_wait_ms={:.3} readbacks={:.2} readback_ms={:.3} wb[sync={} fill={} rows={} read={} flush={} pic={} room={}] audio_queue_ms={:.0} audio_underruns={} short_presses={} game_fps={:.2} distinct_fps={:.2} between={} rough={} off_beat={} fg_gpu_ms={:.2} fg_cpu_ms={:.2} fg_passes={} interpreted_pct={:.2} refresh_ms={:.3} held_p50_ms={:.2} held_p95_ms={:.2} held_max_ms={:.2} on_time_pct={:.1} session_shown={} session_late={} session_worst_gap_ms={:.2} draws_per_frame={:.1} right_eye_skipped_per_frame={:.2}",
                 fps, speed,
                 f64::from(benchmark_presented) / elapsed, effective_speed,
                 core_time.as_secs_f64() * 1000.0 / 300.0,
@@ -2194,7 +2210,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 waits.0 as f64 / 300.0, waits.1.as_secs_f64() * 1000.0 / 300.0, waits.2 as f64 / 300.0, waits.3.as_secs_f64() * 1000.0 / 300.0,
                 ms(0), ms(1), ms(2), ms(3), ms(4), ms(5), ms(6), audio_ms, underruns, short_presses,
                 bench_game_fps, bench_distinct_fps, counts.0.saturating_sub(bench_counts.0), counts.1.saturating_sub(bench_counts.1), counts.2.saturating_sub(bench_counts.2), fg.0, fg.1, fg.2, interpreted_pct, refresh_ms, held.0, held.1, held.2, held.3,
-                lateness::PACED_SHOWN.load(std::sync::atomic::Ordering::Relaxed), lateness::PACED_LATE.load(std::sync::atomic::Ordering::Relaxed), lateness::PACED_WORST_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
+                lateness::PACED_SHOWN.load(std::sync::atomic::Ordering::Relaxed), lateness::PACED_LATE.load(std::sync::atomic::Ordering::Relaxed), lateness::PACED_WORST_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+                system.gpu.draw_calls.saturating_sub(bench_draws.0) as f64 / 300.0, system.gpu.right_eye_skipped.saturating_sub(bench_draws.1) as f64 / 300.0);
             // running totals: a session that is killed has them up to its last window
             log::info!("late frames this session: over_budget={} without_added_pictures={} longest_run={}", late_frames.late, rested_frames, late_frames.longest);
             (bench_game, bench_distinct, bench_counts) = (game_now, distinct_now, counts);
@@ -2229,7 +2246,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         } else {
             (pace_since, pace_frames, panel_outruns_60) = (Instant::now(), 0, false);
         }
-        if let Some((speed, rest)) = doubling.tick(Instant::now(), vsync && per_tick == 2 && !generating, cycles, system.guest_frame_cycles()) {
+        if let Some((speed, rest)) = doubling.tick(Instant::now(), vsync && per_tick == 2 && !generating && !slow_watch.waits(present_start), cycles, system.guest_frame_cycles()) {
             log::info!("display: speed {speed:.1}% with two presents a tick, one for the next {rest} s");
         }
         // with two presents a tick FIFO paces, the timer stays a ceiling above it

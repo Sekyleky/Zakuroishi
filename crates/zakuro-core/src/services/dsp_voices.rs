@@ -292,6 +292,29 @@ impl Default for Voice {
 }
 
 impl Voice {
+    /// what the reset flag does on the console: the voice stops and forgets
+    /// its buffers, and keeps the parameters the title set. some titles set a
+    /// stream's gains once, reset the voice and start it again without them,
+    /// and are silent if a reset clears them. the console also keeps the
+    /// buffer being played; that is left out, as here an embedded buffer
+    /// queued after the reset would wait for it instead of replacing it.
+    fn reset(&mut self) {
+        let kept = std::mem::take(self);
+        *self = Voice {
+            sync_count: kept.sync_count,
+            rate: kept.rate,
+            format: kept.format,
+            stereo: kept.stereo,
+            interpolation: kept.interpolation,
+            filters: kept.filters,
+            gain: kept.gain,
+            ramp: kept.ramp,
+            coefficients: kept.coefficients,
+            history: kept.history,
+            ..Voice::default()
+        };
+    }
+
     /// starts the next buffer, the lowest id waiting.
     fn dequeue(&mut self, memory: &mut impl SampleMemory) -> bool {
         let Some(index) = (0..self.queue.len()).min_by_key(|&i| self.queue[i].id) else {
@@ -751,7 +774,7 @@ fn parse_config(voice: &mut Voice, memory: &mut Memory, base: u32, coefficients:
     }
 
     if flags & dirty::RESET != 0 {
-        *voice = Voice::default();
+        voice.reset();
     }
     if flags & dirty::PARTIAL_RESET != 0 {
         voice.queue.clear();
@@ -1136,6 +1159,59 @@ mod tests {
         let memory = &mut system.memory;
         memory.map(DSP_RAM_VADDR, DSP_RAM_PADDR, DSP_RAM_SIZE, Permission::RW, MemoryState::Static);
         test(memory, DSP_RAM_VADDR + 0x4_0000);
+    }
+
+    // the two reset tests are adapted from an MIT-licensed fork.
+    #[test]
+    fn a_reset_forgets_the_buffers_and_keeps_the_parameters() {
+        with_filter_memory(|memory, base| {
+            let mut voice = voice_with(&[(1, 320), (2, 320)]);
+            voice.play_frame(&mut silence());
+            voice.gain[0] = [0.5, 0.25, 0.0, 0.0];
+            voice.rate = 1.25;
+            voice.format = Format::Pcm8;
+            voice.stereo = true;
+            voice.filters.enabled = 1;
+            memory.write32(base + config::DIRTY, dirty::RESET);
+            parse_config(&mut voice, memory, base, base + 0x1000);
+            assert!(!voice.enabled);
+            assert!(voice.queue.is_empty() && voice.playing.is_none() && voice.remaining == 0);
+            assert_eq!((voice.current_buffer_id, voice.last_buffer_id), (0, 0));
+            assert_eq!(voice.gain[0], [0.5, 0.25, 0.0, 0.0]);
+            assert_eq!((voice.rate, voice.format, voice.stereo, voice.filters.enabled), (1.25, Format::Pcm8, true, 1));
+        });
+    }
+
+    #[test]
+    fn a_buffer_started_after_a_reset_plays_at_the_gains_set_before_it() {
+        with_filter_memory(|memory, base| {
+            let mut voice = Voice::default();
+            memory.write32(base + config::GAIN, 1.0f32.to_bits());
+            memory.write32(base + config::GAIN + 4, 1.0f32.to_bits());
+            memory.write32(base + config::DIRTY, dirty::GAIN);
+            parse_config(&mut voice, memory, base, base + 0x1000);
+
+            memory.write8(base + config::ENABLE, 0);
+            memory.write32(base + config::DIRTY, dirty::RESET | dirty::ENABLE);
+            parse_config(&mut voice, memory, base, base + 0x1000);
+
+            memory.write8(base + config::ENABLE, 1);
+            write_dsp32(memory, base + config::ADDRESS, BASE);
+            write_dsp32(memory, base + config::LENGTH, 320);
+            // stereo PCM16, looping
+            memory.write16(base + config::FLAGS1, 1 << 2 | 2);
+            memory.write16(base + config::FLAGS2, 2);
+            memory.write32(base + config::DIRTY, dirty::EMBEDDED_BUFFER | dirty::ENABLE | dirty::PARTIAL_RESET);
+            parse_config(&mut voice, memory, base, base + 0x1000);
+
+            let mut samples = Samples([1000i16.to_le_bytes(), (-1000i16).to_le_bytes()].concat().repeat(320));
+            voice.play_frame(&mut samples);
+            voice.play_frame(&mut samples);
+            let mut mixes = [[[0; FRAME_SAMPLES]; 4]; 3];
+            voice.mix_into(&mut mixes);
+            let last = FRAME_SAMPLES - 1;
+            assert_eq!((mixes[0][0][last], mixes[0][1][last]), (1000, -1000));
+        });
     }
 
     #[test]

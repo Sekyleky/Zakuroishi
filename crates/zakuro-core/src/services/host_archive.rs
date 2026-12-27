@@ -82,15 +82,16 @@ impl HostArchive {
         moved(&self.root).map(|root| self.root = root).is_some()
     }
 
-    pub fn exists(&self) -> bool {
-        self.root.is_dir()
+    pub fn exists(&self) -> Result<bool, ResultCode> {
+        is_dir(&self.root)
     }
 
     /// creates the archive empty, discarding anything already in it, both
     /// how a title makes its save the first time and how it wipes one.
     pub fn format(&self, info: FormatInfo) -> Result<(), ResultCode> {
+        let old = stat(&self.root)?.is_some();
         changing();
-        if self.root.exists() {
+        if old {
             std::fs::remove_dir_all(&self.root).map_err(io_error)?;
         }
         std::fs::create_dir_all(&self.root).map_err(io_error)?;
@@ -101,7 +102,7 @@ impl HostArchive {
 
     /// removes the archive entirely, so it reads as never created.
     pub fn delete(&self) -> Result<(), ResultCode> {
-        if !self.exists() {
+        if !self.exists()? {
             return Err(errors::FS_NOT_FOUND_INVALID_STATE);
         }
         changing();
@@ -111,12 +112,12 @@ impl HostArchive {
     }
 
     /// what the archive was formatted with, or None if it never was.
-    pub fn format_info(&self) -> Option<FormatInfo> {
-        if !self.exists() {
-            return None;
+    pub fn format_info(&self) -> Result<Option<FormatInfo>, ResultCode> {
+        if !self.exists()? {
+            return Ok(None);
         }
         let data = std::fs::read(self.format_path()).unwrap_or_default();
-        Some(FormatInfo::decode(&data).unwrap_or_default())
+        Ok(Some(FormatInfo::decode(&data).unwrap_or_default()))
     }
 
     fn format_path(&self) -> PathBuf {
@@ -139,21 +140,23 @@ impl HostArchive {
         Ok(host)
     }
 
-    fn parent_exists(host: &Path) -> bool {
-        host.parent().is_some_and(Path::is_dir)
+    fn parent_exists(host: &Path) -> Result<bool, ResultCode> {
+        host.parent().map_or(Ok(false), is_dir)
     }
 
     /// the host file behind path, created empty first if create is set
     /// and it does not exist yet.
     pub fn open_file(&self, path: &str, create: bool) -> Result<PathBuf, ResultCode> {
         let host = self.resolve(path)?;
-        if host.is_file() {
-            return Ok(host);
+        if let Some(found) = stat(&host)? {
+            if found.is_file() {
+                return Ok(host);
+            }
+            if found.is_dir() {
+                return Err(errors::FS_UNEXPECTED_FILE_OR_DIRECTORY);
+            }
         }
-        if host.is_dir() {
-            return Err(errors::FS_UNEXPECTED_FILE_OR_DIRECTORY);
-        }
-        if !Self::parent_exists(&host) {
+        if !Self::parent_exists(&host)? {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
         if !create {
@@ -162,22 +165,23 @@ impl HostArchive {
             return Err(if self.root.ends_with("sdmc") { errors::FS_NOT_FOUND } else { errors::FS_FILE_NOT_FOUND });
         }
         changing();
-        std::fs::File::create(&host).map_err(io_error)?;
+        create_new(&host).map_err(io_error)?;
         wrote(&host);
         Ok(host)
     }
 
     pub fn create_file(&self, path: &str, size: u64) -> Result<(), ResultCode> {
         let host = self.resolve(path)?;
-        if host.exists() {
+        if stat(&host)?.is_some() {
             return Err(errors::FS_FILE_ALREADY_EXISTS);
         }
-        if !Self::parent_exists(&host) {
+        if !Self::parent_exists(&host)? {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
         changing();
         wrote(&host);
-        std::fs::File::create(&host).and_then(|file| file.set_len(size)).map_err(|error| {
+        let file = create_new(&host).map_err(io_error)?;
+        file.set_len(size).map_err(|error| {
             // none rather than one of the wrong size, which the title would
             // take for its save
             let _ = std::fs::remove_file(&host);
@@ -187,7 +191,7 @@ impl HostArchive {
 
     pub fn delete_file(&self, path: &str) -> Result<(), ResultCode> {
         let host = self.resolve(path)?;
-        if !host.is_file() {
+        if !is_file(&host)? {
             return Err(errors::FS_FILE_NOT_FOUND);
         }
         changing();
@@ -198,10 +202,10 @@ impl HostArchive {
 
     pub fn rename_file(&self, from: &str, to: &str) -> Result<(), ResultCode> {
         let (from, to) = (self.resolve(from)?, self.resolve(to)?);
-        if !from.is_file() {
+        if !is_file(&from)? {
             return Err(errors::FS_FILE_NOT_FOUND);
         }
-        if to.exists() {
+        if stat(&to)?.is_some() {
             return Err(errors::FS_FILE_ALREADY_EXISTS);
         }
         changing();
@@ -214,10 +218,10 @@ impl HostArchive {
 
     pub fn create_directory(&self, path: &str) -> Result<(), ResultCode> {
         let host = self.resolve(path)?;
-        if host.exists() {
+        if stat(&host)?.is_some() {
             return Err(errors::FS_DIRECTORY_ALREADY_EXISTS);
         }
-        if !Self::parent_exists(&host) {
+        if !Self::parent_exists(&host)? {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
         changing();
@@ -226,7 +230,7 @@ impl HostArchive {
 
     pub fn delete_directory(&self, path: &str, recursive: bool) -> Result<(), ResultCode> {
         let host = self.resolve(path)?;
-        if !host.is_dir() || host == self.root {
+        if !is_dir(&host)? || host == self.root {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
         changing();
@@ -241,10 +245,10 @@ impl HostArchive {
 
     pub fn rename_directory(&self, from: &str, to: &str) -> Result<(), ResultCode> {
         let (from, to) = (self.resolve(from)?, self.resolve(to)?);
-        if !from.is_dir() {
+        if !is_dir(&from)? {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
-        if to.exists() {
+        if stat(&to)?.is_some() {
             return Err(errors::FS_DIRECTORY_ALREADY_EXISTS);
         }
         changing();
@@ -264,46 +268,88 @@ impl HostArchive {
     /// lists a directory, sorted by name so the order is stable.
     pub fn list(&self, path: &str) -> Result<Vec<DirectoryEntry>, ResultCode> {
         let host = self.resolve(path)?;
-        if host.is_file() {
+        let found = stat(&host)?;
+        if found.as_ref().is_some_and(|found| found.is_file()) {
             return Err(errors::FS_UNEXPECTED_FILE_OR_DIRECTORY);
         }
-        if !host.is_dir() {
+        if !found.is_some_and(|found| found.is_dir()) {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
-        let mut entries: Vec<DirectoryEntry> = std::fs::read_dir(host)
-            .map_err(io_error)?
-            .flatten()
-            .filter_map(|entry| {
-                let metadata = entry.metadata().ok()?;
-                Some(DirectoryEntry {
-                    name: entry.file_name().to_string_lossy().into_owned(),
-                    is_directory: metadata.is_dir(),
-                    size: if metadata.is_dir() { 0 } else { metadata.len() },
-                })
-            })
-            .collect();
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(host).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            // None: gone since it was listed
+            let Some(metadata) = stat(&entry.path())? else { continue };
+            entries.push(DirectoryEntry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                is_directory: metadata.is_dir(),
+                size: if metadata.is_dir() { 0 } else { metadata.len() },
+            });
+        }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
     }
 }
 
-/// reads up to buffer.len() bytes at offset, returning how many were
-/// there to read.
-pub fn read_at(path: &Path, offset: u64, buffer: &mut [u8]) -> usize {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return 0;
+#[cfg(test)]
+thread_local! {
+    /// a path whose stat fails on this thread, as on a failing card.
+    pub(crate) static UNREADABLE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// what is at path, None only when the host says there is nothing. a host that
+/// can't say is an I/O error: "not found" or "not formatted" would have a title
+/// make its save anew over the one that is there.
+fn stat(path: &Path) -> Result<Option<std::fs::Metadata>, ResultCode> {
+    use std::io::ErrorKind::{InvalidFilename, NotADirectory, NotFound};
+    let found = std::fs::metadata(path);
+    #[cfg(test)]
+    let found = match UNREADABLE.with_borrow(|bad| bad.as_deref() == Some(path)) {
+        true => Err(std::io::ErrorKind::PermissionDenied.into()),
+        false => found,
     };
-    if file.seek(SeekFrom::Start(offset)).is_err() {
-        return 0;
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if matches!(error.kind(), NotFound | NotADirectory | InvalidFilename) => Ok(None),
+        Err(error) => Err(io_error(error)),
     }
+}
+
+fn is_file(path: &Path) -> Result<bool, ResultCode> {
+    Ok(stat(path)?.is_some_and(|found| found.is_file()))
+}
+
+fn is_dir(path: &Path) -> Result<bool, ResultCode> {
+    Ok(stat(path)?.is_some_and(|found| found.is_dir()))
+}
+
+/// a new empty file, never emptying one that is there.
+fn create_new(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// reads up to buffer.len() bytes at offset, returning how many were
+/// there to read, fewer only at the end of the file. a read the host fails
+/// is an error: zeros or a short count with success look like damaged save
+/// data to a title. the code is the one a failed write gives, neither "not
+/// found" nor "not formatted", which would have a title make its save anew.
+pub fn read_at(path: &Path, offset: u64, buffer: &mut [u8]) -> Result<usize, ResultCode> {
+    let failed = |error| {
+        log::error!("fs: reading {path:?} failed");
+        io_error(error)
+    };
+    let mut file = std::fs::File::open(path).map_err(failed)?;
+    file.seek(SeekFrom::Start(offset)).map_err(failed)?;
     let mut total = 0;
     while total < buffer.len() {
         match file.read(&mut buffer[total..]) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => total += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(failed(error)),
         }
     }
-    total
+    Ok(total)
 }
 
 thread_local! {
@@ -359,7 +405,11 @@ pub fn flush(path: &Path) -> bool {
     }
     // opened to write, which Windows flushes no file without
     if let Err(error) = std::fs::OpenOptions::new().write(true).open(path).and_then(|file| file.sync_all()) {
-        log::warn!("fs: flushing {path:?} failed: {error}");
+        log::warn!("fs: flushing {path:?} failed");
+        // ponytail: the title is told nothing. its writes are in the host's cache and an error here could stop it
+        // halfway through a save; answer Flush with it once the console's own code for that is known.
+        // a full card is still reported to the player.
+        let _ = io_error(error);
         wrote(path);
     }
     true
@@ -374,6 +424,11 @@ pub fn storage_full() -> bool {
 
 pub fn size_of(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |m| m.len())
+}
+
+/// the size of an open host file, an error where the host can't say.
+pub fn stat_size(path: &Path) -> Result<u64, ResultCode> {
+    std::fs::metadata(path).map(|m| m.len()).map_err(io_error)
 }
 
 pub fn set_size(path: &Path, size: u64) -> Result<(), ResultCode> {
@@ -399,6 +454,69 @@ fn io_error(error: std::io::Error) -> ResultCode {
 mod tests {
     use super::*;
 
+    /// a host file that fails: a directory where the file was, or nothing.
+    #[test]
+    fn a_failing_host_file_is_an_error_not_zeros() {
+        let root = std::env::temp_dir().join(format!("zakuro-io-error-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("broken")).unwrap();
+        std::fs::write(root.join("short"), b"abc").unwrap();
+        // the end of a file is not an error
+        assert_eq!(read_at(&root.join("short"), 1, &mut [0; 8]), Ok(2));
+        assert_eq!(read_at(&root.join("short"), 9, &mut [0; 8]), Ok(0));
+        for bad in [root.join("broken"), root.join("gone")] {
+            assert_eq!(read_at(&bad, 0, &mut [0; 8]), Err(errors::FS_NOT_IMPLEMENTED));
+            assert_eq!(write_at(&bad, 0, b"x"), Err(errors::FS_NOT_IMPLEMENTED));
+            assert_eq!(set_size(&bad, 1), Err(errors::FS_NOT_IMPLEMENTED));
+            // still to be synced after a sync that failed
+            assert!(flush(&bad));
+            assert!(flush(&bad));
+            unsynced().remove(&bad);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// a stat the host fails is an I/O error, and nothing is created, emptied or replaced over it.
+    #[test]
+    fn a_failing_stat_is_not_a_missing_file() {
+        let root = std::env::temp_dir().join(format!("zakuro-stat-error-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("save"), b"kept").unwrap();
+        std::fs::write(root.join("other"), b"other").unwrap();
+        let archive = HostArchive::at(root.clone());
+        let io = errors::FS_NOT_IMPLEMENTED;
+        let fails = |path: &Path| UNREADABLE.set(Some(path.to_path_buf()));
+
+        fails(&root.join("save"));
+        assert_eq!(archive.open_file("/save", false), Err(io));
+        assert_eq!(archive.open_file("/save", true), Err(io));
+        assert_eq!(archive.create_file("/save", 0), Err(io));
+        assert_eq!(archive.rename_file("/other", "/save"), Err(io));
+        assert_eq!(archive.rename_file("/save", "/moved"), Err(io));
+        assert_eq!(archive.delete_file("/save"), Err(io));
+        assert_eq!(archive.list("/"), Err(io));
+        // the parent
+        fails(&root.join("dir"));
+        assert_eq!(archive.open_file("/dir/new", true), Err(io));
+        assert_eq!(archive.create_file("/dir/new", 1), Err(io));
+        assert_eq!(archive.create_directory("/dir"), Err(io));
+        assert_eq!(archive.delete_directory("/dir", true), Err(io));
+        assert_eq!(archive.rename_directory("/dir", "/moved"), Err(io));
+        // the archive itself
+        fails(&root);
+        assert_eq!(archive.exists(), Err(io));
+        assert_eq!(archive.format_info(), Err(io));
+        assert_eq!(archive.format(FormatInfo::default()), Err(io));
+        assert_eq!(archive.delete(), Err(io));
+        UNREADABLE.set(None);
+
+        assert_eq!(std::fs::read(root.join("save")).unwrap(), b"kept");
+        assert_eq!(std::fs::read(root.join("other")).unwrap(), b"other");
+        assert!(root.join("dir").is_dir() && !root.join("dir/new").exists() && !root.join("moved").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// only what was written is synced, and every write that was is.
     #[test]
     fn flush_syncs_only_written_files() {
@@ -410,7 +528,7 @@ mod tests {
 
         // opened, read, closed
         let save = archive.open_file("/save", false).unwrap();
-        assert_eq!(read_at(&save, 0, &mut [0; 3]), 3);
+        assert_eq!(read_at(&save, 0, &mut [0; 3]), Ok(3));
         assert!(!flush(&save));
         // written, closed
         write_at(&save, 0, b"new").unwrap();
@@ -530,8 +648,8 @@ mod tests {
     fn an_archive_that_was_never_formatted_does_not_exist() {
         let base = scratch("fresh");
         let archive = HostArchive::save_data(&base, 0x0004_0000_0011_C500);
-        assert!(!archive.exists());
-        assert_eq!(archive.format_info(), None);
+        assert_eq!(archive.exists(), Ok(false));
+        assert_eq!(archive.format_info(), Ok(None));
     }
 
     #[test]
@@ -541,7 +659,7 @@ mod tests {
         let info = FormatInfo { total_size: 0x10_0000, directories: 4, files: 8, duplicate_data: true };
         archive.format(info).unwrap();
         archive.create_file("/main", 0x100).unwrap();
-        assert_eq!(archive.format_info(), Some(info));
+        assert_eq!(archive.format_info(), Ok(Some(info)));
 
         archive.format(info).unwrap();
         assert_eq!(archive.open_file("/main", false), Err(errors::FS_FILE_NOT_FOUND));
@@ -562,7 +680,7 @@ mod tests {
         assert_eq!(write_at(&host, 2, b"abcd"), Ok(()));
         assert_eq!(size_of(&host), 6);
         let mut buffer = [0u8; 8];
-        assert_eq!(read_at(&host, 0, &mut buffer), 6);
+        assert_eq!(read_at(&host, 0, &mut buffer), Ok(6));
         assert_eq!(&buffer[..6], b"\0\0abcd");
 
         let listing = archive.list("/dir").unwrap();

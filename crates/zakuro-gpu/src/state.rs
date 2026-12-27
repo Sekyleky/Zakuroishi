@@ -150,6 +150,7 @@ impl Gpu {
     /// the next.
     pub fn forget_drawing(&mut self) {
         self.resources.forget();
+        self.right_eye = Default::default();
         if self.interpolation.is_some() {
             self.interpolation = Some(Default::default());
         }

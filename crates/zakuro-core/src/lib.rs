@@ -1376,6 +1376,7 @@ impl System {
     /// the nine words gsp::ImportDisplayCaptureInfo returns, the addresses
     /// virtual, as the title gave them.
     pub fn display_capture_info(&mut self) -> [u32; 9] {
+        self.gpu.right_eye_captured();
         let top = self.gpu.framebuffers[0];
         let bottom = self.gpu.framebuffers[1];
         let address = |paddr: u32| if paddr == 0 { 0 } else { services::gsp::physical_to_virtual(self, paddr) };

@@ -117,6 +117,7 @@ pub fn load_with_patch(
             log::info!("{} cheats in {}, {on} of them on", system.cheats.len(), path.display());
         }
     }
+    system.gpu.set_right_eye_title(title.program_id());
     system.memory = memory::Memory::new(system.config.new3ds, app_bytes);
     system.kernel = crate::kernel::Kernel::new(
         title.program_id(),
