@@ -1,5 +1,7 @@
 # Release notes
 
+Every release note and GitHub release body ends with this line, which is in the [template](TEMPLATE.md): "Provided as is, without warranty; use at your own risk. See the licence."
+
 - [Zakuroishi 0.7.0](android-0.7.0.md) (local wireless rooms only in the nightly build)
 - [Zakuroishi 0.6.1](android-0.6.1.md)
 - [Zakuroishi 0.6.0](android-0.6.0.md) (two features only in the nightly build, see the notes)

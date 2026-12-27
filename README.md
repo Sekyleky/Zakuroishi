@@ -87,6 +87,14 @@ Only the interface is closed source, because it isn't what this project is about
 - [Security](SECURITY.md), including [signing certificates](SECURITY.md#verify-the-signing-certificate)
 - [Feature matrix](docs/feature-parity.md) and [benchmark protocol](docs/benchmark.md)
 
+## No warranty
+
+Zakuroishi is free software, provided as is, without warranty of any kind. You use it at your own risk.
+
+To the extent the law allows, the maintainer and contributors are not liable for any damage or loss from using it. That includes damage to your device or battery, damage from heat or from custom GPU drivers, and lost or damaged saves and other files.
+
+This applies to the source code and to every released APK as a whole, including the interface. See the [licence](LICENSE).
+
 ## Licence and credits
 
 [MIT licence](LICENSE). Zakuroishi is an unofficial community fork of [Zakuro](https://github.com/fearkov/zakuro), not a release from the Zakuro developers. Low-performance mode comes from [Pocket Native](https://github.com/whovian64/pocket-native), with its authors listed in [credits](lowpower/CREDITS.md). Thanks also to the 3dsrecomp, libadrenotools, lsfg-vk, DXVK, pe-parse and volk projects. Sources are in the [feature matrix](docs/feature-parity.md#sources-and-counting). Desktop game reports from upstream are in [COMPATIBILITY.md](COMPATIBILITY.md); they are not Android test results.

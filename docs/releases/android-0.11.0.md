@@ -16,3 +16,5 @@ Zakuroishi 0.11.0 adds menu music, makes saves safer and removes stutters.
 Install **Zakuroishi-0.11.0.apk** over your existing app (64-bit ARM, Android 11+; normal mode needs Vulkan 1.3).
 
 Verify with `SHA256SUMS.txt`; certificate SHA-256 `56d7615f627991436670380ccbb8b061b7bca717044d209607a98d44e4a82b0e`.
+
+Provided as is, without warranty; use at your own risk. See the [licence](https://github.com/Sekyleky/Zakuroishi/blob/android-handheld/LICENSE).

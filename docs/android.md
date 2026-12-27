@@ -702,6 +702,7 @@ ELF checks; the system driver remains the default. Driver load failures are
 reported rather than silently selecting a different driver. Recover by turning
 off the custom-driver option and restarting. Driver/GPU compatibility still
 requires testing on the handheld. No driver pack is included with the APK.
+Imported drivers are made by third parties; you use them at your own risk.
 
 ## Saves and recovery
 

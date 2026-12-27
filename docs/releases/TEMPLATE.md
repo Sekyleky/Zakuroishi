@@ -8,3 +8,5 @@ Zakuroishi X.Y.Z: <one-line summary of the change that matters most>.
 **Verify:** SHA-256 in `SHA256SUMS.txt`. Signing certificate: `CN=Zakuroishi Release, O=Zakuroishi`, SHA-256 `56d7615f627991436670380ccbb8b061b7bca717044d209607a98d44e4a82b0e`.
 
 Full notes: [docs/releases/android-X.Y.Z.md](https://github.com/Sekyleky/Zakuroishi/blob/android-handheld/docs/releases/android-X.Y.Z.md)
+
+Provided as is, without warranty; use at your own risk. See the [licence](https://github.com/Sekyleky/Zakuroishi/blob/android-handheld/LICENSE).
