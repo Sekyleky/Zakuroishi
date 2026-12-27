@@ -1,9 +1,11 @@
 Zakuroishi 0.11.1 keeps automatic copies of your in-game saves and asks before it runs code from a game folder.
 
 - When a game starts, its save is copied if it changed. The newest 3 copies are kept. Saves over 8 MB are not copied, nor is any save when less than 256 MB of storage is free.
-- **Restore ZIP** first copies the save it replaces. To go back, choose **Restore ZIP…** and open **Zakuroishi saves**, the game, then **Automatic copies**.
+- **Restore ZIP** first copies the save it replaces. To go back, choose **Restore ZIP…** and open **Zakuroishi saves**, the game, then **Automatic copies**. If the current save cannot be copied first, nothing is replaced.
+- Where Android supports it, uninstalling now offers to keep the app's data.
 - If a game folder holds a `title.so`, the app asks before it copies it.
 - Exported settings no longer hold wireless room settings, and diagnostics no longer contain IPv4 addresses.
+- Damaged game files and patches give an error in more cases, instead of freezing the app. This does not cover low-performance mode.
 - The update check no longer runs at the first start.
 - The screen can turn off while a game is held by the menu, except in a wireless room.
 - Clearer warnings about custom drivers, wireless rooms, heat and battery use. **Menu → About** shows the warranty note and the licences.

@@ -39,8 +39,10 @@ Each line says what can happen and what you can do about it.
 - **Custom GPU drivers** are programs too, with the same access. A bad driver can crash or freeze the game or the
   device, and it is loaded again at the next start. Use only drivers you trust. If a game no longer starts, turn off
   "Use selected custom Vulkan driver" in that game's Performance settings.
-- **Damaged games, updates or patches** can freeze or close the app, in low-performance mode more easily, and a very
-  large add-on can fill the storage. Use files you made from your own games.
+- **Damaged games, updates or patches** can freeze or close the app. The normal mode refuses many of them with an error;
+  low-performance mode does not have these checks. Use files you made from your own games.
+- **Updates and DLC** have no size limit when you add them, so a very large one can fill the storage. Check the free
+  space first.
 - **The frame generation library** (`Lossless.dll`) is read by the app, and a fake or damaged file can crash it or do
   worse. Use only the genuine file from your own copy.
 
