@@ -600,6 +600,7 @@ impl Advanced {
         settings.validate();
         Ok(settings)
     }
+    #[cfg(any(target_os = "android", test))]
     pub fn perf_switches(&self) -> zakuro_gpu::perf::Switches {
         zakuro_gpu::perf::Switches {
             third_frame_in_flight: self.third_frame_in_flight,
