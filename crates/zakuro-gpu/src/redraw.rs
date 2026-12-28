@@ -1,18 +1,9 @@
-//! a game's text, its letters traced as outlines from their pixels and drawn
-//! again at a finer size. only sheets of thin shapes on nothing, standing
-//! apart as letters do, are taken for text, and an outline that strays from
-//! its pixels is not used. backgrounds that tile are left alone.
-
-/// which test a texture failed, and what it measured there.
 pub(crate) type Refused = (&'static str, f32);
 
-/// a coverage from 0 to 1 for each texel.
 struct Island {
     size: [usize; 2],
     texels: usize,
-    /// what those cover in all.
     ink: f32,
-    /// whether it touches the texture's edge.
     edges: bool,
 }
 
@@ -23,16 +14,12 @@ struct Field {
 }
 
 impl Field {
-    /// the value at a texel, the edge going on past it.
     fn at(&self, x: isize, y: isize) -> f32 {
         let (x, y) = (x.clamp(0, self.width as isize - 1), y.clamp(0, self.height as isize - 1));
         self.values[y as usize * self.width + x as usize]
     }
 
-    /// what pick leaves of the values around each texel, those up to reach
-    /// away across and down.
     fn around(&self, reach: usize, pick: impl Fn(f32, f32) -> f32) -> Vec<f32> {
-        // the texels one array lies over another by, both ways
         let lay = |out: &mut [f32], from: &[f32], by: usize| {
             let Some(over) = out.len().checked_sub(by) else { return };
             out.iter_mut().zip(&from[by..]).for_each(|(out, &value)| *out = pick(*out, value));
@@ -47,11 +34,7 @@ impl Field {
         out
     }
 
-    /// whether it looks like writing: mostly nothing, strokes that are thin
-    /// and full in places, and grey only along their edges. smoke, shadows,
-    /// gradients, dither and filled shapes are not.
     fn is_text(&self) -> Result<(), Refused> {
-        // the quickest first, as most textures are filled
         let share = |count: usize, of: usize| count as f32 / of.max(1) as f32;
         let clear = share(self.values.iter().filter(|&&value| value <= 0.1).count(), self.values.len());
         if clear < 0.2 {
@@ -88,7 +71,6 @@ impl Field {
         Ok(())
     }
 
-    /// whether all along its edges the tones are dark, as with a border.
     fn rimmed(&self, tones: &[f32]) -> bool {
         let least = self.around(1, f32::min);
         let (mut rim, mut dark) = (0, 0);
@@ -100,7 +82,6 @@ impl Field {
         dark * 10 > rim * 9
     }
 
-    /// what the highest values around come to for half of them.
     fn peaks(&self) -> f32 {
         let most = self.around(1, f32::max);
         let mut peaks: Vec<f32> = self.values.iter().zip(most).filter(|(value, most)| **value > 0.5 && **value >= *most).map(|(value, _)| *value).collect();
@@ -108,8 +89,6 @@ impl Field {
         peaks.get(peaks.len() / 2).copied().unwrap_or(1.0)
     }
 
-    /// whether it goes no further than a border does from the letters in it,
-    /// as a button or a picture does.
     fn keeps_to(&self, letters: &Field) -> Result<(), Refused> {
         let most = letters.around(BORDER, f32::max);
         let inked = self.values.iter().filter(|value| **value > 0.5).count();
@@ -118,14 +97,9 @@ impl Field {
         if share > 0.1 { Err(("plate", share)) } else { Ok(()) }
     }
 
-    /// narrows edges blurred over more than the texel they run through, as an
-    /// outline has none, where they are half covered staying put.
     fn sharpen(&mut self) {
-        // from clear to covered or back in a row or column, how much of that
-        // lies in between
         let (mut edges, mut between) = (0, 0.0);
         let mut follow = |line: &mut dyn Iterator<Item = f32>| {
-            // the side it left, and what came since
             let (mut left, mut since) = (None, 0.0);
             for value in line {
                 let side = if value < 0.08 { Some(false) } else if value > 0.92 { Some(true) } else { None };
@@ -149,10 +123,7 @@ impl Field {
         }
     }
 
-    /// what stands apart from the rest with nothing at all between, each cut
-    /// out on its own, and where its corner was.
     fn pieces(&self) -> Vec<(Field, [f32; 2])> {
-        // clear texels around each, but where it goes on past the edge
         const CLEAR: usize = 3;
         let mut left: Vec<bool> = self.values.iter().map(|&value| value > 0.0).collect();
         let (mut pieces, mut texels) = (Vec::new(), Vec::new());
@@ -188,7 +159,6 @@ impl Field {
         pieces
     }
 
-    /// its separate shapes, texels touching at a side or corner being one.
     fn islands(&self) -> Vec<Island> {
         let (width, height) = (self.width, self.height);
         let mut left: Vec<bool> = self.values.iter().map(|&value| value > 0.35).collect();
@@ -211,7 +181,6 @@ impl Field {
                     }
                 }
             }
-            // a lone texel or two is a speck
             if texels > 2 {
                 let edges = low[0] == 0 || low[1] == 0 || high[0] == width - 1 || high[1] == height - 1;
                 islands.push(Island { size: [high[0] - low[0] + 1, high[1] - low[1] + 1], texels, ink, edges });
@@ -220,10 +189,6 @@ impl Field {
         islands
     }
 
-    /// whether its shapes stand as a sheet's letters do. stripes, grids and
-    /// waves run into the edges or across it, dots, checks and bricks are
-    /// the same shape over and over or solid blobs, and one picture is one
-    /// or two shapes.
     fn has_letters(&self) -> Result<(), Refused> {
         let islands = self.islands();
         let all: usize = islands.iter().map(|island| island.texels).sum();
@@ -231,7 +196,6 @@ impl Field {
         if islands.len() < 3 {
             return Err(("islands", islands.len() as f32));
         }
-        // letters keep off the sheet's edges, a tight line of them aside
         let edges = share(&|island| island.edges);
         if edges > 0.35 {
             return Err(("edges", edges));
@@ -241,7 +205,6 @@ impl Field {
         if lines > 0.3 {
             return Err(("lines", lines));
         }
-        // filled and no longer than wide, which strokes and most letters are not
         let blobs = share(&|island| {
             let [across, down] = island.size;
             island.ink >= (across as f32 - 0.7) * (down as f32 - 0.7) * FULL && across.max(down) < 3 * across.min(down)
@@ -249,7 +212,6 @@ impl Field {
         if blobs > 0.7 {
             return Err(("blobs", blobs));
         }
-        // the most of one shape, among enough whole ones to tell
         let islands: Vec<Island> = islands.into_iter().filter(|island| !island.edges).collect();
         let alike = |a: &Island, b: &Island| (0..2).all(|i| a.size[i].abs_diff(b.size[i]) <= 1) && a.texels.abs_diff(b.texels) <= a.texels / 10 + 1;
         let step = islands.len().div_ceil(16);
@@ -258,16 +220,12 @@ impl Field {
         if islands.len() >= 8 && repeats > 0.7 {
             return Err(("repeats", repeats));
         }
-        // dots that grow across are the very same down each column
         let twins = |one: &Island| islands.iter().filter(|other| other.size == one.size && other.texels == one.texels).count();
         let sampled = islands.len().div_ceil(step);
         let columns = islands.iter().step_by(step).filter(|one| twins(one) > 3).count();
         if islands.len() >= 4 && columns * 10 > sampled * 7 {
             return Err(("columns", columns as f32 / sampled as f32));
         }
-        // lettering this small comes out garbled. the tallest third of the
-        // shapes speaks for the size, whatever share of dots, accents and
-        // small letters there is besides
         let mut heights: Vec<usize> = islands.iter().map(|island| island.size[1]).collect();
         heights.sort_unstable_by(|a, b| b.cmp(a));
         heights.truncate(heights.len().div_ceil(3));
@@ -278,8 +236,6 @@ impl Field {
         Ok(())
     }
 
-    /// the value between texels, a cubic through them, x and y in texels
-    /// with whole numbers at their middles.
     fn between(&self, x: f32, y: f32) -> f32 {
         let weights = |t: f32| {
             let (t2, t3) = (t * t, t * t * t);
@@ -296,16 +252,11 @@ impl Field {
         sum
     }
 
-    /// the closed lines around what is covered, in texels from the top left
-    /// corner, the covered side always on the same hand.
     fn outlines(&self) -> Vec<Vec<[f32; 2]>> {
-        // samples half a texel apart, two past every side, the outermost
-        // ones uncovered so that every line closes
         const PAST: usize = 4;
         let (across, down) = (self.width * 2 + 2 * PAST, self.height * 2 + 2 * PAST);
         let place = |i: usize| (i as f32 - PAST as f32 + 0.5) / 2.0 - 0.5;
         let mut values = vec![0.0f32; across * down];
-        // nothing within reach is the common case in a sheet of letters
         let within = |i: usize, size: usize| (i as isize / 2 - 4).clamp(0, size as isize - 1) as usize..(i as isize / 2).clamp(0, size as isize - 1) as usize + 1;
         for j in 1..down - 1 {
             let mut any = vec![false; self.width];
@@ -316,8 +267,6 @@ impl Field {
                 values[j * across + i] = self.between(place(i), place(j));
             }
         }
-        // the line runs where it is half covered, but strokes too thin for
-        // that stand out from both sides, and gaps lie below both
         let mut samples = vec![-0.5f32; across * down];
         const FAR: usize = 3;
         for j in FAR..down - FAR {
@@ -335,8 +284,6 @@ impl Field {
                 samples[at] = value - 0.5 + THIN * (above - below);
             }
         }
-        // a line crosses the edges between samples that differ, each edge
-        // named by its sample and whether it goes down from it
         const NONE: u32 = u32::MAX;
         let mut next = vec![NONE; across * down * 2];
         for j in 0..down - 1 {
@@ -347,14 +294,11 @@ impl Field {
                 if inside == [inside[0]; 4] {
                     continue;
                 }
-                // the square's edges clockwise from the top
                 let edges = [at * 2, (at + 1) * 2 + 1, (at + across) * 2, at * 2 + 1];
-                // a line enters where going clockwise goes into cover
                 let enters = |side: usize| !inside[side] && inside[(side + 1) % 4];
                 let leaves = |side: usize| inside[side] && !inside[(side + 1) % 4];
                 let joined = corners.iter().sum::<f32>() > -0.001;
                 for side in (0..4).filter(|&side| enters(side)) {
-                    // of two ways out, the one that keeps diagonal cover joined
                     let turns = if joined { [3, 2, 1] } else { [1, 2, 3] };
                     let out = turns.into_iter().map(|turn| (side + turn) % 4).find(|&out| leaves(out));
                     if let Some(out) = out {
@@ -385,11 +329,8 @@ impl Field {
         lines
     }
 
-    /// how much of each texel the closed lines cover, in a sheet times as
-    /// large.
     fn covered(&self, lines: &[Vec<[f32; 2]>], times: usize) -> Field {
         let (width, height) = (self.width * times, self.height * times);
-        // what each texel adds to the cover of it and all to its right
         let mut adds = vec![0.0f32; (width + 1) * height];
         for line in lines {
             for (i, &from) in line.iter().enumerate() {
@@ -408,8 +349,6 @@ impl Field {
         Field { values, width, height }
     }
 
-    /// drawn times as large, each piece on its own, so that a letter comes
-    /// out the same whatever stands beside it, and is traced only once.
     fn drawn(&self, times: usize) -> Field {
         let mut lines = Lines::new();
         for (mut piece, corner) in self.pieces() {
@@ -434,16 +373,12 @@ impl Field {
         self.covered(&lines, times)
     }
 
-    /// the outlines to draw times as large. each is moved to where it covers
-    /// what its texels say, then put down as few straight sides with corners
-    /// rounded between them, and those moved the same way.
     fn traced(&self, times: usize) -> Lines {
         let mut lines = self.outlines();
         let mut covers = vec![0.0; self.values.len()];
         for line in &lines {
             Patch::around(line, self).add(line, &mut covers, self.width, 1.0);
         }
-        // twice each, as what one covers leaves less for those by it
         for _ in 0..2 {
             for line in &mut lines {
                 let patch = Patch::without(line, self, &mut covers);
@@ -469,8 +404,6 @@ impl Field {
         shapes.iter().map(|shape| shape.line(times)).collect()
     }
 
-    /// whether a drawing of this, times as large, still has its pixels'
-    /// cover: the same weight, and few texels far off.
     fn kept_by(&self, drawn: &Field, times: usize) -> Result<(), Refused> {
         let (mut inked, mut off, mut before, mut after) = (0, 0, 0.0, 0.0);
         for y in 0..self.height {
@@ -494,66 +427,44 @@ impl Field {
     }
 }
 
-/// closed lines around what is covered.
 type Lines = Vec<Vec<[f32; 2]>>;
 
-/// the outlines of the pieces traced before, by what they were traced from,
-/// as sheets are written on and written again with the same letters.
 static TRACED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<Lines>>>> = std::sync::LazyLock::new(Default::default);
 
-/// how many of them are kept, a kilobyte or so each.
 const MOST_TRACED: usize = 4096;
 
-/// lets go of the outlines kept.
 pub(crate) fn forget() {
     if let Ok(mut traced) = TRACED.lock() {
         *traced = Default::default();
     }
 }
 
-/// how much of the box around it a shape covers that is no letter.
 const FULL: f32 = 0.7;
 
-/// how much lies between clear and covered along a row or column where a
-/// sharp edge crosses it, at all angles alike.
 const SHARP_EDGE: f32 = 0.2;
 
-/// how wide a border around letters is at most, in texels.
 const BORDER: usize = 4;
 
-/// how tall in texels the tallest shapes of a sheet are at the least for it
-/// to be drawn, which fonts of 13 texels and up reach.
 const SMALL: f32 = 8.0;
 
-/// how much more of a thin stroke or gap is kept than its texels show.
 const THIN: f32 = 3.75;
 
-/// how far apart the points are that sides are looked for in, in texels.
 const STEP: f32 = 0.35;
 
-/// what a straight side costs, and one across or down, against the square of
-/// how far the line is off it, along its length, and what it costs to leave a
-/// texel's length out at a corner.
 const SIDE: f32 = 0.018;
 const LEVEL: f32 = 0.0072;
 const LEFT: f32 = 0.03;
 
-/// what a corner costs against the square of what texels miss, and how far
-/// the line turns there, to the third, up to where it is sharp.
 const CORNER: f32 = 0.015;
 const BEND: f32 = 0.01;
 const SHARP: f32 = 2.0;
 
-/// a turn sharper than letters have but at a stroke's end cut wrong.
 const POINTED: f32 = 1.8;
 
-/// how far from a corner its rounding starts unless its texels say more.
 const ROUND: f32 = 0.28;
 
-/// how far off across or down a side is that is meant to be so.
 const NEARLY: f32 = 0.06;
 
-/// how much corners and roundings hold on to where they are.
 const HOLD: f32 = 0.016;
 const HOLD_ROUND: f32 = 0.005;
 
@@ -573,18 +484,14 @@ fn long(a: [f32; 2]) -> f32 {
     dot(a, a).sqrt()
 }
 
-/// how far a line turns that goes one way and then another.
 fn turn(a: [f32; 2], b: [f32; 2]) -> f32 {
     cross(a, b).atan2(dot(a, b))
 }
 
-/// from one point to another, by how much of the way.
 fn mix(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
 
-/// the texels around one outline, and what is left of each for it to cover
-/// by those of the other outlines.
 struct Patch {
     corner: [usize; 2],
     width: usize,
@@ -604,7 +511,6 @@ impl Patch {
         Patch { corner, width: width.max(1), left: vec![0.0; width.max(1) * height.max(1)] }
     }
 
-    /// takes one outline out of what all cover, and what that leaves.
     fn without(line: &[[f32; 2]], sheet: &Field, covers: &mut [f32]) -> Self {
         let mut patch = Self::around(line, sheet);
         patch.add(line, covers, sheet.width, -1.0);
@@ -617,7 +523,6 @@ impl Patch {
         patch
     }
 
-    /// what the line covers of each texel.
     fn covered(&self, line: impl DoubleEndedIterator<Item = [f32; 2]> + Clone) -> Vec<f32> {
         let height = self.left.len() / self.width;
         let mut adds = vec![0.0; (self.width + 1) * height];
@@ -638,7 +543,6 @@ impl Patch {
         adds
     }
 
-    /// adds what the line covers, by times, to what all do.
     fn add(&self, line: &[[f32; 2]], covers: &mut [f32], width: usize, times: f32) {
         for (y, row) in self.covered(line.iter().copied()).chunks_exact(self.width + 1).enumerate() {
             let at = (self.corner[1] + y) * width + self.corner[0];
@@ -646,8 +550,6 @@ impl Patch {
         }
     }
 
-    /// what is missing in each texel under the line, less than nothing
-    /// where it covers too much.
     fn missing(&self, line: impl DoubleEndedIterator<Item = [f32; 2]> + Clone) -> Vec<f32> {
         let covered = self.covered(line);
         let rows = self.left.chunks_exact(self.width).zip(covered.chunks_exact(self.width + 1));
@@ -663,8 +565,6 @@ impl Patch {
     }
 }
 
-/// moves a line out where its texels miss cover and in where they have too
-/// much, and evens it a little.
 fn flow(line: &mut [[f32; 2]], patch: &Patch) {
     let points = line.len();
     let missing = patch.missing(line.iter().copied());
@@ -672,7 +572,6 @@ fn flow(line: &mut [[f32; 2]], patch: &Patch) {
     for i in 0..points {
         let (here, after) = (line[i], if i + 1 < points { line[i + 1] } else { first });
         let along = sub(after, before);
-        // the clear side is clockwise of the way along
         let out = 0.96 * patch.texel(here).map_or(0.0, |texel| missing[texel]) / long(along).max(0.001);
         let even = mix(here, mix(before, after, 0.5), 0.3);
         line[i] = [even[0] - out * along[1], even[1] + out * along[0]];
@@ -680,21 +579,14 @@ fn flow(line: &mut [[f32; 2]], patch: &Patch) {
     }
 }
 
-/// a straight side of an outline, over the points of its line from one to
-/// before another.
 struct Side {
     points: [usize; 2],
     middle: [f32; 2],
     way: [f32; 2],
-    /// which of x and y stays the same along it.
     level: Option<usize>,
 }
 
-/// the fewest straight sides that keep to a closed line of points a step
-/// apart, those exactly across or down coming cheaper. points where it goes
-/// round a corner may be left out.
 fn sides(points: &[[f32; 2]], step: f32) -> Vec<Side> {
-    // points left out at one corner
     let most = (1.2 / step) as usize;
     let count = points.len();
     let mut sums = vec![[0.0f32; 5]];
@@ -708,8 +600,6 @@ fn sides(points: &[[f32; 2]], step: f32) -> Vec<Side> {
         let n = (to - from) as f32;
         ([x / n, y / n], [xx - x * x / n, xy - x * y / n, yy - y * y / n])
     };
-    // the least cost up to each point, and the start of the side there and
-    // the end of the one before
     let mut best = vec![(f32::MAX, 0, 0); count + 1];
     best[0].0 = 0.0;
     for from in 0..count - 1 {
@@ -747,9 +637,6 @@ fn sides(points: &[[f32; 2]], step: f32) -> Vec<Side> {
     sides
 }
 
-/// a point of the drawn line: which corner it is by, what it takes of the
-/// places of the one before, that one and the one after, and which way it
-/// goes as that corner is rounded more.
 struct Spot {
     at: [f32; 2],
     corner: usize,
@@ -757,21 +644,15 @@ struct Spot {
     rounds: [f32; 2],
 }
 
-/// an outline as straight sides, its corners rounded from hardly to so far
-/// that they meet halfway along the sides, as in a bowl.
 #[derive(Clone)]
 struct Shape {
-    /// the x and y of corners, those of a side across or down shared.
     places: Vec<f32>,
     corners: Vec<[usize; 2]>,
-    /// how far from each corner its rounding starts, where the line does not
-    /// turn so little that it is a curve.
     round: Vec<f32>,
 }
 
 impl Shape {
     fn around(line: &[[f32; 2]]) -> Self {
-        // points evenly apart, starting where it is straightest
         let count = line.len();
         let lengths: Vec<f32> = (0..count).map(|i| long(sub(line[(i + 1) % count], line[i]))).collect();
         let length: f32 = lengths.iter().sum();
@@ -795,7 +676,6 @@ impl Shape {
 
         let mut shape = Shape { places: Vec::new(), corners: Vec::new(), round: Vec::new() };
         let mut sides = sides(&even, step);
-        // the side it starts on is the last one too
         if let [first, .., last] = &mut sides[..] {
             if turn(last.way, first.way).abs() < 0.1 {
                 let share = (last.points[1] - last.points[0]) as f32 / (last.points[1] - last.points[0] + first.points[1]) as f32;
@@ -831,7 +711,6 @@ impl Shape {
             ends[next][0] = shape.corners.len() - 1;
         }
         if shape.corners.len() < 3 {
-            // too small for sides
             shape = Shape { places: Vec::new(), corners: Vec::new(), round: Vec::new() };
             even.iter().step_by(2).for_each(|&point| shape.add(point));
             return shape;
@@ -850,17 +729,14 @@ impl Shape {
         self.round.push(ROUND);
     }
 
-    /// a corner's place, counted on past the last.
     fn corner(&self, i: usize) -> [f32; 2] {
         self.corners[i % self.corners.len()].map(|place| self.places[place])
     }
 
-    /// a corner, and the ones before and after it.
     fn near(&self, i: usize) -> [[f32; 2]; 3] {
         [self.corners.len() - 1, 0, 1].map(|by| self.corner(i + by))
     }
 
-    /// the line, in pieces fine enough to draw it times as large.
     fn spots(&self, times: usize) -> Vec<Spot> {
         let mut spots = Vec::with_capacity(self.corners.len() * 5);
         for corner in 0..self.corners.len() {
@@ -868,8 +744,6 @@ impl Shape {
             let (a, b) = (sub(before, at), sub(next, at));
             let (long_a, long_b) = (long(a).max(1e-3), long(b).max(1e-3));
             let turn = turn(sub(at, before), b).abs();
-            // a curve takes up to half of each side, and a corner as much of
-            // both as it is round
             let most = [(long_a / 2.0).min(0.64 * long_b), (long_b / 2.0).min(0.64 * long_a)];
             let curve = ((1.2 - turn) / 0.4).clamp(0.0, 1.0);
             let round = self.round[corner];
@@ -895,16 +769,12 @@ impl Shape {
         self.spots(times).iter().map(|spot| spot.at).collect()
     }
 
-    /// moves the corners, and rounds them more or less, to cover what is
-    /// missing, by least squares.
     fn fit(&mut self, patch: &Patch) {
         let spots = self.spots(1);
         let missing = patch.missing(spots.iter().map(|spot| spot.at));
         let corners = self.corners.len();
         let places = self.places.len();
-        // a column of the matrix for each place, then each rounding
         let count = places + corners;
-        // how each texel's cover goes with each of them
         let mut rows: Vec<f32> = Vec::with_capacity(count * 64);
         let mut texels: Vec<usize> = Vec::new();
         let mut row_of = vec![usize::MAX; missing.len()];
@@ -913,7 +783,6 @@ impl Shape {
             let along = sub(to.at, from.at);
             let pieces = (long(along) * 2.0) as usize + 1;
             let out = [-along[1] / pieces as f32, along[0] / pieces as f32];
-            // what each place takes of a move out, at either end
             let parts = [from, to].map(|spot| {
                 let mut parts = [(places + spot.corner, dot(spot.rounds, out)); 7];
                 for k in 0..3 {
@@ -946,7 +815,6 @@ impl Shape {
             used.extend((0..count).filter(|&i| row[i] != 0.0));
             for (i, &a) in used.iter().enumerate() {
                 toward[a] += row[a] * missing[texel];
-                // the half below the middle is all that is read
                 used[..=i].iter().for_each(|&b| matrix[a * count + b] += row[a] * row[b]);
             }
         }
@@ -956,7 +824,6 @@ impl Shape {
             matrix[i * count + i] += HOLD_ROUND;
             toward[i] += HOLD_ROUND * (ROUND - round);
         }
-        // curves bend as evenly as that allows
         for i in 0..corners {
             let [before, here, next] = self.near(i);
             let (a, b) = (sub(here, before), sub(next, here));
@@ -966,7 +833,6 @@ impl Shape {
             if turn * turn * weight > BEND * SHARP {
                 continue;
             }
-            // how the turn goes with the place of each of the three
             let from = [-a[1] / (long_a * long_a), a[0] / (long_a * long_a)];
             let to = [-b[1] / (long_b * long_b), b[0] / (long_b * long_b)];
             let mut row = [(usize::MAX, 0.0f32); 6];
@@ -975,7 +841,6 @@ impl Shape {
                 let corner = self.corners[(i + corners + k - 1) % corners];
                 for axis in 0..2 {
                     let index = corner[axis];
-                    // two may share a place
                     let entry = (0..6).find(|&e| row[e].0 == index).unwrap_or(k * 2 + axis);
                     row[entry] = (index, row[entry].1 + way[axis]);
                 }
@@ -993,8 +858,6 @@ impl Shape {
     }
 
 
-    /// how badly it covers its texels, and how far it is from simple: each
-    /// corner costs, and more the further the line turns there.
     fn cost(&self, patch: &Patch) -> f32 {
         let off: f32 = patch.missing(self.spots(1).iter().map(|spot| spot.at)).iter().map(|v| v * v).sum();
         let bends = (0..self.corners.len()).map(|i| {
@@ -1005,10 +868,8 @@ impl Shape {
         off + CORNER * self.corners.len() as f32 + BEND * bends.sum::<f32>()
     }
 
-    /// does with fewer corners where that covers the texels about as well.
     fn simplify(&mut self, patch: &Patch) {
         let mut cost = self.cost(patch);
-        // corners looked at since something near them changed
         let mut done = vec![false; self.corners.len()];
         while let Some(i) = done.iter().position(|done| !done) {
             done[i] = true;
@@ -1019,11 +880,9 @@ impl Shape {
             let [before, here, next] = self.near(i);
             let after = self.corner(i + 2);
             let mut tries = Vec::new();
-            // without this corner, where it stands out little
             if cross(sub(here, before), sub(next, here)).abs() < 1.0 {
                 tries.push(self.without(i));
             }
-            // or cut flat, where it is the tip of a stroke's end
             let axis = ((next[0] - before[0]).abs() > (next[1] - before[1]).abs()) as usize;
             let (tall, wide) = (here[axis] - (before[axis] + next[axis]) / 2.0, long(sub(next, before)));
             if tall.abs() > 0.3 && (before[axis] - next[axis]).abs() < tall.abs() && wide < 4.0 && tall.abs() < 2.0 {
@@ -1033,14 +892,10 @@ impl Shape {
                 other.places[to] = here[axis] - tall / 2.0;
                 tries.push(other);
             }
-            // or without the short side after it, those around it going on
-            // until they meet
             if long(sub(next, here)) < 1.2 {
                 let near = |meet: &[f32; 2]| long(sub(*meet, mix(here, next, 0.5))) < 1.5;
                 if let Some(meet) = meet(before, sub(here, before), after, sub(after, next)).filter(near) {
                     let mut other = self.without((i + 1) % count);
-                    // what the one taken away shared with the one after, this
-                    // one does now
                     let (gone, past) = (self.corners[(i + 1) % count], self.corners[(i + 2) % count]);
                     let own = self.corners[i];
                     for axis in 0..2 {
@@ -1065,7 +920,6 @@ impl Shape {
         }
     }
 
-    /// makes sides that are nearly across or down exactly so.
     fn level(&mut self) {
         for i in 0..self.corners.len() {
             let [_, here, next] = self.near(i);
@@ -1079,7 +933,6 @@ impl Shape {
         }
     }
 
-    /// has corners at one x or y go by another.
     fn share(&mut self, from: usize, to: usize, axis: usize) {
         self.corners.iter_mut().filter(|corner| corner[axis] == from).for_each(|corner| corner[axis] = to);
     }
@@ -1092,14 +945,12 @@ impl Shape {
     }
 }
 
-/// where two lines through a point each meet, if they do not run alike.
 fn meet(a: [f32; 2], way_a: [f32; 2], b: [f32; 2], way_b: [f32; 2]) -> Option<[f32; 2]> {
     let turn = cross(way_a, way_b);
     let t = cross(sub(b, a), way_b) / turn;
     (turn.abs() > 0.15 * long(way_a) * long(way_b)).then(|| [a[0] + way_a[0] * t, a[1] + way_a[1] * t])
 }
 
-/// the sum of two rows' products, eight at a time.
 fn product(a: &[f32], b: &[f32]) -> f32 {
     let mut sums = [0.0f32; 8];
     let (a, b) = (a.chunks_exact(8), b.chunks_exact(8));
@@ -1110,8 +961,6 @@ fn product(a: &[f32], b: &[f32]) -> f32 {
     sums.iter().sum::<f32>() + rest
 }
 
-/// what to change by for a matrix of least squares, its lower half, in place
-/// of what it is to come to.
 fn solve(matrix: &mut [f32], toward: &mut [f32]) {
     let count = toward.len();
     for i in 0..count {
@@ -1131,7 +980,6 @@ fn solve(matrix: &mut [f32], toward: &mut [f32]) {
     }
 }
 
-/// adds what one straight piece of an outline covers to the right of it.
 fn add_edge(adds: &mut [f32], width: usize, from: [f32; 2], to: [f32; 2]) {
     if from[1] == to[1] {
         return;
@@ -1142,7 +990,6 @@ fn add_edge(adds: &mut [f32], width: usize, from: [f32; 2], to: [f32; 2]) {
     let across = |y: f32| (top[0] + (y - top[1]) * slope).max(0.0).min(most);
     let mut y = top[1].max(0.0);
     let mut x = across(y);
-    // cut where it goes from one row into the next, and one column
     for row in adds.chunks_exact_mut(width + 1).skip(y as usize) {
         let next = bottom[1].min((y as u32 + 1) as f32);
         if next <= y {
@@ -1167,9 +1014,6 @@ fn add_edge(adds: &mut [f32], width: usize, from: [f32; 2], to: [f32; 2]) {
     }
 }
 
-/// the one or two colors the letters are in, as the first and what leads
-/// from it to the second, the lighter. every color that shows lies on the
-/// line between them, or the texture has more colors than letters do.
 fn inks(texels: &[[u8; 4]]) -> Result<([f32; 3], [f32; 3]), Refused> {
     let shown = || texels.iter().filter(|texel| texel[3] >= 128).map(|texel| [0, 1, 2].map(|c| texel[c] as f32 / 255.0));
     let apart = |a: [f32; 3], b: [f32; 3]| (0..3).map(|c| (a[c] - b[c]) * (a[c] - b[c])).sum::<f32>().sqrt();
@@ -1197,19 +1041,11 @@ fn inks(texels: &[[u8; 4]]) -> Result<([f32; 3], [f32; 3]), Refused> {
     Ok((first, lead))
 }
 
-/// how far from the first color towards the second a color lies, 0 to 1.
 fn along(color: [f32; 3], first: [f32; 3], lead: [f32; 3]) -> f32 {
     let square = lead.iter().map(|v| v * v).sum::<f32>();
     ((0..3).map(|c| (color[c] - first[c]) * lead[c]).sum::<f32>() / square.max(1e-6)).clamp(0.0, 1.0)
 }
 
-/// a texture of writing drawn times as large from its letters' outlines, or
-/// why not: it is no text, or the outlines would not do it justice.
-///
-/// its cover is its alpha, or for one without, how far its light is from
-/// the background's. letters keep their colors, and those in two, as with a
-/// border, have the lighter color's outline drawn too. known is whether it was
-/// text before more was written on it, which may be too little yet to tell.
 pub(crate) fn redraw(texels: &[[u8; 4]], width: usize, height: usize, times: usize, known: bool) -> Result<Vec<[u8; 4]>, Refused> {
     let field = |values: Vec<f32>| Field { values, width, height };
     let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -1231,21 +1067,15 @@ pub(crate) fn redraw(texels: &[[u8; 4]], width: usize, height: usize, times: usi
     }
 
     let cover = field(texels.iter().map(|texel| texel[3] as f32 / 255.0).collect());
-    // a border makes strokes thick, or has a soft edge, and is no reason to
-    // refuse the letters in it
     let bordered = match cover.is_text() {
         Err(refused) if !matches!(refused.0, "thick" | "soft") => return Err(refused),
         whole => whole.err(),
     };
     let (first, lead) = inks(texels).map_err(|refused| bordered.unwrap_or(refused))?;
     let one = lead == [0.0; 3];
-    // how far towards the second color each texel is
     let tones: Vec<f32> = texels.iter().map(|texel| along([0, 1, 2].map(|c| texel[c] as f32 / 255.0), first, lead)).collect();
     let shown = || tones.iter().zip(texels).filter(|(_, texel)| texel[3] >= 128).map(|(&tone, _)| tone);
-    // a border is dark all around, however little of the letters is of one
-    // tone when they are thin
     let two_tones = !one && (shown().filter(|&tone| !(0.25..=0.75).contains(&tone)).count() * 4 >= shown().count() * 3 || cover.rimmed(&tones));
-    // the tone letters have in their middles counts as all of it
     let light = if two_tones { field(tones.clone()).peaks() } else { 1.0 };
     let inner = two_tones.then(|| field(tones.iter().zip(&cover.values).map(|(tone, cover)| (tone / light).min(1.0) * cover).collect()));
     if let Some(refused) = bordered {
@@ -1253,13 +1083,9 @@ pub(crate) fn redraw(texels: &[[u8; 4]], width: usize, height: usize, times: usi
         inner.is_text()?;
         cover.keeps_to(inner)?;
     }
-    // with a border, the letters are what is inside it
     if !known {
         inner.as_ref().unwrap_or(&cover).has_letters()?;
     }
-    // a second color that is nowhere solid is a shadow, which stays soft
-    // under the letters drawn over it
-    // what the letters' own tone is around each texel, from those all in them
     let shades = inner.as_ref().filter(|_| light < 0.97).map(|inner| {
         let shade = |i: usize| {
             let (x, y) = ((i % width) as isize, (i / width) as isize);
@@ -1303,7 +1129,6 @@ pub(crate) fn redraw(texels: &[[u8; 4]], width: usize, height: usize, times: usi
         let [r, g, b] = first.map(byte);
         return Ok(shape.values.iter().map(|&alpha| [r, g, b, byte(alpha)]).collect());
     }
-    // otherwise the colors go on as they were, from the texels that show
     let tone = field(tones.iter().zip(&cover.values).map(|(tone, cover)| tone * cover).collect());
     let mean = shown().sum::<f32>() / shown().count().max(1) as f32;
     let out = (0..shape.values.len()).map(|i| {
@@ -1327,8 +1152,6 @@ pub(crate) fn redraw(texels: &[[u8; 4]], width: usize, height: usize, times: usi
 mod tests {
     use super::*;
 
-    /// a sheet of 32 by 32 covered by what the distance from each shape is
-    /// below half its width.
     fn sheet(distance: impl Fn(f32, f32) -> f32) -> Vec<[u8; 4]> {
         (0..32 * 32)
             .map(|i| {
@@ -1345,7 +1168,6 @@ mod tests {
         texels.iter().map(|texel| texel[3] as f32 / 255.0).sum()
     }
 
-    /// a ring and a slanted stroke two texels wide.
     fn letters(x: f32, y: f32) -> f32 {
         let ring = ((x - 9.0).hypot(y - 9.0) - 5.0).abs() - 1.0;
         let along = ((x - 18.0) * 6.0 + (y - 18.0) * 10.0) / 136.0;
@@ -1353,7 +1175,6 @@ mod tests {
         ring.min((x - 18.0 - 6.0 * along).hypot(y - 18.0 - 10.0 * along) - 1.0)
     }
 
-    /// the ring and the stroke, and a corner.
     fn letters3(x: f32, y: f32) -> f32 {
         let corner = ((x - 24.0).abs() - 1.0).max((y - 8.0).abs() - 5.0).min(((y - 12.0).abs() - 1.0).max((x - 26.0).abs() - 3.0));
         letters(x, y).min(corner)
@@ -1367,12 +1188,9 @@ mod tests {
         assert!((0.95..1.05).contains(&ratio), "{ratio}");
         let at = |x: usize, y: usize| out[y * 8 * 256 + x * 8][3];
         assert_eq!((at(9, 9), at(9, 4), at(0, 0)), (0, 255, 0));
-        // crisp: hardly any texel is neither in nor out
         assert!(out.iter().filter(|texel| (16..240).contains(&texel[3])).count() * 8 < out.iter().filter(|texel| texel[3] >= 240).count());
     }
 
-    /// two bars with one clear column between, as letters in cells a texel
-    /// apart: nothing of one reaches the other's side.
     #[test]
     fn nothing_bleeds_between_cells() {
         let bar = |from: f32, to: f32| move |x: f32, y: f32| (from - x).max(x - to).max(6.0 - y).max(y - 26.0);
@@ -1383,17 +1201,13 @@ mod tests {
         let out = redraw(&sheet(|x, y| left(x, y).min(right(x, y)).min(beside(x, y))), 32, 32, 8, false).expect("text");
         let middle = 15 * 8 + 4;
         assert!((0..256).all(|y| out[y * 256 + middle][3] == 0));
-        // the left one alone comes out as it did beside the other
         let alone = redraw(&sheet(|x, y| left(x, y).min(beside(x, y))), 32, 32, 8, false).expect("text");
-        // in every row as much of it as alone, to a fifth of a texel
         let inked = |texels: &[[u8; 4]], y: usize| texels[y * 256..][..middle].iter().map(|texel| texel[3] as f32 / 255.0).sum::<f32>() / 8.0;
         for y in 0..256 {
             assert!((inked(&out, y) - inked(&alone, y)).abs() < 0.2, "row {y}: {} against {}", inked(&out, y), inked(&alone, y));
         }
     }
 
-    /// stems between texels come out straight, square and as wide as each
-    /// other, and a bowl round, inside and out.
     #[test]
     fn stems_are_straight_and_bowls_round() {
         let stem = |from: f32, top: f32| move |x: f32, y: f32| (from - x).max(x - from - 2.3).max(top - y).max(y - 28.0);
@@ -1408,7 +1222,6 @@ mod tests {
                 assert!((edge - left).abs() < 0.2, "row {y}: from {edge}");
             }
         }
-        // the corners filled to half a texel, and nothing past them
         for (x, y) in [(19.9, 3.5), (21.2, 3.5), (27.2, 27.5), (28.5, 27.5)] {
             assert!(cover((x * 8.0) as usize, (y * 8.0) as usize) > 0.9, "corner at {x} {y}");
         }
@@ -1420,8 +1233,6 @@ mod tests {
         }
     }
 
-    /// stripes, checks, dots, grids, halftone, waves and bricks, at sizes,
-    /// angles and widths, in cover and in the light of an opaque one.
     #[test]
     fn backgrounds_that_tile_are_left_alone() {
         let wrap = |v: f32, period: f32| (v.rem_euclid(period) - period / 2.0).abs();
@@ -1467,7 +1278,6 @@ mod tests {
         assert!(taken.is_empty(), "{} taken: {taken:#?}", taken.len());
     }
 
-    /// one picture, a soft shadow, and more colors than letters have.
     #[test]
     fn icons_soft_shadows_and_pictures_are_left_alone() {
         let star = |x: f32, y: f32| {
@@ -1481,13 +1291,11 @@ mod tests {
         }
         let shadow: Vec<[u8; 4]> = (0..64 * 64).map(|i| [0, 0, 0, (128.0 - ((i % 16) as f32 - 7.5).hypot((i / 64 % 16) as f32 - 7.5) * 16.0).max(0.0) as u8]).collect();
         assert!(redraw(&shadow, 64, 64, 4, false).is_err());
-        // letters' shapes in a different color each
         let mut colored = sheet(letters3);
         colored.iter_mut().enumerate().for_each(|(i, texel)| texel[..3].copy_from_slice(&[[255, 0, 0], [0, 255, 0], [0, 0, 255]][(i % 32 / 11).min(2)]));
         assert_eq!(redraw(&colored, 32, 32, 4, false).unwrap_err().0, "colors");
     }
 
-    /// letters of one color keep it, and a shadow under them stays soft.
     #[test]
     fn colored_letters_keep_their_colors() {
         let mut red = sheet(letters3);
@@ -1509,7 +1317,6 @@ mod tests {
         ] {
             assert!(redraw(&texels, 32, 32, 4, false).is_err());
         }
-        // nor an opaque one with colors
         let mut colored: Vec<[u8; 4]> = sheet(letters3).iter().map(|texel| [texel[3], 0, 0, 255]).collect();
         colored[0][1] = 0;
         assert!(redraw(&colored, 32, 32, 4, false).is_err());
@@ -1517,12 +1324,10 @@ mod tests {
 
     #[test]
     fn small_lettering_is_left_soft() {
-        // the same letters at little over half the size
         let texels = sheet(|x, y| letters3(x * 1.8 - 8.0, y * 1.8 - 8.0) / 1.8);
         assert!(matches!(redraw(&texels, 32, 32, 8, false), Err(("small", _))));
     }
 
-    /// letters of a tone in a border, or on a plate, as far around them.
     fn bordered(wide: f32, tone: f32, plate: bool) -> Vec<[u8; 4]> {
         let around = sheet(move |x, y| if plate { (x - 16.0).abs().max((y - 16.0).abs()) - 15.0 } else { letters3(x, y) - wide });
         let lit = |(cover, letter): (&[u8; 4], [u8; 4])| {
@@ -1532,8 +1337,6 @@ mod tests {
         around.iter().zip(sheet(letters3)).map(lit).collect()
     }
 
-    /// a border thick enough to join the letters is no reason to refuse them,
-    /// which keep the tone they have. on a button they are left alone.
     #[test]
     fn letters_in_a_thick_border_are_text_and_on_a_plate_are_not() {
         for tone in [1.0, 0.85] {
@@ -1549,12 +1352,9 @@ mod tests {
         assert!(redraw(&bordered(0.0, 1.0, true), 32, 32, 8, false).is_err());
     }
 
-    /// a letter comes out the same wherever it stands and whatever by it, and
-    /// one that was text stays so while it is too little to tell.
     #[test]
     fn letters_come_out_the_same_beside_others() {
         let both = sheet(letters3);
-        // the ring alone, five texels further down
         let ring: Vec<[u8; 4]> = (0..32 * 32).map(|i| if i % 32 < 16 && (5..21).contains(&(i / 32)) { both[i - 5 * 32] } else { [0; 4] }).collect();
         assert_eq!(redraw(&ring, 32, 32, 8, false).unwrap_err().0, "islands");
         let (both, ring) = (redraw(&both, 32, 32, 8, false).expect("text"), redraw(&ring, 32, 32, 8, true).expect("known"));
@@ -1562,7 +1362,6 @@ mod tests {
         assert!((0..128).all(|y| (0..128).all(|x| !differs(x, y))));
     }
 
-    /// edges blurred over more than a texel come out as sharp as others.
     #[test]
     fn blurred_edges_are_drawn_sharp() {
         let stem = |from: f32| move |x: f32, y: f32| (from - x).max(x - from - 4.0).max(5.0 - y).max(y - 27.0);
@@ -1580,7 +1379,6 @@ mod tests {
 
     #[test]
     fn a_border_and_its_letter_both_stay() {
-        // white within two texels of the ring's middle line, black a texel around
         let ring = |wide: f32| {
             sheet(move |x, y| {
                 let bar = |at: f32| ((x - at).abs() - wide / 2.0).max((y - 16.0).abs() - 5.0 - wide / 2.0);

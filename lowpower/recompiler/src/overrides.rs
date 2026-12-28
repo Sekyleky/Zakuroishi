@@ -1,30 +1,19 @@
-//! functions written by hand to run instead of the ones 3dsrecomp generates,
-//! found in C files by the RECOMP_OVERRIDE marks recomp.h gives them.
-
 use std::path::{Path, PathBuf};
 
-/// one function written by hand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Override {
-    /// the module whose function it replaces, none for the executable.
     pub module: Option<String>,
-    /// what it replaces, an address or an offset in the module, odd for
-    /// Thumb.
     pub address: u32,
-    /// the C function, as the mark names it.
     pub name: String,
-    /// the name the generated function it replaces goes by for it.
     pub original: String,
 }
 
-/// a C file of overrides.
 pub struct File {
     pub path: PathBuf,
     pub source: String,
     pub overrides: Vec<Override>,
 }
 
-/// the C files at path, a file or a directory of them.
 pub fn load(path: &Path) -> Result<Vec<File>, String> {
     let paths = if path.is_dir() {
         let entries = std::fs::read_dir(path).map_err(|e| format!("could not read {}, {e}", path.display()))?;
@@ -45,9 +34,6 @@ pub fn load(path: &Path) -> Result<Vec<File>, String> {
         .collect()
 }
 
-/// the runtime's own routines, the same in many titles, each C that
-/// overrides ADDRESS with the routine's words in a comment. in a module
-/// ADDRESS becomes where the routine is loaded.
 const BUILTINS: &[(&str, &str)] = &[
     ("memcpy_w", include_str!("builtins/memcpy_w.c")),
     ("memcpy", include_str!("builtins/memcpy.c")),
@@ -84,8 +70,6 @@ const BUILTINS: &[(&str, &str)] = &[
     ),
 ];
 
-/// the words a builtin's source gives, each with the bits that have to
-/// match, a ? for a digit that may be anything.
 fn words(source: &str) -> Vec<(u32, u32)> {
     let start = source.find("words:").map_or(source.len(), |at| at + 6);
     let end = start + source[start..].find("*/").unwrap_or(0);
@@ -96,8 +80,6 @@ fn words(source: &str) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// the builtins for wherever the executable's or a module's code has their
-/// words, apart from what files already override.
 pub fn builtins(programs: &[(String, crate::discover::Program)], files: &[File]) -> Result<Vec<File>, String> {
     let mut found = Vec::new();
     for (index, (module, program)) in programs.iter().enumerate() {
@@ -133,7 +115,6 @@ pub fn builtins(programs: &[(String, crate::discover::Program)], files: &[File])
     Ok(found)
 }
 
-/// the overrides a C source marks.
 pub fn parse(source: &str) -> Result<Vec<Override>, String> {
     let code = strip_comments(source);
     let mut overrides = Vec::new();
@@ -185,7 +166,6 @@ fn is_identifier(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-/// a literal as C writes it, which also has to fit in a name.
 fn number(literal: &str) -> Result<u32, String> {
     let parsed = match literal.strip_prefix("0x").or_else(|| literal.strip_prefix("0X")) {
         Some(hex) => u32::from_str_radix(hex, 16),
@@ -197,8 +177,6 @@ fn number(literal: &str) -> Result<u32, String> {
     }
 }
 
-/// the source with its comments and the insides of its strings blanked
-/// out.
 fn strip_comments(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut chars = source.chars().peekable();

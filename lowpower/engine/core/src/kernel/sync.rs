@@ -1,20 +1,13 @@
-//! synchronisation primitives.
-
 use serde::{Deserialize, Serialize};
 
 use zakuro_common::VAddr;
 
 use super::thread::ThreadId;
 
-/// how an event or a timer behaves once a waiter picks it up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResetType {
-    /// releases exactly one waiter and clears itself.
     OneShot,
-    /// stays signalled until it is cleared.
     Sticky,
-    /// releases what waits on it when signalled and clears, lost when
-    /// nothing waits.
     Pulse,
 }
 
@@ -49,8 +42,6 @@ impl Event {
 pub struct Mutex {
     pub name: String,
     pub owner: Option<ThreadId>,
-    /// mutexes on the 3DS are recursive, the count is how many times the owner
-    /// has taken it.
     pub lock_count: u32,
 }
 
@@ -76,22 +67,16 @@ pub struct Timer {
     pub name: String,
     pub reset_type: ResetType,
     pub signaled: bool,
-    /// absolute tick when the timer next fires, or None when stopped.
     pub fire_at: Option<u64>,
-    /// period in ticks for a repeating timer.
     pub interval: u64,
 }
 
-/// an address arbiter is the 3DS's futex, threads sleep on a guest address and
-/// are woken by whoever writes to it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AddressArbiter {
     pub name: String,
-    /// threads currently parked, in the order they arrived.
     pub waiters: Vec<(ThreadId, VAddr)>,
 }
 
-/// svcArbitrateAddress operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArbitrationType {
     Signal,

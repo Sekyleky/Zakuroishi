@@ -1,4 +1,3 @@
-//! Android driver selection uses Pocket Native's adrenotools loading path.
 use std::{
     fs::File,
     io::Read,
@@ -57,7 +56,7 @@ pub fn directory_prefix(path: &Path) -> Result<std::ffi::CString, String> {
 #[cfg(target_os = "android")]
 pub struct Driver {
     pub entry: ash::Entry,
-    // Drop after all Vulkan objects, before unloading adrenotools.
+    // drop order: after all Vulkan objects, before adrenotools
     _vulkan: Option<libloading::Library>,
     _tools: Option<libloading::Library>,
 }
@@ -77,7 +76,6 @@ impl Driver {
         let hooks =
             CString::new(spec.hooks.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
         let name = CString::new(spec.name.as_bytes()).map_err(|e| e.to_string())?;
-        // Same adrenotools ABI used by Pocket Native: API30+, custom driver feature only.
         unsafe {
             let tools = libloading::Library::new(spec.hooks.join("libadrenotools.so"))
                 .map_err(|e| format!("Custom driver support could not load adrenotools: {e}"))?;

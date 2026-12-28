@@ -31,7 +31,6 @@ public final class SaveArchiveCheck {
         }
         return bytes.toByteArray();
     }
-    // Name/data pairs as real tools write them; null data = manifest.
     private static byte[] raw(String... pairs) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
@@ -73,7 +72,6 @@ public final class SaveArchiveCheck {
         }
         Files.deleteIfExists(path);
     }
-    /** Where symlinks cannot be made (Windows without the right), a link is a file holding its target. */
     static final SaveArchive.Links FAKE = new SaveArchive.Links() {
         public boolean is(Path path) {
             try { return Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && new String(Files.readAllBytes(path), StandardCharsets.UTF_8).startsWith("link:"); }
@@ -82,7 +80,6 @@ public final class SaveArchiveCheck {
         public Path target(Path link) throws IOException { return Paths.get(new String(Files.readAllBytes(link), StandardCharsets.UTF_8).substring(5)); }
         public Path real(Path path) throws IOException {
             if (is(path)) return real(target(path));
-            // "alias" in a path stands for Android's /data/user/0, another name for the same folder
             String name = path.toString(), alias = File.separator + "alias";
             if (name.contains(alias)) return Paths.get(name.replace(alias, File.separator + "real")).toRealPath();
             return path.toRealPath();
@@ -114,7 +111,6 @@ public final class SaveArchiveCheck {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(); SaveArchive.exportZip(files.toFile(), title, bytes); return bytes.toByteArray();
     }
 
-    /** Which folder a game's saves are in, and that every route reaches that one. */
     private static void shared(Path temp) throws Exception {
         try { Files.createSymbolicLink(temp.resolve("probe"), temp); }
         catch (IOException | UnsupportedOperationException e) {
@@ -123,42 +119,34 @@ public final class SaveArchiveCheck {
         boolean fake = SaveArchive.links == FAKE;
         SaveArchive.Links links = SaveArchive.links;
         Path files = Files.createDirectories(temp.resolve("real"));
-        // the app's filesDir goes through a symlink, and import links are written with that name
         Path named = temp.resolve("alias");
         if (!fake) Files.createSymbolicLink(named, files);
         File alias = fake ? files.toFile() : named.toFile();
         Path low = Files.createDirectories(files.resolve("lowpower/" + TITLE)), link = low.resolve("user");
         Path saves = files.resolve("savedata/" + TITLE + "/user");
 
-        // every way of adding a game through the app (folder, single ROM, with or without a build; shortcuts and
-        // frontend links only name an installed one) installs data/user as a link to savedata/
         Path data = install(files, TITLE, "11111111-1111-1111-1111-111111111111");
         write(saves.resolve("savedata/slot"), "normal");
         links.create(data.resolve("user"), named.resolve("savedata/" + TITLE + "/user"));
         SaveArchive.shareSaves(alias, TITLE, data.toFile(), low.toFile());
         require(links.real(links.target(link)).equals(saves.toRealPath()));
-        SaveArchive.shareSaves(files.toFile(), TITLE, data.toFile(), low.toFile()); // again, by the other name
+        SaveArchive.shareSaves(files.toFile(), TITLE, data.toFile(), low.toFile());
         require(links.real(links.target(link)).equals(saves.toRealPath()));
         require(SaveArchive.olderCopy(alias, TITLE) == null);
         require(zipped(files, TITLE).equals(Collections.singleton("user/savedata/slot=normal")));
-        // the link dangles (a restore that stopped half way): recover() brings the folder back
         Files.move(saves, saves.resolveSibling("user.previous"));
         SaveArchive.recover(alias, TITLE);
         SaveArchive.shareSaves(alias, TITLE, data.toFile(), low.toFile());
         require(textOf(saves.resolve("savedata/slot")).equals("normal"));
 
-        // no data/user at all (a ROM placed by hand) with a save an earlier build of this mode left in savedata/:
-        // it is linked, as an import is, not hidden behind a new empty folder
         Path bare = install(files, TITLE, "33333333-3333-3333-3333-333333333333");
         SaveArchive.shareSaves(alias, TITLE, bare.toFile(), low.toFile());
         require(links.is(bare.resolve("user")) && links.real(bare.resolve("user")).equals(saves.toRealPath()));
         require(links.real(links.target(link)).equals(saves.toRealPath()));
-        Files.delete(bare.resolve("user")); Files.delete(bare); // not even data/
-        SaveArchive.linkSaves(alias, TITLE, bare.toFile()); // the normal mode's start does the same
+        Files.delete(bare.resolve("user")); Files.delete(bare);
+        SaveArchive.linkSaves(alias, TITLE, bare.toFile());
         require(links.real(bare.resolve("user")).equals(saves.toRealPath()));
 
-        // an older or hand-made import: data/user is a real folder and the normal mode saves there. savedata/ holds what
-        // an earlier build of low-performance mode wrote: that stays as it is and stays reachable
         Path old = install(files, TITLE, "22222222-2222-2222-2222-222222222222");
         Path real = old.resolve("user");
         write(real.resolve("savedata/slot"), "real folder");
@@ -174,18 +162,15 @@ public final class SaveArchiveCheck {
         byte[] archive = zip(files, TITLE);
         fails(() -> SaveArchive.restoreZip(alias, TITLE, new ByteArrayInputStream(archive)));
         require(textOf(real.resolve("savedata/slot")).equals("real folder") && textOf(saves.resolve("savedata/slot")).equals("old low save"));
-        // only the console's shared data in savedata/ is not an older save
         Files.delete(saves.resolve("savedata/slot")); write(saves.resolve("extdata/shared/x/coin"), "1");
         require(SaveArchive.olderCopy(alias, TITLE) == null);
 
-        // back to the linked import: follows it again, and restore works there
         write(files.resolve("imports/" + TITLE + ".active"), "11111111-1111-1111-1111-111111111111");
         SaveArchive.shareSaves(alias, TITLE, data.toFile(), low.toFile());
         require(links.real(links.target(link)).equals(saves.toRealPath()));
         SaveArchive.restoreZip(alias, TITLE, new ByteArrayInputStream(archive));
         require(textOf(saves.resolve("savedata/slot")).equals("real folder"));
 
-        // refused: another game's saves, a link loop, data outside imports/, something else where our link goes
         String other = "0004000000000002";
         Path theirs = Files.createDirectories(files.resolve("savedata/" + other + "/user"));
         write(theirs.resolve("savedata/slot"), "theirs");
@@ -211,12 +196,10 @@ public final class SaveArchiveCheck {
         require(Files.exists(link.resolve("keep")));
         Files.delete(link.resolve("keep")); Files.delete(link);
 
-        // the process dies between two steps: the next start puts it right and no save changes
         for (String name : new String[]{"11111111-1111-1111-1111-111111111111", "66666666-6666-6666-6666-666666666666"}) {
             Path at = install(files, TITLE, name);
             Path stale = files.resolve("imports/nowhere");
             if (!links.is(link)) links.create(link, stale);
-            // 1: data/user just linked (or the old low link just removed), ours not yet made
             require(child(files, "die", at.toString(), low.toString(), fake ? "fake" : "real") == 9);
             SaveArchive.shareSaves(alias, TITLE, at.toFile(), low.toFile());
             require(links.real(links.target(link)).equals(saves.toRealPath()));
@@ -224,20 +207,17 @@ public final class SaveArchiveCheck {
             Files.delete(link);
         }
 
-        // two processes: the one holding the lock keeps others out, and a killed holder frees it
         Process holder = start(files, "hold", TITLE);
         require(new BufferedReader(new InputStreamReader(holder.getInputStream())).readLine().equals("held"));
         fails(() -> SaveArchive.lock(files.toFile(), TITLE));
         holder.destroyForcibly().waitFor();
         SaveArchive.lock(files.toFile(), TITLE).close();
-        // a process that plays a second game holds that game's lock too
         SaveArchive.hold(files.toFile(), TITLE); SaveArchive.hold(files.toFile(), TITLE);
         SaveArchive.hold(files.toFile(), other);
         require(child(files, "locked", other) == 0 && child(files, "locked", TITLE) == 0);
     }
 
     private static Process start(Path files, String... more) throws IOException {
-        // on a device this check runs under app_process, with its dex in CLASSPATH
         List<String> command = new ArrayList<>(System.getProperty("java.vm.name").equals("Dalvik")
                 ? Arrays.asList("/system/bin/app_process", "/system/bin")
                 : Arrays.asList(Paths.get(System.getProperty("java.home"), "bin", "java").toString(), "-cp", System.getProperty("java.class.path")));
@@ -251,13 +231,12 @@ public final class SaveArchiveCheck {
         InputStream out = process.getInputStream(); while (out.read() >= 0) { }
         return process.waitFor();
     }
-    /** The other process of the two-process and kill checks. */
     private static void child(String[] args) throws Exception {
         File files = new File(args[0]);
         switch (args[1]) {
             case "hold": SaveArchive.lock(files, args[2]); System.out.println("held"); System.out.flush(); Thread.sleep(60_000); break;
             case "locked": fails(() -> SaveArchive.lock(files, args[2])); break;
-            default: // die: the process ends as it is about to make the low-performance link
+            default:
                 SaveArchive.Links real = args[4].equals("fake") ? FAKE : SaveArchive.links;
                 Path low = Paths.get(args[3]);
                 SaveArchive.links = new SaveArchive.Links() {
@@ -272,7 +251,6 @@ public final class SaveArchiveCheck {
                 SaveArchive.shareSaves(files, TITLE, new File(args[2]), low.toFile());
         }
     }
-    /** A minimal CIA whose title ID starts with the given half: 0004000E update, 0004008C DLC, 00040001 Download Play. */
     private static byte[] cia(int high) {
         java.nio.ByteBuffer out = java.nio.ByteBuffer.allocate(0x2400);
         out.order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(0, 0x2020).putInt(8, 0x40).putInt(12, 0x40);
@@ -280,11 +258,9 @@ public final class SaveArchiveCheck {
         return out.array();
     }
     private static String savesOf(Path user) throws IOException { return snapshot(user).toString(); }
-    /** Low-performance mode on a game with an update or DLC: a lasting copy of the save, then a question. */
     private static void lowMode(Path temp) throws Exception {
         Path addons = Files.createDirectories(temp.resolve("addons"));
         require(!SaveArchive.addonsUsed(temp.resolve("none").toFile()));
-        // an emptied folder: the add-ons were removed, possibly before there was a marker
         require(SaveArchive.addonsUsed(addons.toFile()));
         Files.write(addons.resolve("child.cia"), cia(0x00040001));
         require(!SaveArchive.addonsUsed(addons.toFile()));
@@ -298,19 +274,15 @@ public final class SaveArchiveCheck {
         Path files = Files.createDirectories(temp.resolve("gate"));
         File root = files.toFile();
         Path parent = files.resolve("savedata/" + TITLE), user = parent.resolve("user");
-        // no add-ons: no question and nothing written
         write(user.resolve("savedata/slot"), "one");
         require(SaveArchive.lowModeCheck(root, TITLE, false) == null && SaveArchive.lowCopies(root, TITLE).isEmpty());
         try (java.util.stream.Stream<Path> children = Files.list(parent)) { require(children.count() == 1); }
-        // no save yet: no copy, no question, and what low mode then writes asks nothing either
         delete(user);
         require(SaveArchive.lowModeCheck(root, TITLE, true) == null && SaveArchive.lowCopies(root, TITLE).isEmpty());
         write(user.resolve("savedata/slot"), "made by low mode");
         require(SaveArchive.lowModeCheck(root, TITLE, true) == null && SaveArchive.lowCopies(root, TITLE).isEmpty());
-        // the normal mode saved since: a copy, then the question, until it is answered
         SaveArchive.normalModeStarts(root, TITLE, true);
         write(user.resolve("savedata/slot"), "updated game");
-        // the launch itself only looks: no copy on the calling thread
         require(SaveArchive.lowMayAsk(root, TITLE, true) && SaveArchive.lowCopies(root, TITLE).isEmpty());
         String live = savesOf(user), asked = SaveArchive.lowModeCheck(root, TITLE, true);
         require(asked != null && savesOf(user).equals(live) && SaveArchive.lowCopies(root, TITLE).size() == 1);
@@ -318,29 +290,22 @@ public final class SaveArchiveCheck {
         byte[] copy = Files.readAllBytes(first);
         require(asked.equals(SaveArchive.lowModeCheck(root, TITLE, true)) && SaveArchive.lowCopies(root, TITLE).size() == 1);
         require(SaveArchive.confirmLowMode(root, TITLE, asked) && SaveArchive.lowModeCheck(root, TITLE, true) == null && !SaveArchive.lowMayAsk(root, TITLE, true));
-        // a copy cut off by a kill is cleared away by the next one
         write(parent.resolve("before-low-123.part"), "cut off");
-        // what low mode writes neither asks again nor replaces the copy
         write(user.resolve("savedata/slot"), "written by low mode");
         require(SaveArchive.lowModeCheck(root, TITLE, true) == null && SaveArchive.lowCopies(root, TITLE).size() == 1);
-        // the normal mode ran and saved nothing: no question
         SaveArchive.normalModeStarts(root, TITLE, true);
         require(SaveArchive.lowModeCheck(root, TITLE, true) == null && SaveArchive.lowCopies(root, TITLE).size() == 1);
-        // it saved: the question again and a second copy, the first untouched; the add-ons removed since change nothing
         SaveArchive.normalModeStarts(root, TITLE, false);
         SaveArchive.normalModeStarts(root, TITLE, false);
         write(user.resolve("savedata/slot"), "updated game, later");
         String again = SaveArchive.lowModeCheck(root, TITLE, false);
         require(again != null && !again.equals(asked) && SaveArchive.lowCopies(root, TITLE).size() == 2);
         require(Arrays.equals(Files.readAllBytes(first), copy) && !Files.exists(parent.resolve("before-low-123.part")));
-        // a save that changed while the question was open is not confirmed
         write(user.resolve("savedata/slot"), "changed meanwhile");
         require(!SaveArchive.confirmLowMode(root, TITLE, again) && SaveArchive.lowModeCheck(root, TITLE, false) != null);
-        // the ordinary backups' rotation leaves the copies
         int kept = SaveArchive.lowCopies(root, TITLE).size();
         for (int i = 0; i < 5; i++) { write(user.resolve("savedata/slot"), "edit " + i); SaveArchive.backup(root, TITLE); }
         require(SaveArchive.backups(root, TITLE).size() == 3 && SaveArchive.lowCopies(root, TITLE).size() == kept);
-        // and each copy restores through the ordinary restore, after which the question comes again
         require(SaveArchive.confirmLowMode(root, TITLE, SaveArchive.lowModeCheck(root, TITLE, false)));
         restore(root, copy);
         require(read(user.resolve("savedata/slot")).equals("updated game"));
@@ -349,7 +314,6 @@ public final class SaveArchiveCheck {
         require(SaveArchive.lowCopy(root, TITLE, first.getFileName().toString()).equals(first.toRealPath()));
         fails(() -> SaveArchive.lowCopy(root, TITLE, "../save.lock"));
 
-        // no room, or any other failure: no copy, no start, the save untouched
         write(user.resolve("savedata/slot"), "no room");
         String before = savesOf(user);
         int copies = SaveArchive.lowCopies(root, TITLE).size();
@@ -366,7 +330,6 @@ public final class SaveArchiveCheck {
             Files.delete(user.resolve("link"));
         } catch (IOException | UnsupportedOperationException noSymlinks) { }
 
-        // an older or hand-placed import saves inside its own files: copied from there, and restore still refuses it
         Path placed = Files.createDirectories(temp.resolve("placed"));
         Path own = install(placed, TITLE, "22222222-2222-2222-2222-222222222222").resolve("user");
         write(own.resolve("savedata/slot"), "hand-placed");
@@ -390,10 +353,8 @@ public final class SaveArchiveCheck {
     private static String read(Path root, byte[] bytes) throws IOException {
         Files.write(root.resolve("header"), bytes); return QuickResume.header(root.resolve("header").toFile());
     }
-    /** Quick Resume: which kept spots go, and that nothing else does. */
     private static void quickResume(Path root) throws Exception {
         File files = root.toFile();
-        // the header the native side writes: magic, length, JSON, then the state
         String json = "{\"app\":\"29\",\"code\":[0,0],\"saves\":\"\",\"identity\":\"\",\"mid_save\":false}";
         byte[] whole = header("ZKRESUM1", json.length(), json + "ZAKUROST");
         require(json.equals(read(root, whole)) && !QuickResume.midSave(json) && !QuickResume.midSave(null) && QuickResume.midSave(json.replace("false", "true")));
@@ -402,10 +363,8 @@ public final class SaveArchiveCheck {
         String most = String.join("", Collections.nCopies(4096, " "));
         require(most.equals(read(root, header("ZKRESUM1", 4096, most))) && read(root, header("ZKRESUM1", 4097, most + " ")) == null);
         Files.delete(root.resolve("header")); require(QuickResume.header(root.resolve("header").toFile()) == null);
-        // never used: nothing to drop, nothing made but the build note
         require(!QuickResume.forBuild(files, "1")); QuickResume.prune(files, 3); QuickResume.drop(files, TITLE);
         require(snapshot(root).keySet().stream().noneMatch(name -> name.contains("imports") || name.contains("savedata")));
-        // four games, the newest with two mod selections: it counts once, and the game left longest ago goes with all of its spots
         Path[] spots = new Path[5];
         for (int game = 1; game <= 4; game++) spots[game] = spot(root, game, "resume.state", 1_000_000_000_000L + game * 1_000_000L);
         Path modded = spot(root, 4, MODS + "/resume.state", 1_000_000_000_000L), oldModded = spot(root, 1, MODS + "/resume.state", 1_000_000_000_000L);
@@ -413,33 +372,28 @@ public final class SaveArchiveCheck {
         Path save = root.resolve("savedata/0000000000000001/user/slot"); Files.createDirectories(save.getParent()); Files.write(save, text("save"));
         QuickResume.prune(files, 4);
         require(Files.exists(spots[1]) && Files.exists(oldModded));
-        QuickResume.starting("0000000000000001"); QuickResume.prune(files, 3); // asked about or starting: stays, and no other goes for it
+        QuickResume.starting("0000000000000001"); QuickResume.prune(files, 3);
         require(Files.exists(spots[1]) && Files.exists(oldModded) && Files.exists(spots[2]));
         QuickResume.starting(null); QuickResume.prune(files, 3);
         require(!Files.exists(spots[1]) && !Files.exists(oldModded) && Files.exists(spots[2]) && Files.exists(spots[3]) && Files.exists(spots[4]) && Files.exists(modded));
-        // a consumed spot does not count as one: the leftovers of a game without a spot go before any spot
         Path used = spot(root, 5, "resume.used", 3_000_000_000_000L), usedModded = spot(root, 2, MODS + "/resume.used", 1_000_000_000_000L);
         QuickResume.prune(files, 3);
         require(!Files.exists(used) && Files.exists(spots[2]) && Files.exists(spots[3]) && Files.exists(spots[4]) && Files.exists(usedModded));
-        // a running game writes its own files: its lock keeps every removal but the lock holder's away
         try (SaveArchive.Guard playing = SaveArchive.lock(files, "0000000000000002")) {
             QuickResume.prune(files, 0);
             require(!QuickResume.removeAll(files) && !QuickResume.remove(files, "0000000000000002") && Files.exists(spots[2]) && Files.exists(usedModded) && !Files.exists(spots[3]));
-            boolean[] imported = new boolean[1]; // an import that must drop the spot first stops, with the reason
+            boolean[] imported = new boolean[1];
             try { QuickResume.removeOrStop(files, "0000000000000002"); imported[0] = true; } catch (IOException e) { require(SaveArchive.IN_USE.equals(e.getMessage())); }
             require(!imported[0] && Files.exists(spots[2]));
         }
-        // turned off for a game: its spot goes, unless the game is just starting
         Path off = spot(root, 7, "resume.state", 1_000_000_000_000L);
         QuickResume.starting("0000000000000007"); QuickResume.dropOff(files, id -> !id.endsWith("7")); require(Files.exists(off));
         QuickResume.starting(null); QuickResume.dropOff(files, id -> !id.endsWith("7")); require(!Files.exists(off) && Files.exists(spots[2]));
         Path free = spot(root, 6, "resume.state", 1_000_000_000_000L); QuickResume.removeOrStop(files, "0000000000000006"); require(!Files.exists(free));
         spots[3] = spot(root, 3, "resume.state", 1_000_000_000_000L); spots[4] = spot(root, 4, "resume.state", 1_000_000_000_000L); modded = spot(root, 4, MODS + "/resume.bad", 1_000_000_000_000L);
-        // the same build keeps them; another one, or none noted, drops all
         require(!QuickResume.forBuild(files, "1") && Files.exists(spots[2]));
         require(QuickResume.forBuild(files, "2") && !Files.exists(spots[2]) && !Files.exists(spots[3]) && !Files.exists(spots[4]) && !Files.exists(modded) && !Files.exists(usedModded));
         require(Files.exists(slot) && Files.exists(quick) && read(save).equals("save"));
-        // a restore and an edit of the saves drop that game's spots only; a refused restore changes nothing
         int title = 0xABCD; String id = String.format("%016X", title);
         Path other = spot(root, 2, "resume.state", 1_000_000_000_000L);
         for (int way = 0; way < 2; way++) {
@@ -472,17 +426,15 @@ public final class SaveArchiveCheck {
         for (Path copy : SaveArchive.autoCopies(files, TITLE)) if (copy.getFileName().toString().startsWith(prefix)) found.add(copy);
         return found;
     }
-    /** The copies made at game start and before a restore. */
     private static void copies(Path root) throws Exception {
         File files = root.toFile();
         Path user = root.resolve("savedata/" + TITLE + "/user"), main = user.resolve("main");
         try (SaveArchive.Guard guard = SaveArchive.lock(files, TITLE)) {
-            SaveArchive.copyAtStart(files, TITLE); // no save yet
+            SaveArchive.copyAtStart(files, TITLE);
             require(SaveArchive.autoCopies(files, TITLE).isEmpty());
             Files.createDirectories(user);
             Files.write(main, text("mine"));
 
-            // two restores in a row: what the player had before the first one is still there, and restores
             restore(files, archive(TITLE, "user/main"));
             restore(files, raw("save-manifest.txt", null, "user/main", "third"));
             List<Path> kept = ofKind(files, SaveArchive.RESTORE_PREFIX);
@@ -490,18 +442,16 @@ public final class SaveArchiveCheck {
             restore(files, Files.readAllBytes(kept.get(1)));
             require(read(main).equals("mine"));
 
-            // at start: one per changed save, the newest 3
             SaveArchive.copyAtStart(files, TITLE);
             SaveArchive.copyAtStart(files, TITLE);
             require(ofKind(files, SaveArchive.START_PREFIX).size() == 1);
             for (int i = 0; i < 4; i++) { Files.write(main, text("play " + i)); SaveArchive.copyAtStart(files, TITLE); }
             List<Path> starts = ofKind(files, SaveArchive.START_PREFIX);
             require(starts.size() == 3 && zipped(starts.get(0)).equals("play 3") && zipped(starts.get(2)).equals("play 1"));
-            require(ofKind(files, SaveArchive.RESTORE_PREFIX).size() == 3); // launches never rotate these
+            require(ofKind(files, SaveArchive.RESTORE_PREFIX).size() == 3);
             require(SaveArchive.autoCopy(files, TITLE, starts.get(0).getFileName().toString()).equals(starts.get(0)));
             fails(() -> SaveArchive.autoCopy(files, TITLE, "../user/main"));
 
-            // a copy that cannot be written: the launch goes on, nothing is lost; a restore changes nothing
             Files.write(main, text("unsaved elsewhere"));
             Map<String, String> before = snapshot(user);
             List<Path> all = SaveArchive.autoCopies(files, TITLE);
@@ -515,16 +465,14 @@ public final class SaveArchiveCheck {
             require(snapshot(user).equals(before) && SaveArchive.autoCopies(files, TITLE).equals(all));
             try (DirectoryStream<Path> parts = Files.newDirectoryStream(user.getParent(), "*.part")) { require(!parts.iterator().hasNext()); }
 
-            // too big to copy while the player waits
             long max = SaveArchive.maxStartBytes;
             SaveArchive.maxStartBytes = 1;
             try { SaveArchive.copyAtStart(files, TITLE); } finally { SaveArchive.maxStartBytes = max; }
             long free = SaveArchive.minFreeBytes;
-            SaveArchive.minFreeBytes = Long.MAX_VALUE; // storage nearly full: left to the game
+            SaveArchive.minFreeBytes = Long.MAX_VALUE;
             try { SaveArchive.copyAtStart(files, TITLE); } finally { SaveArchive.minFreeBytes = free; }
             require(SaveArchive.autoCopies(files, TITLE).equals(all));
 
-            // user.previous left by an older version is copied before a restore lets go of it
             for (Path copy : ofKind(files, SaveArchive.RESTORE_PREFIX)) Files.delete(copy);
             Path previous = user.resolveSibling("user.previous");
             delete(previous); Files.createDirectory(previous);
@@ -559,7 +507,6 @@ public final class SaveArchiveCheck {
             restore(files, exported);
             require(snapshot(user).equals(original));
             require(Files.exists(previous.resolve("new.bin")));
-            // Real re-zips: wrapper folder, Windows backslashes, macOS metadata.
             restore(files, raw("x/", "", "x/save-manifest.txt", null, "x/user/savedata/main", "wrapped"));
             require(read(user.resolve("savedata/main")).equals("wrapped"));
             restore(files, raw("user\\savedata\\", "", "save-manifest.txt", null, "user\\savedata\\main", "backslash"));
@@ -588,7 +535,7 @@ public final class SaveArchiveCheck {
             byte[] symlink = archive(TITLE, "user/link");
             for (int i = 0; i < symlink.length - 46; i++) {
                 if (symlink[i] == 0x50 && symlink[i+1] == 0x4b && symlink[i+2] == 1 && symlink[i+3] == 2) {
-                    symlink[i+40] = (byte)0xff; symlink[i+41] = (byte)0xa1; // Unix mode 0120777, high half of external attributes.
+                    symlink[i+40] = (byte)0xff; symlink[i+41] = (byte)0xa1;
                 }
             }
             invalid.add(symlink);
@@ -606,7 +553,6 @@ public final class SaveArchiveCheck {
             }));
             require(snapshot(user).equals(before)); require(snapshot(previous).equals(backup));
 
-            // Crash after old -> previous: recovery restores the original, leaving staged data alone.
             delete(previous); Files.move(user, previous);
             Path abandoned = Files.createDirectories(parent.resolve("save-stage-abandoned/user"));
             Files.write(abandoned.resolve("candidate"), text("uncommitted"));
@@ -619,7 +565,6 @@ public final class SaveArchiveCheck {
             SaveArchive.recover(files, TITLE);
             require(snapshot(user).equals(before)); require(snapshot(previous).equals(before));
 
-            // A blocked backup path must fail without touching the live save.
             delete(previous); Files.write(previous, text("do not remove"));
             fails(() -> restore(files, exported)); require(snapshot(user).equals(before));
             require(Arrays.equals(Files.readAllBytes(previous), text("do not remove"))); Files.delete(previous);
@@ -631,7 +576,6 @@ public final class SaveArchiveCheck {
         }
         try (SaveArchive.Guard again = SaveArchive.lock(files, TITLE)) { require(true); }
     }
-    // The file picker's saves: paths stay inside user/, and an edit is preceded by a backup.
     private static void testEditorAccess(File files, Path root, Path user, Path previous) throws Exception {
         require(SaveArchive.saveFile(files, TITLE, "").equals(user));
         require(SaveArchive.saveFile(files, TITLE, "empty/nested").equals(user.resolve("empty/nested")));
@@ -641,7 +585,6 @@ public final class SaveArchiveCheck {
         Path link = user.resolve("linked");
         try { Files.createSymbolicLink(link, root); } catch (IOException | UnsupportedOperationException noLinks) { link = null; }
         if (link != null) { final Path through = link; fails(() -> SaveArchive.saveFile(files, TITLE, "linked/x")); Files.delete(through); }
-        // user.previous belongs to restore/recover: an editor backup must not touch it.
         Files.createDirectories(previous); Files.write(previous.resolve("keep"), text("restore copy"));
         SaveArchive.backup(files, TITLE);
         List<Path> ring = SaveArchive.backups(files, TITLE);
@@ -649,21 +592,18 @@ public final class SaveArchiveCheck {
         require(Arrays.equals(Files.readAllBytes(ring.get(0).resolve("slot.bin")), text("original save")));
         require(Files.isDirectory(ring.get(0).resolve("empty/nested")));
         require(Arrays.equals(Files.readAllBytes(previous.resolve("keep")), text("restore copy")));
-        // Reopening an unchanged save must not add a copy (or rotate a good one out).
         for (int i = 0; i < 5; i++) SaveArchive.backup(files, TITLE);
         require(SaveArchive.backups(files, TITLE).size() == 1);
         String[] edits = {"edit 1", "edit 2", "edit 3"};
         for (String edit : edits) { Files.write(user.resolve("slot.bin"), text(edit)); SaveArchive.backup(files, TITLE); }
         ring = SaveArchive.backups(files, TITLE);
-        require(ring.size() == 3); // "original save" was the oldest of 4 and was pruned
+        require(ring.size() == 3);
         require(Arrays.equals(Files.readAllBytes(ring.get(0).resolve("slot.bin")), text("edit 3")));
         require(Arrays.equals(Files.readAllBytes(ring.get(2).resolve("slot.bin")), text("edit 1")));
-        // Only exactly named folders are pruned; look-alikes stay.
         Path lookalike = Files.createDirectory(user.getParent().resolve("user.backup-keepme"));
         Files.write(user.resolve("slot.bin"), text("edit 4")); SaveArchive.backup(files, TITLE);
         require(SaveArchive.backups(files, TITLE).size() == 3 && Files.isDirectory(lookalike));
         Files.delete(lookalike);
-        // The provider's read-only view of a backup resolves inside it only.
         String name = SaveArchive.backups(files, TITLE).get(0).getFileName().toString().substring("user.backup-".length());
         require(SaveArchive.backupFile(files, TITLE, name + "/slot.bin").equals(SaveArchive.backups(files, TITLE).get(0).resolve("slot.bin")));
         for (String bad : new String[] {"", "x", name + "/../slot.bin", "000000000000000", name.replace('0', '9') + "/slot.bin", "../user"})
@@ -683,11 +623,9 @@ public final class SaveArchiveCheck {
         }
         fails(() -> SaveArchive.exportZip(files, TITLE, new ByteArrayOutputStream()));
         Files.delete(link);
-        // Android's filesDir is reached through a system symlink; that must be accepted.
         Path aliased = Files.createSymbolicLink(root.resolve("alias"), root);
         try (SaveArchive.Guard ignored = SaveArchive.lock(aliased.toFile(), TITLE)) { require(false); }
         catch (IOException inUse) { require(inUse.getMessage().equals(SaveArchive.IN_USE)); }
-        // The backup ring goes through the aliased filesDir to the same real folders.
         SaveArchive.backup(aliased.toFile(), TITLE);
         require(SaveArchive.backups(files, TITLE).size() == 1 && SaveArchive.backups(aliased.toFile(), TITLE).size() == 1);
         SaveArchive.backup(files, TITLE);

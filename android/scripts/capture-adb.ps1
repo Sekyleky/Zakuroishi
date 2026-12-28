@@ -38,7 +38,6 @@ Save-Adb 'gfxinfo.txt' @('shell','dumpsys','gfxinfo',$Package,'framestats')
 Save-Adb 'memory.txt' @('shell','dumpsys','meminfo',$ProcessName)
 Save-Adb 'battery-end.txt' @('shell','dumpsys','battery')
 Save-Adb 'thermal-end.txt' @('shell','dumpsys','thermalservice')
-# Keep the ring buffer intact; timestamps bound the intended measurement window.
 Save-Adb 'logcat.txt' @('logcat','-d','-v','epoch')
 @{
     serial=$Serial; package=$Package; process=$ProcessName; warmupSeconds=$WarmupSeconds

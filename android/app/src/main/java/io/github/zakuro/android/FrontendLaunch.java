@@ -9,16 +9,13 @@ import android.os.ParcelFileDescriptor;
 import java.io.FileInputStream;
 import java.io.IOException;
 
-/** Public launch boundary. The NativeActivity itself remains private. */
 public final class FrontendLaunch extends Activity {
-    /** Low-performance mode's Reset: starts the game once its process has ended, which is when its save lock is free. */
     private void again(String id, int tries) {
         if(isFinishing()) return;
         try(SaveArchive.Guard free=SaveArchive.lock(getFilesDir(),id)) { tries=0; } catch(IOException busy) { }
         if(tries>0) { getWindow().getDecorView().postDelayed(retry(id,tries-1),100); return; }
         try { start(id); } catch(Exception e) { fail(e); }
     }
-    /** GameLaunch answers with this activity when low-performance mode must ask first. */
     private void start(String id) throws Exception {
         Intent game=GameLaunch.intent(this,id);
         if(game.getBooleanExtra("stale",false)) { stale(id); return; }
@@ -26,10 +23,9 @@ public final class FrontendLaunch extends Activity {
         else {
             GameLaunch.askResume(this,id,resume -> { startActivity(GameLaunch.resume(game,resume)); finish(); },this::finish);
             android.content.Context app=getApplicationContext();
-            new Thread(()->GameLaunch.tidySpots(app),"quick-resume").start(); // the library may never open; this game's spot is safe from it by now
+            new Thread(()->GameLaunch.tidySpots(app),"quick-resume").start();
         }
     }
-    /** The copy and the save's digest take a while for a large save, so they run here, one at a time, and finish even if left. */
     private static final java.util.concurrent.ExecutorService COPIES = java.util.concurrent.Executors.newSingleThreadExecutor();
     private static final java.util.Set<String> COPYING = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private AlertDialog busy;
@@ -47,7 +43,7 @@ public final class FrontendLaunch extends Activity {
             try { result=work.run(); } catch(Exception e) { failed=e; } finally { COPYING.remove(id); }
             T done=result; Exception error=failed;
             runOnUiThread(()->{
-                if(isFinishing() || isDestroyed()) return; // left: nothing starts
+                if(isFinishing() || isDestroyed()) return;
                 busy.dismiss();
                 try { if(error!=null) fail(new IOException("Not started, because the save could not be backed up first. "+error.getMessage(),error)); else then.accept(done); }
                 catch(Exception e) { fail(e); }
@@ -81,7 +77,7 @@ public final class FrontendLaunch extends Activity {
             .setPositiveButton("Play anyway",(d,w)->backingUp(id,()->{
                 SaveExport.waitAside(id);
                 try(SaveArchive.Guard guard=SaveArchive.lock(files,id)) { return SaveArchive.confirmLowMode(files,id,save); }
-            },confirmed->start(id))).create(); // start asks again if the save changed meanwhile
+            },confirmed->start(id))).create();
         question.show();
         question.getButton(AlertDialog.BUTTON_NEGATIVE).setFocusableInTouchMode(true);
         question.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();
@@ -118,7 +114,6 @@ public final class FrontendLaunch extends Activity {
             } else throw new IOException("Use a content URI or Zakuroishi game link");
             if(request.getBooleanExtra("stale",false)) stale(id);
             else if(request.getBooleanExtra("again",false)) again(id,30);
-            // as the library: a build's compile threads would contend with the game
             else if(BuildService.running()) { android.widget.Toast.makeText(this,"A game build is running. Wait for it to finish.",android.widget.Toast.LENGTH_LONG).show(); finish(); }
             else start(id);
         } catch(Exception e) { fail(e); }

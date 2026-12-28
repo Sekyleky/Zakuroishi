@@ -1,5 +1,3 @@
-//! APT:U, the applet manager.
-
 use serde::{Deserialize, Serialize};
 
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
@@ -7,16 +5,12 @@ use crate::kernel::object::{KObject, ObjectId, SharedMemory};
 use crate::kernel::sync::ResetType;
 use crate::System;
 
-/// signals a parameter can carry. Wakeup is the one that starts a title.
 pub const SIGNAL_NONE: u32 = 0;
 pub const SIGNAL_WAKEUP: u32 = 1;
-/// a title asking a library applet to get ready, and the applet's answer.
 pub const SIGNAL_REQUEST: u32 = 2;
 pub const SIGNAL_RESPONSE: u32 = 3;
-/// what a library applet leaves its caller when it closes.
 pub const SIGNAL_WAKEUP_BY_EXIT: u32 = 10;
 
-/// the running title's own applet id.
 pub(crate) const APPLICATION: u32 = 0x300;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,7 +19,6 @@ pub struct Parameter {
     pub destination: u32,
     pub signal: u32,
     pub buffer: Vec<u8>,
-    /// an object handed over along with it, the receiver gets a handle.
     pub object: Option<ObjectId>,
 }
 
@@ -37,35 +30,21 @@ pub struct AptState {
     pub parameter: Option<Parameter>,
     pub cpu_time_limit: u32,
     pub initialized: bool,
-    /// address and handle of the shared font block, once mapped.
     pub shared_font: Option<(u32, u32)>,
-    /// what Download Play left a child it started: its host's address and
-    /// the passphrase of the host's network.
     pub wireless_reboot: [u8; 16],
-    /// the library applet a title is starting. there is no applet to run,
-    /// so APT answers for it the way it would answer.
     pub library_applet: Option<u32>,
-    /// the block a library applet hands its caller for the screen capture,
-    /// and its size, kept for the next applet.
     pub capture_block: Option<(ObjectId, u32)>,
-    /// how the title laid out its last screen capture, as it sent it.
     pub capture_info: Vec<u8>,
-    /// the software keyboard, while a title waits on it.
     pub keyboard: Option<super::keyboard::Pending>,
 }
 
-/// the value the status word at the start of the shared font block takes once
-/// the system has finished loading it.
 const FONT_STATUS_LOADED: u32 = 2;
 
-/// where a dumped shared font is looked for, relative to the working
-/// directory and then to the user's data directory.
 const SHARED_FONT_PATHS: &[&str] = &[
     "sysdata/shared_font.bin",
     "shared_font.bin",
 ];
 
-/// maps the system's shared font, if the user has dumped it.
 fn shared_font(system: &mut System) -> Option<(u32, u32)> {
     if let Some(cached) = system.services.apt.shared_font {
         return Some(cached);
@@ -77,8 +56,6 @@ fn shared_font(system: &mut System) -> Option<(u32, u32)> {
         .map(std::path::PathBuf::from)
         .chain(SHARED_FONT_PATHS.iter().filter_map(|path| Some(data_dir.as_ref()?.join(path))))
         .find_map(|path| std::fs::read(path).ok());
-    // a bare .bcfnt gets the header the system keeps before the font: the
-    // font's kind (standard, Chinese, Korean, Taiwanese) and its size
     let kind = match system.config.region { 4 => 2, 5 => 3, 6 => 4, _ => 1 };
     let dump = dump.map(|data| match &data.get(..4) {
         Some(b"CFNT" | b"CFNU") => [&[0; 4][..], &u32::to_le_bytes(kind), &(data.len() as u32).to_le_bytes(), &[0; 0x74], &data].concat(),
@@ -87,8 +64,6 @@ fn shared_font(system: &mut System) -> Option<(u32, u32)> {
 
     let data = match dump {
         Some(mut data) if data.len() > 0x84 && matches!(&data[0x80..0x84], b"CFNU" | b"CFNT") => {
-            // a dump taken from a console may have been captured before the
-            // system finished loading it, make sure it reads as loaded.
             data[0..4].copy_from_slice(&FONT_STATUS_LOADED.to_le_bytes());
             data
         }
@@ -97,9 +72,6 @@ fn shared_font(system: &mut System) -> Option<(u32, u32)> {
             return None;
         }
         None => {
-            // a title does not just use the font, it parses it, an empty block
-            // fails that parse and the title never gets going. it is built
-            // again for its address once there is one.
             log::info!("no shared font file found; using the generated ASCII font");
             Vec::new()
         }
@@ -112,8 +84,6 @@ fn shared_font(system: &mut System) -> Option<(u32, u32)> {
         .memory
         .phys
         .allocate(crate::memory::MemoryRegion::Base, size)?;
-    // the font sits where the linear mapping puts its memory, among the
-    // system's, a title's own linear heap can reach far and never there
     let address = system.kernel.linear_base + (block.addr - zakuro_common::memory_map::FCRAM_PADDR);
     let data = if generated {
         crate::services::shared_font::build(address)
@@ -140,7 +110,6 @@ fn shared_font(system: &mut System) -> Option<(u32, u32)> {
         .handles
         .create(&mut system.kernel.objects, object, "SharedFont");
 
-    // map it where the guest can see it, then copy the font in.
     system.memory.map(
         address,
         block.addr,
@@ -155,11 +124,6 @@ fn shared_font(system: &mut System) -> Option<(u32, u32)> {
     Some((address, handle))
 }
 
-/// moves a dumped font's pointers to where it is mapped, the way the system
-/// relocates it before a title maps it. a dump's pointers count from its
-/// header, and a title reading it as it is drew glyph sheets from nowhere,
-/// Kid Icarus: Uprising's text white boxes. the base the pointers assume
-/// comes from FINF's pointer to TGLP, the magic stays CFNU.
 fn relocate_font(data: &mut [u8], address: u32) {
     let read = |data: &[u8], at: usize| data.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let start = 0x80 + data.get(0x86..0x88).map_or(0, |b| u16::from_le_bytes([b[0], b[1]])) as usize;
@@ -196,7 +160,6 @@ fn relocate_font(data: &mut [u8], address: u32) {
 pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bool {
     let command = header.command_id();
     match command {
-        // GetLockHandle(flags) -> result, applet attributes, power state, lock
         0x0001 => {
             let attributes = buffer.get(&mut system.memory, 1);
             let make = || KObject::Mutex(crate::kernel::sync::Mutex::new("APT:lock"));
@@ -204,14 +167,12 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.set(&mut system.memory, 0, Header::new(0x0001, 3, 2).0);
             buffer.set(&mut system.memory, 1, 0);
             buffer.set(&mut system.memory, 2, attributes);
-            buffer.set(&mut system.memory, 3, 0); // power button not pressed
+            buffer.set(&mut system.memory, 3, 0);
             buffer.set(&mut system.memory, 4, Descriptor::handles(1));
             buffer.set(&mut system.memory, 5, lock);
             true
         }
 
-        // initialize(app id, attributes) -> result + notification and
-        // parameter events.
         0x0002 => {
             let (_, notification) = system
                 .kernel
@@ -223,8 +184,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             system.services.apt.parameter_event = Some(parameter);
             system.services.apt.initialized = true;
 
-            // the application is started by being handed a Wakeup parameter,
-            // so queue it now and signal the event that says one is waiting.
             system.services.apt.parameter = Some(Parameter {
                 sender: 0,
                 destination: buffer.get(&mut system.memory, 1),
@@ -242,19 +201,14 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             true
         }
 
-        // enable / Finalize / GetAppletManInfo / IsRegistered and friends.
         0x0003 | 0x0004 => {
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // GetAppletManInfo -> active applet position, requested id, menu id,
-        // active id.
         0x0005 => {
             buffer.reply(&mut system.memory, 0x0005, &[0, 0, 0x101, 0x300]);
             true
         }
-        // GetAppletInfo -> title id (u64), media type, registered, loaded,
-        // attributes.
         0x0006 => {
             let title = system.kernel.program_id;
             buffer.reply(
@@ -264,12 +218,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             );
             true
         }
-        // IsRegistered(app id) -> true, so a title believes the applet it
-        // asked about exists. a library applet is there only while the
-        // title prepares or runs it: a title told one is there cancels it
-        // and waits for it to close, Yo-kai Watch 2 as it starts, and one
-        // told its applet is there already skips preparing it and waits
-        // for an answer, Kirby: Triple Deluxe and the Mii selector
         0x0009 => {
             let applet = buffer.get(&mut system.memory, 1);
             let apt = &system.services.apt;
@@ -281,20 +229,16 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, 0x0009, &[registered as u32]);
             true
         }
-        // InquireNotification -> no pending notification.
         0x000B => {
             buffer.reply(&mut system.memory, 0x000B, &[0]);
             true
         }
-        // SendParameter(sender, destination, signal, size, handle, buffer)
         0x000C => {
             let destination = buffer.get(&mut system.memory, 2);
             let signal = buffer.get(&mut system.memory, 3);
             let size = buffer.get(&mut system.memory, 4);
             let data = read_static(system, buffer, 7, size);
             if system.services.apt.library_applet == Some(destination) && signal == SIGNAL_REQUEST {
-                // the applet answers with a block to capture the screens into,
-                // as big as the capture info that came with the request says.
                 let capture_size = data.get(..4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
                 let block = capture_block(system, capture_size);
                 send_parameter(
@@ -311,7 +255,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, 0x000C, &[]);
             true
         }
-        // ReceiveParameter / GlanceParameter
         0x000D | 0x000E => {
             let glance = command == 0x000E;
             let parameter = if glance {
@@ -327,7 +270,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                         buffer.static_buffer(&mut system.memory, tls, 0)
                     };
                     let size = (parameter.buffer.len() as u32).min(capacity);
-                    // the receiver gets its own handle to whatever came along.
                     let handle = parameter.object.map_or(0, |object| {
                         system.kernel.handles.create(&mut system.kernel.objects, object, "APT:parameter object")
                     });
@@ -345,30 +287,21 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                     }
                 }
                 None => {
-                    // 0xC8A0CFFC, "no parameter is waiting".
                     buffer.reply_error(&mut system.memory, command, 0xC8A0_CFFC);
                 }
             }
             true
         }
-        // CancelParameter -> succeeded
         0x000F => {
             system.services.apt.parameter = None;
             buffer.reply(&mut system.memory, 0x000F, &[1]);
             true
         }
-        // PreloadLibraryApplet / PrepareToStartLibraryApplet(applet id), the
-        // applet counts as there from now on.
         0x0016 | 0x0018 => {
             system.services.apt.library_applet = Some(buffer.get(&mut system.memory, 1));
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // StartLibraryApplet(applet id, size, handle, buffer). the keyboard
-        // stays open until the frontend answers for it, the Mii selector
-        // picks the console's Mii and any other applet closes as soon as it
-        // starts and hands back a blank result the size of what it was
-        // given, which is what Citra's applets do.
         0x001E => {
             let applet = buffer.get(&mut system.memory, 1);
             let size = buffer.get(&mut system.memory, 2);
@@ -405,27 +338,20 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // PrepareToStartApplication / StartApplication and the rest of the
-        // launching machinery, nothing to do while only one title runs.
         0x0015 | 0x0017 | 0x0019 | 0x001B | 0x001F => {
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // ReplySleepQuery(app id, reply) / ReplySleepNotificationComplete(app
-        // id). nothing here ever puts the console to sleep, so there is no
-        // query to settle and the answer is just acknowledged.
         0x003E | 0x003F => {
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // SendCaptureBufferInfo(size, buffer)
         0x0040 => {
             let size = buffer.get(&mut system.memory, 1);
             system.services.apt.capture_info = read_static(system, buffer, 2, size);
             buffer.reply(&mut system.memory, 0x0040, &[]);
             true
         }
-        // ReceiveCaptureBufferInfo(size) -> the size given back and the info.
         0x0041 => {
             let (ptr, capacity) = {
                 let tls = system.kernel.current().map_or(0, |t| t.tls);
@@ -443,12 +369,10 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.set(&mut system.memory, 4, ptr);
             true
         }
-        // NotifyToWait
         0x0043 => {
             buffer.reply(&mut system.memory, 0x0043, &[]);
             true
         }
-        // GetSharedFont -> the address the font was mapped at, plus its block.
         0x0044 => {
             match shared_font(system) {
                 Some((address, handle)) => {
@@ -459,16 +383,11 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                     buffer.set(&mut system.memory, 4, handle);
                 }
                 None => {
-                    // this is what hardware-less emulation has to say, there is
-                    // no system font to hand over.
                     buffer.reply_error(&mut system.memory, 0x0044, 0xFFFF_FFFF);
                 }
             }
             true
         }
-        // Wrap / Unwrap(output size, input size, nonce offset, nonce size,
-        // input, output): sealed with AES-CCM, the nonce taken out of the
-        // data and put in front
         0x0046 | 0x0047 => {
             let get = |system: &mut System, index: u32| buffer.get(&mut system.memory, index);
             let (output_size, input_size, offset, nonce_size) = (get(system, 1) as usize, get(system, 2) as usize, get(system, 3) as usize, get(system, 4) as usize);
@@ -508,23 +427,19 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             }
             true
         }
-        // GetWirelessRebootInfo(size)
         0x0045 => {
             let info = system.services.apt.wireless_reboot;
             crate::services::dlp::reply_static(system, buffer, command, &[], &info);
             true
         }
-        // ReceiveDeliverArg and the rest of the hand-off machinery.
         0x0035 => {
             buffer.reply(&mut system.memory, command, &[0, 0]);
             true
         }
-        // AppletUtility -> result plus one output word.
         0x004B => {
             buffer.reply(&mut system.memory, 0x004B, &[0]);
             true
         }
-        // SetAppCpuTimeLimit / GetAppCpuTimeLimit
         0x004F => {
             system.services.apt.cpu_time_limit = buffer.get(&mut system.memory, 2);
             log::info!("apt: the title gives the second core {}% of its time", system.services.apt.cpu_time_limit);
@@ -536,7 +451,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, 0x0050, &[limit]);
             true
         }
-        // SetScreenCapPostPermission / GetScreenCapPostPermission
         0x0055 => {
             buffer.reply(&mut system.memory, 0x0055, &[]);
             true
@@ -545,19 +459,16 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, 0x0056, &[1]);
             true
         }
-        // GetProgramId(process id), of the only process there is
         0x0058 => {
             let id = system.kernel.program_id;
             buffer.reply(&mut system.memory, command, &[id as u32, (id >> 32) as u32]);
             true
         }
-        // CheckNew3DSApp and CheckNew3DS
         0x0101 | 0x0102 => {
             let new3ds = system.config.new3ds as u32;
             buffer.reply(&mut system.memory, command, &[new3ds]);
             true
         }
-        // the platform the title runs on, 1 a 3DS, 2 a New 3DS
         0x0103 => {
             let platform = if system.config.new3ds { 2 } else { 1 };
             buffer.reply(&mut system.memory, command, &[platform]);
@@ -569,17 +480,12 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
 
 const WRAP_FAILED: u32 = zakuro_common::result::ResultCode::new(zakuro_common::result::Level::Status, zakuro_common::result::Summary::WrongArgument, zakuro_common::result::Module::Ps, 1).0;
 
-/// AES-CCM as the console seals with it, a 12-byte nonce and a 16-byte MAC,
-/// the first block giving the length rounded up to a whole block. the key
-/// is the console's own, all zeroes here as Azahar has it without one, so
-/// what one Pocket Native device wraps another unwraps.
 fn ccm(nonce: &[u8; 12], plain: &[u8]) -> (Vec<u8>, [u8; 16]) {
     let sealed = ccm_counter(nonce, plain);
     let mac = ccm_mac(nonce, plain);
     (sealed, mac)
 }
 
-/// the plain data of what [ccm] sealed, and the MAC it should have come with.
 fn ccm_open(nonce: &[u8; 12], sealed: &[u8]) -> (Vec<u8>, [u8; 16]) {
     let plain = ccm_counter(nonce, sealed);
     let mac = ccm_mac(nonce, &plain);
@@ -630,7 +536,6 @@ fn ccm_mac(nonce: &[u8; 12], plain: &[u8]) -> [u8; 16] {
     mac
 }
 
-/// queues a parameter for the title and signals the event it waits on.
 pub(crate) fn send_parameter(system: &mut System, parameter: Parameter) {
     system.services.apt.parameter = Some(parameter);
     let event = system.services.apt.parameter_event.and_then(|handle| system.kernel.resolve(handle));
@@ -639,8 +544,6 @@ pub(crate) fn send_parameter(system: &mut System, parameter: Parameter) {
     }
 }
 
-/// the bytes a request carries in the static buffer whose descriptor sits at
-/// word index, at most size of them.
 fn read_static(system: &mut System, buffer: &CommandBuffer, index: u32, size: u32) -> Vec<u8> {
     let descriptor = buffer.get(&mut system.memory, index);
     let pointer = buffer.get(&mut system.memory, index + 1);
@@ -652,8 +555,6 @@ fn read_static(system: &mut System, buffer: &CommandBuffer, index: u32, size: u3
     data
 }
 
-/// a block of at least size bytes for a library applet to hand over for the
-/// screen capture, made once and reused while it is big enough.
 fn capture_block(system: &mut System, size: u32) -> Option<ObjectId> {
     if let Some((object, capacity)) = system.services.apt.capture_block {
         if capacity >= size {
@@ -669,8 +570,6 @@ fn capture_block(system: &mut System, size: u32) -> Option<ObjectId> {
         paddr: block.addr,
         mapped_at: None,
     }));
-    // APT holds on to it, a title closing every handle it was given must not
-    // take it away from the next applet.
     system.kernel.objects.add_ref(object);
     system.services.apt.capture_block = Some((object, size));
     Some(object)
@@ -697,8 +596,6 @@ mod tests {
         (buffer.get(&mut system.memory, 1), out)
     }
 
-    /// what one console wraps another unwraps, the nonce back in its place,
-    /// and a wrapped block altered on the way is refused.
     #[test]
     fn wrapped_data_unwraps_and_tampering_shows() {
         let (mut system, buffer) = system_with_thread();

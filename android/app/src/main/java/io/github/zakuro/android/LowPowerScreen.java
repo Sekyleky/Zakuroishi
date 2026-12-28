@@ -15,13 +15,7 @@ import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 
-/**
- * The low-performance mode's second screen, from Pocket Native (MIT, lowpower/LICENSE).
- * One of the 3DS's screens on the handheld's second display, the bottom one
- * on the RG DS: a Presentation holding a SurfaceView, whose surface the
- * renderer draws into and whose touches go to the 3DS's touch screen. The
- * native methods are registered by lowpower/android/src/lib.rs.
- */
+/* The low-performance mode's second screen, from Pocket Native (MIT, lowpower/LICENSE). */
 public final class LowPowerScreen implements SurfaceHolder.Callback, View.OnTouchListener {
     static native void surfaceReady(Surface surface);
 
@@ -29,18 +23,20 @@ public final class LowPowerScreen implements SurfaceHolder.Callback, View.OnTouc
 
     static native void touched(boolean pressed, float x, float y, int width, int height);
 
-    /** kept so that it is not collected while it shows. */
     private static Presentation shown;
 
-    /** whether the game asked for it, so that it can come back after a stop. */
     private static boolean asked;
 
-    /** whether the activity is in front: a display that comes meanwhile waits for it. */
     private static boolean front = true;
 
     private static boolean awake = true;
 
-    /** the activity's keep-screen-on, for this window too; on the UI thread. */
+    private static boolean takesTouch = true;
+
+    static boolean showing() { return shown != null && shown.isShowing(); }
+
+    static void takeTouch(boolean on) { takesTouch = on; }
+
     static void stayAwake(boolean on) {
         awake = on;
         Window window = shown == null ? null : shown.getWindow();
@@ -49,10 +45,6 @@ public final class LowPowerScreen implements SurfaceHolder.Callback, View.OnTouc
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 
-    /**
-     * shows the screen on the display the game's setting picks, from the
-     * activity's own thread, and says whether there was such a display.
-     */
     public static boolean show(final Activity activity) {
         asked = true;
         activity.getSystemService(DisplayManager.class).registerDisplayListener(new DisplayManager.DisplayListener() {
@@ -69,7 +61,7 @@ public final class LowPowerScreen implements SurfaceHolder.Callback, View.OnTouc
             @Override
             public void onDisplayChanged(int id) {
             }
-        }, new Handler(Looper.getMainLooper())); // until the process ends, as every game of this mode does
+        }, new Handler(Looper.getMainLooper()));
         Display other = pick(activity);
         if (other == null) {
             return false;
@@ -84,7 +76,6 @@ public final class LowPowerScreen implements SurfaceHolder.Callback, View.OnTouc
         return SecondScreen.pick(activity, choice == null ? SecondScreen.AUTO : choice);
     }
 
-    /** the activity went to the background: the window goes, its surface with it. */
     public static void hide(Activity activity) {
         activity.runOnUiThread(new Runnable() {
             @Override
@@ -98,7 +89,10 @@ public final class LowPowerScreen implements SurfaceHolder.Callback, View.OnTouc
         });
     }
 
-    /** the activity is back: the window comes up again if it was asked for. */
+    private static void tell(Activity activity) {
+        if (activity instanceof LowPowerGame) ((LowPowerGame) activity).screensMoved();
+    }
+
     public static void back(Activity activity) {
         front = true;
         if (asked) {
@@ -122,6 +116,7 @@ public final class LowPowerScreen implements SurfaceHolder.Callback, View.OnTouc
                     shown = null;
                 }
                 if (target == null) {
+                    tell(activity);
                     return;
                 }
                 Presentation presentation = new Presentation(activity, target);
@@ -133,7 +128,6 @@ public final class LowPowerScreen implements SurfaceHolder.Callback, View.OnTouc
                 presentation.setCancelable(false);
                 Window window = presentation.getWindow();
                 if (window != null) {
-                    // touchable, but never taking the buttons from the game
                     window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | WindowManager.LayoutParams.FLAG_FULLSCREEN
                             | (awake ? WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON : 0));
@@ -147,6 +141,7 @@ public final class LowPowerScreen implements SurfaceHolder.Callback, View.OnTouc
                 } catch (WindowManager.InvalidDisplayException error) {
                     Log.w("Zakuro", "could not show the second screen", error);
                 }
+                tell(activity);
             }
         });
     }
@@ -167,6 +162,7 @@ public final class LowPowerScreen implements SurfaceHolder.Callback, View.OnTouc
 
     @Override
     public boolean onTouch(View view, MotionEvent event) {
+        if (!takesTouch) return true;
         int action = event.getActionMasked();
         boolean pressed = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE
                 || action == MotionEvent.ACTION_POINTER_DOWN;

@@ -1,4 +1,3 @@
-# builds and tests Zakuro on Linux, macOS and Windows, and keeps the Windows program
 name: CI
 
 on:

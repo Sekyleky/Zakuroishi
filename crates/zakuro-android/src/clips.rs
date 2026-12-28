@@ -1,21 +1,15 @@
-//! Where a game's clips lie, files/clips/<TITLE ID>/<name>.clip with a small picture <name>.png beside it, as Clips.java
-//! reads them. They hold game memory: they never leave the device.
 use std::path::{Path, PathBuf};
 
-/// Playback speeds in percent, in the order the Speed button goes through them (Game.SPEEDS).
 pub const SPEEDS: [i32; 4] = [100, 200, 400, 50];
 
 pub fn folder(files: &Path, program_id: u64) -> PathBuf {
     files.join("clips").join(format!("{program_id:016X}"))
 }
 
-/// The first "<what> 1.clip", "<what> 2.clip" and so on that is not there.
 pub fn free_name(folder: &Path, what: &str) -> PathBuf {
     (1u32..).map(|number| folder.join(format!("{what} {number}.clip"))).find(|path| !path.exists()).unwrap_or_default()
 }
 
-/// Drops what a moment still being written left when the app was closed, and says whether there
-/// was any.
 pub fn forget_parts(folder: &Path) -> bool {
     let mut any = false;
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
@@ -26,15 +20,12 @@ pub fn forget_parts(folder: &Path) -> bool {
     any
 }
 
-/// The last moments being written and their seconds. Leaving the game waits a while for them.
 #[derive(Default)]
 pub struct Moment(pub Option<(std::thread::JoinHandle<Result<PathBuf, String>>, f32)>);
 
 impl Drop for Moment {
     fn drop(&mut self) {
         if let Some((thread, _)) = self.0.take() {
-            // ponytail: short enough for Android not to give up on the app; the .part left behind
-            // says at the next start that it was not enough
             match finish_within(thread, std::time::Duration::from_secs(4)) {
                 Some(Ok(path)) => log::info!("clip: {path:?} saved while leaving"),
                 Some(Err(error)) => log::warn!("clip: the last moments were not saved: {error}"),
@@ -44,7 +35,6 @@ impl Drop for Moment {
     }
 }
 
-/// What a thread gave, if it ends in time.
 fn finish_within(thread: std::thread::JoinHandle<Result<PathBuf, String>>, limit: std::time::Duration) -> Option<Result<PathBuf, String>> {
     let start = std::time::Instant::now();
     while !thread.is_finished() {
@@ -56,7 +46,6 @@ fn finish_within(thread: std::thread::JoinHandle<Result<PathBuf, String>>, limit
     Some(thread.join().unwrap_or_else(|_| Err("it stopped halfway".into())))
 }
 
-/// The clip a path names, only when it lies in the game's folder itself; a link out of there does not.
 pub fn inside(folder: &Path, path: &Path) -> Result<PathBuf, String> {
     let (folder, path) = folder.canonicalize().and_then(|folder| Ok((folder, path.canonicalize()?))).map_err(|_| "it is not there")?;
     if path.parent() != Some(folder.as_path()) || path.extension().is_none_or(|extension| extension != "clip") {
@@ -65,7 +54,6 @@ pub fn inside(folder: &Path, path: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// An RGBA picture a whole number of times smaller, at most `most` pixels wide.
 pub fn smaller((pixels, width, height): (Vec<u8>, u32, u32), most: u32) -> (Vec<u8>, u32, u32) {
     let step = width.div_ceil(most).max(1);
     let (wide, high) = (width / step, height / step);
@@ -79,7 +67,6 @@ pub fn smaller((pixels, width, height): (Vec<u8>, u32, u32), most: u32) -> (Vec<
     (out, wide, high)
 }
 
-/// The picture beside a clip.
 pub fn write_picture(clip: &Path, (pixels, width, height): (Vec<u8>, u32, u32)) -> Result<(), String> {
     let file = std::fs::File::create(clip.with_extension("png")).map_err(|e| e.to_string())?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);

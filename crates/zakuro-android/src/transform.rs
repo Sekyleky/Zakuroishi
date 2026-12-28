@@ -1,11 +1,7 @@
-//! Platform-independent transforms; also testable with `rustc --test`.
 use std::path::{Path, PathBuf};
 
-/// How far from 1 g a handheld at rest may read. Accelerometers can be off by more than a few percent (one handheld
-/// reads 1.11 g lying still). That it stays put is told by the gyro and by gravity keeping its direction and size.
 const REST_TOLERANCE_G: f32 = 0.15;
 
-/// Calibrate once per sensor enable, only after half a second held still.
 #[derive(Default)]
 pub struct GyroCalibration {
     pub bias: Option<[f32; 3]>,
@@ -17,7 +13,6 @@ pub struct GyroCalibration {
     gravity: Option<[f32; 3]>,
 }
 impl GyroCalibration {
-    /// Samples are device-coordinate g, degrees/second and monotonic nanoseconds.
     pub fn observe(
         &mut self,
         acceleration: [f32; 3],
@@ -72,8 +67,6 @@ impl GyroCalibration {
     }
 }
 
-/// Android sensor coordinates are fixed to the device's natural orientation.
-/// Surface.ROTATION_* is counterclockwise from natural orientation.
 pub fn display_vector([x, y, z]: [f32; 3], rotation: i32) -> [f32; 3] {
     match rotation {
         1 => [-y, x, z],
@@ -109,7 +102,6 @@ pub fn touch(x: f32, y: f32, [left, top, width, height]: [f32; 4]) -> Option<(u1
     ))
 }
 
-/// Canonicalize before checking containment, so symlinks cannot escape a private root.
 pub fn owned_path(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err(format!(
@@ -178,14 +170,12 @@ mod tests {
             calibration.observe([0.0, 0.0, 1.11], bias, i * 10_000_000);
         }
         assert_eq!(calibration.bias, Some(bias));
-        // shaken within the magnitude tolerance, gravity changes
         let mut calibration = GyroCalibration::default();
         for i in 0..100 {
             let z = if i % 20 < 10 { 1.11 } else { 1.05 };
             calibration.observe([0.0, 0.0, z], bias, i * 10_000_000);
         }
         assert_eq!(calibration.bias, None);
-        // turned slowly, gravity changes direction
         for i in 100..200 {
             let angle = (i - 100) as f32 * 0.002;
             calibration.observe([0.0, 1.11 * angle.sin(), 1.11 * angle.cos()], bias, i * 10_000_000);
@@ -223,8 +213,6 @@ mod tests {
         assert!(owned_path(&root, &[root.join("missing-private-root")]).is_err());
     }
 
-    /// Android's filesDir is reached through /data/user/0, a symlink: a folder under the aliased
-    /// root (the game's addons) is owned, a symlink inside it that leaves the root is not.
     #[cfg(unix)]
     #[test]
     fn owned_paths_follow_an_aliased_root_but_not_an_escape() {

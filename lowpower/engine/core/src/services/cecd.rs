@@ -1,8 +1,3 @@
-//! cecd:u, StreetPass. the daemon keeps each title's box in files, as the
-//! console does in its CEC folder, but never meets another console, so
-//! nothing arrives in an inbox and nothing leaves an outbox. a title that
-//! turns StreetPass on reads back the box list and boxes it wrote.
-
 use serde::{Deserialize, Serialize};
 
 use std::path::PathBuf;
@@ -14,20 +9,15 @@ use crate::kernel::object::{KObject, ObjectId};
 use crate::kernel::sync::ResetType;
 use crate::System;
 
-/// the daemon's states as GetCecdState reports them.
 const WORKING: u32 = 0;
 const IDLE: u32 = 1;
 
-/// a box or file that isn't there, and reading or writing a directory.
 const NO_DATA: u32 = ResultCode::new(Level::Status, Summary::NotFound, Module::Cec, 1007).0;
 const NOT_AUTHORIZED: u32 = ResultCode::new(Level::Status, Summary::NotFound, Module::Cec, 1002).0;
 
-/// the open mode's bits, make a missing directory, and put the daemon's
-/// own lists into what is written.
 const CREATE: u32 = 8;
 const CHECK: u32 = 16;
 
-/// what a request names, a file or directory of the CEC folder.
 const MBOX_LIST: u32 = 1;
 const MBOX_INFO: u32 = 2;
 const INBOX_INFO: u32 = 3;
@@ -41,18 +31,13 @@ const INBOX_DIR: u32 = 12;
 const OUTBOX_DIR: u32 = 13;
 const MBOX_PROGRAM_ID: u32 = 150;
 
-/// the box list, a header and 24 names of 16 bytes, the title's id in hex
-/// and zeros.
 const MBOX_LIST_SIZE: usize = 0x18C;
 const MAX_BOXES: usize = 24;
-/// a box's info header, then the headers of its messages.
 const BOX_INFO_SIZE: usize = 0x20;
 const MESSAGE_HEADER_SIZE: usize = 0x70;
-/// where a message keeps its id, and how long the id is.
 const MESSAGE_ID: usize = 0x20;
 const MESSAGE_ID_SIZE: usize = 8;
 
-/// what ReadData answers about the system.
 const EULA_VERSION_INFO: u32 = 1;
 const EULA_INFO: u32 = 2;
 const PARENTAL_CONTROLS_INFO: u32 = 3;
@@ -60,10 +45,7 @@ const PARENTAL_CONTROLS_INFO: u32 = 3;
 #[derive(Serialize, Deserialize)]
 pub struct CecdState {
     state: u32,
-    /// the info changed and state changed events.
     events: Option<[ObjectId; 2]>,
-    /// the program id, path and open mode the last Open was for, which the
-    /// Read and Write after it go to.
     opened: Option<(u32, u32, u32)>,
 }
 
@@ -77,8 +59,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     let command = header.command_id();
     let word = |system: &mut System, index: u32| buffer.get(&mut system.memory, index);
     match command {
-        // Open(program id, path, mode, pid), a directory answers how many
-        // entries it has and a file its size
         0x0001 => {
             let (program, kind, mode) = (word(system, 1), word(system, 2), word(system, 3));
             system.services.cecd.opened = Some((program, kind, mode));
@@ -90,7 +70,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                     Err(_) => (NO_DATA, 0),
                 }
             } else {
-                // the daemon makes the file when its box is there
                 let made = std::fs::OpenOptions::new().create(true).append(true).open(&path);
                 match made.and_then(|file| file.metadata()) {
                     Ok(metadata) => {
@@ -105,7 +84,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             };
             reply(system, buffer, header, result, &[value]);
         }
-        // Read(size, buffer) and Write(size, buffer), of what Open opened
         0x0002 | 0x0005 => {
             let size = word(system, 1);
             let Some((program, kind, mode)) = system.services.cecd.opened else {
@@ -121,9 +99,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 reply(system, buffer, header, result, &[]);
             }
         }
-        // ReadMessage(program id, outbox, id size, size, id, buffer), and
-        // with an HMAC key between the id and the buffer, which only the
-        // console receiving the message checks
         0x0003 | 0x0004 => {
             let (program, kind, id) = message(system, buffer, header, 0);
             let size = word(system, 4);
@@ -131,8 +106,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let (result, read) = read_path(system, buffer, header, path(system, program, kind, &id), size, last);
             reply(system, buffer, header, result, &[read]);
         }
-        // WriteMessage(program id, outbox, id size, size, message, id), and
-        // with an HMAC key between them
         0x0006 | 0x0007 => {
             let last = mapped_buffers(system, buffer, header).len().saturating_sub(1);
             let (program, kind, id) = message(system, buffer, header, last);
@@ -140,8 +113,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let result = write(system, buffer, header, program, kind, 0, size, 0, &id);
             reply(system, buffer, header, result, &[]);
         }
-        // Delete(program id, path, outbox, id size, id), a directory with
-        // what is in it, or a message when there is an id
         0x0008 => {
             let (program, kind) = (word(system, 1), word(system, 2));
             let (_, message_kind, id) = message(system, buffer, header, 0);
@@ -156,8 +127,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             };
             reply(system, buffer, header, result.err().unwrap_or(0), &[]);
         }
-        // SetData(program id, size, option, buffer), option 2 writes the
-        // outbox's index
         0x0009 => {
             let (program, size, option) = (word(system, 1), word(system, 2), word(system, 3));
             if option == 2 && size > 0 {
@@ -165,11 +134,9 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             }
             reply(system, buffer, header, 0, &[]);
         }
-        // ReadData(size, what, parameter size, parameter, buffer)
         0x000A => {
             let (size, what) = (word(system, 1), word(system, 2));
             let data: &[u8] = match what {
-                // the agreement cfg reports, and that it was accepted
                 EULA_VERSION_INFO => &super::cfg::EULA_VERSION,
                 EULA_INFO => &[1],
                 PARENTAL_CONTROLS_INFO => &[0],
@@ -181,22 +148,17 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             }
             reply(system, buffer, header, 0, &[]);
         }
-        // Start and Stop, a title waits for the state changed event after
-        // either before it goes on
         0x000B | 0x000C => {
             system.services.cecd.state = if command == 0x000B { WORKING } else { IDLE };
             let changed = events(system)[1];
             system.kernel.signal_event(changed);
             buffer.reply(&mut system.memory, command, &[]);
         }
-        // GetCecInfoBuffer(what, size, buffer), nothing new to tell
         0x000D => reply(system, buffer, header, 0, &[]),
-        // GetCecdState
         0x000E => {
             let state = system.services.cecd.state;
             buffer.reply(&mut system.memory, command, &[state]);
         }
-        // GetCecInfoEventHandle and GetChangeStateEventHandle
         0x000F | 0x0010 => {
             let object = events(system)[command as usize - 0x000F];
             let handle = system.kernel.handles.create(&mut system.kernel.objects, object, "cecd:u event");
@@ -205,8 +167,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.set(&mut system.memory, 2, Descriptor::handles(1));
             buffer.set(&mut system.memory, 3, handle);
         }
-        // OpenAndWrite(size, program id, path, mode, pid, buffer) and
-        // OpenAndRead
         0x0011 | 0x0012 => {
             let (size, program, kind, mode) = (word(system, 1), word(system, 2), word(system, 3), word(system, 4));
             if command == 0x0011 {
@@ -222,8 +182,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     true
 }
 
-/// where a path of the CEC folder is on the host, in the game's data, the
-/// folder made with an empty box list the first time.
 fn path(system: &System, program: u32, kind: u32, id: &[u8]) -> PathBuf {
     let root = system.services.fs.user_dir.join("cec");
     let list = root.join("MBoxList____");
@@ -253,8 +211,6 @@ fn is_directory(kind: u32) -> bool {
     matches!(kind, ROOT_DIR | MBOX_DIR | INBOX_DIR | OUTBOX_DIR)
 }
 
-/// a message's file name, its id in base64 with the daemon's alphabet,
-/// which has no slash, and no padding.
 fn base64(id: &[u8]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
     id.chunks(3)
@@ -265,8 +221,6 @@ fn base64(id: &[u8]) -> String {
         .collect()
 }
 
-/// the program id, outbox or inbox and the id of the message a request is
-/// about, the id from the mapped buffer at index.
 fn message(system: &mut System, buffer: &CommandBuffer, header: Header, index: usize) -> (u32, u32, Vec<u8>) {
     let program = buffer.get(&mut system.memory, 1);
     let outbox = buffer.get(&mut system.memory, if header.command_id() == 0x0008 { 3 } else { 2 }) & 0xFF != 0;
@@ -279,8 +233,6 @@ fn message(system: &mut System, buffer: &CommandBuffer, header: Header, index: u
     (program, if outbox { OUTBOX_MESSAGE } else { INBOX_MESSAGE }, id)
 }
 
-/// reads a file into the mapped buffer at index, the result and how much
-/// it read.
 fn read(system: &mut System, buffer: &CommandBuffer, header: Header, program: u32, kind: u32, size: u32, index: usize) -> (u32, u32) {
     if is_directory(kind) {
         return (NOT_AUTHORIZED, 0);
@@ -300,8 +252,6 @@ fn read_path(system: &mut System, buffer: &CommandBuffer, header: Header, path: 
     (0, count as u32)
 }
 
-/// writes the mapped buffer at index over a file, with the daemon's lists
-/// put in when the mode asks it to check, the result.
 #[allow(clippy::too_many_arguments)]
 fn write(system: &mut System, buffer: &CommandBuffer, header: Header, program: u32, kind: u32, mode: u32, size: u32, index: usize, id: &[u8]) -> u32 {
     if is_directory(kind) {
@@ -317,13 +267,10 @@ fn write(system: &mut System, buffer: &CommandBuffer, header: Header, program: u
     }
     match std::fs::write(path(system, program, kind, id), data) {
         Ok(()) => 0,
-        // its box isn't there
         Err(_) => NO_DATA,
     }
 }
 
-/// what the daemon puts right in a file a title writes with the check flag:
-/// the file's magic, and the lists of boxes and messages it keeps itself.
 fn check(system: &System, program: u32, kind: u32, data: &mut Vec<u8>) {
     let magic = match kind {
         MBOX_LIST => return check_box_list(system, program, data),
@@ -351,7 +298,6 @@ fn check(system: &System, program: u32, kind: u32, data: &mut Vec<u8>) {
         .into_values()
         .collect();
     if kind == OUTBOX_INDEX {
-        // the header and the outbox's message ids
         data.truncate(8);
         data[4..8].copy_from_slice(&(messages.len() as u32).to_le_bytes());
         for message in &mut messages {
@@ -359,7 +305,6 @@ fn check(system: &System, program: u32, kind: u32, data: &mut Vec<u8>) {
             data.extend_from_slice(&message[MESSAGE_ID..MESSAGE_ID + MESSAGE_ID_SIZE]);
         }
     } else {
-        // the header, its size, how many messages and theirs
         data.truncate(BOX_INFO_SIZE);
         data[0x14..0x18].copy_from_slice(&(messages.len() as u32).to_le_bytes());
         if data[0x18..0x1C] == [0; 4] {
@@ -374,8 +319,6 @@ fn check(system: &System, program: u32, kind: u32, data: &mut Vec<u8>) {
     }
 }
 
-/// the box list's magic and version, with the title's box added, or for
-/// program id 0 the boxes there are now.
 fn check_box_list(system: &System, program: u32, data: &mut Vec<u8>) {
     data.resize(MBOX_LIST_SIZE, 0);
     if data[..2] != [0x68, 0x68] {
@@ -410,7 +353,6 @@ fn check_box_list(system: &System, program: u32, data: &mut Vec<u8>) {
     }
 }
 
-/// the request's mapped buffers, each its descriptor and address.
 fn mapped_buffers(system: &mut System, buffer: &CommandBuffer, header: Header) -> Vec<(u32, u32)> {
     let mut found = Vec::new();
     let mut at = 1 + header.normal_params();
@@ -433,8 +375,6 @@ fn buffer_size(descriptor: u32) -> usize {
     (descriptor >> 4) as usize
 }
 
-/// a reply with the result and values, then the request's mapped buffers
-/// handed back.
 fn reply(system: &mut System, buffer: &CommandBuffer, header: Header, result: u32, values: &[u32]) {
     let buffers = mapped_buffers(system, buffer, header);
     let normal = 1 + values.len() as u32;
@@ -449,15 +389,12 @@ fn reply(system: &mut System, buffer: &CommandBuffer, header: Header, result: u3
     }
 }
 
-/// the events, made the first time a title asks for one.
 fn events(system: &mut System) -> [ObjectId; 2] {
     if let Some(events) = system.services.cecd.events {
         return events;
     }
     let events = ["cecd:u:InfoEvent", "cecd:u:ChangeStateEvent"].map(|name| {
         let object = system.kernel.objects.insert(KObject::Event(crate::kernel::sync::Event::new(ResetType::OneShot, name)));
-        // the service keeps them, a title closing its handles must not take
-        // them away
         system.kernel.objects.add_ref(object);
         object
     });
@@ -471,7 +408,6 @@ mod tests {
     use crate::services::tests::system_with_thread;
     use crate::services::{handle_request, Target};
 
-    /// the pid a request sends after its words.
     const PID: [u32; 2] = [0x20, 0];
 
     fn mapped(size: u32) -> u32 {
@@ -495,18 +431,13 @@ mod tests {
         (system, buffer, dir)
     }
 
-    /// Kirby: Triple Deluxe turning StreetPass on: it deletes its box,
-    /// rewrites the box list from the boxes there are and reads it back,
-    /// which has to come back a box list.
     #[test]
     fn the_box_list_reads_back() {
         let (mut system, buffer, dir) = system_in("list");
         let at = buffer.address() + 0x100;
         assert_eq!(request(&mut system, &buffer, 0x0008, &[0x0010_BF00, MBOX_DIR, 0, 0], &[mapped(0), at]), errors::FS_PATH_NOT_FOUND.0);
-        // Open(root, create), the box list is there
         assert_eq!(request(&mut system, &buffer, 0x0001, &[0, ROOT_DIR, CREATE], &PID), 0);
         assert_eq!(buffer.get(&mut system.memory, 2), 1);
-        // a box of another title's
         std::fs::create_dir_all(dir.join("cec/00055d00")).unwrap();
         system.memory.write_bytes(at, &[0; MBOX_LIST_SIZE]);
         let size = MBOX_LIST_SIZE as u32;
@@ -522,8 +453,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// a box made, a message written to its outbox, the outbox's info and
-    /// index listing it, and the message read back and deleted.
     #[test]
     fn the_outbox_lists_its_messages() {
         let (mut system, buffer, dir) = system_in("outbox");

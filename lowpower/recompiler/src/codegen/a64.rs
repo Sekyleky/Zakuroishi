@@ -1,22 +1,3 @@
-//! ARM functions written as AArch64 assembly beside their C, for the
-//! handhelds. a function's blocks, from one budget label to the next, are
-//! translated one by one, and one with anything the translator doesn't take
-//! hands over to the C at its label, which dispatches there and charges the
-//! same budget, so a function runs the same however much of it translates.
-//!
-//! x19 holds the context, x20 the view of memory, w21 the budget, x24 the
-//! VFP registers, x25 fpscr, w0-w14 the guest's r0-r14 and NZCV its flags,
-//! w27 a module's base and w28 the call depth, written back with the rest.
-//! w15-w17, w22-w23 and v16-v19 are scratch.
-//!
-//! a function has two ways in: a_ from the C and the host, which takes the
-//! guest's state from the context and leaves it there, and b_ from another
-//! translated function, which keeps it in registers. a b_ call returning
-//! the plain way hands back x26 set and the address it returns to in w22,
-//! registers live; any other way out writes everything back to the context
-//! and hands back x26 clear. the frame says which way the function came in,
-//! and keeps the C caller's x26.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -28,9 +9,6 @@ macro_rules! emit {
     };
 }
 
-/// what every assembly file starts with: writing the guest's state back to
-/// the context and reading it again, and the frame.
-/// what each file starts with, a module's restoring w27 as its code leaves.
 pub fn prelude(relative: bool) -> String {
     format!("\t.set pn_module, {}\n{PRELUDE}", relative as u8)
 }
@@ -141,7 +119,6 @@ pn_leave_sub:
 \tret
 ";
 
-// the context's fields the code touches, as recomp.h lays them out
 const R15: u32 = 60;
 const Q: u32 = 68;
 const THUMB: u32 = 69;
@@ -149,22 +126,16 @@ const GE: u32 = 70;
 const EXCLUSIVE: u32 = 71;
 const TLS: u32 = 92;
 const HOST: u32 = 128;
-/// the host's lookup and svc, in its table of functions.
 const LOOKUP: u32 = 56;
 const SVC: u32 = 64;
-/// fpscr's short vector length.
 const FPSCR_LEN: u32 = 7 << 16;
 const EXIT: u32 = 76;
 const DEPTH: u32 = 84;
 const EXIT_UNWIND: u32 = 3;
 const DEPTH_LIMIT: u32 = 2048;
 
-/// A32 condition codes as A64 writes them, in the same order.
 const CONDITIONS: [&str; 14] = ["eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"];
 
-/// where the host leads a translated function it took out, whose way in
-/// from the others comes here with its address in w22: everything back to
-/// the context, and out to the host for it to go on from there.
 pub const TAKEN_OUT: &str = "\t.globl recomp_taken_out
 \t.type recomp_taken_out, %function
 \t.p2align 4
@@ -178,54 +149,29 @@ recomp_taken_out:
 \t.size recomp_taken_out, .-recomp_taken_out
 ";
 
-/// the name of a function's assembly.
 pub fn name(prefix: &str, entry: u32) -> String {
     format!("{prefix}a_{entry:08X}")
 }
 
-/// a function being translated.
 struct Writer<'a> {
     entry: u32,
     labels: &'a BTreeSet<u32>,
-    /// what calls go to, by entry with bit 0 set for Thumb.
     functions: &'a BTreeMap<u32, String>,
-    /// the C that runs the function, which every fallback ends in.
     fallback: String,
-    /// what the unit's names start with, a module's not empty: its code
-    /// moves, its addresses offsets from where the host loaded it.
     prefix: &'a str,
     relative: bool,
-    /// local labels made so far.
     made: std::cell::Cell<u32>,
-    /// whether the block being written has VFP arithmetic a short vector
-    /// would change, which runs only with fpscr's length 1.
     vector: std::cell::Cell<bool>,
-    /// the singles the block keeps in host registers, by guest register, and
-    /// what a first writing of it found: the singles it reads or writes,
-    /// those it writes, and whether it works on doubles, which it then
-    /// leaves in memory with everything else.
     cache: std::cell::RefCell<Option<BTreeMap<u32, u32>>>,
     used: std::cell::RefCell<BTreeMap<u32, usize>>,
     written: std::cell::RefCell<BTreeSet<u32>>,
     doubles: std::cell::Cell<bool>,
-    /// what the first writing found the block does to a single first, those
-    /// it writes before anything reads them left out of the fill at its
-    /// start; then the singles written so far, the others of those not yet
-    /// spilled, their registers holding nothing; and whether the instruction
-    /// being written is conditional.
     seen: std::cell::RefCell<BTreeSet<u32>>,
     first_written: std::cell::RefCell<BTreeSet<u32>>,
     so_far: std::cell::RefCell<BTreeSet<u32>>,
     conditional: std::cell::Cell<bool>,
-    /// after a call till the fill: the host registers hold whatever the
-    /// callee left, and memory the singles, so nothing spills.
     stale: std::cell::Cell<bool>,
-    /// whether the function hands over to the C at a label of its own,
-    /// which it then needs written.
     needs_c: std::cell::Cell<bool>,
-    /// what the code seldom runs, past the function's end, and the stubs
-    /// shared there it used: leaving, the C's dispatch as the context is,
-    /// and the way out over the depth limit.
     cold: std::cell::RefCell<String>,
     shared: std::cell::Cell<[bool; 5]>,
 }
@@ -236,10 +182,6 @@ impl<'a> Writer<'a> {
         Writer { entry, labels, functions, fallback, prefix, relative, made: Default::default(), vector: Default::default(), cache: Default::default(), used: Default::default(), written: Default::default(), doubles: Default::default(), seen: Default::default(), first_written: Default::default(), so_far: Default::default(), conditional: Default::default(), stale: Default::default(), needs_c: Default::default(), cold: Default::default(), shared: Default::default() }
     }
 
-    /// a stub shared past the end: 0 leaves, 1 hands over to the C as
-    /// the context is, 2 leaves over the depth limit with w16 one past it,
-    /// 3 leaves after call_inner's slow way back, 4 finds the block of the
-    /// guest address in w16, into x15, 0 when none is translated.
     fn stub(&self, which: usize) -> String {
         let mut shared = self.shared.get();
         shared[which] = true;
@@ -257,7 +199,6 @@ impl<'a> Writer<'a> {
         format!(".Lb{:08X}_{address:08X}", self.entry)
     }
 
-    /// the host register a single is kept in in this block, if it is.
     fn cached(&self, single: u32, write: bool) -> Option<u32> {
         *self.used.borrow_mut().entry(single).or_default() += 1;
         if self.seen.borrow_mut().insert(single) && write && !self.conditional.get() {
@@ -272,8 +213,6 @@ impl<'a> Writer<'a> {
         self.cache.borrow().as_ref().and_then(|cache| cache.get(&single).copied())
     }
 
-    /// the singles the block wrote, back to memory, before anything leaves
-    /// the block or calls out of it.
     fn spill(&self, out: &mut String) {
         if self.stale.get() {
             return;
@@ -288,8 +227,6 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// the cached singles read from memory again after a call, and at the
-    /// block's start but for those it writes first.
     fn fill(&self, out: &mut String) {
         self.fill_but(out, &BTreeSet::new());
     }
@@ -304,10 +241,8 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// the host registers singles are kept in, past v16-v19's scratch.
 const CACHE: [u32; 20] = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 0, 1, 2, 3, 4, 5, 6, 7];
 
-/// a guest single's bits into or out of a w register.
 fn word_load(out: &mut String, w: &Writer, single: u32, register: &str) {
     match w.cached(single, false) {
         Some(host) => emit!(out, "\tfmov {register}, s{host}"),
@@ -322,8 +257,6 @@ fn word_store(out: &mut String, w: &Writer, single: u32, register: &str) {
     }
 }
 
-/// a guest address into a register: in a module, an offset from its base,
-/// which w27 holds.
 fn guest(out: &mut String, w: &Writer, register: &str, at: u32) {
     if !w.relative {
         constant(out, register, at);
@@ -335,7 +268,6 @@ fn guest(out: &mut String, w: &Writer, register: &str, at: u32) {
     }
 }
 
-/// a 32-bit constant into a register.
 fn constant(out: &mut String, register: &str, value: u32) {
     emit!(out, "\tmovz {register}, #0x{:X}", value & 0xFFFF);
     if value >> 16 != 0 {
@@ -343,7 +275,6 @@ fn constant(out: &mut String, register: &str, value: u32) {
     }
 }
 
-/// hands over to the C at address, everything written back.
 fn fallback(out: &mut String, w: &Writer, at: u32) {
     w.needs_c.set(true);
     w.spill(out);
@@ -355,14 +286,10 @@ fn fallback(out: &mut String, w: &Writer, at: u32) {
     emit!(out, "\tb {}", w.fallback);
 }
 
-/// goes on at the ARM address in w22, as the C's dispatch does.
 fn dispatch(out: &mut String, w: &Writer) {
     jump_to(out, w, false);
 }
 
-/// a return to the address in w22, which may switch to Thumb: to a
-/// translated caller with the registers live, to anything else through the
-/// context.
 fn return_to(out: &mut String, w: &Writer) {
     w.spill(out);
     let outer = w.local();
@@ -383,15 +310,10 @@ fn return_to(out: &mut String, w: &Writer) {
     emit!(out, "\tb pn_leave_sub");
 }
 
-/// a jump to the address in w22, which may switch to Thumb, through the
-/// C's dispatch, or the function there when cached, as for a jump through
-/// a register or a load of pc.
 fn jump_to(out: &mut String, w: &Writer, cached: bool) {
     w.spill(out);
     let (c, flushed, found) = (w.local(), w.local(), w.local());
     emit!(out, "{TEST_MARK}tbnz w22, #0, {c}");
-    // to a translated block of this function straight, its flags kept, x15
-    // none when there is no such block
     let local = |out: &mut String| {
         emit!(out, "\tand w16, w22, #0xfffffffc");
         if w.relative {
@@ -405,9 +327,6 @@ fn jump_to(out: &mut String, w: &Writer, cached: bool) {
         local(out);
         emit!(out, "\tcbz x15, {c}");
     } else {
-        // a translated function of the executable, as a virtual call's tail
-        // is, called the way jump calls a known one: its way in, or that
-        // there is none, kept beside the jump once found
         let (missed, known, over, stale) = (w.local(), w.local(), w.local(), w.stale.get());
         let cache = format!("{}k", w.local());
         emit!(out, "\tadrp x16, {cache}");
@@ -441,7 +360,6 @@ fn jump_to(out: &mut String, w: &Writer, cached: bool) {
         local(out);
         emit!(out, "\tcbz x15, {c}");
         let mut cold = w.cold.borrow_mut();
-        // empty, an odd address no jump here goes to
         emit!(cold, "\t.pushsection .data");
         emit!(cold, "\t.p2align 3");
         emit!(cold, "{cache}:");
@@ -473,15 +391,11 @@ fn jump_to(out: &mut String, w: &Writer, cached: bool) {
     emit!(out, "\tb {}", w.fallback);
 }
 
-/// what a call runs: a function by name, or whatever the host has for r15,
-/// as recomp_call does.
 enum Callee<'a> {
     Named(&'a str),
     Lookup,
 }
 
-/// a call, everything written back, r15 already in the context, counting
-/// depth as CALL does.
 fn call_out(out: &mut String, w: &Writer, callee: Callee) {
     w.spill(out);
     emit!(out, "\tldr w16, [x19, #{DEPTH}]");
@@ -520,14 +434,10 @@ fn call_out(out: &mut String, w: &Writer, callee: Callee) {
     emit!(out, "\tstr w16, [x19, #{DEPTH}]");
 }
 
-/// the way into a translated function of the unit for another, or none.
 fn inner(w: &Writer, name: &str) -> Option<String> {
     name.strip_prefix(w.prefix)?.strip_prefix("a_").map(|rest| format!("{}b_{rest}", w.prefix))
 }
 
-/// a call into a translated function the registers live, counting depth
-/// as CALL does without touching NZCV, then dec as it comes back. over the
-/// limit everything goes back to the context with r15 at target.
 fn call_inner(out: &mut String, w: &Writer, target: u32, name: &str) {
     w.spill(out);
     let over = w.local();
@@ -549,22 +459,17 @@ fn call_inner(out: &mut String, w: &Writer, target: u32, name: &str) {
     w.stale.set(true);
 }
 
-/// after call_inner the slow way back, the callee gone through the
-/// context, whose depth is one too many.
 fn depth_back(out: &mut String) {
     emit!(out, "\tldr w28, [x19, #{DEPTH}]");
     emit!(out, "\tsub w28, w28, #1");
     emit!(out, "\tstr w28, [x19, #{DEPTH}]");
 }
 
-/// a guest call with link the return address, as call in mod.rs writes it,
-/// to Thumb code where thumb.
 fn call(out: &mut String, w: &Writer, link: u32, target: u32, thumb: bool) -> Option<bool> {
     if let Some(name) = w.functions.get(&target).and_then(|name| inner(w, name)).filter(|_| !thumb) {
         guest(out, w, "w14", link);
         call_inner(out, w, target, &name);
         let (slow, other, done) = (w.local(), w.local(), w.local());
-        // back the plain way: on unless it isn't to the next instruction
         emit!(out, "\tcbz x26, {slow}");
         emit!(out, "\tsub w28, w28, #1");
         guest(out, w, "w17", link);
@@ -596,12 +501,7 @@ fn call(out: &mut String, w: &Writer, link: u32, target: u32, thumb: bool) -> Op
     Some(true)
 }
 
-/// after a call: the caller leaves too when the host has to take over, and
-/// anything but a plain return to link goes through the C's dispatch, the
-/// context as it is.
 fn returned(out: &mut String, w: &Writer, link: u32) {
-    // the host takes over, or anything but a plain return to the next
-    // instruction goes through the C's dispatch, the context as it is
     emit!(out, "\tldr w16, [x19, #{EXIT}]");
     emit!(out, "\tcbnz w16, {}", w.stub(0));
     emit!(out, "\tldr w16, [x19, #{R15}]");
@@ -613,19 +513,15 @@ fn returned(out: &mut String, w: &Writer, link: u32) {
     emit!(out, "\tpn_reload");
 }
 
-/// a branch without link: to a label of this function, a known function as
-/// a tail call, or the C's dispatch.
 fn jump(out: &mut String, w: &Writer, target: u32) -> Option<bool> {
     if w.labels.contains(&target) {
         w.spill(out);
         emit!(out, "\tb {}", w.block(target));
     } else if let Some(name) = w.functions.get(&target).and_then(|name| inner(w, name)) {
-        // a tail call: its return is this function's
         call_inner(out, w, target, &name);
         emit!(out, "\tcbz x26, {}", w.stub(3));
         emit!(out, "\tsub w28, w28, #1");
         return_to(out, w);
-        // not taken, the registers are as they were
         w.stale.set(false);
     } else if let Some(name) = w.functions.get(&target) {
         emit!(out, "\tpn_flush");
@@ -645,8 +541,6 @@ fn sign_extend_24(value: u32) -> u32 {
     (((value << 8) as i32) >> 8) as u32
 }
 
-/// the instruction at address as assembly, and whether execution carries
-/// on to the next one, or None when the translator doesn't take it.
 fn lower(w: &Writer, address: u32, op: u32) -> Option<(String, bool)> {
     let condition = op >> 28;
     if condition == 0xF {
@@ -669,7 +563,6 @@ fn lower(w: &Writer, address: u32, op: u32) -> Option<(String, bool)> {
     Some((out, true))
 }
 
-/// blx to Thumb, clrex, pld and the barriers.
 fn unconditional(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
     if op & 0xFE00_0000 == 0xFA00_0000 {
         let offset = (sign_extend_24(op & 0x00FF_FFFF) << 2) | (((op >> 24) & 1) << 1);
@@ -699,15 +592,12 @@ fn instruction(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
             _ => None,
         },
         0b000 => data_processing(out, w, a, op),
-        // nop and the other hints
         0b001 if (op >> 23) & 3 == 0b10 && op & (1 << 20) == 0 => (op & (1 << 21) != 0 && (op >> 16) & 0xF == 0).then_some(true),
         0b001 => data_processing(out, w, a, op),
         0b010 => single_transfer(out, w, a, op),
         0b011 if op & 0x10 == 0 => single_transfer(out, w, a, op),
         0b011 if (op >> 23) & 3 == 0b01 => pack_extend_reverse(out, op),
         0b011 if (op >> 23) & 3 == 0b00 => parallel(out, op),
-        // the dual multiplies and usad8 are the C's: their rm sits where
-        // vfp's coprocessor number does
         0b011 => None,
         0b100 => block_transfer(out, w, a, op),
         0b101 => {
@@ -731,9 +621,6 @@ fn instruction(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
     }
 }
 
-/// the media instructions gcc and games use most: the extends with an add
-/// or not, pkhbt and pkhtb, rev, rev16, rbit and revsh. saturating, sel and
-/// the packed extends are the C's.
 fn pack_extend_reverse(out: &mut String, op: u32) -> Option<bool> {
     let op1 = (op >> 20) & 0x1F;
     let op2 = (op >> 5) & 7;
@@ -772,7 +659,6 @@ fn pack_extend_reverse(out: &mut String, op: u32) -> Option<bool> {
                 emit!(out, "\tadd w{rd}, w{rn}, w16");
             }
         }
-        // sxtb16 and uxtb16, adding halves apart
         (0b01000 | 0b01100, 0b011) => {
             let rotate = ((op >> 10) & 3) * 8;
             if rotate == 0 {
@@ -799,7 +685,6 @@ fn pack_extend_reverse(out: &mut String, op: u32) -> Option<bool> {
                 emit!(out, "\tmov w{rd}, w17");
             }
         }
-        // sel, each byte from n where its ge bit is set and from m where not
         (0b01000, 0b101) => {
             if rn == 15 {
                 return None;
@@ -826,10 +711,6 @@ fn pack_extend_reverse(out: &mut String, op: u32) -> Option<bool> {
     Some(true)
 }
 
-/// the parallel adds and subtracts, sadd16 to uhsub8, lane by lane as
-/// media_lane does: each lane widened and added or subtracted at 32 bits,
-/// halved or saturated, ge from the sum for the plain forms alone.
-/// saturating narrows through v16, which leaves NZCV alone.
 fn parallel(out: &mut String, op: u32) -> Option<bool> {
     let op1 = (op >> 20) & 0x1F;
     let op2 = (op >> 5) & 7;
@@ -840,8 +721,6 @@ fn parallel(out: &mut String, op: u32) -> Option<bool> {
     let signed = op1 & 4 == 0;
     let (saturating, halving) = (op1 & 3 == 2, op1 & 3 == 3);
     let plain = !saturating && !halving;
-    // the saturating and halving forms set no ge: all the lanes in one NEON
-    // instruction, a video decoder's every pixel
     if !plain && !matches!(op2, 1 | 2) {
         let subtract = matches!(op2, 3 | 7);
         let name = match (signed, saturating, subtract) {
@@ -861,7 +740,6 @@ fn parallel(out: &mut String, op: u32) -> Option<bool> {
         emit!(out, "\tfmov w{rd}, s16");
         return Some(true);
     }
-    // each lane: where in n, where in m, its width and whether it subtracts
     let lanes: Vec<(u32, u32, u32, bool)> = if op2 <= 3 {
         let cross = op2 == 1 || op2 == 2;
         vec![(0, if cross { 16 } else { 0 }, 16, op2 == 1 || op2 == 3), (16, if cross { 0 } else { 16 }, 16, op2 == 2 || op2 == 3)]
@@ -914,7 +792,6 @@ fn parallel(out: &mut String, op: u32) -> Option<bool> {
     Some(true)
 }
 
-/// an svc the host runs in place, the code going on unless it says not to.
 fn svc(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
     w.spill(out);
     emit!(out, "\tpn_flush");
@@ -940,8 +817,6 @@ fn dreg(vd: u32, extra: bool) -> u32 {
     ((extra as u32) << 4) | vd
 }
 
-/// a VFP register of either size into or out of v, doubles taking the two
-/// singles at 2N.
 fn vfp_load(out: &mut String, w: &Writer, double: bool, register: u32, v: u32) {
     if double {
         w.doubles.set(true);
@@ -964,8 +839,6 @@ fn vfp_store(out: &mut String, w: &Writer, double: bool, register: u32, v: u32) 
     }
 }
 
-/// a VFP register to read: the host register a cached single is in, else
-/// loaded into v.
 fn vfp_operand(out: &mut String, w: &Writer, double: bool, register: u32, v: u32) -> String {
     if let Some(host) = w.cached(register, false).filter(|_| !double) {
         return format!("s{host}");
@@ -974,22 +847,16 @@ fn vfp_operand(out: &mut String, w: &Writer, double: bool, register: u32, v: u32
     format!("{}{v}", if double { 'd' } else { 's' })
 }
 
-/// where a result goes: the host register of a cached single, else v19,
-/// which vfp_store writes back after.
 fn vfp_result(w: &Writer, double: bool, register: u32) -> Option<String> {
     w.cached(register, true).filter(|_| !double).map(|host| format!("s{host}"))
 }
 
-/// notes a destination past the first bank, which a short vector would run
-/// over: the block checks fpscr's length before it starts.
 fn scalar(w: &Writer, double: bool, d: u32) {
     if d >= if double { 4 } else { 8 } {
         w.vector.set(true);
     }
 }
 
-/// the arithmetic, unary operations, comparisons and conversions, as gcc
-/// writes vfp.rs's C: products rounded before they are added, never fused.
 fn vfp_data(out: &mut String, w: &Writer, op: u32) -> Option<bool> {
     let coprocessor = (op >> 8) & 0xF;
     if coprocessor != 10 && coprocessor != 11 {
@@ -1039,8 +906,6 @@ fn vfp_extension(out: &mut String, w: &Writer, op: u32, double: bool, rd: u32, r
     let top = op & (1 << 7) != 0;
     let v = if double { 'd' } else { 's' };
     match ((op >> 16) & 0xF, top) {
-        // vmov, vabs, vneg and vsqrt: moves and sign changes leave the bits
-        // as they are
         (0b0000 | 0b0001, _) => {
             scalar(w, double, rd);
             let second = (op >> 16) & 1 != 0;
@@ -1055,8 +920,6 @@ fn vfp_extension(out: &mut String, w: &Writer, op: u32, double: bool, rd: u32, r
                 }
                 return Some(true);
             }
-            // a single kept in a register on either side moves as a float,
-            // the sign changes as bit operations all the same
             if !double && (w.cache.borrow().as_ref().is_some_and(|cache| cache.contains_key(&rm) || cache.contains_key(&rd))) {
                 let m = vfp_operand(out, w, false, rm, 16);
                 let operation = match (second, top) {
@@ -1090,8 +953,6 @@ fn vfp_extension(out: &mut String, w: &Writer, op: u32, double: bool, rd: u32, r
                 word_store(out, w, rd, "w16");
             }
         }
-        // vcmp against a register or zero, the result in fpscr's top bits
-        // the way fcmp sets NZCV, the guest's flags kept
         (0b0100 | 0b0101, _) => {
             let d = vfp_operand(out, w, double, rd, 16);
             emit!(out, "\tmrs x23, nzcv");
@@ -1108,7 +969,6 @@ fn vfp_extension(out: &mut String, w: &Writer, op: u32, double: bool, rd: u32, r
             emit!(out, "\torr w17, w17, w16");
             emit!(out, "\tstr w17, [x25]");
         }
-        // vcvt between single and double
         (0b0111, true) => {
             let (vd, vm) = ((op >> 12) & 0xF, op & 0xF);
             let (d_bit, m_bit) = (op & (1 << 22) != 0, op & (1 << 5) != 0);
@@ -1122,13 +982,11 @@ fn vfp_extension(out: &mut String, w: &Writer, op: u32, double: bool, rd: u32, r
                 vfp_store(out, w, true, dreg(vd, d_bit), 19);
             }
         }
-        // vcvt from an integer, bit 7 set for signed
         (0b1000, _) => {
             word_load(out, w, sreg(op & 0xF, op & (1 << 5) != 0), "w16");
             emit!(out, "\t{} {v}19, w16", if top { "scvtf" } else { "ucvtf" });
             vfp_store(out, w, double, rd, 19);
         }
-        // vcvt to an integer rounding toward zero, saturating, NaN to 0
         (0b1100 | 0b1101, true) => {
             vfp_load(out, w, double, rm, 16);
             emit!(out, "\t{} w16, {v}16", if (op >> 16) & 1 != 0 { "fcvtzs" } else { "fcvtzu" });
@@ -1139,8 +997,6 @@ fn vfp_extension(out: &mut String, w: &Writer, op: u32, double: bool, rd: u32, r
     Some(true)
 }
 
-/// vmrs, and the moves between a core register and a single. vmsr, which
-/// changes how later VFP code runs, is the C's.
 fn vfp_transfer(out: &mut String, w: &Writer, op: u32) -> Option<bool> {
     let load = op & (1 << 20) != 0;
     let rt = (op >> 12) & 0xF;
@@ -1168,8 +1024,6 @@ fn vfp_transfer(out: &mut String, w: &Writer, op: u32) -> Option<bool> {
     }
 }
 
-/// vldr, vstr, vldm and vstm, and the moves between two core registers and
-/// a double or two singles, w17 walking up from the first address.
 fn vfp_load_store(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
     let coprocessor = (op >> 8) & 0xF;
     if coprocessor != 10 && coprocessor != 11 {
@@ -1222,8 +1076,6 @@ fn vfp_load_store(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
     } else {
         format!("w{rn}")
     };
-    // each address from the base, which the transfers leave as it is: a
-    // double's two words as one, a cached single straight to its register
     let from = match (up, pre && !writeback) {
         (true, true) => offset as i32,
         (true, false) => 0,
@@ -1242,7 +1094,6 @@ fn vfp_load_store(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
                 "w17".to_owned()
             }
         };
-        // as one unless the block keeps either single in a register
         let pair = if double { pair_singles(first + i).map(|single| w.cached(single, load)) } else { [None, None] };
         if double && pair == [None, None] {
             let slot = 8 * ((first + i) & 15);
@@ -1283,13 +1134,10 @@ fn vfp_load_store(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
     Some(true)
 }
 
-/// the singles a double is made of.
 fn pair_singles(double: u32) -> [u32; 2] {
     [(double * 2) & 31, (double * 2 + 1) & 31]
 }
 
-/// bx and blx through a register: bx lr returns, any other bx jumps, and
-/// blx calls whatever the host has there.
 fn branch_exchange(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
     let rm = op & 0xF;
     if rm == 15 {
@@ -1324,10 +1172,6 @@ fn branch_exchange(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
     Some(false)
 }
 
-/// blx to the address in w22 in the executable, whose code stays where it
-/// is: the translated function there, if there is one, called the way
-/// another calls it, its way in kept beside the call once found, anything
-/// else through the host.
 fn call_cached(out: &mut String, w: &Writer, next: u32) -> Option<bool> {
     let (slow, over, back, other, done) = (w.local(), w.local(), w.local(), w.local(), w.local());
     let cache = format!(".Lk{:08X}_{}", w.entry, w.made.get());
@@ -1351,7 +1195,6 @@ fn call_cached(out: &mut String, w: &Writer, next: u32) -> Option<bool> {
     emit!(out, "\tsub w16, w22, w17");
     emit!(out, "\tcbnz w16, {other}");
     let mut cold = String::new();
-    // empty, an odd address no call here goes to
     emit!(cold, "\t.pushsection .data");
     emit!(cold, "\t.p2align 3");
     emit!(cold, "{cache}:");
@@ -1371,7 +1214,6 @@ fn call_cached(out: &mut String, w: &Writer, next: u32) -> Option<bool> {
     emit!(cold, "\tb {done}");
     emit!(cold, "{other}:");
     jump_to(&mut cold, w, false);
-    // the host's, the way in found for next time
     emit!(cold, "{slow}:");
     emit!(cold, "\tpn_flush");
     emit!(cold, "\tadrp x0, {cache}");
@@ -1394,7 +1236,6 @@ fn call_cached(out: &mut String, w: &Writer, next: u32) -> Option<bool> {
     Some(true)
 }
 
-/// mrs of the cpsr: the flags, q and ge over system mode.
 fn mrs(out: &mut String, op: u32) -> Option<bool> {
     let rd = (op >> 12) & 0xF;
     if rd == 15 {
@@ -1420,8 +1261,6 @@ fn clz(out: &mut String, op: u32) -> Option<bool> {
     Some(true)
 }
 
-/// smulxy, smulwy and smlalxy, those that leave q alone: a half of a
-/// register its bottom or top sixteen bits, sign extended.
 fn halfword_multiply(out: &mut String, op: u32) -> Option<bool> {
     let (rd, rn, rs, rm) = ((op >> 16) & 0xF, (op >> 12) & 0xF, (op >> 8) & 0xF, op & 0xF);
     let (x, y) = (op & (1 << 5) != 0, op & (1 << 6) != 0);
@@ -1462,7 +1301,6 @@ fn halfword_multiply(out: &mut String, op: u32) -> Option<bool> {
     Some(true)
 }
 
-/// mul and mla, which set N and Z alone.
 fn multiply(out: &mut String, op: u32) -> Option<bool> {
     let (rd, rn, rs, rm) = ((op >> 16) & 0xF, (op >> 12) & 0xF, (op >> 8) & 0xF, op & 0xF);
     let accumulate = op & (1 << 21) != 0;
@@ -1480,14 +1318,12 @@ fn multiply(out: &mut String, op: u32) -> Option<bool> {
     Some(true)
 }
 
-/// umull, umlal, smull, smlal and umaal, hi written last.
 fn multiply_long(out: &mut String, op: u32) -> Option<bool> {
     let (hi, lo, rs, rm) = ((op >> 16) & 0xF, (op >> 12) & 0xF, (op >> 8) & 0xF, op & 0xF);
     if [hi, lo, rs, rm].contains(&15) {
         return None;
     }
     let kind = (op >> 21) & 7;
-    // the guest's registers are w, their top halves always clear
     match kind {
         0b010 => {
             emit!(out, "\tumaddl x16, w{rm}, w{rs}, x{lo}");
@@ -1510,15 +1346,12 @@ fn multiply_long(out: &mut String, op: u32) -> Option<bool> {
     Some(true)
 }
 
-/// where the shifter's carry comes from, for the logical ops that set flags.
 enum Carry {
     Kept,
     Constant(u32),
-    /// in bit 0 of w17.
     Register,
 }
 
-/// the second operand into w16, and when carry the shifter's carry out.
 fn shifter_operand(out: &mut String, w: &Writer, a: u32, op: u32, carry: bool) -> Option<Carry> {
     if op & (1 << 25) != 0 {
         let rotate = ((op >> 8) & 0xF) * 2;
@@ -1533,7 +1366,6 @@ fn shifter_operand(out: &mut String, w: &Writer, a: u32, op: u32, carry: bool) -
     let kind = (op >> 5) & 3;
     let amount = (op >> 7) & 0x1F;
     if rm == 15 && w.relative {
-        // in a module only as it is, the shift at run time not worth it
         if kind != 0 || amount != 0 {
             return None;
         }
@@ -1541,7 +1373,6 @@ fn shifter_operand(out: &mut String, w: &Writer, a: u32, op: u32, carry: bool) -
         return Some(Carry::Kept);
     }
     if rm == 15 {
-        // the address the pipeline gives r15, shifted here
         let m = a + 8;
         let (value, carry_out) = match (kind, amount) {
             (0, 0) => (m, None),
@@ -1590,7 +1421,6 @@ fn shifter_operand(out: &mut String, w: &Writer, a: u32, op: u32, carry: bool) -
             bit(out, n - 1);
             emit!(out, "\tasr w16, {m}, #{n}");
         }
-        // ror 0 is rrx, the carry in at the top
         (_, 0) => {
             bit(out, 0);
             emit!(out, "\tcset w16, hs");
@@ -1604,10 +1434,6 @@ fn shifter_operand(out: &mut String, w: &Writer, a: u32, op: u32, carry: bool) -
     Some(Carry::Register)
 }
 
-/// a shift by the bottom byte of a register, as shift_lsl and the others in
-/// recomp.h: none keeps the value and the carry, 32 and past shift it all
-/// out, ror goes round. the cases picked by branches, which leave NZCV as
-/// it is, the carry kept read first.
 fn register_shift(out: &mut String, w: &Writer, op: u32, carry: bool) -> Option<Carry> {
     let (rm, rs, kind) = (op & 0xF, (op >> 8) & 0xF, (op >> 5) & 3);
     if rm == 15 || rs == 15 {
@@ -1651,7 +1477,6 @@ fn register_shift(out: &mut String, w: &Writer, op: u32, carry: bool) -> Option<
             emit!(out, "\tand w17, w17, #1");
         }
         emit!(out, "\tb {done}");
-        // 32 and past, w22 how far past
         emit!(out, "{big}:");
         match kind {
             0 | 1 => {
@@ -1678,8 +1503,6 @@ fn register_shift(out: &mut String, w: &Writer, op: u32, carry: bool) -> Option<
     Some(Carry::Register)
 }
 
-/// N and Z from the result in register, C from carry and V as it was, as
-/// the logical ops set them.
 fn logical_flags(out: &mut String, register: &str, carry: Carry) {
     emit!(out, "\tmrs x23, nzcv");
     match carry {
@@ -1701,8 +1524,6 @@ fn logical_flags(out: &mut String, register: &str, carry: Carry) {
     emit!(out, "\tmsr nzcv, x23");
 }
 
-/// whether AArch64's logical instructions take value as an immediate: a
-/// repeated element that is a rotated run of ones, neither all nor none.
 fn bitmask(value: u32) -> bool {
     if value == 0 || value == u32::MAX {
         return false;
@@ -1719,8 +1540,6 @@ fn bitmask(value: u32) -> bool {
     })
 }
 
-/// the second operand as AArch64 takes it straight, an immediate or a
-/// register shifted by a constant, when the operation has such a form.
 fn direct_operand(op: u32, opcode: u32) -> Option<String> {
     let arithmetic = matches!(opcode, 2 | 4 | 10 | 11);
     let logical = matches!(opcode, 0 | 1 | 8 | 9 | 12);
@@ -1749,8 +1568,6 @@ fn direct_operand(op: u32, opcode: u32) -> Option<String> {
     }
 }
 
-/// the shifter's carry for an operand direct_operand takes, into w17 when
-/// it comes from the register.
 fn direct_carry(out: &mut String, op: u32) -> Carry {
     if op & (1 << 25) != 0 {
         let rotate = ((op >> 8) & 0xF) * 2;
@@ -1765,7 +1582,6 @@ fn direct_carry(out: &mut String, op: u32) -> Carry {
     Carry::Register
 }
 
-/// mov and mvn of an operand AArch64 takes straight, into d.
 fn direct_move(out: &mut String, op: u32, d: &str, invert: bool) -> bool {
     if op & (1 << 25) != 0 {
         let value = (op & 0xFF).rotate_right(((op >> 8) & 0xF) * 2);
@@ -1804,13 +1620,11 @@ fn data_processing(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
         return None;
     }
     let logical = matches!(opcode, 0 | 1 | 8 | 9 | 12..=15);
-    // a shift by a register reads r15 further on, which the C has
     if op & (1 << 25) == 0 && op & (1 << 4) != 0 && rn == 15 && !matches!(opcode, 13 | 15) {
         return None;
     }
     let d = if compare || rd == 15 { "w22".to_owned() } else { format!("w{rd}") };
     let direct = if matches!(opcode, 13 | 15) { None } else { direct_operand(op, opcode) };
-    // the carry from the register before the result can overwrite it
     let mut carry = Carry::Kept;
     let moved = matches!(opcode, 13 | 15) && {
         let mut text = String::new();
@@ -1869,7 +1683,6 @@ fn data_processing(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
     if compare || rd != 15 {
         return Some(true);
     }
-    // mov pc, lr returns, any other write to pc jumps
     emit!(out, "\tand w22, w22, #0xfffffffc");
     if opcode == 13 && op & 0x0200_0FFF == 14 {
         return_to(out, w);
@@ -1879,7 +1692,6 @@ fn data_processing(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
     Some(false)
 }
 
-/// ldr, str, ldrb and strb.
 fn single_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
     let rn = (op >> 16) & 0xF;
     let rd = (op >> 12) & 0xF;
@@ -1892,10 +1704,8 @@ fn single_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
     if writeback && rn == 15 || register_offset && op & 0xF == 15 {
         return None;
     }
-    // ldr pc, [sp], 4 is a pop, any other load of pc a jump
     let pop = rn == 13 && !pre && up && !register_offset && op & 0xFFF == 4;
     let sign = if up { "add" } else { "sub" };
-    // a literal's address is known
     let literal = rn == 15 && !register_offset && pre;
     let base = if literal {
         let offset = op & 0xFFF;
@@ -1907,7 +1717,6 @@ fn single_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
     } else {
         format!("w{rn}")
     };
-    // no offset and no writeback, the base itself
     let plain = !register_offset && op & 0xFFF == 0 && !writeback;
     if register_offset {
         let m = format!("w{}", op & 0xF);
@@ -1933,7 +1742,6 @@ fn single_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
     let address = if pre && !plain { "w17" } else { base.as_str() };
     let suffix = if byte { "b" } else { "" };
     if load {
-        // straight into rd, which a writeback of the same register gives way to
         let into = if rd == 15 { "w22".to_owned() } else { format!("w{rd}") };
         emit!(out, "\tldr{suffix} {into}, [x20, {address}, uxtw]");
         if writeback && rn != rd {
@@ -1948,7 +1756,6 @@ fn single_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
             return Some(false);
         }
     } else {
-        // storing r15 stores the address plus 12
         let value = if rd == 15 {
             guest(out, w, "w16", a + 12);
             "w16".to_owned()
@@ -1963,7 +1770,6 @@ fn single_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool
     Some(true)
 }
 
-/// ldrh, strh, ldrsb, ldrsh, ldrd and strd.
 fn extra_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
     let rn = (op >> 16) & 0xF;
     let rd = (op >> 12) & 0xF;
@@ -1976,8 +1782,6 @@ fn extra_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
         return None;
     }
     let immediate = ((op >> 4) & 0xF0) | (op & 0xF);
-    // ldrd and strd at an offset added to the base, no writeback, as copy
-    // loops have them: one ldp or stp from the base's host address
     if pair && op & (1 << 22) != 0 && pre && !writeback && op & (1 << 23) != 0 && immediate.is_multiple_of(4) && immediate <= 252 {
         let base = if rn == 15 {
             guest(out, w, "w15", a + 8);
@@ -2014,7 +1818,6 @@ fn extra_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
     match (kind, load) {
         (1, true) | (2, true) | (3, true) => {
             let read = ["", "ldrh", "ldrsb", "ldrsh"][kind as usize];
-            // the loaded value wins over a writeback of the same register
             if writeback && rn == rd {
                 emit!(out, "\t{read} w16, [x20, {address}, uxtw]");
                 back(out);
@@ -2025,7 +1828,6 @@ fn extra_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
             }
         }
         (1, false) => {
-            // a halfword of r15 stores the address plus 8
             let value = if rd == 15 {
                 guest(out, w, "w16", a + 8);
                 "w16".to_owned()
@@ -2037,7 +1839,6 @@ fn extra_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
         }
         (2, false) => {
             emit!(out, "\tadd x22, x20, {address}, uxtw");
-            // the loaded words win over a writeback of either register
             if writeback && (rn == rd || rn == rd + 1) {
                 emit!(out, "\tldp w16, w23, [x22]");
                 back(out);
@@ -2057,7 +1858,6 @@ fn extra_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
     Some(true)
 }
 
-/// ldm and stm, w17 walking up from the lowest address, w23 the base after.
 fn block_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool> {
     let rn = (op >> 16) & 0xF;
     let pre = op & (1 << 24) != 0;
@@ -2071,10 +1871,6 @@ fn block_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
     let span = list.count_ones() * 4;
     let base = format!("w{rn}");
     let sign = if up { "add" } else { "sub" };
-    // the words in pairs from the lowest one's host address: the same but
-    // for a list running past the top of the guest's memory, which no code
-    // does. a base not in the list takes its new value first, which a push
-    // starts from
     let early = writeback && list & (1 << rn) == 0;
     if writeback && !early && !load {
         emit!(out, "\t{sign} w23, {base}, #{span}");
@@ -2131,7 +1927,6 @@ fn block_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
                     guest(out, w, "w16", a + 12);
                     "w16".to_owned()
                 } else if register == rn && writeback && list & ((1 << rn) - 1) != 0 {
-                    // the base when it is not the lowest register stores its new value
                     "w23".to_owned()
                 } else {
                     format!("w{register}")
@@ -2152,8 +1947,6 @@ fn block_transfer(out: &mut String, w: &Writer, a: u32, op: u32) -> Option<bool>
     Some(true)
 }
 
-/// a function's blocks, each as its assembly or None for one the C runs,
-/// with how many instructions it holds.
 fn blocks(program: &Program, w: &Writer, function: &Function) -> Vec<(u32, usize, Option<String>, bool)> {
     let instructions = &function.instructions;
     let mut blocks = Vec::new();
@@ -2168,9 +1961,6 @@ fn blocks(program: &Program, w: &Writer, function: &Function) -> Vec<(u32, usize
     blocks
 }
 
-/// a block's assembly: written once to see which singles it uses, then
-/// again with them kept in host registers when it works on no doubles and
-/// they fit, read at its start and written back on every way out.
 fn block(program: &Program, w: &Writer, instructions: &[u32], run: usize) -> Option<String> {
     *w.cache.borrow_mut() = None;
     w.used.borrow_mut().clear();
@@ -2179,14 +1969,11 @@ fn block(program: &Program, w: &Writer, instructions: &[u32], run: usize) -> Opt
     w.first_written.borrow_mut().clear();
     w.so_far.borrow_mut().clear();
     w.doubles.set(false);
-    // the cold code of a writing thrown away goes too
     let mark = w.cold.borrow().len();
     let Some(plain) = block_text(program, w, instructions, run) else {
         w.cold.borrow_mut().truncate(mark);
         return None;
     };
-    // the most used when they don't all fit, the rest left in memory, as
-    // are those used once, reading and writing them back costing more
     let mut used: Vec<(u32, usize)> = w.used.borrow().iter().filter(|&(_, &uses)| uses > 1).map(|(&single, &uses)| (single, uses)).collect();
     if used.is_empty() || w.doubles.get() {
         return Some(plain);
@@ -2221,15 +2008,12 @@ fn block_text(program: &Program, w: &Writer, instructions: &[u32], run: usize) -
             dispatch(&mut body, w);
         }
     }
-    // on into the next block, which reads its own
     if falls {
         w.spill(&mut body);
     }
     Some(body)
 }
 
-/// how many of the function's instructions are in blocks the translator
-/// takes, none when its entry's block isn't one.
 pub fn coverage(program: &Program, entry: u32, function: &Function, labels: &BTreeSet<u32>, functions: &BTreeMap<u32, String>, prefix: &str) -> usize {
     if function.mode != Mode::Arm {
         return 0;
@@ -2242,8 +2026,6 @@ pub fn coverage(program: &Program, entry: u32, function: &Function, labels: &BTr
     blocks.iter().filter(|(_, _, text, _)| text.is_some()).map(|(_, run, ..)| run).sum()
 }
 
-/// what keeps the translator off each block it doesn't take: the kind of
-/// its first instruction it can't, with how many instructions the block holds.
 pub fn refusals(program: &Program, entry: u32, function: &Function, labels: &BTreeSet<u32>, functions: &BTreeMap<u32, String>, prefix: &str) -> Vec<(&'static str, usize)> {
     if function.mode != Mode::Arm {
         return vec![("thumb", function.instructions.len())];
@@ -2261,7 +2043,6 @@ pub fn refusals(program: &Program, entry: u32, function: &Function, labels: &BTr
         .collect()
 }
 
-/// the kind of an instruction, for saying what the translator lacks.
 fn kind(op: u32) -> &'static str {
     if op >> 28 == 0xF {
         return "unconditional space";
@@ -2291,18 +2072,11 @@ fn kind(op: u32) -> &'static str {
     }
 }
 
-/// whether the function is worth translating: ARM code whose entry the
-/// translator takes, with half its instructions or more.
 pub fn worth(program: &Program, entry: u32, function: &Function, labels: &BTreeSet<u32>, functions: &BTreeMap<u32, String>, prefix: &str) -> bool {
     let translated = coverage(program, entry, function, labels, functions, prefix);
-    // short of the 1 MiB conditional branches reach to the stubs past the end
     translated > 0 && translated * 2 >= function.instructions.len() && function.instructions.len() <= 8_000
 }
 
-/// the function's assembly, entered at its entry as the C is, the C named
-/// c_name running it from anywhere else it doesn't take: the blocks it
-/// does take, by their start, which the host may come into it at, and
-/// whether it hands over to the C at a label of its own.
 pub fn write(out: &mut String, program: &Program, entry: u32, function: &Function, labels: &BTreeSet<u32>, functions: &BTreeMap<u32, String>, c_name: &str, prefix: &str) -> (Vec<u32>, bool) {
     let w = Writer::new(entry, labels, functions, c_name.to_owned(), prefix);
     let name = name(prefix, entry);
@@ -2313,16 +2087,10 @@ pub fn write(out: &mut String, program: &Program, entry: u32, function: &Functio
     emit!(out, "\t.p2align 4");
     let inner = format!("{prefix}b_{entry:08X}");
     if !w.relative {
-        // the function's other ways in, for the host to take it out by, see
-        // live.rs
         emit!(out, "\t.long {c_name} - .");
         emit!(out, "\t.long {inner} - .");
     }
     emit!(out, "{name}:");
-    // in at the entry, anywhere else translated through the blocks' tree,
-    // the rest the C's. a module's base, in w1 till then, goes in w27 once
-    // the caller's is saved, the guest's registers free till then, w16 the
-    // offset into it
     emit!(out, "\tldr w16, [x0, #{R15}]");
     emit!(out, "\tldrb w17, [x0, #{THUMB}]");
     if w.relative {
@@ -2346,8 +2114,6 @@ pub fn write(out: &mut String, program: &Program, entry: u32, function: &Functio
     emit!(out, "{inner}:");
     emit!(out, "\tpn_enter_inner");
     emit!(out, "\tb {}", w.block(entry));
-    // the way the code runs on falls through, what it seldom does in stubs
-    // past the end
     let (mut body, mut stubs) = (String::new(), String::new());
     let mut translated = Vec::new();
     for (start, run, text, vector) in blocks(program, &w, function) {
@@ -2356,7 +2122,6 @@ pub fn write(out: &mut String, program: &Program, entry: u32, function: &Functio
             Some(text) => {
                 translated.push(start);
                 let out_of_budget = w.local();
-                // a short vector is the C's
                 if vector {
                     let short = w.local();
                     emit!(body, "\tldr w16, [x25]");
@@ -2381,8 +2146,6 @@ pub fn write(out: &mut String, program: &Program, entry: u32, function: &Functio
             None => fallback(&mut body, &w, start),
         }
     }
-    // past the last instruction is wherever it goes on to, then what the
-    // code seldom does
     let mut tail = stubs;
     tail.push_str(&w.cold.borrow());
     emit!(tail, "{elsewhere}:");
@@ -2410,8 +2173,6 @@ pub fn write(out: &mut String, program: &Program, entry: u32, function: &Functio
         emit!(tail, "\tb pn_leave_sub");
     }
     if shared[1] {
-        // on at r15 as the context has it: in a block of this function
-        // straight, the registers read again
         let c = w.local();
         emit!(tail, "{}:", w.stub(1));
         emit!(tail, "\tldrb w17, [x19, #{THUMB}]");
@@ -2442,7 +2203,6 @@ pub fn write(out: &mut String, program: &Program, entry: u32, function: &Functio
         depth_back(&mut tail);
         emit!(tail, "\tb pn_leave_sub");
     }
-    // the others may have used it
     if w.shared.get()[4] {
         emit!(tail, "{}:", w.stub(4));
         tree(&mut tail, &w, &translated);
@@ -2452,7 +2212,6 @@ pub fn write(out: &mut String, program: &Program, entry: u32, function: &Functio
             emit!(tail, "\tret");
         }
     }
-    // tbz and tbnz reach 32 KiB: past that, round a b
     let near = instructions(&body) + instructions(&tail) < NEAR;
     for line in body.lines().chain(tail.lines()) {
         match line.strip_prefix(TEST_MARK) {
@@ -2472,8 +2231,6 @@ pub fn write(out: &mut String, program: &Program, entry: u32, function: &Functio
     (translated, w.needs_c.get())
 }
 
-/// a search for the block at the guest address in w16 among starts, in
-/// order, w17 scratch, the block's address in x15 or 0 as it returns.
 fn tree(out: &mut String, w: &Writer, starts: &[u32]) {
     let hit = |start: u32| format!(".Lh{:08X}_{start:08X}", w.entry);
     if starts.len() <= 3 {
@@ -2497,13 +2254,8 @@ fn tree(out: &mut String, w: &Writer, starts: &[u32]) {
     tree(out, w, &starts[middle + 1..]);
 }
 
-/// what write marks a tbz or tbnz with, for a branch it picks once it knows
-/// how far its label is.
 const TEST_MARK: &str = "#test ";
-/// instructions tbz reaches past, with room to spare.
 const NEAR: usize = 7000;
-/// about how many instructions assembly holds, the macros counted as their
-/// longest.
 fn instructions(text: &str) -> usize {
     text.lines()
         .filter(|line| (line.starts_with('\t') && !line.starts_with("\t.")) || line.starts_with(TEST_MARK))
@@ -2521,10 +2273,7 @@ mod tests {
 
     const BASE: u32 = 0x0010_0000;
     const CALLEE: u32 = BASE + 0x800;
-    /// a Thumb function: adds r0, 1, then bx lr.
     const THUMB_CALLEE: u32 = BASE + 0xC00;
-    /// where the harness loads a module, and where a module's copy of a
-    /// program starts in it.
     const MODULE_BASE: u32 = 0x0DA5_C000;
     const MODULE_OFFSET: u32 = 0xFA0;
 
@@ -2550,7 +2299,6 @@ mod tests {
 
     fn data_processing(r: &mut Random) -> u32 {
         let opcode = r.below(16);
-        // the compares without s are other instructions
         let s = if (8..=11).contains(&opcode) { 1 } else { r.below(2) };
         let rn = if r.below(16) == 0 { 15 } else { r.below(15) };
         let rd = r.below(11);
@@ -2560,14 +2308,11 @@ mod tests {
                 let rm = if r.below(16) == 0 { 15 } else { r.below(15) };
                 r.below(32) << 7 | r.below(4) << 5 | rm
             }
-            // shifts by a register
             _ => r.below(15) << 8 | r.below(4) << 5 | 1 << 4 | r.below(15),
         };
         r.condition() << 28 | opcode << 21 | s << 20 | rn << 16 | rd << 12 | operand
     }
 
-    /// data processing shifting by a register whose value is small, an odd
-    /// one the harness starts near 32, setting the flags most of the time.
     fn register_shifted(r: &mut Random) -> u32 {
         let opcode = [0, 1, 8, 9, 12, 13, 14, 15, 2, 4][r.below(10) as usize];
         let s = if (8..=11).contains(&opcode) || r.below(4) != 0 { 1 } else { 0 };
@@ -2588,7 +2333,6 @@ mod tests {
         let writeback = if pre == 1 { r.below(2) } else { 0 };
         let load = r.below(2);
         let kind = 1 + r.below(3);
-        // ldrd and strd want an even register below r14
         let rd = if kind >= 2 && load == 0 { 2 * r.below(5) } else { r.below(11) };
         let offset = if r.below(2) == 0 { 1 << 22 | (r.below(16) << 8) | r.below(16) } else { 11 };
         r.condition() << 28 | pre << 24 | r.below(2) << 23 | writeback << 21 | load << 20 | (12 + r.below(2)) << 16 | rd << 12 | 1 << 7 | kind << 5 | 1 << 4 | offset
@@ -2597,7 +2341,6 @@ mod tests {
     fn multiple(r: &mut Random) -> u32 {
         let load = r.below(2);
         let rn = 12 + r.below(2);
-        // loads stay off the bases, so that the addresses stay near
         let mut list = r.below(0x800) | if r.below(4) == 0 { 1 << 14 } else { 0 };
         if load == 0 && r.below(3) == 0 {
             list |= 1 << rn;
@@ -2608,14 +2351,11 @@ mod tests {
         r.condition() << 28 | 0b100 << 25 | r.below(2) << 24 | r.below(2) << 23 | r.below(2) << 21 | load << 20 | rn << 16 | list
     }
 
-    /// the media instructions the translator takes, and some it doesn't.
     fn media(r: &mut Random) -> u32 {
         let (rd, rm) = (r.below(11) << 12, r.below(11));
         let rn = if r.below(3) == 0 { 15 } else { r.below(11) };
         let cond = r.condition() << 28;
         let form = |op1: u32, op2: u32, middle: u32| cond | 0b011 << 25 | op1 << 20 | rn << 16 | rd | middle << 7 | op2 << 5 | 1 << 4 | rm;
-        // rm r10 or r11 in the dual multiplies and usad8, where vfp's
-        // coprocessor number would be
         let rm_ten = (10 + r.below(2)) << 1;
         match r.below(15) {
             12 => form([0b10000, 0b10100][r.below(2) as usize], r.below(4), rm_ten),
@@ -2645,10 +2385,6 @@ mod tests {
         }
     }
 
-    /// VFP instructions of every kind the translator takes, and vmsr, which
-    /// it doesn't and which can turn short vectors on.
-    /// doubles in quarters: how often it works on doubles, none in some
-    /// programs so that their blocks keep singles in registers.
     fn vfp(r: &mut Random, doubles: u32) -> u32 {
         let coprocessor = 10 + (r.below(4) < doubles) as u32;
         let cond = r.condition() << 28;
@@ -2683,19 +2419,13 @@ mod tests {
         }
     }
 
-    /// a function of random instructions at BASE calling one at CALLEE and
-    /// a Thumb one at THUMB_CALLEE.
     fn program(seed: u64) -> Vec<u32> {
         let mut r = Random(seed * 0x9E37_79B9 + 1);
         let count = 8 + r.below(40) as usize;
         let doubles = r.below(3);
         let mut main: Vec<u32> = Vec::with_capacity(count + 4);
-        // r10 at the callee, plus one for Thumb
         let at_callee = [0xE3A0_A601, 0xE28A_AB02];
         let at_thumb = [0xE3A0_A601, 0xE28A_AB03, 0xE38A_A001];
-        // a third of the program from one kind, so that the rare ones get
-        // dense somewhere: data processing, transfers, extra transfers,
-        // ldm and stm, multiplies, calls, clz and mrs, branches
         let focus = r.below(11) as usize;
         let (from, span) = [(0, 25), (40, 13), (53, 6), (59, 6), (80, 4), (86, 4), (84, 2), (65, 6), (30, 10), (25, 5), (100, 1)][focus];
         while main.len() < count {
@@ -2707,8 +2437,6 @@ mod tests {
                 r.condition() << 28 | 0b101 << 25 | (link as u32) << 24 | offset
             };
             let offset_to = |target: u32| (target.wrapping_sub(a + 8) >> 2) & 0x00FF_FFFF;
-            // mostly what the translator takes, now and then what the C
-            // runs, an svc, swp
             let roll = if r.below(10) < 3 { from + r.below(span) } else { r.below(100) };
             match roll {
                 0..=24 | 93..=99 => main.push(data_processing(&mut r)),
@@ -2727,7 +2455,6 @@ mod tests {
                     main.push(branch(&mut r, to, false));
                 }
                 73..=75 => main.push(r.condition() << 28 | 0x0B00_0000 | offset_to(CALLEE)),
-                // a tail call
                 76 => main.push(r.condition() << 28 | 0x0A00_0000 | offset_to(CALLEE)),
                 77 | 78 => main.push(r.condition() << 28 | 0x012F_FF1E),
                 79 => main.push(0xE1A0_F00E),
@@ -2757,11 +2484,9 @@ mod tests {
         main.push(0xE12F_FF1E);
         let mut words = main;
         words.resize(((CALLEE - BASE) / 4) as usize, 0xE1A0_0000);
-        // its VFP clobbering what a caller keeps in host registers
         for _ in 0..1 + r.below(6) {
             words.push(if r.below(3) == 0 { vfp(&mut r, doubles) } else { data_processing(&mut r) & !(0xF << 12) | r.below(4) << 12 });
         }
-        // now and then back to the instruction after the next, not the next
         if r.below(4) == 0 {
             words.push(0xE28E_E004);
         }
@@ -2772,10 +2497,11 @@ mod tests {
     }
 
     fn tool(name: &str) -> bool {
-        Command::new(name).arg("--version").output().is_ok_and(|output| output.status.success())
+        let found = Command::new(name).arg("--version").output().is_ok_and(|output| output.status.success());
+        assert!(found || std::env::var_os("ZAKURO_TESTS_SKIP_NOTHING").is_none(), "no {name} here");
+        found
     }
 
-    /// the files built with the harness for qemu, its digests per trial.
     fn run(dir: &std::path::Path, files: &[(String, String)], trials: u32, entry: u32) -> String {
         std::fs::create_dir_all(dir).unwrap();
         let mut sources = vec![dir.join("harness.c")];
@@ -2801,7 +2527,6 @@ mod tests {
         String::from_utf8(ran.stdout).unwrap()
     }
 
-    /// mov rd, #value, value one an ARM immediate can hold.
     fn move_immediate(rd: u32, value: u32) -> u32 {
         let rotate = (0..16).find(|&rotate| value.rotate_left(2 * rotate) < 256).expect("an immediate");
         0xE3A0_0000 | rd << 12 | rotate << 8 | value.rotate_left(2 * rotate)
@@ -2815,7 +2540,6 @@ mod tests {
         };
         let analysis = discover::analyze(&program);
         let units = [Unit { module: None, program: &program, analysis: &analysis }];
-        // tests at once with the same seed each a folder of their own
         static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let run_number = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("a64-fixed-{}-{seed}-{run_number}", std::process::id()));
@@ -2829,9 +2553,6 @@ mod tests {
         }
     }
 
-    /// the dual multiplies and usad8 with rm r10 or r11, where vfp would
-    /// read its coprocessor number, in a block of their own between two the
-    /// translator takes
     #[test]
     #[ignore = "needs aarch64-linux-gnu-gcc and qemu-aarch64-static, run with --ignored"]
     fn dual_multiplies_with_rm_r10_or_r11_are_not_taken_for_vfp() {
@@ -2839,17 +2560,12 @@ mod tests {
             return;
         }
         alike(7, &[
-            // mov r3, #1; mov r4, #2; mov r5, #3; mov r6, #4; mov r10, #5; mov r11, #7; b next
             0xE3A0_3001, 0xE3A0_4002, 0xE3A0_5003, 0xE3A0_6004, 0xE3A0_A005, 0xE3A0_B007, 0xEAFF_FFFF,
-            // smmul r0, r1, r10; smlad r0, r1, r10, r2; usad8 r0, r1, r11; b next
             0xE750_FA11, 0xE700_2A11, 0xE780_FB11, 0xEAFF_FFFF,
-            // add r7, r3, r4; bx lr
             0xE083_7004, 0xE12F_FF1E,
         ]);
     }
 
-    /// every shift by a register through the amounts where they change how
-    /// they go, the value, flags and carry stored for each.
     #[test]
     #[ignore = "needs aarch64-linux-gnu-gcc and qemu-aarch64-static, run with --ignored"]
     fn shifts_by_a_register_run_as_the_c_does() {
@@ -2860,9 +2576,7 @@ mod tests {
         for kind in 0..4 {
             for amount in [0, 1, 7, 31, 32, 33, 63, 64, 255, 256, 288] {
                 words.push(move_immediate(1, amount));
-                // movs r2, r0, kind r1; mrs r4, cpsr; add r5, r3, r0, kind r1
                 words.extend([0xE1B0_2110 | kind << 5, 0xE10F_4000, 0xE083_5110 | kind << 5]);
-                // str r2, [r12], 4; str r4, [r12], 4; str r5, [r12], 4
                 words.extend([0xE48C_2004, 0xE48C_4004, 0xE48C_5004]);
             }
         }
@@ -2876,10 +2590,6 @@ mod tests {
         if !tool("aarch64-linux-gnu-gcc") || !tool("qemu-aarch64-static") {
             return;
         }
-        // main calls jumper with r3 at one function or another, which adds
-        // one and jumps through r3, and local, which jumps through r3 to a
-        // label of its own; b and c add and return, called straight once
-        // so the analysis knows them
         enum Word {
             Plain(u32),
             Call(&'static str),
@@ -2901,7 +2611,6 @@ mod tests {
             ("jumper", vec![Plain(0xE280_0001), Plain(0xE12F_FF13)]),
             ("b", vec![Plain(0xE280_000A), Plain(0xE12F_FF1E)]),
             ("c", vec![Plain(0xE280_0064), Plain(0xE12F_FF1E)]),
-            // add r3, pc, #4; bx r3; add r0, r0, #7, skipped; add r0, r0, #3; bx lr
             ("local", vec![Plain(0xE28F_3004), Plain(0xE12F_FF13), Plain(0xE280_0007), Plain(0xE280_0003), Plain(0xE12F_FF1E)]),
         ];
         let mut at = BTreeMap::new();
@@ -2917,7 +2626,6 @@ mod tests {
                 words.push(match word {
                     Plain(op) => *op,
                     Call(name) => 0xEB00_0000 | (at[name].wrapping_sub(here + 2) & 0x00FF_FFFF),
-                    // add r3, pc, #bytes
                     Address(name) => {
                         let bytes = (at[name] - here - 2) * 4;
                         assert!(bytes < 256);
@@ -2935,15 +2643,12 @@ mod tests {
         if !tool("aarch64-linux-gnu-gcc") || !tool("qemu-aarch64-static") {
             return;
         }
-        // a register set a byte at a time, mov then three orrs
         let load = |rd: u32, value: u32| (0..4u32).map(move |k| (if k == 0 { 0xE3A0_0000 } else { 0xE380_0000 | rd << 16 }) | rd << 12 | ((16 - 4 * k) % 16) << 8 | (value >> (8 * k)) & 0xFF);
         let mut words = Vec::new();
         for (a, b, lo, hi) in [(0x7FFF_8000u32, 0x8000_7FFFu32, 0xFFFF_FFF0u32, 0x7FFF_FFFFu32), (0xFFFF_FFFF, 0x0001_0001, 0, 0), (0x1234_5678, 0x9ABC_DEF0, 0x8000_0000, 0xFFFF_FFFF), (0, 0x8000_8000, 5, 1)] {
             for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 words.extend(load(0, a).chain(load(1, b)).chain(load(2, lo)).chain(load(3, hi)));
-                // smulxy r4, r0, r1; smulwy r5, r0, r1; smlalxy r2, r3, r0, r1
                 words.extend([0xE164_0180 | y << 6 | x << 5, 0xE125_01A0 | y << 6, 0xE143_2180 | y << 6 | x << 5]);
-                // str r4, r5, r2 and r3 at r12, 4 apiece
                 words.extend([0xE48C_4004, 0xE48C_5004, 0xE48C_2004, 0xE48C_3004]);
             }
         }
@@ -2951,8 +2656,6 @@ mod tests {
         alike(0, &words);
     }
 
-    /// VFP loads and stores of every shape, doubles and singles, up and
-    /// down, with and without writeback.
     #[test]
     #[ignore = "needs aarch64-linux-gnu-gcc and qemu-aarch64-static, run with --ignored"]
     fn vfp_transfers_run_as_the_c_does() {
@@ -2960,21 +2663,19 @@ mod tests {
             return;
         }
         alike(2, &[
-            0xED2D_8B06, // vpush {d8-d10}
-            0xED9C_0B02, // vldr d0, [r12, #8]
-            0xED1C_1B04, // vldr d1, [r12, #-16]
-            0xECAC_0B04, // vstmia r12!, {d0-d1}
-            0xEC9D_0A04, // vldmia r13, {s0-s3}
-            0xED4C_0A01, // vstr s1, [r12, #-4]
-            0xEE30_2B01, // vadd.f64 d2, d0, d1, so the block keeps nothing in registers
-            0xED8C_2B03, // vstr d2, [r12, #12]
-            0xECBD_8B06, // vpop {d8-d10}
+            0xED2D_8B06,
+            0xED9C_0B02,
+            0xED1C_1B04,
+            0xECAC_0B04,
+            0xEC9D_0A04,
+            0xED4C_0A01,
+            0xEE30_2B01,
+            0xED8C_2B03,
+            0xECBD_8B06,
             0xE12F_FF1E,
         ]);
     }
 
-    /// a block on singles alone, all kept in host registers: moves, sign
-    /// changes, square roots, the multiply-accumulates and a comparison.
     #[test]
     #[ignore = "needs aarch64-linux-gnu-gcc and qemu-aarch64-static, run with --ignored"]
     fn cached_singles_run_as_the_c_does() {
@@ -2982,30 +2683,26 @@ mod tests {
             return;
         }
         alike(3, &[
-            // from the registers, whose values change from trial to trial
-            0xEE00_0A10, // vmov s0, r0
-            0xEE00_2A90, // vmov s1, r2
-            0xEE01_4A10, // vmov s2, r4
-            0xEE01_6A90, // vmov s3, r6
-            0xEEB0_2AC0, // vabs.f32 s4, s0
-            0xEEF1_2A60, // vneg.f32 s5, s1
-            0xEEB0_3A41, // vmov.f32 s6, s2
-            0xEEF1_3AE1, // vsqrt.f32 s7, s3
-            0xEE00_4A20, // vmla.f32 s8, s0, s1
-            0xEE51_4A21, // vnmls.f32 s9, s2, s3
-            0xEE10_5A41, // vnmla.f32 s10, s0, s2
-            0xEEB4_2A62, // vcmp.f32 s4, s5
-            0xEEF1_FA10, // vmrs APSR_nzcv, fpscr
-            0xC3A0_0001, // movgt r0, #1
-            0xEC8C_2A07, // vstmia r12, {s4-s10}
-            0xE58C_0040, // str r0, [r12, #64]
+            0xEE00_0A10,
+            0xEE00_2A90,
+            0xEE01_4A10,
+            0xEE01_6A90,
+            0xEEB0_2AC0,
+            0xEEF1_2A60,
+            0xEEB0_3A41,
+            0xEEF1_3AE1,
+            0xEE00_4A20,
+            0xEE51_4A21,
+            0xEE10_5A41,
+            0xEEB4_2A62,
+            0xEEF1_FA10,
+            0xC3A0_0001,
+            0xEC8C_2A07,
+            0xE58C_0040,
             0xE12F_FF1E,
         ]);
     }
 
-    /// a single written before anything reads it, which the block doesn't
-    /// read at its start, and a way out before it is: what leaves there
-    /// writes back only what it has.
     #[test]
     #[ignore = "needs aarch64-linux-gnu-gcc and qemu-aarch64-static, run with --ignored"]
     fn singles_written_first_run_as_the_c_does() {
@@ -3013,18 +2710,17 @@ mod tests {
             return;
         }
         alike(6, &[
-            0xEE00_2A90, // vmov s1, r2
-            0xE351_0014, // cmp r1, #20
-            0xCA00_0002, // bgt 1f
-            0xEE00_0A10, // vmov s0, r0
-            0xEE30_0A20, // vadd.f32 s0, s0, s1
-            0xED8C_0A00, // vstr s0, [r12]
-            0xEC8C_0A02, // 1: vstmia r12, {s0-s1}
+            0xEE00_2A90,
+            0xE351_0014,
+            0xCA00_0002,
+            0xEE00_0A10,
+            0xEE30_0A20,
+            0xED8C_0A00,
+            0xEC8C_0A02,
             0xE12F_FF1E,
         ]);
     }
 
-    /// loads from pc, after it and before.
     #[test]
     #[ignore = "needs aarch64-linux-gnu-gcc and qemu-aarch64-static, run with --ignored"]
     fn literals_run_as_the_c_does() {
@@ -3032,20 +2728,18 @@ mod tests {
             return;
         }
         alike(7, &[
-            0xE59F_0004, // ldr r0, [pc, #4]
-            0xE51F_1008, // ldr r1, [pc, #-8]
-            0xE5DF_2003, // ldrb r2, [pc, #3]
-            0xED9F_0A02, // vldr s0, [pc, #8]
-            0xED5F_0A01, // vldr s1, [pc, #-4]
-            0xE88C_0007, // stm r12, {r0-r2}
-            0xED8C_0A04, // vstr s0, [r12, #16]
-            0xEDCC_0A05, // vstr s1, [r12, #20]
+            0xE59F_0004,
+            0xE51F_1008,
+            0xE5DF_2003,
+            0xED9F_0A02,
+            0xED5F_0A01,
+            0xE88C_0007,
+            0xED8C_0A04,
+            0xEDCC_0A05,
             0xE12F_FF1E,
         ]);
     }
 
-    /// a call to the C coming back past the next instruction, to a label of
-    /// the caller.
     #[test]
     #[ignore = "needs aarch64-linux-gnu-gcc and qemu-aarch64-static, run with --ignored"]
     fn returns_elsewhere_run_as_the_c_does() {
@@ -3053,47 +2747,42 @@ mod tests {
             return;
         }
         let mut words = vec![
-            0xE352_0000, // cmp r2, #0
-            0x0A00_0001, // beq 1f
+            0xE352_0000,
+            0x0A00_0001,
             0xEB00_0000 | ((CALLEE.wrapping_sub(BASE + 8 + 8) >> 2) & 0x00FF_FFFF),
-            0xE280_0001, // add r0, r0, #1, which the return passes over
-            0xE281_1001, // 1: add r1, r1, #1
+            0xE280_0001,
+            0xE281_1001,
             0xE12F_FF1E,
         ];
         words.resize(((CALLEE - BASE) / 4) as usize, 0xE1A0_0000);
-        // swp r3, r4, [r12], which keeps it C; add lr, lr, #4; bx lr
         words.extend([0xE10C_3094, 0xE28E_E004, 0xE12F_FF1E]);
         alike(8, &words);
     }
 
-    /// a switch through a table of addresses, into each of its cases.
     #[test]
     #[ignore = "needs aarch64-linux-gnu-gcc and qemu-aarch64-static, run with --ignored"]
     fn jump_tables_run_as_the_c_does() {
         if !tool("aarch64-linux-gnu-gcc") || !tool("qemu-aarch64-static") {
             return;
         }
-        // the table where the code reads it, which the harness's memory
-        // doesn't hold, then the same in the text for the analysis
         let case = |i: u32| BASE + 0x40 + 8 * i;
         let end = BASE + 0x60;
         let mut words = vec![
-            0xE200_0003, // and r0, r0, #3
-            0xE28F_2024, // add r2, pc, #0x24: the table
-            0xE28F_3030, // add r3, pc, #0x30: the first case
-            0xE582_3000, // str r3, [r2]
-            0xE283_3008, // add r3, r3, #8
-            0xE582_3004, // str r3, [r2, #4]
+            0xE200_0003,
+            0xE28F_2024,
+            0xE28F_3030,
+            0xE582_3000,
             0xE283_3008,
-            0xE582_3008, // str r3, [r2, #8]
+            0xE582_3004,
             0xE283_3008,
-            0xE582_300C, // str r3, [r2, #12]
-            0xE79F_F100, // ldr pc, [pc, r0, lsl #2]
-            0xE1A0_0000, // nop
+            0xE582_3008,
+            0xE283_3008,
+            0xE582_300C,
+            0xE79F_F100,
+            0xE1A0_0000,
             case(0), case(1), case(2), case(3),
         ];
         for i in 0..4 {
-            // add r1, r1, #i + 1; b end
             words.push(0xE281_1001 + i);
             words.push(0xEA00_0000 | ((end.wrapping_sub(case(i) + 4 + 8) >> 2) & 0x00FF_FFFF));
         }
@@ -3101,8 +2790,6 @@ mod tests {
         alike(5, &words);
     }
 
-    /// more singles than host registers: the most used kept, the rest in
-    /// memory.
     #[test]
     #[ignore = "needs aarch64-linux-gnu-gcc and qemu-aarch64-static, run with --ignored"]
     fn some_singles_kept_run_as_the_c_does() {
@@ -3110,18 +2797,15 @@ mod tests {
             return;
         }
         alike(4, &[
-            0xEC9D_0A18, // vldmia r13, {s0-s23}
-            0xEE00_2A90, // vmov s1, r2
-            0xEE3B_0A2B, // vadd.f32 s0, s22, s23
-            0xEE70_BA20, // vadd.f32 s23, s0, s1
-            0xEC8C_0A18, // vstmia r12, {s0-s23}
+            0xEC9D_0A18,
+            0xEE00_2A90,
+            0xEE3B_0A2B,
+            0xEE70_BA20,
+            0xEC8C_0A18,
             0xE12F_FF1E,
         ]);
     }
 
-    /// singles a block keeps in host registers, then a call and a tail call
-    /// to a function using the same host registers for its own: what the
-    /// callee leaves in memory stays.
     #[test]
     #[ignore = "needs aarch64-linux-gnu-gcc and qemu-aarch64-static, run with --ignored"]
     fn singles_kept_across_calls_run_as_the_c_does() {
@@ -3129,17 +2813,12 @@ mod tests {
             return;
         }
         let b = |at: u32, link: bool| 0xEA00_0000 | (link as u32) << 24 | ((CALLEE.wrapping_sub(BASE + 4 * at + 8) >> 2) & 0x00FF_FFFF);
-        // vadd.f32 s0, s1, s2; bl CALLEE; vadd.f32 s0, s0, s1; b CALLEE
         let mut words = vec![0xEE30_0A81, b(1, true), 0xEE30_0A20, b(3, false)];
         words.resize(((CALLEE - BASE) / 4) as usize, 0xE1A0_0000);
-        // vadd.f32 s7, s5, s6; bx lr: s5 where the caller keeps s0
         words.extend([0xEE72_3A83, 0xE12F_FF1E]);
         alike(1, &words);
     }
 
-    /// random programs, each built as C alone and as C with assembly, run
-    /// from the same random contexts: everything they leave the same.
-    /// A64_FUZZ=programs sets how many.
     #[test]
     #[ignore = "needs aarch64-linux-gnu-gcc and qemu-aarch64-static, run with --ignored"]
     fn the_assembly_runs_as_the_c_does() {
@@ -3159,9 +2838,6 @@ mod tests {
             };
             let program = at(BASE);
             let analysis = discover::analyze(&program);
-            // every third one a module too, run from there: its code moves,
-            // at offsets on both sides of 4096 apart from where it's loaded,
-            // and jumps through r10 go to the executable's copy
             let moved = at(MODULE_OFFSET);
             let moved_analysis = discover::analyze(&moved);
             let module = seed % 3 == 2;

@@ -7,7 +7,6 @@
    EEF40AC0 EEF1FA10 ECBD8B06 33A00001 23A00000 E12FFF1E */
 #include "overrides.h"
 
-/* a result as the guest's vfp leaves it, as vfp_set_s */
 static inline float result(uint32_t fpscr, float value) {
     union { float f; uint32_t u; } v = {value};
     if (!RECOMP_HARDWARE_FLOAT && (fpscr & FPSCR_FZ) && !(v.u & 0x7F800000u) && (v.u & 0x007FFFFFu)) v.u &= 0x80000000u;
@@ -25,12 +24,6 @@ static inline uint32_t bits(float value) {
     return v.u;
 }
 
-/* whether a circle reaches past a triangle's longest side on the ground
-   (unused, point, three corners with the third on the stack, s0 the
-   radius), op for op as the original, its constants read from its literal
-   pool past its words, rounded and flushed as each is, leaving its
-   registers and fpscr flags as it does. in short vector mode its ops on
-   the upper registers work on more, so that goes to the original */
 RECOMP_OVERRIDE(ADDRESS) {
     uint32_t fpscr = *ctx->fpscr, c = mem_read32(ctx, ctx->r[13]);
     if (UNLIKELY(fpscr & FPSCR_LEN)) {

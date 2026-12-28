@@ -1,23 +1,3 @@
-//! Pocket Native: a recompiled Nintendo 3DS game on a handheld without a
-//! window system, an R36S under ArkOS: the screens on the panel through KMS,
-//! the buttons from evdev, the sound through ALSA.
-//!
-//! ZAKURO_KMS=1 ZAKURO_ROOT="Pocket Native" ZAKURO_RECOMPILED=title.so pocket-native <rom>
-//!
-//! ZAKURO_ROOT is the folder whose layout recompiler/abi/src/folders.rs
-//! gives, the current one where it isn't set: the game's saves in
-//! saves/<title id> unless ZAKURO_DATA names another folder, its mods,
-//! cheats and texture pack, the amiibo and the filters.
-//!
-//! A tap of FN opens the menu and a tap of L2 swaps the screens; button
-//! combinations are off (see input::combos). The right stick moves the touch cursor and R2 touches, or tilts
-//! the console with L2 held, and R3 makes it the C-stick with L2 and R2 as
-//! ZL and ZR, and back. Reset in the menu exits with 3, for the
-//! launcher to start the game again.
-//!
-//! pocket-native --probe <rom> [frames] tries a game as fast as it runs and
-//! writes a report of how it went, see probe.rs.
-
 mod amiibo;
 mod busy;
 mod cheats;
@@ -26,6 +6,7 @@ mod download_play;
 mod filters;
 mod font;
 mod hint;
+pub mod host;
 pub mod input;
 mod keyboard;
 mod layout;
@@ -41,11 +22,14 @@ mod sound;
 mod tier;
 mod touch;
 
+pub use settings::asks_to_prepare_from_game;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use zakuro_common::display_lock::{DisplayLock, LockInput, LockStep};
 use zakuro_core::folders::Folders;
 use zakuro_core::services::hid::{parse_input_script, scripted_input, InputState};
 use zakuro_core::{loader, Config, FrameOutcome, System};
@@ -57,21 +41,14 @@ use crate::menu::{Action, Menu, Status};
 use crate::profile::Profile;
 use crate::settings::{Advanced, Cursor, Dpad, GameSettings, Layout, Power, RightStick, RoomMode, Rotation, Settings, Widescreen};
 
-/// the exit code that asks the launcher to start the game again.
 const RESET: i32 = 3;
-/// Download Play started a child, which its folder's next names.
 const NEXT: i32 = 4;
 
-/// Download Play, which has local wireless on for itself.
 const DOWNLOAD_PLAY_NAME: &str = "Download Play";
 static DOWNLOAD_PLAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const PANEL: (u32, u32) = (640, 480);
-/// frames drawn a quarter step smaller before the set resolution is tried again.
 const SMALLER_FRAMES: u64 = 1800;
 
-/// takes up the game's options: the draws they leave out, on top of
-/// ZAKURO_DROP_DRAWS, the bottom screen's rate and skipping, and the right
-/// eye's.
 fn apply_options(system: &mut System, game: &GameSettings, profile: &Profile, base: &str) {
     let mut rules = vec![base.to_owned()];
     let mut full_rate = false;
@@ -89,8 +66,6 @@ fn apply_options(system: &mut System, game: &GameSettings, profile: &Profile, ba
     system.set_skip_right_eye(advanced.skip_right_eye);
 }
 
-/// Tailscale's devices that are on, every 15 s while local wireless is, for
-/// hellos to find the ones playing over it; the watch ends without Tailscale.
 fn watch_tailnet(on: bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static ON: AtomicBool = AtomicBool::new(false);
@@ -109,8 +84,6 @@ fn watch_tailnet(on: bool) {
     }
 }
 
-/// the addresses of the Tailscale devices that are on, none when Tailscale
-/// isn't installed.
 fn tailnet() -> Option<Vec<std::net::IpAddr>> {
     let mut command = std::process::Command::new("tailscale");
     command.args(["status", "--json"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -122,11 +95,6 @@ fn tailnet() -> Option<Vec<std::net::IpAddr>> {
     Some(online.flat_map(|peer| peer["TailscaleIPs"].as_array().cloned().unwrap_or_default()).filter_map(|ip| ip.as_str()?.parse().ok()).collect())
 }
 
-/// local wireless from the settings, ZAKURO_WIRELESS=0 or 1 over them, and
-/// ZAKURO_WIRELESS_PORT and ZAKURO_WIRELESS_PEERS for tests, ZAKURO_ROOM
-/// (an address to join), ZAKURO_ROOM_HOST (a port to open one on) and
-/// ZAKURO_ROOM_PASSWORD for a room. the device's address is made once and
-/// kept with the settings.
 fn wireless(settings: &mut Settings, path: &std::path::Path, game: &str, title: u64) -> Option<zakuro_core::wireless::Settings> {
     let on = std::env::var("ZAKURO_WIRELESS").map_or(settings.local_wireless, |value| value != "0") || DOWNLOAD_PLAY.load(std::sync::atomic::Ordering::Relaxed);
     if let Some(wireless) = WIRELESS.get() {
@@ -149,7 +117,6 @@ fn wireless(settings: &mut Settings, path: &std::path::Path, game: &str, title: 
         wireless.port = port;
     }
     wireless.parse_peers(&settings.wireless_peers.join(","));
-    // a favorite found again where it was last, on a VPN too
     wireless.parse_peers(&settings.favorites.iter().map(|player| player.address.as_str()).collect::<Vec<_>>().join(","));
     wireless.parse_peers(&std::env::var("ZAKURO_WIRELESS_PEERS").unwrap_or_default());
     wireless.title = title;
@@ -166,8 +133,6 @@ fn wireless(settings: &mut Settings, path: &std::path::Path, game: &str, title: 
     Some(wireless)
 }
 
-/// a .3ds/.cci image's title id from its header, 0 for anything else.
-/// the game's name, its profile's, else its title ID.
 fn game_name(profile: &profile::Profile, title_id: u64) -> String {
     if profile.name.is_empty() { format!("{title_id:016X}") } else { profile.name.clone() }
 }
@@ -181,9 +146,9 @@ fn title_id_of(path: &str) -> u64 {
     u64::from_le_bytes(header[0x108..0x110].try_into().unwrap())
 }
 
-/// POCKET_NATIVE_POWER names a program the launcher gives for the system's
-/// CPU and GPU speeds, run with saver, balanced or performance.
-fn apply_power(power: Power) {
+fn apply_power(power: Power, game_threads_first: bool) {
+    zakuro_core::cores::allow(game_threads_first && power != Power::Saver);
+    zakuro_gpu::few_compilers_in_play(game_threads_first);
     let Some(program) = std::env::var_os("POCKET_NATIVE_POWER") else { return };
     let mode = match power {
         Power::Saver => "saver",
@@ -195,13 +160,9 @@ fn apply_power(power: Power) {
     }
 }
 
-/// what the player is told when the code mods on aren't those the game
-/// was built with.
 const MODS_NOTE: &str = if cfg!(target_os = "android") { "Code mods changed, rebuild the game" } else { "Code mods changed, rebuild on the PC" };
 const LEFT_OUT_NOTE: &str = "A code mod was left out, see log.txt";
 
-/// runs the frontend with the program's arguments, the ROM first, or
-/// --probe, the ROM and frames. Ends the process when the game is done.
 pub fn run(mut args: Vec<String>) {
     let probing = args.first().is_some_and(|arg| arg == "--probe");
     if probing {
@@ -210,9 +171,6 @@ pub fn run(mut args: Vec<String>) {
         crash::watch(None);
     } else {
         let mut logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
-        // POCKET_NATIVE_LOG=file logs there in place of standard error, which
-        // goes nowhere in an Android app
-        // the last run's kept beside it, a crash's lines not lost to a restart
         let file = std::env::var_os("POCKET_NATIVE_LOG").and_then(|path| {
             let path = std::path::PathBuf::from(path);
             let _ = std::fs::rename(&path, path.with_extension("prev.txt"));
@@ -224,7 +182,6 @@ pub fn run(mut args: Vec<String>) {
         }
         logger.init();
         crash::watch(crash_log);
-        // a note from a program around the frontend, which has no log of its own
         if let Ok(note) = std::env::var("POCKET_NATIVE_NOTE") {
             log::info!("{note}");
         }
@@ -233,20 +190,15 @@ pub fn run(mut args: Vec<String>) {
         eprintln!("usage: pocket-native <rom>, or pocket-native --probe <rom> [frames]");
         std::process::exit(2);
     };
-    // Download Play's folder in place of a game, the children it can start in it
     let download_play = std::path::Path::new(&path).is_dir();
     let folders = Folders::from_env().unwrap_or_else(|| Folders::new("."));
-    // the game's id as its folders go by it
     let id = if download_play { zakuro_core::folders::DOWNLOAD_PLAY.to_owned() } else { zakuro_core::folders::id(title_id_of(&path)) };
     let data = std::env::var_os("ZAKURO_DATA").map_or_else(|| folders.saves(&id), PathBuf::from);
-    // a child Download Play started, where its host is
     let rebooted: Option<[u8; 16]> = std::fs::read(data.join("wireless-reboot")).ok().and_then(|info| info.try_into().ok());
     let _ = std::fs::remove_file(data.join("wireless-reboot"));
     DOWNLOAD_PLAY.store(download_play || rebooted.is_some(), std::sync::atomic::Ordering::Relaxed);
     let game_path = data.join("settings.toml");
     let mut game: GameSettings = settings::load(&game_path);
-    // a game made only for Europe or Australia starts on a console of its own
-    // region, one only for Korea, China or Taiwan in its language too
     let told = settings::told(&game_path);
     layout::set_flat(game.flat == Some(true));
     if let (false, Some(regions)) = (told.1, loader::region_lockout(&path)) {
@@ -270,13 +222,11 @@ pub fn run(mut args: Vec<String>) {
     let profile = profile::find(&profile::titles_dir(), title_id_of(&path)).unwrap_or_default();
     let advanced = Advanced::of(&game, &profile);
     advanced.export();
+    let from_scan = settings::prepare_from_scan();
     let config_dir = settings::config_dir();
     let settings_path = config_dir.join("settings.toml");
     let mut settings: Settings = settings::load(&settings_path);
     settings.upgrade();
-    // what draws, once GL names the GPU, Vulkan marked as it starts so that
-    // a crash shows at the next start, which draws with OpenGL ES, a player's
-    // own choice of Vulkan turned back too for the game to start at all
     if settings::crashed() == settings::Crashed::LastTime {
         log::warn!("Vulkan crashed last time, OpenGL ES by default from now on");
         if settings.renderer == Some(settings::Renderer::Vulkan) {
@@ -294,16 +244,13 @@ pub fn run(mut args: Vec<String>) {
         }
         vulkan
     });
-    // the old default, which games put in every name field
     if settings.name == "Zakuro" {
         settings.name = "Player".into();
     }
     settings.show_screens_of(&mut game);
-    // on any display, the programs the start prepares made able to widen
     if settings.widescreen == Widescreen::On {
         zakuro_gpu::may_widen();
     }
-    // the menu's rotation over ZAKURO_PANEL_ROTATE, before the panel starts
     let rotate = match settings.rotation {
         Rotation::Auto => None,
         Rotation::Clockwise => Some("90"),
@@ -314,7 +261,6 @@ pub fn run(mut args: Vec<String>) {
     if let Some(rotate) = rotate {
         std::env::set_var("ZAKURO_PANEL_ROTATE", rotate);
     }
-    // the mods that are on, laid over the game's RomFS
     let mods = mods::Mods::load(&folders, title_id_of(&path));
     let (romfs_mods, exheader) = (mods.romfs(), zakuro_core::mods::exheader(&folders, title_id_of(&path)));
     mods::set(mods);
@@ -329,17 +275,13 @@ pub fn run(mut args: Vec<String>) {
         region: game.region,
         user_name: settings.name.clone(),
         new3ds: advanced.new3ds,
-        // ZAKURO_RESOLUTION=2.5 over the menu's, for trying one
         resolution: std::env::var("ZAKURO_RESOLUTION").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.resolution),
-        // ZAKURO_CLOCK=milliseconds since 1900 starts the clock there, as boot
-        // takes it, so that a scripted run meets the same encounters
         clock: std::env::var("ZAKURO_CLOCK").ok().and_then(|v| v.parse().ok()),
         play_coins: settings.play_coins.unwrap_or(zakuro_core::services::fs::FIRST_PLAY_COINS),
         wireless: wireless(&mut settings, &settings_path, &if download_play { DOWNLOAD_PLAY_NAME.to_owned() } else { game_name(&profile, title_id_of(&path)) }, title_id_of(&path)),
         identity: settings.wireless_mac.as_deref().and_then(zakuro_core::wireless::parse_mac),
         ..Config::default()
     };
-    // the play coins every game shares once the menu set them
     match settings.play_coins {
         Some(coins) => zakuro_core::services::fs::set_play_coins(&data, coins),
         None => menu::set_play_coins(zakuro_core::services::fs::play_coins(&data)),
@@ -352,13 +294,12 @@ pub fn run(mut args: Vec<String>) {
             Err(error) => {
                 eprintln!("failed to load {path}: {error}");
                 log::error!("failed to load {path}: {error}");
-                // code of another version: the app says so and offers a build
                 if error.to_string().contains("another version") {
                     if let Some(before) = BEFORE_EXIT.get() {
                         before(STALE_CODE);
                     }
                 }
-                std::process::exit(1);
+                exit_without_destructors(1);
             }
         }
     };
@@ -367,8 +308,6 @@ pub fn run(mut args: Vec<String>) {
         system.services.apt.wireless_reboot = info;
     }
 
-    // a Citra or Azahar texture pack in textures/<title id>, what the pack
-    // puts in load/textures/<title id>/
     let pack_dir = folders.textures(&id);
     let mut pack_note = None;
     if let Some(pack) = zakuro_gpu::pack::Pack::open(&pack_dir) {
@@ -391,12 +330,10 @@ pub fn run(mut args: Vec<String>) {
     let mut probe = probing.then(|| probe::Probe::new(title_id, args.get(1).and_then(|frames| frames.parse().ok()).unwrap_or(3600)));
     let looks = std::env::var_os("ZAKURO_PROBE_LOOKS").is_some();
     if probe.is_none() {
-        apply_power(game.power(&settings));
+        apply_power(game.power(&settings), settings.game_threads_first);
     }
 
     let mut read_ahead = readahead::ReadAhead::start(&path, &data, advanced.read_ahead);
-    // the buttons from a program around the frontend, an Android activity's
-    // events, or else from evdev
     let pad = match input::shared() {
         Some(pad) => pad,
         None => {
@@ -415,7 +352,6 @@ pub fn run(mut args: Vec<String>) {
     };
     let (sound, samples) = mpsc::channel();
     sound::play(samples);
-    // cheats/<title id>.txt, as Citra and Azahar keep them
     let code = system.title.as_ref().map_or(0..0, |title| title.exheader.text.address..title.exheader.text.address + title.exheader.text.num_pages * 0x1000);
     let (mut cheats, switched) = cheats::Cheats::load(&folders, &data, title_id, code, &mut game.cheats);
     if switched {
@@ -440,9 +376,6 @@ pub fn run(mut args: Vec<String>) {
         let built = (0..cheats.list.len()).filter(|&index| cheats.builds_code(index)).count();
         log::info!("{} cheats in {}, {on} on, {built} patching the game's code in its build, {code} writing into it with no effect", cheats.list.len(), cheats.file_name());
     }
-    // the code mods and code cheats on put in the game's code, which a
-    // library from before the engine could runs without, until it is built
-    // again with them
     let mut mods_note = pack_note;
     match cheats.code_mods(&folders, title_id) {
         Ok(mut now) => {
@@ -451,7 +384,6 @@ pub fn run(mut args: Vec<String>) {
             if cheats.live && (code || built != 0) {
                 (mods_note, cheats.live) = change_code(&mut system, &mut now, &cheats.code, true);
             } else if code {
-                // the ones that don't fit the code, which its build left out
                 if let Some(Ok(mut code)) = system.title.as_ref().map(|title| title.code()) {
                     mods_note = left_out(now.apply(&mut code, &cheats.code));
                 }
@@ -469,23 +401,21 @@ pub fn run(mut args: Vec<String>) {
     let font = Font::load();
     let mut menu = Menu::default();
     let mut joined: Option<zakuro_core::services::dlp::Session> = None;
-    // a game not here, the host's copy asked for or coming
     let mut fetching: Option<(zakuro_core::services::dlp::Session, std::net::SocketAddr, std::sync::mpsc::Receiver<download_play::Fetched>)> = None;
     let mut fetch = menu::Fetch::None;
     let mut hosting = download_play::Host::default();
     let recompiled = PathBuf::from(std::env::var_os("ZAKURO_RECOMPILED").unwrap_or_default());
     let child_of = |id: u64| download_play::Child::of(&folders, &recompiled, id);
     if download_play {
+        host::set_hosted(false);
         download_play::sweep(&folders, &recompiled);
         zakuro_core::services::dlp::search(&mut system);
         menu.download_play();
     }
     let mut overlay: Option<Arc<Overlay>> = None;
-    // the menu over a game that runs on under it
     let mut menu_shown: Option<Arc<Overlay>> = None;
     let mut controls = touch::Controls::load();
     let mut arranging: Option<layout::Editor> = None;
-    // a filter that took the last start down stays off
     let hung = filters::load(&folders);
     if let Some(hung) = &hung {
         log::warn!("the filter {hung} ended the last start, it is off now");
@@ -500,39 +430,30 @@ pub fn run(mut args: Vec<String>) {
         settings::save(&game_path, &game);
     }
     filters::apply(&settings.screens.filter);
-    // whether the menu went up, and with which of the touch controls' overlays
     let (mut menu_drawn, mut menu_controls, mut wireless_checked) = (false, None, Instant::now());
-    // the software keyboard a title or the menu has open, whether it went
-    // up, and what for
+    let mut held_picture_at = Instant::now();
+    let mut leaving: Option<(i32, Instant)> = None;
+    let mut told = host::Told::default();
     let (mut typing, mut typing_drawn, mut purpose): (Option<keyboard::Keyboard>, bool, Typing) = (None, false, Typing::Game);
     let (mut fps, mut last_fps, mut status, mut fps_since) = (0u32, 0u32, None, Instant::now());
-    // since when shaders have been building, said on screen after a second
     let mut building_since: Option<Instant> = None;
-    // what the screen says for a moment after a hotkey, and since when
     let mut invited: Option<(String, Instant)> = None;
     let mut note: Option<(&str, Instant)> = hung.map(|_| ("Filter off, the last start crashed", Instant::now() + Duration::from_secs(4)));
-    // the shortcuts, and what they go by
     let mut hotkeys = input::Hotkeys::default();
     let mut combos = input::Combos::of(&settings, input::osh_pb());
-    // whether the screen said how Vulkan started, when not as chosen
     let mut vulkan_said = false;
     let mut exit_code = 0;
 
-    let mut frame = Duration::from_secs_f64(1.0 / 60.0);
+    let console_frame = Duration::from_secs_f64(1.0 / 60.0);
+    let mut frame = console_frame;
     let mut next = Instant::now();
-    // ZAKURO_FPS_CAP=n shows the screens at most n times a second whatever
-    // the menu says, counted in the title's 60 frames
     let fixed_cap: Option<f64> = std::env::var("ZAKURO_FPS_CAP").ok().and_then(|v| v.parse().ok()).filter(|&n: &f64| n > 0.0);
-    // a picture drawn while the cap held the panel back goes up at its next
-    // turn, even when that frame is skipped
     let (mut presented, mut waiting) = (0u64, false);
     let mut cursor = (160.0f32, 120.0f32);
-    // when the stick or the d-pad last moved the cursor
     let mut cursor_moved: Option<Instant> = None;
     let mut held = HashSet::new();
     let fixed_skip: Option<u32> = std::env::var("ZAKURO_FRAMESKIP").ok().and_then(|value| value.parse().ok());
     let mut most_skipped = fixed_skip.unwrap_or(advanced.frame_skip);
-    // once a start, so a device's log proves what it ran with
     log::info!(
         "tier {} ({}), scale {}x ({}), cap {} fps ({}), frame skip up to {most_skipped}",
         if settings::strong() { "strong" } else { "small" },
@@ -544,26 +465,16 @@ pub fn run(mut args: Vec<String>) {
     );
     let mut shown_only = advanced.shown_only;
     let mut unlock = advanced.unlock_frame_rate;
-    // a probe timing as a player plays leaves out the unshown frames too
     let as_played = !probing || std::env::var_os("ZAKURO_PROBE_NO_WATCH").is_some();
     let mut skipped = 0;
-    // frames drawn and skipped since the last look, their time and the part
-    // of it waiting on the GPU, which is all a skip gives back: DKCR's video
-    // drew one picture in four and gained nothing
     let waits = || zakuro_core::GPU_WAITED.load(std::sync::atomic::Ordering::Relaxed) + zakuro_core::PRESENT_WAITED.load(std::sync::atomic::Ordering::Relaxed);
     let (mut frame_times, mut waited_before, mut waited_at) = ([(0u32, 0u64, 0u64); 2], waits(), Instant::now());
-    // the part of the last half second or so spent waiting on the GPU: a
-    // title held up by its own code gains nothing from a skip and loses the
-    // pictures, as Minecraft and Bravely's video did
-    let mut gpu_share = 1.0;
-    // interpolation waits for a second without skipping, it has no time then
+    let mut gpu_load = pacing::GpuLoad::default();
     let mut last_skip = 0u64;
-    // skips before counts_from (shader builds, a change just made) don't count
     let (mut smaller_at, mut bigger_at, mut smaller_for, mut counts_from) = (None::<u64>, 0u64, SMALLER_FRAMES, 300u64);
     zakuro_gpu::smaller(false);
-    // fast forward, since when, and the sound kept of it; the frames run
-    // in the second the fps counter counts, and how fast they went
     let mut fast: Option<(Instant, pacing::Skipping)> = None;
+    let mut host_speed: Option<Option<f64>> = None;
     let to_cap_on = std::env::var_os("ZAKURO_SPEED_TO_CAP");
     let vblanks_only = to_cap_on.as_ref().is_none_or(|on| on != "1");
     if let Some(on) = &to_cap_on {
@@ -571,9 +482,7 @@ pub fn run(mut args: Vec<String>) {
     }
     let (mut pinned, mut vblank_rate, mut to_cap_speed, mut console) = (None, 1.0, pacing::ToCap::default(), 0.0f64);
     let (mut ran, mut last_speed) = (0u32, 100u32);
-    // the seconds a frame takes going as fast as it goes
     let mut fast_frame = 1.0 / 60.0;
-    // sound mixes beside the title, as on the console's DSP
     if std::env::var_os("ZAKURO_SYNC_SOUND").is_none() {
         system.enable_async_sound();
     }
@@ -587,14 +496,7 @@ pub fn run(mut args: Vec<String>) {
     } else {
         log::info!("switch: GPU thread off, ZAKURO_SYNC_GPU");
     }
-    // a script of buttons by frame in place of the pad, for timing a run,
-    // as boot takes it
     let script = std::env::var("ZAKURO_INPUT").map(|spec| parse_input_script(&spec)).unwrap_or_default();
-    // ZAKURO_SHOT_AT=frame,frame saves both screens at those frames into the
-    // temporary directory, as boot does, or a probe's directory in place of
-    // its own eight
-    // ZAKURO_HOST_PROFILE=from,frames samples where this process's threads
-    // spend their time over those frames, into the temporary directory
     let host_profile = std::env::var("ZAKURO_HOST_PROFILE").ok().and_then(|spec| {
         let (from, frames) = spec.split_once(',')?;
         Some((from.parse::<u64>().ok()?, frames.parse::<u64>().ok()?))
@@ -613,20 +515,26 @@ pub fn run(mut args: Vec<String>) {
     let (mut counted, mut rendered, mut since) = (0u32, 0u32, Instant::now());
     let mut busy = busy::Busy::start();
     let mut logs = 0u32;
-    // ZAKURO_STATE_SAVE_AT=frame and ZAKURO_STATE_LOAD_AT=frame save and
-    // load the game's state as those frames begin
     let state_at = |name: &str| std::env::var(name).ok().and_then(|frame| frame.parse::<u64>().ok());
     let (save_at, load_at) = (state_at("ZAKURO_STATE_SAVE_AT"), state_at("ZAKURO_STATE_LOAD_AT"));
-    // ZAKURO_SLOW_FRAMES=ms logs every frame that took longer to run
     let slow: Option<f64> = std::env::var("ZAKURO_SLOW_FRAMES").ok().and_then(|ms| ms.parse().ok());
-    prepare_shaders(&mut system, &font, &settings, &pad);
-    // Vulkan marked as it started, the pictures up before the game's first
+    prepare_shaders(&mut system, &font, &settings, &pad, from_scan);
+    zakuro_gpu::take_compile_work();
+    let mut compiles = CompileReport::new(zakuro_gpu::waited_draws());
     let mut starting = settings::starting(&config_dir).then(zakuro_gpu::shown);
     let hint = if probe.is_none() { hint::Hint::new(frame) } else { None };
-    // ZAKURO_PROBE_PACED keeps a probe to the panel's pace, for loads that take real time
     let paced = probe.is_none() || std::env::var_os("ZAKURO_PROBE_PACED").is_some();
+    let (mut display_lock, mut lock_state, mut lock_asks) = (DisplayLock::default(), (LockStep::Off, 0u32), 0.0);
+    let (mut screen_clock, mut screen_holds, mut held_by_screen) = (pacing::ScreenClock::default(), false, Duration::ZERO);
+    let (mut in_play, mut state_loaded) = (true, false);
     loop {
         let began = Instant::now();
+        let played_on = std::mem::take(&mut in_play);
+        if !played_on {
+            zakuro_gpu::set_presents(0);
+            zakuro_core::SCREEN_WAITED.store(0, std::sync::atomic::Ordering::Relaxed);
+            (screen_clock, held_by_screen) = (pacing::ScreenClock::default(), Duration::ZERO);
+        }
         let saving = zakuro_core::services::host_archive::saving(&data);
         system.game_saving = saving;
         let (mut keys, mut axes, fingers, second_touch, pad_used, motion) = {
@@ -637,13 +545,16 @@ pub fn run(mut args: Vec<String>) {
             pad.lifted.clear();
             (keys, pad.axes, fingers, pad.second_touch, pad.pad_used, pad.motion)
         };
+        let pad_used = pad_used || host::in_front();
         layout::PAD_USED.store(pad_used, std::sync::atomic::Ordering::Relaxed);
         if input::QUIT.load(std::sync::atomic::Ordering::Relaxed) {
             log::info!("asked to quit");
             break;
         }
-        // away: nothing runs, the screens only go up now and then, which is
-        // when the renderer lets go of a window that went
+        if let Some((code, _)) = leaving.filter(|(_, since)| host::may_leave(saving, since.elapsed())) {
+            exit_code = code;
+            break;
+        }
         if input::PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
             system.present_panel(layout::shown(&settings), None, Vec::new(), settings.smooth, None);
             std::thread::sleep(frame);
@@ -653,9 +564,22 @@ pub fn run(mut args: Vec<String>) {
         if let Some((_, scripted)) = keys_script.iter().rev().find(|(from, _)| *from <= tick) {
             keys = scripted.clone();
         }
-        // the touch controls moved and sized with the game paused under them,
-        // until Done or FN
-        if controls.editing() {
+        let mut ordered = if leaving.is_none() { host::next(&mut menu, &mut settings, &mut game, &profile) } else { None };
+        if let Some(code) = ordered.as_ref().and_then(left_with) {
+            (leaving, ordered) = (Some((code, Instant::now())), None);
+        }
+        if ordered.is_some() && menu.open && !host::holding() {
+            menu.set_slots(saved_slots(&data));
+        }
+        host::engine_in_front(menu.open && !host::holding() || controls.editing() || arranging.is_some());
+        if host::was_let_go() {
+            keys.clear();
+            hotkeys.idle(&keys);
+        }
+        if typing.is_some() {
+            keys.extend(host::keys());
+        }
+        if controls.editing() && !host::holding() {
             let fn_pressed = keys.contains(&FN) && !held.contains(&FN);
             if controls.edit(&font, zakuro_gpu::layout_size(), layout::shown(&settings), &fingers, fn_pressed) {
                 next = Instant::now();
@@ -668,8 +592,7 @@ pub fn run(mut args: Vec<String>) {
             std::thread::sleep(frame);
             continue;
         }
-        // Custom's screens placed, with the game paused in them
-        if let Some(mut editor) = arranging.take() {
+        if let Some(mut editor) = arranging.take_if(|_| !host::holding()) {
             tick += 1;
             input::stick_keys(&mut keys, &held, &axes, &settings);
             let size = zakuro_gpu::layout_size();
@@ -688,9 +611,7 @@ pub fn run(mut args: Vec<String>) {
             std::thread::sleep(frame);
             continue;
         }
-        // the touch controls hold keys and the circle pad as the gamepad
-        // would, and the fingers on none of them touch the screens
-        let on_screen = (settings.touch_controls && !pad_used).then(|| controls.hold(&font, zakuro_gpu::layout_size(), layout::shown(&settings), &fingers));
+        let on_screen = ((settings.touch_controls || host::hosted()) && !pad_used).then(|| controls.hold(&font, zakuro_gpu::layout_size(), layout::shown(&settings), &fingers));
         let screen_touch = match &on_screen {
             Some(held) => {
                 keys.extend(&held.keys);
@@ -713,20 +634,22 @@ pub fn run(mut args: Vec<String>) {
             Some((x, y)) => input::reverse_tilt((x, y), &settings),
             None => input::tilt(&keys, &axes, &settings),
         };
-        // none while the menu waits for a key to bind
-        let shortcuts = if menu.binding() {
+        let shortcuts = if menu.binding() || host::holding() {
             hotkeys.idle(&keys);
             Vec::new()
         } else {
             hotkeys.update(&keys, Instant::now(), &combos, &settings, &game.buttons, tilt != (0.0, 0.0))
         };
-        // FN pressed and let go on its own opens and closes the menu, as its
-        // shortcut does, L3 and R2 unless changed
-        let tapped = shortcuts.contains(&Shortcut::Menu);
+        let menu_asked = shortcuts.contains(&Shortcut::Menu) && leaving.is_none();
+        let ours = menu_asked && host::in_front() && !menu.open && typing.is_none() && host::takes_menu(host::OPEN_MENU.get());
+        let tapped = menu_asked && !ours;
+        for shortcut in host::shortcuts() {
+            note = rearrange(shortcut, &mut settings).map(|said| (said, Instant::now())).or(note);
+            menu_drawn = false;
+        }
 
         zakuro_gpu::set_typing(typing.is_some());
-        if let Some(open) = typing.as_mut() {
-            // a finger in the keyboard's pixels, over the bottom screen
+        if let Some(open) = typing.as_mut().filter(|_| !host::holding()) {
             let areas = layout::typing(&settings);
             let finger = match (second_touch, areas[1]) {
                 (Some((across, down)), _) if zakuro_gpu::second_window() && !settings.screens.swapped => Some((across * 640.0, down * 480.0)),
@@ -736,7 +659,6 @@ pub fn run(mut args: Vec<String>) {
                 }
                 _ => None,
             };
-            // the pad's and a finger's, then what a desktop's keyboard typed
             let outcome = match (open.input(&keys, finger), open.typed(zakuro_gpu::typed())) {
                 (keyboard::Outcome::None | keyboard::Outcome::Redraw, typed @ (keyboard::Outcome::Answer(..) | keyboard::Outcome::Paste)) => typed,
                 (keyboard::Outcome::None, typed) => typed,
@@ -745,7 +667,6 @@ pub fn run(mut args: Vec<String>) {
             match outcome {
                 keyboard::Outcome::None => {}
                 keyboard::Outcome::Redraw => typing_drawn = false,
-                // an app's clipboard at once, a desktop window's with its next events
                 keyboard::Outcome::Paste => match CLIPBOARD.get().map(|read| read()) {
                     Some(Some(text)) => {
                         open.insert(&text);
@@ -784,8 +705,6 @@ pub fn run(mut args: Vec<String>) {
                         _ => {}
                     }
                     (typing, overlay, status, next, purpose, menu_drawn) = (None, None, None, Instant::now(), Typing::Game, false);
-                    // adding cheats: the codes, a name for ones typed alone,
-                    // then the menu's page of what goes in
                     let touching = !fingers.is_empty();
                     match (answered, button) {
                         (Typing::Cheats, 1) => {
@@ -817,8 +736,6 @@ pub fn run(mut args: Vec<String>) {
                     system.present_panel(areas, None, overlays(&overlay, &controls_overlay), settings.smooth, None);
                     typing_drawn = true;
                 } else if zakuro_gpu::clipboard() {
-                    // a desktop window's events, the keys typed among them,
-                    // come as it goes up
                     system.present_panel(areas, None, overlays(&overlay, &controls_overlay), settings.smooth, None);
                 }
                 std::thread::sleep(frame);
@@ -826,10 +743,14 @@ pub fn run(mut args: Vec<String>) {
             }
         }
 
-        // the activity lets the screen sleep then; a room or a download goes on behind the menu
         MENU_HOLDS.store(menu.open && !download_play && zakuro_core::services::uds::room(&system).is_empty(), std::sync::atomic::Ordering::Relaxed);
-        if menu.open || tapped {
-            let action = if !menu.open {
+        let by_host = ordered.is_some();
+        if menu.open || tapped || by_host {
+            let action = if let Some(action) = ordered {
+                action
+            } else if host::holding() {
+                Action::None
+            } else if !menu.open {
                 if download_play {
                     menu.download_play();
                 } else {
@@ -895,7 +816,7 @@ pub fn run(mut args: Vec<String>) {
                             cheats::lock().found(&shipped, &[], &code, rate);
                         }
                     }
-                    apply_power(game.power(&settings));
+                    apply_power(game.power(&settings), settings.game_threads_first);
                     if let Some(coins) = settings.play_coins {
                         system.config.play_coins = coins;
                         zakuro_core::services::fs::set_play_coins(&data, coins);
@@ -910,9 +831,13 @@ pub fn run(mut args: Vec<String>) {
                     settings.keep_screens(&mut game);
                     settings::save(&game_path, &game);
                     (overlay, status, next) = (None, None, Instant::now());
+                    typing_drawn = false;
                 }
                 Action::SaveState => {
-                    match save_state(&mut system, &state_path(&data, menu.slot())) {
+                    let slot = if by_host { host::slot() } else { menu.slot() };
+                    match save_state(&mut system, &state_path(&data, slot)) {
+                        Ok(()) if by_host => host::event(host::SAVED, slot as i32, ""),
+                        Err(error) if by_host => host::event(host::SAID, 0, &error),
                         Ok(()) => {
                             menu.say("State saved");
                             menu.set_slots(saved_slots(&data));
@@ -921,12 +846,17 @@ pub fn run(mut args: Vec<String>) {
                     }
                     menu_drawn = false;
                 }
-                Action::LoadState => match load_state(&mut system, &state_path(&data, menu.slot())) {
+                Action::LoadState => match load_state(&mut system, &state_path(&data, if by_host { host::slot() } else { menu.slot() })) {
                     Ok(()) => {
-                        menu.open = false;
-                        (overlay, status, next, note) = (None, None, Instant::now(), Some(("State loaded", Instant::now())));
+                        if by_host {
+                            host::event(host::LOADED, host::slot() as i32, "");
+                        } else {
+                            (menu.open, note) = (false, Some(("State loaded", Instant::now())));
+                        }
+                        (overlay, status, next, state_loaded) = (None, None, Instant::now(), true);
                         (counted_transfers, counted_top, counted_bottom, counted_shown) = (system.transfers(), system.top_pictures(), system.bottom_pictures(), system.shown());
                     }
+                    Err(error) if by_host => host::event(host::SAID, 0, &error),
                     Err(error) => {
                         menu.say(Box::leak(error.into_boxed_str()));
                         menu_drawn = false;
@@ -990,8 +920,6 @@ pub fn run(mut args: Vec<String>) {
                 }
                 Action::Quit => break,
             }
-            // Download Play's session goes on under its page, and once the host
-            // begins, the child it joined for starts
             if download_play {
                 use zakuro_core::services::dlp::{self, Download};
                 system.run_frame();
@@ -1045,10 +973,10 @@ pub fn run(mut args: Vec<String>) {
                 zakuro_core::services::uds::listen(&mut system);
                 menu_drawn &= !menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), zakuro_core::services::uds::room_status(&system), &settings);
             }
-            // with others in its room the game goes on under the menu, as
-            // they would lose it paused
             if menu.open && !download_play && !zakuro_core::services::uds::room(&system).is_empty() {
-                if !menu_drawn || menu_shown.is_none() {
+                if host::holding() {
+                    menu_shown = None;
+                } else if !menu_drawn || menu_shown.is_none() {
                     let mut canvas = Canvas::new(&font, PANEL);
                     menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), zakuro_core::services::uds::room_status(&system), &settings);
                     menu.draw(&mut canvas, &settings, &game, &profile, &title);
@@ -1059,8 +987,13 @@ pub fn run(mut args: Vec<String>) {
                     menu_drawn = false;
                 }
                 let drawn_controls = controls_overlay.as_ref().map(|overlay| Arc::as_ptr(overlay) as usize);
+                if host::holding() && held_picture_at.elapsed() >= HELD_PICTURE_LASTS {
+                    menu_drawn = false;
+                }
                 if !menu_drawn || drawn_controls != menu_controls {
-                    if !menu_drawn {
+                    if host::holding() {
+                        (overlay, held_picture_at) = (None, Instant::now());
+                    } else if !menu_drawn {
                         let mut canvas = Canvas::new(&font, PANEL);
                         menu::set_wireless(zakuro_core::services::uds::activity(&system), zakuro_core::services::uds::found(&system), zakuro_core::services::uds::room(&system), zakuro_core::services::uds::room_status(&system), &settings);
                         menu.draw(&mut canvas, &settings, &game, &profile, &title);
@@ -1080,9 +1013,8 @@ pub fn run(mut args: Vec<String>) {
         }
         for shortcut in shortcuts {
             match shortcut {
-                Shortcut::Swap => settings.screens.swapped = !settings.screens.swapped,
+                Shortcut::Swap | Shortcut::Layout => note = rearrange(shortcut, &mut settings).map(|said| (said, Instant::now())).or(note),
                 Shortcut::OneScreen => settings.screens.layout = if settings.screens.layout == Layout::TopOnly { Layout::BigTop } else { Layout::TopOnly },
-                Shortcut::Layout => note = Some((menu::next_layout(&mut settings), Instant::now())),
                 Shortcut::Dpad => {
                     let (dpad, said) = match settings.dpad {
                         Dpad::Dpad => (Dpad::CirclePad, "D-pad: circle pad"),
@@ -1091,7 +1023,6 @@ pub fn run(mut args: Vec<String>) {
                     };
                     (settings.dpad, note) = (dpad, Some((said, Instant::now())));
                 }
-                // between the touch cursor and the C-stick
                 Shortcut::RightStick => {
                     let (right_stick, said) = match settings.right_stick {
                         RightStick::CStick => (RightStick::Cursor, "Right stick: touch cursor"),
@@ -1126,11 +1057,19 @@ pub fn run(mut args: Vec<String>) {
         }
         held = keys.clone();
 
-        // fast forward makes the frames that much shorter, or none at all
-        // a patch on that follows the cap: the game as many vblanks as it
-        // shows pictures, its clock as it was
+        if host::speed() != host_speed {
+            host_speed = host::speed();
+            (fast, next) = (host_speed.map(|_| (Instant::now(), pacing::Skipping::default())), Instant::now());
+            if let Some(hint) = &hint {
+                hint.aim(match host_speed {
+                    None => frame,
+                    Some(Some(speed)) => frame.div_f64(speed),
+                    Some(None) => Duration::from_millis(1),
+                });
+            }
+        }
         let follows = cheats::lock().follows_rate();
-        let wanted = (unlock || follows || to_cap_on.is_some()) && pacing::to_cap(game.frame_cap(&settings), settings.interpolation);
+        let wanted = host_speed.is_none() && (unlock || follows || to_cap_on.is_some()) && pacing::to_cap(game.frame_cap(&settings), settings.interpolation);
         if wanted && frame_number.is_multiple_of(60) {
             to_cap_speed.window(frame_number, system.top_pictures(), game.frame_cap(&settings));
         }
@@ -1138,7 +1077,7 @@ pub fn run(mut args: Vec<String>) {
         let to_cap = Some(aim).filter(|&aim| wanted && aim > 1.0);
         if to_cap != pinned {
             if to_cap.is_some() != pinned.is_some() {
-                fast = to_cap.map(|_| (Instant::now(), pacing::Skipping::default()));
+                fast = (to_cap.is_some() || host_speed.is_some()).then(|| (Instant::now(), pacing::Skipping::default()));
             }
             pinned = to_cap;
             if vblanks_only {
@@ -1146,21 +1085,26 @@ pub fn run(mut args: Vec<String>) {
                 system.set_vblanks(60.0 * vblank_rate);
             }
         }
-        let speed = fast.as_ref().map(|_| to_cap.or(pacing::fast_speed(settings.fast_forward)));
+        let speed = fast.as_ref().map(|_| host_speed.unwrap_or_else(|| to_cap.or(pacing::fast_speed(settings.fast_forward))));
         let pace = match speed {
             Some(Some(speed)) => frame.div_f64(speed),
             Some(None) => Duration::ZERO,
             None => frame,
         };
+        let screen_period = zakuro_gpu::panel_hz().filter(|_| lock_state.1 > 0).map(|hz| Duration::from_secs_f64(f64::from(lock_state.1) / hz));
+        let behind_the_screen = screen_period.filter(|_| screen_holds).map(|period| screen_clock.is_behind(Instant::now(), period));
         let behind = match probe.as_mut() {
             Some(probe) => probe.behind(),
+            None if behind_the_screen.is_some() => behind_the_screen == Some(true),
             None => speed != Some(None) && Instant::now() > next + pace / 2,
         };
         let waited = waits();
+        let waited_for_gpu = waited.saturating_sub(waited_before);
         let took = waited_at.elapsed().as_micros() as u64;
-        gpu_share += (waited.saturating_sub(waited_before) as f64 / took.max(1) as f64 - gpu_share) / 30.0;
+        gpu_load.tick(Duration::from_micros(took), Duration::from_micros(waited_for_gpu), held_by_screen, screen_period);
+        let gpu_share = gpu_load.share();
         let times = &mut frame_times[usize::from(skipped > 0)];
-        *times = (times.0 + 1, times.1 + took, times.2 + waited.saturating_sub(waited_before));
+        *times = (times.0 + 1, times.1 + took, times.2 + waited_for_gpu);
         (waited_before, waited_at) = (waited, Instant::now());
         if frame_number.is_multiple_of(300) {
             let times = std::mem::take(&mut frame_times);
@@ -1169,14 +1113,13 @@ pub fn run(mut args: Vec<String>) {
                 log::info!("frames drawn {drawn}; skipped {left_out}");
             }
         }
-        let skip = behind && (probe.is_some() || !async_gpu || gpu_share >= 0.15) && skipped < most_skipped;
+        let skipping_helps = probe.is_some() || !async_gpu || gpu_share >= 0.15;
+        let skip = behind && skipping_helps && skipped < most_skipped;
         skipped = if skip { skipped + 1 } else { 0 };
         if zakuro_gpu::compiling() > 0 || zakuro_gpu::preparing().1 > 0 {
             counts_from = counts_from.max(frame_number + 120);
         }
         if skip {
-            // two skips in two seconds waiting on the GPU: a quarter step smaller,
-            // for longer each time going back up brings it straight back
             if smaller_at.is_none() && probe.is_none() && frame_number >= counts_from && last_skip >= counts_from && frame_number < last_skip + 120 && gpu_share >= 0.2 {
                 smaller_for = if frame_number < bigger_at + 600 { (smaller_for * 2).min(SMALLER_FRAMES * 8) } else { SMALLER_FRAMES };
                 zakuro_gpu::smaller(true);
@@ -1188,23 +1131,13 @@ pub fn run(mut args: Vec<String>) {
             zakuro_gpu::smaller(false);
             (smaller_at, bigger_at, counts_from) = (None, frame_number, frame_number + 180);
         }
-        // the pictures a second shown, and every how many frames one goes
-        // up: going fast, as many as go by in a present's time
         let shown = fixed_cap.unwrap_or_else(|| pacing::shown(game.frame_cap(&settings), zakuro_gpu::refresh_rate()));
-        // above 60 the frames between are filled in with interpolation off too,
-        // unless the game itself goes faster
         let interpolating = (settings.interpolation || shown > 60.0) && frame_number > last_skip + 60 && fast.is_none();
         let every = match speed {
             None => pacing::every(shown),
             Some(speed) => pacing::fast_every(speed.map_or(1.0 / fast_frame, |speed| 60.0 * speed), shown),
         };
-        // below 60 interpolation fills the frames between the cap's pictures,
-        // the screens going up every frame
         let filling = interpolating && shown < 60.0;
-        // an app's display asked to refresh as fast as interpolation fills in
-        zakuro_gpu::ask_frame_rate(if shown > 60.0 { shown } else { 0.0 });
-        // a frame the panel will not show, which a title making a picture
-        // every frame need not draw
         let unshown = shown_only && as_played && frame_number + 1 < presented + every;
         if save_at == Some(frame_number) {
             if let Err(error) = save_state(&mut system, &state_path(&data, 0)) {
@@ -1214,16 +1147,56 @@ pub fn run(mut args: Vec<String>) {
         if load_at == Some(frame_number) {
             match load_state(&mut system, &state_path(&data, 0)) {
                 Ok(()) => {
-                    next = Instant::now();
+                    (next, state_loaded) = (Instant::now(), true);
                     (counted_transfers, counted_top, counted_bottom, counted_shown) = (system.transfers(), system.top_pictures(), system.bottom_pictures(), system.shown());
                 }
                 Err(error) => log::warn!("state: {error}"),
             }
         }
         system.skip_frames(skip, unshown, most_skipped);
-        system.frame_due = if fast.is_some() { None } else if paced { Some(next) } else { Some(Instant::now()) };
-        // FN or L3 held keeps every key from the game, as do the keys of a
-        // combo that went off until they are let go
+        let now = Instant::now();
+        if !played_on || std::mem::take(&mut state_loaded) {
+            display_lock.restart(now, pacing::LOCK_GRACE);
+        }
+        in_play = true;
+        let conditions = pacing::LockConditions {
+            follows_screen: settings.follow_screen,
+            plain_speed: fast.is_none(),
+            in_room: !zakuro_core::services::uds::room(&system).is_empty(),
+            probing: probe.is_some(),
+            shown,
+        };
+        let panel_hz = zakuro_gpu::panel_hz();
+        let plan = display_lock.tick(&LockInput {
+            now,
+            allowed: conditions.allow_lock(),
+            panel_hz,
+            console_hz: pacing::CONSOLE_HZ,
+            engine_tick_hz: pacing::ENGINE_HZ,
+            emulated: console_frame,
+            skipped: skip,
+            can_deepen: false,
+        });
+        zakuro_gpu::set_presents(plan.presents);
+        sound::set_pace(plan.sound_pace);
+        lock_asks = match plan.ask_hz {
+            _ if !settings.follow_screen => 0.0,
+            Some(hz) => pacing::refresh_to_ask(hz, OFFERED_REFRESH_RATES.get().map_or(&[], Vec::as_slice), settings::strong()),
+            None => lock_asks,
+        };
+        zakuro_gpu::ask_frame_rate(if shown > 60.0 { shown.max(lock_asks) } else { lock_asks });
+        if std::mem::replace(&mut lock_state, (plan.step, plan.presents)) != lock_state {
+            log::info!("follow the screen: {}, {} presents, {:.2} Hz", plan.step, plan.presents, panel_hz.unwrap_or(0.0));
+            if let Some(hint) = hint.as_ref().filter(|_| fast.is_none()) {
+                hint.aim(panel_hz.filter(|_| plan.presents > 0).map_or(console_frame, |hz| Duration::from_secs_f64(f64::from(plan.presents) / hz)));
+            }
+        }
+        if std::mem::replace(&mut screen_holds, zakuro_gpu::screen_holds_the_game()) != screen_holds {
+            next = if screen_holds { pacing::furthest_behind_the_screen(now, plan.ceiling) } else { now };
+            screen_clock = pacing::ScreenClock::default();
+        }
+        let pace = if screen_holds { plan.ceiling } else { pace };
+        system.frame_due = if fast.is_some() { None } else if paced && !screen_holds { Some(next) } else { Some(now) };
         let game_keys = hotkeys.for_game(&keys);
         let ((buttons, circle_x, circle_y), (c_stick_x, c_stick_y)) = if hotkeys.holding() {
             Default::default()
@@ -1239,9 +1212,6 @@ pub fn run(mut args: Vec<String>) {
             cursor_moved = Some(Instant::now());
         }
         let mut touching = input::touching(&game_keys, &settings, &game.buttons);
-        // a finger on the bottom screen where it is shown touches there, and
-        // moves the cursor along: on the panel, unless the bottom screen is on
-        // a second window by itself, or there
         let bottom_alone = zakuro_gpu::second_window() && !settings.screens.swapped;
         if let Some((across, down)) = second_touch.filter(|_| bottom_alone) {
             cursor = ((across * 320.0).clamp(0.0, 319.0), (down * 240.0).clamp(0.0, 239.0));
@@ -1256,19 +1226,18 @@ pub fn run(mut args: Vec<String>) {
                 }
             }
         }
-        let input = if menu.open {
+        let input = if menu.open || leaving.is_some() {
             InputState::default()
         } else if probe.is_some() && script.is_empty() {
             InputState { buttons: probe::Probe::buttons(console as u64), ..Default::default() }
         } else if script.is_empty() {
-            InputState { buttons, circle_x, circle_y, c_stick_x, c_stick_y, touch: touching.then_some((cursor.0 as u16, cursor.1 as u16)), tilt, motion: motion.filter(|_| tilt == (0.0, 0.0)), blow: !hotkeys.holding() && input::blowing(&game_keys, &settings, &game.buttons) }
+            host::merge(InputState { buttons, circle_x, circle_y, c_stick_x, c_stick_y, touch: touching.then_some((cursor.0 as u16, cursor.1 as u16)), tilt, motion: motion.filter(|_| tilt == (0.0, 0.0)), blow: !hotkeys.holding() && input::blowing(&game_keys, &settings, &game.buttons) })
         } else {
             scripted_input(&script, console as u64)
         };
         let pad = input.buttons.bits();
         console += 1.0 / vblank_rate;
         system.set_input(input);
-        // a cheat that writes into the code switched in the menu
         let switched = cheats::lock().changed_code();
         if let Some(mut now) = switched {
             let code = cheats::lock().code.clone();
@@ -1313,19 +1282,17 @@ pub fn run(mut args: Vec<String>) {
             }
         }
         if let Some(request) = system.keyboard_request().filter(|_| typing.is_none()) {
-            // a probe has nobody to type
             if probe.is_some() {
                 let confirm = request.buttons.len().saturating_sub(1);
                 system.answer_keyboard("Zakuro", confirm);
             } else {
+                keys.extend(host::keys());
                 (typing, typing_drawn, purpose) = (Some(keyboard::Keyboard::new(request.clone(), &keys, !fingers.is_empty())), false, Typing::Game);
             }
         }
         let audio = system.take_audio();
-        // going fast, runs of frames' sound go out and the frames between are
-        // left out, the sound as long as the time that went
         let kept = pinned.is_some() && vblanks_only || fast.as_mut().is_none_or(|(since, skipping)| skipping.keep(since.elapsed().as_secs_f64()));
-        if !audio.is_empty() && probe.is_none() && kept {
+        if !audio.is_empty() && probe.is_none() && kept && !host::muted() {
             let _ = sound.send(audio);
         }
         ran += 1;
@@ -1335,19 +1302,25 @@ pub fn run(mut args: Vec<String>) {
             let speed = 300.0 / 60.0 / since.elapsed().as_secs_f64() * 100.0;
             let (transfers, top, bottom, shown) = (system.transfers(), system.top_pictures(), system.bottom_pictures(), system.shown());
             let (read_us, read_bytes) = zakuro_core::services::fs::rom_reads();
+            let (held_pictures, (audio_low_ms, audio_high_ms)) = (zakuro_gpu::take_held(), sound::take_fill());
             log::info!(
-                "speed {speed:.0}%, rendered {rendered} of 300 frames, {} transfers, {} top pictures, {} bottom, rom {}ms/{}KiB, {} shown, {}",
+                "speed {speed:.0}%, rendered {rendered} of 300 frames, {} transfers, {} top pictures, {} bottom, rom {}ms/{}KiB, {} shown, {} lock={} presents={} panel_hz={:.3} repeated={} dropped={} sound_pace={:.5} audio_low_ms={audio_low_ms:.0} audio_high_ms={audio_high_ms:.0} {}",
                 transfers - counted_transfers,
                 top - counted_top,
                 bottom - counted_bottom,
                 read_us / 1000,
                 read_bytes / 1024,
                 shown - counted_shown,
-                busy.report()
+                busy.report(),
+                plan.step,
+                plan.presents.max(1),
+                panel_hz.unwrap_or(0.0),
+                held_pictures.repeated,
+                held_pictures.dropped,
+                plan.sound_pace,
+                compiles.take_fields()
             );
             (counted_transfers, counted_top, counted_bottom, counted_shown) = (transfers, top, bottom, shown);
-            // what reads there through the page tables and the game see from
-            // then on can differ, as hung Dragon Quest VII
             let faults = zakuro_core::memory::fastmem::FAULTS.load(std::sync::atomic::Ordering::Relaxed);
             if faults != counted_faults {
                 let faulted = &zakuro_core::memory::fastmem::FAULTED;
@@ -1365,19 +1338,28 @@ pub fn run(mut args: Vec<String>) {
         if !skip {
             rendered += 1;
         }
-        // the time the thread slept between presents, which is no work
         let mut slept = Duration::ZERO;
-        let due = frame_number >= presented + every && (!skip || waiting);
-        if due || (filling && !skip) {
-            if due {
+        let per_frame = if plan.presents > 0 { (shown / 60.0).min(f64::from(plan.presents)) } else { shown / 60.0 };
+        let pictures = pacing::TickPictures {
+            frame: frame_number,
+            presented,
+            every,
+            per_frame: if interpolating { per_frame } else { 1.0 },
+            filling,
+            skip,
+            waiting,
+            screen_holds,
+        };
+        let showing = pictures.showing();
+        if showing == pacing::Showing::SameAgain {
+            system.present_again();
+        }
+        if let pacing::Showing::Pictures(presents) = showing {
+            if pictures.due() {
                 (presented, waiting) = (frame_number, false);
             }
-            // above 60 a second the presents go up evenly through the
-            // game's frames, sleeping between, one too late left out
-            let per_frame = shown / 60.0;
-            let presents = if interpolating && per_frame > 1.0 { pacing::presents(frame_number, per_frame) } else { vec![0.0] };
             for at in presents {
-                if at > 0.0 && paced {
+                if at > 0.0 && paced && !screen_holds {
                     let (due, now) = (next + frame.mul_f64(at), Instant::now());
                     if due > now {
                         std::thread::sleep(due - now);
@@ -1409,13 +1391,18 @@ pub fn run(mut args: Vec<String>) {
                 }
                 let said = invited.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(said, _)| said.as_str());
                 let said = said.or(note.filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(said, _)| said));
+                if host::in_front() {
+                    told.said(said);
+                }
                 if second || said != status.as_ref().and_then(|status: &Status| status.note.as_deref()) || saving != status.as_ref().is_some_and(|status| status.saving) {
                     let building = zakuro_gpu::compiling();
                     building_since = if building > 0 { building_since.or(Some(Instant::now())) } else { None };
                     let building = building_since.filter(|since| since.elapsed() >= Duration::from_secs(1)).map(|_| (building, zakuro_gpu::compiling_stand_ins()));
-                    // the speed beside the fps when it isn't the game's own
+                    if second && host::in_front() {
+                        told.status(last_fps, last_speed, building.map_or(0, |(building, _)| building), saving);
+                    }
                     let speed = (fast.is_some() || !(97..=103).contains(&last_speed)).then_some(last_speed);
-                    let now = Status::now(&settings, last_fps, speed, said, building, saving);
+                    let now = if host::in_front() { None } else { Status::now(&settings, last_fps, speed, said, building, saving) };
                     if now != status {
                         overlay = now.as_ref().map(|now| {
                             let mut canvas = Canvas::new(&font, PANEL);
@@ -1426,8 +1413,7 @@ pub fn run(mut args: Vec<String>) {
                     }
                 }
                 let areas = layout::shown(&settings);
-                // on two screens a finger touches the bottom one, and the
-                // cursor shows only for a moment after the stick moved it
+                host::bottom_at(areas[1].filter(|_| !zakuro_gpu::second_window() || settings.screens.swapped));
                 let two_screens = zakuro_gpu::stacked() || zakuro_gpu::second_window();
                 let cursor_shown = match settings.cursor {
                     Cursor::Shown => true,
@@ -1448,6 +1434,9 @@ pub fn run(mut args: Vec<String>) {
             waiting = true;
         }
 
+        held_by_screen = Duration::from_micros(zakuro_core::SCREEN_WAITED.swap(0, std::sync::atomic::Ordering::Relaxed));
+        slept += held_by_screen.min(began.elapsed().saturating_sub(slept));
+        compiles.frame(zakuro_gpu::take_compile_work(), zakuro_gpu::waited_draws(), began.elapsed().saturating_sub(slept), frame);
         if let Some(limit) = slow {
             let took = (began.elapsed() - slept).as_secs_f64() * 1000.0;
             if took > limit {
@@ -1464,15 +1453,11 @@ pub fn run(mut args: Vec<String>) {
         if !paced {
             continue;
         }
-        // a frame lasts as long as the panel's refresh, and the frames move
-        // to hand the panel its pictures halfway between two refreshes, where
-        // a little late or early does not hold one up a refresh longer
-        if let Some((period, slack)) = zakuro_gpu::panel_timing() {
-            frame = period;
+        let timing = zakuro_gpu::panel_timing(settings.follow_screen);
+        frame = timing.map_or(console_frame, |(period, _)| period);
+        if let Some((period, slack)) = timing {
             if let Some(slack) = slack.filter(|_| !behind && fast.is_none()) {
-                let error = slack.as_secs_f64() - period.as_secs_f64() / 2.0;
-                let nudge = Duration::from_secs_f64((error.abs() / 4.0).min(0.001));
-                next = if error > 0.0 { next + nudge } else { next - nudge };
+                next = pacing::nudged_to_mid_refresh(next, slack, period);
             }
         }
         let now = Instant::now();
@@ -1481,28 +1466,23 @@ pub fn run(mut args: Vec<String>) {
         }
         if next > now {
             std::thread::sleep(next - now);
-        } else if now - next > pace * 4 {
-            // a game this far behind stays four frames behind, so the next
-            // frame still skips, rather than catching up after a long stall
-            next = now - pace * 4;
+        } else if screen_holds {
+            next = next.max(pacing::furthest_behind_the_screen(now, pace));
+        } else {
+            let one_frame_after_a_stall = settings.follow_screen && !(skipping_helps && most_skipped > 0);
+            next = now - pacing::still_behind(now - next, pace, one_frame_after_a_stall);
         }
     }
     read_ahead.finish();
-    // leaves the network and the room at once, rather than going quiet,
-    // unless a Download Play child comes next and joins its host
     if exit_code != NEXT {
         zakuro_core::services::uds::configure(&mut system, None);
     }
-    // a run that ends inside the profiled frames still stops the timer,
-    // which left going holds up the exit, and writes what it sampled
     if profiler::running() {
         profiler::dump(&std::env::temp_dir().join("zakuro-host-profile.txt"));
     }
     if starting.is_some() {
         settings::started_in(&config_dir);
     }
-    // a copy from a host goes once its child ends, as on a 3DS, the last
-    // thing done: saving the settings would make its folder again
     let leave_copies = || {
         if download_play && exit_code != NEXT {
             download_play::sweep(&folders, &recompiled);
@@ -1516,13 +1496,10 @@ pub fn run(mut args: Vec<String>) {
         leave_copies();
         std::process::exit(if exit_code == NEXT { NEXT } else { code });
     }
-    // what the game did with the play coins, for the next one
     if settings.play_coins.is_some() {
         settings.play_coins = zakuro_core::services::fs::play_coins(&data).or(settings.play_coins);
     }
     filters::ended();
-    // five minutes with nothing in perspective is a 2D game, till it draws
-    // so: some 3D games' intros run two
     game.flat = match zakuro_gpu::drew_in_perspective() {
         true => None,
         false if frame_number >= 18000 => Some(true),
@@ -1537,30 +1514,27 @@ pub fn run(mut args: Vec<String>) {
     if let Some(before) = BEFORE_EXIT.get() {
         before(exit_code);
     }
-    std::process::exit(exit_code);
+    exit_without_destructors(exit_code);
 }
 
-/// the overlays drawn over the screens, the menu or the status line, then
-/// the touch controls.
-/// waits for the shaders the game's list and the kit's precache list have
-/// the start build, showing how far along they are when that takes a
-/// moment, so none is built in game. B, Start or a tap skips the rest, which
-/// are built as the game needs them.
-fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &Mutex<Pad>) {
+fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &Mutex<Pad>, from_scan: bool) {
     let (total, _) = zakuro_gpu::preparing();
     if total == 0 {
         return;
     }
     let started = Instant::now();
-    // how far along it was a few seconds in, for the time left to go by
     let mut from: Option<(Duration, usize)> = None;
-    // a press from before the screen came up is no skip
     let (mut held, mut touched) = {
         let pad = pad.lock().unwrap();
         (pad.keys.clone(), !pad.fingers.is_empty())
     };
     let mut skipped: Option<Instant> = None;
+    let mut told = host::Told::default();
     loop {
+        if host::asked_to_leave() {
+            zakuro_gpu::skip_preparing();
+            break;
+        }
         let (total, left) = zakuro_gpu::preparing();
         let stand_ins = zakuro_gpu::compiling_stand_ins();
         match skipped {
@@ -1570,7 +1544,7 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
         }
         let (keys, touching) = {
             let mut pad = pad.lock().unwrap();
-            let keys: HashSet<u16> = pad.keys.union(&pad.let_go).copied().collect();
+            let keys: HashSet<u16> = pad.keys.union(&pad.let_go).copied().chain(host::keys()).collect();
             let touching = !pad.fingers.is_empty() || !pad.lifted.is_empty();
             pad.let_go.clear();
             pad.lifted.clear();
@@ -1579,58 +1553,113 @@ fn prepare_shaders(system: &mut System, font: &Font, settings: &Settings, pad: &
         let pressed = [B, START].into_iter().find(|key| keys.contains(key) && !held.contains(key));
         let tapped = touching && !touched;
         (held, touched) = (keys, touching);
-        if skipped.is_none() && (pressed.is_some() || tapped) {
+        let out_of_time = prepare_limit(started.elapsed(), from_scan);
+        if skipped.is_none() && (pressed.is_some() || tapped || out_of_time) {
             zakuro_gpu::skip_preparing();
             skipped = Some(Instant::now());
-            let by = pressed.map_or("a tap".to_owned(), |key| format!("key {key}"));
+            let by = pressed.map_or(if tapped { "a tap" } else { "the time limit" }.to_owned(), |key| format!("key {key}"));
             log::info!("shaders skipped with {left} of {total} left, after {:.1} s, by {by}", started.elapsed().as_secs_f64());
             continue;
         }
-        // the screens go up all along, the kit's list handed out as they do
         let elapsed = started.elapsed();
         let done = total - left;
         if from.is_none() && elapsed >= Duration::from_secs(3) {
             from = Some((elapsed, done));
         }
         let screen = (elapsed >= Duration::from_millis(250)).then(|| {
-            let remaining = from.filter(|&(_, then)| done > then).map(|(at, then)| (elapsed - at).mul_f64(left as f64 / (done - then) as f64));
-            let mut canvas = Canvas::new(font, PANEL);
-            match skipped {
-                None => menu::preparing(&mut canvas, PANEL, done, total, remaining, false),
-                Some(_) => menu::preparing(&mut canvas, PANEL, stand_ins.1.saturating_sub(stand_ins.0), stand_ins.1, None, true),
+            let (done, total, remaining) = match skipped {
+                None => (done, total, from.filter(|&(_, then)| done > then).map(|(at, then)| (elapsed - at).mul_f64(left as f64 / (done - then) as f64))),
+                Some(_) => (stand_ins.1.saturating_sub(stand_ins.0), stand_ins.1, None),
+            };
+            if host::in_front() {
+                told.preparing(done, total, remaining);
+                return None;
             }
-            Arc::new(canvas.finish())
-        });
+            let mut canvas = Canvas::new(font, PANEL);
+            menu::preparing(&mut canvas, PANEL, done, total, remaining, skipped.is_some());
+            Some(Arc::new(canvas.finish()))
+        }).flatten();
         system.present_panel(layout::shown(settings), None, overlays(&screen, &None), settings.smooth, None);
         std::thread::sleep(Duration::from_millis(20));
     }
+    told.prepared();
     match skipped {
         None => log::info!("prepared {} shaders in {:.1} s", zakuro_gpu::preparing().0, started.elapsed().as_secs_f64()),
         Some(at) => log::info!("waited {:.1} s for the stand-ins, {} still building", at.elapsed().as_secs_f64(), zakuro_gpu::compiling_stand_ins().0),
     }
 }
 
-/// how long a skip still waits for the stand-ins at most.
+const HELD_PICTURE_LASTS: Duration = Duration::from_millis(250);
+
+fn left_with(action: &Action) -> Option<i32> {
+    match action {
+        Action::Quit => Some(0),
+        Action::Reset => Some(RESET),
+        _ => None,
+    }
+}
+
+fn rearrange(shortcut: Shortcut, settings: &mut Settings) -> Option<&'static str> {
+    match shortcut {
+        Shortcut::Swap => settings.screens.swapped = !settings.screens.swapped,
+        Shortcut::Layout => return Some(menu::next_layout(settings)),
+        _ => {}
+    }
+    None
+}
+
+const PREPARE_SECONDS: u64 = 60;
+
+fn prepare_limit(elapsed: Duration, first: bool) -> bool {
+    first && elapsed >= Duration::from_secs(PREPARE_SECONDS)
+}
+
+fn late_for_shaders(core: Duration, budget: Duration, waited: Duration, shaded_on_cpu: bool) -> bool {
+    core > budget && (waited >= core - budget || shaded_on_cpu)
+}
+
+struct CompileReport {
+    work: [u64; 4],
+    left_out: usize,
+    late_frames: u32,
+    seen_draws: [usize; 2],
+}
+
+impl CompileReport {
+    fn new(seen_draws: [usize; 2]) -> CompileReport {
+        CompileReport { work: [0; 4], left_out: 0, late_frames: 0, seen_draws }
+    }
+
+    fn frame(&mut self, work: [u64; 4], waited_draws: [usize; 2], core: Duration, budget: Duration) {
+        let [_, _, waited_ns, _] = work;
+        let [left_out, shaded_on_cpu] = std::array::from_fn(|kind| waited_draws[kind].saturating_sub(self.seen_draws[kind]));
+        self.work = std::array::from_fn(|slot| self.work[slot] + work[slot]);
+        self.left_out += left_out;
+        self.late_frames += u32::from(late_for_shaders(core, budget, Duration::from_nanos(waited_ns), shaded_on_cpu > 0));
+        self.seen_draws = waited_draws;
+    }
+
+    fn take_fields(&mut self) -> String {
+        let done = std::mem::replace(self, CompileReport::new(self.seen_draws));
+        let [programs, waited, waited_ns, stand_in_draws] = done.work;
+        format!("compiles[programs={programs} waited={waited} waited_ms={:.1} stand_in_draws={stand_in_draws} left_out={} late_frames={}]", waited_ns as f64 / 1e6, done.left_out, done.late_frames)
+    }
+}
+
 const STAND_INS_WAIT: Duration = Duration::from_secs(60);
 
-/// whether the preparing screen stays up after a skip: a draw would wait for a
-/// stand-in still building, in the middle of the game.
 fn holds_for_stand_ins(building: usize, since_skip: Duration) -> bool {
     building > 0 && since_skip < STAND_INS_WAIT
 }
 
-/// a save state slot's file beside the game's saves, slots from 0.
 fn state_path(data: &std::path::Path, slot: usize) -> std::path::PathBuf {
     data.join(format!("state-{}.bin", slot + 1))
 }
 
-/// when each save state slot was saved.
 fn saved_slots(data: &std::path::Path) -> [Option<std::time::SystemTime>; menu::STATE_SLOTS] {
     std::array::from_fn(|slot| std::fs::metadata(state_path(data, slot)).and_then(|meta| meta.modified()).ok())
 }
 
-/// saves the game's state to path, the old one kept until the new one is
-/// written whole.
 fn save_state(system: &mut System, path: &std::path::Path) -> Result<(), String> {
     use std::io::Write;
     let began = Instant::now();
@@ -1647,7 +1676,6 @@ fn save_state(system: &mut System, path: &std::path::Path) -> Result<(), String>
     Ok(())
 }
 
-/// loads the state saved to path.
 fn load_state(system: &mut System, path: &std::path::Path) -> Result<(), String> {
     let began = Instant::now();
     let state = std::fs::read(path).map_err(|_| "No saved state".to_owned())?;
@@ -1661,38 +1689,29 @@ fn overlays(overlay: &Option<Arc<Overlay>>, controls: &Option<Arc<Overlay>>) -> 
     overlay.iter().chain(controls).cloned().collect()
 }
 
-/// what a program around the frontend does with the exit code as a game
-/// ends, before the process does: an Android activity finishes with it.
 const STALE_CODE: i32 = 4;
 
 pub static MENU_HOLDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static BEFORE_EXIT: std::sync::OnceLock<fn(i32)> = std::sync::OnceLock::new();
 
-/// the folder of the Vulkan driver the next game may draw with, as the
-/// settings and switches have it, the defaults those where Turnip may draw
-/// before GL names the GPU, none for the system's or OpenGL ES; and the
-/// drivers folder.
+pub fn exit_without_destructors(code: i32) -> ! {
+    // SAFETY: Android's RenderThread still runs here; exit() would destroy the mutexes it locks and abort.
+    unsafe { libc::_exit(code) }
+}
+
 pub fn vulkan_driver(turnip: bool) -> (Option<PathBuf>, PathBuf) {
     let defaults = settings::Defaults::with_vulkan(turnip.then_some(settings::BUILT_IN), settings::crashed() != settings::Crashed::No);
     (settings::load::<Settings>(&settings::config_dir().join("settings.toml")).vulkan(defaults).flatten(), settings::drivers_dir())
 }
 
-/// the clipboard's text, from a program around the frontend that has one,
-/// an Android activity.
 pub static CLIPBOARD: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
+pub static OFFERED_REFRESH_RATES: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
 
-/// the system's file picker for a Vulkan driver, from a program around the
-/// frontend that has one, an Android activity, false where it could not ask;
-/// how it went comes back through driver_picked.
 pub static PICK_DRIVER: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
 
-/// local wireless going on or off, for a program around the frontend that
-/// must let broadcasts in for it, an Android activity.
 pub static WIRELESS: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
 pub use menu::{driver_picked, Picked};
 
-/// what the software keyboard is up for: a title, the owner's name, cheat
-/// codes, and a name for codes typed alone.
 #[derive(Clone, Copy, PartialEq)]
 enum Typing {
     Game,
@@ -1704,8 +1723,6 @@ enum Typing {
     CheatName,
 }
 
-/// the mods and cheats left out of the game's code, in the log, and what
-/// the screen says of them.
 fn left_out(lines: Vec<String>) -> Option<&'static str> {
     for line in &lines {
         log::warn!("{line}. The game runs without it; if that's wrong, report it with this line.");
@@ -1713,8 +1730,6 @@ fn left_out(lines: Vec<String>) -> Option<&'static str> {
     (!lines.is_empty()).then_some(LEFT_OUT_NOTE)
 }
 
-/// puts the code mods and cheats in now into the game's code: what the
-/// screen says then, and whether it could.
 fn change_code(system: &mut System, now: &mut zakuro_core::mods::CodeMods, text: &std::ops::Range<u32>, starting: bool) -> (Option<&'static str>, bool) {
     let mut lines = Vec::new();
     match system.change_code(starting, |code| lines = now.apply(code, text)) {
@@ -1726,8 +1741,6 @@ fn change_code(system: &mut System, now: &mut zakuro_core::mods::CodeMods, text:
     }
 }
 
-/// the keyboard for cheat codes or a cheat file's text, from what was typed
-/// before.
 fn cheats_keyboard(text: String, keys: &HashSet<u16>, touching: bool) -> keyboard::Keyboard {
     let request = zakuro_core::services::keyboard::Request {
         hint: "Cheat codes".into(),
@@ -1740,8 +1753,6 @@ fn cheats_keyboard(text: String, keys: &HashSet<u16>, touching: bool) -> keyboar
     keyboard::Keyboard::lines(request, keys, touching, CLIPBOARD.get().is_some() || zakuro_gpu::clipboard())
 }
 
-/// the keyboard for a name for codes typed alone, Cheat N left empty, one a
-/// cheat has already turned down.
 fn cheat_name_keyboard(keys: &HashSet<u16>, touching: bool) -> keyboard::Keyboard {
     let cheats = cheats::lock();
     let request = zakuro_core::services::keyboard::Request {
@@ -1757,11 +1768,60 @@ fn cheat_name_keyboard(keys: &HashSet<u16>, touching: bool) -> keyboard::Keyboar
 mod tests {
     use super::*;
 
+    extern "C" fn abort_as_a_destroyed_mutex_does() {
+        std::process::abort();
+    }
+
+    #[test]
+    fn the_game_process_ends_without_running_destructors() {
+        const CHILD: &str = "POCKET_NATIVE_TEST_EXIT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(unsafe { libc::atexit(abort_as_a_destroyed_mutex_does) }, 0);
+            exit_without_destructors(7);
+        }
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::the_game_process_ends_without_running_destructors"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert_eq!(ended.code(), Some(7), "{ended}");
+    }
+
     #[test]
     fn a_skip_waits_for_the_stand_ins_but_not_for_good() {
         assert!(holds_for_stand_ins(8, Duration::ZERO));
         assert!(holds_for_stand_ins(1, STAND_INS_WAIT - Duration::from_millis(1)));
         assert!(!holds_for_stand_ins(0, Duration::ZERO), "built, the game starts");
         assert!(!holds_for_stand_ins(8, STAND_INS_WAIT), "never hangs");
+    }
+
+    #[test]
+    fn preparing_from_a_scan_ends_at_the_limit_and_other_preparing_does_not() {
+        let limit = Duration::from_secs(PREPARE_SECONDS);
+        assert!(!prepare_limit(limit - Duration::from_millis(1), true));
+        assert!(prepare_limit(limit, true));
+        assert!(!prepare_limit(limit * 100, false));
+    }
+
+    #[test]
+    fn a_frame_is_late_for_shaders_only_when_they_explain_the_overrun() {
+        let ms = Duration::from_millis;
+        assert!(!late_for_shaders(ms(30), ms(16), ms(0), false));
+        assert!(!late_for_shaders(ms(30), ms(16), ms(13), false));
+        assert!(late_for_shaders(ms(30), ms(16), ms(14), false));
+        assert!(late_for_shaders(ms(30), ms(16), ms(0), true));
+        assert!(!late_for_shaders(ms(16), ms(16), ms(16), true));
+    }
+
+    #[test]
+    fn the_compile_fields_cover_one_window() {
+        let ms = Duration::from_millis;
+        let mut report = CompileReport::new([5, 7]);
+        report.frame([2, 1, 20_000_000, 3], [6, 7], ms(30), ms(16));
+        report.frame([1, 0, 0, 4], [8, 9], ms(17), ms(16));
+        report.frame([0; 4], [8, 9], ms(40), ms(16));
+        assert_eq!(report.take_fields(), "compiles[programs=3 waited=1 waited_ms=20.0 stand_in_draws=7 left_out=3 late_frames=2]");
+        report.frame([0; 4], [8, 9], ms(10), ms(16));
+        assert_eq!(report.take_fields(), "compiles[programs=0 waited=0 waited_ms=0.0 stand_in_draws=0 left_out=0 late_frames=0]");
     }
 }

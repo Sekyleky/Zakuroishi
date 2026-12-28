@@ -1,12 +1,3 @@
-//! 3dsrecomp, a static recompiler for 3DS titles, whose code runs in any
-//! emulator that implements recomp.h, Zakuro being the one it was made for.
-//!
-//! analyze reports how much of a title's code a generic pass can discover
-//! on its own, build turns what it found into C and compiles it into a
-//! library the emulator can load, port makes a program of the title with
-//! that code linked in, and verify, built with the verify feature, checks
-//! the library against Zakuro's interpreter.
-
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
@@ -45,29 +36,19 @@ from the kit's files in the kit dir, the current one when none is given,
 after migrate, which moves a Pocket Native folder in out from before 0.7.0
 into the folders of now.";
 
-/// what the options on the command line ask for.
 #[derive(Default)]
 struct Options {
-    /// C files of functions written by hand, see docs/overrides.md.
     overrides: Option<PathBuf>,
-    /// the Pocket Native folder, whose code mods for the title build takes.
     mods: Option<PathBuf>,
-    /// what port calls the program.
     name: Option<String>,
-    /// a Zakuro checkout for port to build against.
     zakuro: Option<PathBuf>,
-    /// the kit's files, and where it works, for kit.
     kit: Option<PathBuf>,
     work: Option<PathBuf>,
     precache: bool,
     game_only: bool,
-    /// a kit build in two halves for a host that compiles between them:
-    /// "prepare" writes the C and the commands for it, "finish" the rest.
     step: Option<&'static str>,
     keys: Option<PathBuf>,
-    /// the updates and mods picked, as the kit's window writes them.
     extras: Option<PathBuf>,
-    /// the game's update, decrypted, for build to build its code.
     update: Option<PathBuf>,
 }
 
@@ -182,7 +163,6 @@ fn main() {
     }
 }
 
-/// the title and its programs, the executable first and then its modules.
 fn load(path: &str) -> (Title, Vec<(String, Program)>) {
     let title = Title::load(path).unwrap_or_else(|error| {
         eprintln!("could not load {path}, {error}");
@@ -195,9 +175,6 @@ fn load(path: &str) -> (Title, Vec<(String, Program)>) {
     (title, programs)
 }
 
-/// builds the library in dir, or when there is none in the cache, and then
-/// installs it where hosts look for it.
-/// the updates and mods --extras picked.
 fn picked(options: &Options) -> Option<Vec<zakuro_fs::extras::Extra>> {
     let path = options.extras.as_ref()?;
     Some(std::fs::read_to_string(path).map(|text| zakuro_fs::extras::from_lines(&text)).unwrap_or_else(|error| {
@@ -215,8 +192,6 @@ fn build(path: &str, given: Option<&Path>, options: &Options) {
     }
 }
 
-/// prints what a build does, compiling every twentieth of the way, which a
-/// frontend running build can follow.
 fn print_event(event: Event) {
     match event {
         Event::Generated { files, bytes, overrides } => {
@@ -233,9 +208,6 @@ fn print_event(event: Event) {
     }
 }
 
-/// the commands that compile the prepared C and link it, as plan.json in
-/// work: {"compile": [[[program, arguments...], a step after...], ...],
-/// "link": [program, ...]}, each file's steps in turn
 fn write_plan(prepared: &kit::Prepared, work: &Path) -> Result<(), String> {
     let quoted = |text: &std::ffi::OsStr| {
         let text = text.to_string_lossy();
@@ -263,7 +235,6 @@ fn write_plan(prepared: &kit::Prepared, work: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// a Cargo project at dir that builds the title into a program of its own.
 fn port(path: &str, dir: &Path, options: &Options) {
     let generated = build::generate(Path::new(path), |_| dir.join("code"), options.overrides.as_deref(), None, None, &print_event)
         .unwrap_or_else(|error| {
@@ -294,8 +265,6 @@ fn port(path: &str, dir: &Path, options: &Options) {
     println!("then run target/release/{name} with the path to the game");
 }
 
-/// runs up to count of the recompiled functions of each program against
-/// the interpreter, the modules one at a time, each loaded at the same place.
 #[cfg(feature = "verify")]
 fn check(path: &str, library: &Path, count: usize) {
     let (title, programs) = load(path);
@@ -349,8 +318,6 @@ fn check(path: &str, library: &Path, count: usize) {
     println!("took {:.1?}", start.elapsed());
 }
 
-/// up to count of the functions that became C, spread over the program, as
-/// addresses at base with bit 0 set for Thumb.
 #[cfg(feature = "verify")]
 fn sample(analysis: &Analysis, base: u32, count: usize) -> Vec<u32> {
     let functions: Vec<u32> = analysis
@@ -359,7 +326,6 @@ fn sample(analysis: &Analysis, base: u32, count: usize) -> Vec<u32> {
         .filter(|&(&entry, f)| codegen::recompiles(entry, f))
         .map(|(&entry, f)| (base + entry) | (f.mode == Mode::Thumb) as u32)
         .collect();
-    // VERIFY_ONLY=address checks that one function alone
     if let Some(only) = std::env::var("VERIFY_ONLY").ok().and_then(|v| u32::from_str_radix(&v, 16).ok()) {
         return functions.into_iter().filter(|&f| f == only).collect();
     }
@@ -419,8 +385,6 @@ fn analyze(path: &str) {
     println!("thumb       {thumb} functions");
     println!("decoded     {instructions} instructions, shared code once per function");
     println!("analysis    {elapsed:.2?}");
-    // what the AArch64 translator would take of the executable, and what
-    // keeps it off the rest
     let names: std::collections::BTreeMap<u32, String> = analyses[0].functions.keys().map(|&entry| (entry, format!("f_{entry:08X}"))).collect();
     let (mut worth, mut covered, mut lacking) = (0, 0, std::collections::BTreeMap::<&str, usize>::new());
     for (&entry, function) in &analyses[0].functions {
@@ -461,10 +425,6 @@ fn analyze(path: &str) {
     }
 }
 
-/// sorts the places Zakuro interpreted in the executable by what the
-/// analysis, without them, made of each and of what comes before it, for
-/// telling what discovery misses in a title. each kind with its count and
-/// one place, odd for Thumb.
 fn sort_hints(hints: &[u32], program: &Program, analysis: &Analysis) -> std::collections::BTreeMap<String, (usize, u32)> {
     use recomp3ds::arm::{self, Flow};
     let text = &program.text;
@@ -492,15 +452,12 @@ fn sort_hints(hints: &[u32], program: &Program, analysis: &Analysis) -> std::col
     let before = |address: u32, thumb: bool| -> &'static str {
         if thumb {
             let Some(half) = address.checked_sub(2).and_then(|at| text.read16(at)) else { return "nothing" };
-            // the second half of a bl pair, the call starts two before
             if half >> 11 == 0b11111 || half >> 11 == 0b11101 {
                 return "a call";
             }
             flow_name(recomp3ds::thumb::decode(half, text.read16(address), address - 2).0.flow)
         } else {
             let Some(word) = address.checked_sub(4).and_then(|at| text.read32(at)) else { return "nothing" };
-            // mov lr, pc before the instruction before, the old way of
-            // calling through a register
             let linked = address.checked_sub(8).and_then(|at| text.read32(at)).is_some_and(|w| w & 0x0FFF_FFFF == 0x01A0_E00F);
             if linked {
                 return "mov lr, pc and a jump, a call";
@@ -531,7 +488,6 @@ fn sort_hints(hints: &[u32], program: &Program, analysis: &Analysis) -> std::col
                     _ => "unreached",
                 };
                 let starts = if thumb {
-                    // push {..., lr}
                     if text.read16(address).is_some_and(|half| half & 0xFF00 == 0xB500) { ", push lr" } else { "" }
                 } else if text.read32(address).is_some_and(|word| word & 0xFFFF_4000 == 0xE92D_4000) {
                     ", push lr"
@@ -547,7 +503,6 @@ fn sort_hints(hints: &[u32], program: &Program, analysis: &Analysis) -> std::col
     kinds
 }
 
-/// the numbers the report shows for a program, or for several added up.
 #[derive(Default, Clone, Copy)]
 struct Totals {
     text: usize,
@@ -605,7 +560,6 @@ impl Totals {
     }
 }
 
-/// a run's shaders as a title list, added to what the list had.
 fn learn(rom: &str, recorded: &Path, list: &Path) {
     match recomp3ds::precache::learn_into(Path::new(rom), recorded, list) {
         Ok(summary) => println!("{summary}"),
@@ -616,9 +570,6 @@ fn learn(rom: &str, recorded: &Path, list: &Path) {
     }
 }
 
-/// the title's shader binaries, and with a folder each one's words written
-/// there with an index, for what a run's shader list holds to be checked
-/// against.
 fn shaders(rom: &str, dir: Option<&Path>, precache: Option<Vec<&Path>>) {
     if let Err(error) = recomp3ds::shaders::extract(Path::new(rom), dir, precache.as_deref(), &|line| println!("{line}")) {
         eprintln!("{error}");

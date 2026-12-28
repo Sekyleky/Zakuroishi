@@ -1,15 +1,4 @@
-//! going back in the game a few seconds at a time, and keeping the last
-//! moments as a clip. every few seconds the console apart from its memory is
-//! noted down, a point, and from there on what each page of memory held
-//! before its first write, the way run-ahead does for its one frame, so a
-//! point costs what the game changed until the next. a thread of its own
-//! packs that. going back puts those pages back, newest first.
-//!
-//! the save data is left as it is, as loading a saved state leaves it: what
-//! the game saved since stays saved. points come on their own though, and a
-//! save written halfway must not be gone on with from an older point, nor
-//! left halfway, so for a second after the game last wrote to its save data
-//! no point is taken and nothing goes back.
+// no point is taken while a save is half written: loading it would cut that save in two
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -24,20 +13,14 @@ use crate::services::hid::InputState;
 use crate::services::host_archive;
 use crate::System;
 
-/// the seconds between two points, and the most they become when points cost
-/// more than a frame has, as many times in a row.
 const SPACING: u64 = 5;
 const MOST_SPACING: u64 = 15;
 const SLOW_POINTS: u32 = 3;
-/// how many seconds old a point is at least that one step goes back to.
 const STEP: u64 = 3;
-/// the most memory all of it takes, the oldest points going first.
 const BUDGET: usize = 256 << 20;
 const PAGE: usize = 0x1000;
-/// the pages packed at once.
 const TOGETHER: usize = 64;
 
-/// what pages held, by physical address, in LZ4.
 struct Packed(Vec<(Vec<u32>, Vec<u8>)>);
 
 impl Packed {
@@ -69,8 +52,6 @@ impl Packed {
     }
 }
 
-/// what the host's GPU drew that memory lacked at a point, each at its
-/// physical address, in LZ4.
 type Kept = Result<Vec<(u32, Vec<u8>)>, String>;
 
 fn kept_pieces(kept: &Kept) -> Result<impl Iterator<Item = (u32, Vec<u8>)> + '_, String> {
@@ -81,15 +62,9 @@ fn kept_pieces(kept: &Kept) -> Result<impl Iterator<Item = (u32, Vec<u8>)> + '_,
 struct Point {
     frame: u64,
     console: Vec<u8>,
-    /// the console's hash for a clip, once a thread has it. the record of
-    /// the point is without it.
     hash: Arc<OnceLock<u64>>,
-    /// what goes over memory to make it the point's, once its thread has it.
     drawn: Arc<OnceLock<Kept>>,
-    /// what memory held here where the game changed it until the next point,
-    /// once it is packed. none for the newest, which memory still notes down.
     undo: Option<Arc<OnceLock<Packed>>>,
-    /// the input the game had last, and the counts of Rewind's then.
     input: Option<InputState>,
     view: View,
     saves: u64,
@@ -97,7 +72,6 @@ struct Point {
 }
 
 impl Point {
-    /// apart from what is being packed.
     fn size(&self) -> usize {
         let drawn = self.drawn.get().and_then(|drawn| drawn.as_ref().ok());
         self.console.len()
@@ -106,59 +80,41 @@ impl Point {
     }
 }
 
-/// what the newest point cost, for the log and for how far apart they are.
 #[derive(Default)]
 struct Cost {
     point: Duration,
-    /// of that, the GPU's drawing coming down, the console apart from
-    /// memory written, and its hash.
     parts: [Duration; 3],
-    /// what of the console: the services, the open files and the memory map.
     state_parts: [Duration; 3],
-    /// the microseconds its thread took.
     thread: Arc<AtomicU64>,
-    /// the frame after it, which copies the most pages, and those.
     first: Option<(Duration, usize)>,
     worst: Duration,
 }
 
 pub(crate) struct Rewind {
-    /// how far back it goes.
     seconds: u64,
     spacing: u64,
     points: VecDeque<Point>,
-    /// the copy the last point's hash was made of, for the next.
     hashed: Arc<Mutex<Hashed>>,
-    /// the hash of that copy, once its thread has it.
     hashing: Option<Arc<OnceLock<u64>>>,
-    /// keeps the next thread from getting to work, for the tests.
     #[cfg(test)]
     late: Duration,
-    /// takes the place of what the next point's GPU drew, for the tests.
     #[cfg(test)]
     pretend: Option<zakuro_gpu::Drawn>,
-    /// the bytes of what is being packed and of what comes out of it.
     packing: Arc<AtomicUsize>,
-    /// the frame the next point is due at.
     next: u64,
-    /// the writes to save data, and the frames a clip could not repeat.
     saves: u64,
     odd: u64,
     refresh_rate: u32,
-    /// everything that came from outside since the oldest point.
     records: VecDeque<(u64, Record)>,
     input: Option<InputState>,
     view: View,
     cost: Cost,
-    /// what a frame takes of late, but those right after a point.
     usual: Option<Duration>,
     slow: u32,
 }
 
 pub(crate) const SAVING: &str = "the game is saving, try again in a moment";
 
-/// a game counts as saving while it writes to its save data and for a second
-/// of its frames after. rewind and loading a state both wait that out.
 pub(crate) struct Saving {
     writes: u64,
     left: u32,
@@ -169,7 +125,6 @@ impl Saving {
         Saving { writes, left: 0 }
     }
 
-    /// takes the count of writes so far, after a frame or between two.
     fn look(&mut self, writes: u64, refresh_rate: u32, frame_ran: bool) -> bool {
         if self.writes != writes {
             (self.writes, self.left) = (writes, refresh_rate);
@@ -181,7 +136,6 @@ impl Saving {
 }
 
 impl System {
-    /// whether the game is saving, a state loaded now would cut the save in two.
     pub fn saving(&mut self) -> bool {
         self.save_window.look(host_archive::writes(), self.guest_refresh_rate, false)
     }
@@ -190,12 +144,9 @@ impl System {
         self.save_window.look(host_archive::writes(), self.guest_refresh_rate, true);
     }
 
-    /// notes points down from the next frame on, for going back as many
-    /// seconds. nothing does while no one asked for it.
     pub fn start_rewind(&mut self, seconds: u32) -> Result<(), String> {
         self.discard_prediction()?;
         self.forget_points();
-        // nothing has run since what was written before, the points start here
         self.save_window = Saving::new(host_archive::writes());
         self.rewind = Some(Box::new(Rewind {
             seconds: seconds.into(),
@@ -222,9 +173,6 @@ impl System {
         Ok(())
     }
 
-    /// lets go of all points and their memory: memory was put another way,
-    /// something changed that points do not have, or the host runs out of
-    /// memory. they start over with the next frame.
     pub fn forget_points(&mut self) {
         if let Some(rewind) = &mut self.rewind {
             rewind.points.clear();
@@ -234,13 +182,10 @@ impl System {
         }
     }
 
-    /// notes down what the frame about to run needs, a point when it is due.
     pub(crate) fn before_rewindable(&mut self, input: InputState) {
         let odd = self.moment_ends();
         let Some(rewind) = &mut self.rewind else { return };
         if rewind.refresh_rate != self.guest_refresh_rate || self.room.is_some() {
-            // the points' frames would be of another length, and the others
-            // in a room do not go back
             rewind.refresh_rate = self.guest_refresh_rate;
             self.forget_points();
             if self.room.is_some() {
@@ -276,15 +221,12 @@ impl System {
         self.rewind = Some(rewind);
     }
 
-    /// what the frame took, the first after a point having copied the most.
     pub(crate) fn after_rewindable(&mut self, took: Duration) {
         let pages = self.memory.undo_size() / PAGE;
         let Some(rewind) = self.rewind.as_mut().filter(|rewind| !rewind.points.is_empty()) else { return };
         rewind.frame_took(took, pages);
     }
 
-    /// drops points that are older than asked for, and the oldest while all
-    /// of them together take too much.
     fn make_room(&mut self, rewind: &mut Rewind) {
         let reach = rewind.seconds * u64::from(rewind.refresh_rate);
         while rewind.points.get(1).is_some_and(|point| self.frames - point.frame >= reach) {
@@ -293,21 +235,17 @@ impl System {
         while !rewind.points.is_empty() && self.held(rewind) > BUDGET {
             rewind.points.pop_front();
             if rewind.points.is_empty() {
-                // the game changed that much since the newest
                 self.memory.end_undo();
             }
         }
     }
 
-    /// the memory the points take. what is not being packed yet counts
-    /// twice, as it will take while it is.
     fn held(&self, rewind: &Rewind) -> usize {
         self.memory.undo_size() * 2 + rewind.packing.load(Ordering::Acquire) + rewind.points.iter().map(Point::size).sum::<usize>()
     }
 
     fn take_point(&mut self, rewind: &mut Rewind) -> Result<(), String> {
         let start = Instant::now();
-        // from here on as from a state, see read_state
         self.forget_loops();
         let later = self.write_back_gpu_later();
         #[cfg(test)]
@@ -321,13 +259,11 @@ impl System {
         let changed = pages.len();
         let hashing = Instant::now();
         let buffer = rewind.hashed.clone();
-        // the thread before may not have got to the copy yet
         if let Some(before) = &rewind.hashing {
             before.wait();
         }
         self.copy_hashed(&mut buffer.lock().expect("the thread before does not panic"));
         let hashed = hashing.elapsed();
-        // the point before has its memory packed
         let last = rewind.points.back_mut().map(|last| {
             let (undo, size) = (Arc::new(OnceLock::new()), changed * PAGE * 2);
             last.undo = Some(undo.clone());
@@ -385,13 +321,10 @@ impl System {
         Ok(())
     }
 
-    /// goes back about five seconds, and further each time it is asked again
-    /// soon after. gives how many seconds it went back.
     pub fn rewind(&mut self) -> Result<f32, String> {
         self.rewind_by(STEP as u32)
     }
 
-    /// goes back to the newest kept point at least this many seconds old.
     pub fn rewind_by(&mut self, seconds: u32) -> Result<f32, String> {
         if self.clip.is_some() {
             return Err("a clip is being recorded or played".into());
@@ -417,7 +350,6 @@ impl System {
             Some(point) if point.frame == now => return Err("this is as far back as it goes".into()),
             _ => {}
         }
-        // it may still be on its way from the GPU
         let drawn = rewind.points[index].drawn.clone();
         if drawn.wait().is_err() {
             rewind.points.clear();
@@ -435,13 +367,11 @@ impl System {
         let point = rewind.points.back_mut().expect("index is in it");
         point.undo = None;
         if let Err(error) = self.put_console(&point.console) {
-            // half of a console must not run on
             self.broke = true;
             return Err(error);
         }
         self.services.dsp.output.clear();
         self.memory.next_undo();
-        // noted down like any write, the points before are without it
         kept_pieces(drawn.wait())?.for_each(|(addr, bytes)| self.memory.put_page(addr, &bytes));
         let (frame, input) = (point.frame, point.input);
         (rewind.input, rewind.view) = (input, point.view);
@@ -451,10 +381,6 @@ impl System {
         Ok((now - frame) as f32 / rewind.refresh_rate as f32)
     }
 
-    /// the last moments as a clip, and how many seconds, from the oldest
-    /// point whose save data is still what is there and since when all of it
-    /// can be repeated. what is left to do, most of the work, is for a
-    /// thread of its own.
     pub fn last_moments(&mut self, path: &Path, mods: &str) -> Result<(f32, impl FnOnce() -> Result<PathBuf, String> + Send + 'static), String> {
         if self.clip.is_some() {
             return Err("a clip is being recorded or played".into());
@@ -497,7 +423,6 @@ impl System {
         Ok((frames as f32 / rewind.refresh_rate as f32, write))
     }
 
-    /// notes down for the last moments what was typed on the keyboard.
     pub(crate) fn rewind_answer(&mut self, text: &str, button: u32) {
         if let Some(rewind) = &mut self.rewind {
             rewind.records.push_back((self.frames, Record::Keyboard(text.into(), button)));
@@ -506,14 +431,10 @@ impl System {
 }
 
 impl Rewind {
-    /// where the point at a frame is among the records, what came in before
-    /// it is in the point.
     fn record_of(&self, frame: u64) -> usize {
         self.records.iter().rposition(|(at, record)| *at == frame && matches!(record, Record::Point(_))).expect("each point has its record")
     }
 
-    /// notes what a frame took. the first after a point tells what that
-    /// added, the point and how much longer than usual the frame took.
     fn frame_took(&mut self, took: Duration, pages: usize) {
         self.cost.worst = self.cost.worst.max(took);
         if self.cost.first.is_some() {
@@ -524,8 +445,6 @@ impl Rewind {
         }
     }
 
-    /// points go further apart when what one adds is more than a whole frame
-    /// has a few times in a row.
     fn point_cost(&mut self, took: Duration) {
         self.slow = if took > Duration::from_secs(1) / self.refresh_rate { self.slow + 1 } else { 0 };
         if self.slow >= SLOW_POINTS && self.spacing < MOST_SPACING {
@@ -547,7 +466,6 @@ mod tests {
 
     const HEAP: u32 = 0x1400_0000;
 
-    /// the game of the clips' tests with a heap of some pages, not saving.
     fn quiet_game(name: &str, pages: u32) -> (System, PathBuf, u32) {
         let (mut system, data) = game(name);
         let heap = system.memory.phys.allocate(MemoryRegion::Application, pages << 12).unwrap().addr;
@@ -557,7 +475,6 @@ mod tests {
         (system, data, file)
     }
 
-    /// gives the game the handle it saves to, none with 0.
     fn save_to(system: &mut System, file: u32) {
         system.cpu.regs[7] = file;
         for thread in &mut system.kernel.threads {
@@ -565,7 +482,6 @@ mod tests {
         }
     }
 
-    /// writes some pages of the heap, as the CPU and as a device do.
     fn scribble(system: &mut System, pages: u32, count: u32) {
         let (frame, heap) = (system.frames as u32, system.memory.mappings().find(|mapping| mapping.base == HEAP).unwrap().paddr);
         for i in 0..count {
@@ -583,7 +499,6 @@ mod tests {
         assert_eq!(system.advance_frame(input).unwrap().0, FrameOutcome::Completed);
     }
 
-    /// runs up to a frame and gives everything's hash at each point.
     fn run(system: &mut System, to: u64, pages: u32, count: u32) -> HashMap<u64, u64> {
         let mut hashes = HashMap::new();
         while system.frames < to {
@@ -600,9 +515,6 @@ mod tests {
         system.rewind.as_ref().unwrap().points.iter().map(|point| point.frame).collect()
     }
 
-    /// going back has all of memory and the registers as they were at the
-    /// point, step after step, and the game goes on from there as it did,
-    /// and as one without points does.
     #[test]
     fn going_back_has_everything_as_it_was() {
         let (mut plain, other, _) = quiet_game("plain", 2000);
@@ -631,7 +543,6 @@ mod tests {
             hashes.extend(run(&mut system, 2500, 2000, 40));
             assert_eq!(everything(&system), end);
         }
-        // a loaded state lets go of them, and they start over
         let state = system.save_state().unwrap();
         system.load_state(&state).unwrap();
         assert!(points(&system).is_empty() && system.memory.undo_size() == 0);
@@ -673,7 +584,6 @@ mod tests {
 
     #[test]
     fn zero_duration_command_keeps_the_legacy_step() {
-        // Command::Rewind(0) calls rewind(), not rewind_by(0), in runtime.
         let (mut system, data, _) = quiet_game("legacy", 200);
         system.start_rewind(30).unwrap();
         let hashes = run(&mut system, 600, 200, 40);
@@ -699,7 +609,6 @@ mod tests {
         assert!(!saving.look(5, 60, true));
         assert!(saving.look(6, 60, false));
         assert!((0..59).all(|_| saving.look(6, 60, true)));
-        // looking again without a frame, as under a menu, changes nothing
         assert!(saving.look(6, 60, false));
         assert!(!saving.look(6, 60, true));
     }
@@ -708,7 +617,6 @@ mod tests {
     fn a_state_is_not_loaded_while_the_game_saves() {
         let (mut system, data, file) = quiet_game("loading", 10);
         let state = system.save_state().unwrap();
-        // past the setup's own writes
         run(&mut system, 70, 10, 1);
         system.load_state(&state).unwrap();
         save_to(&mut system, file);
@@ -722,8 +630,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// writing a state, as resume.state or a slot is, leaves the points as they
-    /// were: going back still has everything. loading it lets them go.
     #[test]
     fn saving_a_state_keeps_the_points_and_loading_drops_them() {
         let (mut system, data, _) = quiet_game("resume", 200);
@@ -739,8 +645,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// what the points take stays under the budget when the game changes a
-    /// lot, and what is left of them still goes back.
     #[test]
     fn the_budget_holds() {
         let pages = 15_000;
@@ -755,13 +659,11 @@ mod tests {
         for _ in 0..40 {
             let to = system.frames + 60;
             hashes.extend(run(&mut system, to, pages, 100));
-            // on a busy PC packing falls behind, and the points go for that
             while system.rewind.as_ref().unwrap().packing.load(Ordering::Acquire) != 0 {
                 std::thread::yield_now();
             }
             let held = system.held(system.rewind.as_ref().unwrap());
             most = most.max(held);
-            // what one frame changes comes on top
             assert!(held <= BUDGET + 200 * PAGE * 2, "{held}");
         }
         assert!(most > BUDGET / 2, "{most}");
@@ -771,8 +673,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// no point is taken and nothing goes back for a second after the game
-    /// wrote to its save data, which going back leaves alone.
     #[test]
     fn a_save_is_not_cut_in_two() {
         let (mut system, data, file) = quiet_game("saving", 10);
@@ -796,7 +696,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// the last moments play back as they went, from after the last save.
     #[test]
     fn the_last_moments_are_a_clip() {
         let (mut system, data, file) = quiet_game("moment", 10);
@@ -822,7 +721,6 @@ mod tests {
         let first = kept.iter().find(|&&point| point > 110).unwrap();
         let (seconds, write) = system.last_moments(&path, "").unwrap();
         assert_eq!(seconds, (system.frames - first) as f32 / 60.0);
-        // the game goes on while it is written
         play(&mut system, 50);
         assert_eq!(std::thread::spawn(write).join().unwrap().unwrap(), path);
         assert!(!path.with_extension("part").exists());
@@ -842,14 +740,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// what the GPU drew is not in memory until something asks, but it is at
-    /// its point: going back there, going on to one before it, and a clip
-    /// from it.
     #[test]
     fn what_the_gpu_drew_is_part_of_its_point_alone() {
         let (mut system, data, _) = quiet_game("drawn", 10);
         let heap = system.memory.mappings().find(|mapping| mapping.base == HEAP).unwrap().paddr;
-        // past what the game touches
         let at = heap + (9 << 12) + 100;
         let read = |system: &System| system.memory.phys.host_slice(at, 4).unwrap().to_vec();
         system.start_rewind(30).unwrap();
@@ -859,7 +753,6 @@ mod tests {
         play(&mut system, 300);
         assert_eq!((points(&system), read(&system)), (vec![0, 300], vec![0; 4]), "memory is left alone");
         let path = data.join("m.clip");
-        // from the point the GPU drew at
         system.rewind.as_mut().unwrap().points.pop_front();
         system.last_moments(&path, "").unwrap().1().unwrap();
         system.play_clip(Clip::open(&path).unwrap(), "").unwrap();
@@ -885,8 +778,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// a thread that only gets to its point after the next was taken still
-    /// hashes what was there at its own.
     #[test]
     fn a_late_thread_hashes_its_own_point() {
         let (mut system, data, _) = quiet_game("late", 10);
@@ -903,9 +794,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// a clip plays with the view of the 3D it was recorded with, whatever
-    /// is set by then, the last moments among them. one from before views
-    /// were noted plays with what is set.
     #[test]
     fn a_clip_plays_with_the_view_it_was_recorded_with() {
         use zakuro_gpu::raster::set_field_of_view;
@@ -966,8 +854,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// a heavy game's points are not slow for its frames being long, only
-    /// for what a point and the frame after it take more than a frame does.
     #[test]
     fn a_heavy_game_keeps_cheap_points_close() {
         let (mut system, data, _) = quiet_game("heavy", 1);

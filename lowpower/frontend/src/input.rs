@@ -1,6 +1,3 @@
-//! the handheld's buttons and sticks from evdev, and what they are to the
-//! title under the controls settings.
-
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -29,15 +26,10 @@ pub const UP: u16 = 544;
 pub const DOWN: u16 = 545;
 pub const LEFT: u16 = 546;
 pub const RIGHT: u16 = 547;
-/// a stick pushed past halfway up, down, left or right, as a key of its own
-/// that binds as a button does.
 pub const LEFT_STICK: [u16; 4] = [0x1000, 0x1001, 0x1002, 0x1003];
 pub const RIGHT_STICK: [u16; 4] = [0x1004, 0x1005, 0x1006, 0x1007];
-/// the touch controls' button that blows into the microphone.
 pub const BLOW: u16 = 0x1008;
 
-/// the handheld's inputs a mapping can put on a 3DS one, in the order the
-/// menu goes through them.
 const KEYS: [(Key, u16); 24] = [
     (Key::A, A),
     (Key::B, B),
@@ -65,8 +57,6 @@ const KEYS: [(Key, u16); 24] = [
     (Key::RightStickRight, RIGHT_STICK[3]),
 ];
 
-/// the handheld's inputs by the word a shortcut has for each in the
-/// settings and the name the menu shows.
 const NAMES: [(u16, &str, &str); 25] = [
     (A, "A", "A"),
     (B, "B", "B"),
@@ -95,33 +85,26 @@ const NAMES: [(u16, &str, &str); 25] = [
     (RIGHT_STICK[3], "RightStickRight", "Right stick →"),
 ];
 
-/// the handheld key a mapping names, none for one turned off.
 pub fn key_code(key: Key) -> Option<u16> {
     KEYS.iter().find(|(named, _)| *named == key).map(|&(_, code)| code)
 }
 
-/// the mapping's name for a handheld key, none for FN, which is the menu's.
 pub fn key_of(code: u16) -> Option<Key> {
     KEYS.iter().find(|&&(_, named)| named == code).map(|&(key, _)| key)
 }
 
-/// the keys a mapping can have, in the menu's order.
 pub fn keys() -> impl Iterator<Item = Key> {
     KEYS.iter().map(|&(key, _)| key)
 }
 
-/// a handheld key as the menu names it, none for one it has no name for.
 pub fn name(code: u16) -> Option<&'static str> {
     NAMES.iter().find(|&&(named, ..)| named == code).map(|&(.., name)| name)
 }
 
-/// a combo as the menu shows it, "FN+L1".
 pub fn combo_name(combo: &[u16]) -> String {
     combo.iter().map(|&code| name(code).unwrap_or("?")).collect::<Vec<_>>().join("+")
 }
 
-/// a combo as the settings keep it, and back, none for one with a word this
-/// version does not know.
 pub fn combo_words(combo: &[u16]) -> String {
     combo.iter().filter_map(|&code| NAMES.iter().find(|&&(named, ..)| named == code)).map(|&(_, word, _)| word).collect::<Vec<_>>().join("+")
 }
@@ -131,9 +114,6 @@ pub fn parse_combo(words: &str) -> Option<Vec<u16>> {
     combo.filter(|combo| !combo.is_empty())
 }
 
-/// what a 3DS input of a mapping does: a button, the circle pad or the
-/// C-stick pushed all the way one way, a touch where the cursor is, or a
-/// breath on the microphone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Press {
     Button(PadState),
@@ -143,10 +123,6 @@ pub enum Press {
     Blow,
 }
 
-/// the key that presses a 3DS input unless a mapping says: that one, A to Y
-/// swapped under the Xbox layout, ZL and ZR's while the right stick is not
-/// the touch cursor, the touch's while it is, the d-pad's while the d-pad
-/// is itself.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum By {
     Key(u16),
@@ -157,8 +133,6 @@ pub(crate) enum By {
     Nothing,
 }
 
-/// the 3DS's inputs a mapping can bind, by the name the settings keep and
-/// the menu's, the first eight as mappings have had them.
 pub(crate) const MAPPED: [(&str, &str, Press, By); 24] = [
     ("A", "3DS A", Press::Button(PadState::A), By::Face(A)),
     ("B", "3DS B", Press::Button(PadState::B), By::Face(B)),
@@ -186,7 +160,6 @@ pub(crate) const MAPPED: [(&str, &str, Press, By); 24] = [
     ("Blow", "Blow", Press::Blow, By::Nothing),
 ];
 
-/// the key that presses a 3DS input unless a mapping says.
 pub fn default_key(index: usize, settings: &Settings, cursor: bool) -> Option<u16> {
     let xbox = settings.buttons == Buttons::Xbox;
     match MAPPED[index].3 {
@@ -205,8 +178,6 @@ pub fn default_key(index: usize, settings: &Settings, cursor: bool) -> Option<u1
     }
 }
 
-/// the key that presses a 3DS input: the game's own mapping's, else every
-/// game's, else its default; none for one turned off.
 pub fn bound(index: usize, settings: &Settings, game: &BTreeMap<String, Key>, cursor: bool) -> Option<u16> {
     match game.get(MAPPED[index].0).or_else(|| settings.mapping.get(MAPPED[index].0)) {
         Some(&key) => key_code(key),
@@ -214,9 +185,6 @@ pub fn bound(index: usize, settings: &Settings, game: &BTreeMap<String, Key>, cu
     }
 }
 
-/// whether the right stick is the touch cursor, L2 tilting and R2 touching,
-/// rather than the C-stick with them as ZL and ZR: never while the touch
-/// controls are up, whose C-stick it is.
 pub fn cursor_mode(settings: &Settings) -> bool {
     settings.right_stick == RightStick::Cursor && !touch_controls_up(settings)
 }
@@ -225,7 +193,6 @@ fn touch_controls_up(settings: &Settings) -> bool {
     settings.touch_controls && !crate::layout::PAD_USED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// what a stick moves.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Role {
     Circle,
@@ -235,7 +202,6 @@ enum Role {
     Off,
 }
 
-/// the left stick's and the right one's.
 fn roles(settings: &Settings) -> [Role; 2] {
     let left = match settings.left_stick {
         Stick::CirclePad => Role::Circle,
@@ -255,68 +221,43 @@ fn roles(settings: &Settings) -> [Role; 2] {
     [left, right]
 }
 
-/// a stick's travel, the most it reports.
 pub const STICK: f32 = 1800.0;
 
 #[derive(Default)]
 pub struct Pad {
     pub keys: HashSet<u16>,
-    /// keys let go since the frontend last looked, which it takes as held
-    /// once: a phone's back gesture comes down and up at once.
     pub let_go: HashSet<u16>,
     pub axes: [i32; 8],
-    /// the fingers on the screen, each's id and where it is in the layout's
-    /// size, from a handheld's touch screen, and those lifted since the
-    /// frontend last looked, which it takes as down once.
     pub fingers: Vec<(i32, f32, f32)>,
     pub lifted: Vec<(i32, f32, f32)>,
-    /// set once a gamepad is used, which hides the touch controls until a
-    /// finger is on the screen again.
     pub pad_used: bool,
-    /// the attached gamepad is an RG351P/M OSH PB controller.
     pub osh_pb: bool,
-    /// a finger on a second window's screen, across and down it from 0 to 1.
     pub second_touch: Option<(f32, f32)>,
-    /// the device's own motion sensors, as InputState's motion has them.
     pub motion: Option<([f32; 3], [f32; 3])>,
 }
 
-/// the pad a program around the frontend fills, in place of evdev's.
 static SHARED: std::sync::OnceLock<Arc<Mutex<Pad>>> = std::sync::OnceLock::new();
 
-/// set when the program around the frontend wants the game to stop, which
-/// saves the settings and ends it, as quitting from the menu does.
 pub static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// the pad for the program around the frontend to fill, the same one each
-/// call, which the frontend then reads in place of evdev.
 pub fn share() -> Arc<Mutex<Pad>> {
     SHARED.get_or_init(Default::default).clone()
 }
 
-/// set while the program around the frontend is away, an Android app in the
-/// background: the game holds still until it is back.
 pub static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// the pad shared, when there is one.
 pub fn shared() -> Option<Arc<Mutex<Pad>>> {
     SHARED.get().cloned()
 }
 
-/// the handheld's gamepad device and its name.
 pub fn gamepad() -> Option<(String, String)> {
     pad_among(&std::fs::read_to_string("/proc/bus/input/devices").ok()?)
 }
 
-/// the pad in /proc/bus/input/devices' text, its event device and name.
 fn pad_among(devices: &str) -> Option<(String, String)> {
-    // muOS hides the pad it reads behind its own, so that one goes first, and
-    // a pad's keyboard and mouse halves, ROCKNIX's "OSH PB Controller
-    // Keyboard" and "Mouse", last
     let mut blocks: Vec<&str> = devices.split("\n\n").collect();
     blocks.sort_by_key(|block| (!block.contains("N: Name=\"muOS-Keys\""), block.lines().any(|line| line.starts_with("N: Name=") && (line.contains("Keyboard") || line.contains("Mouse")))));
     blocks.into_iter().find_map(|block| {
-        // the name comes in quotes
         let name = block.lines().find_map(|line| line.strip_prefix("N: Name="))?.trim_matches('"');
         if !name.contains("Gamepad") && !name.contains("Controller") && !name.contains("Joypad") && !name.contains("joypad") && name != "play_joystick" && !h700_pad(name) && !rk3562_pad(name) && !miyoo_pad(name) && name != "muOS-Keys" {
             return None;
@@ -327,65 +268,43 @@ fn pad_among(devices: &str) -> Option<(String, String)> {
     })
 }
 
-/// the input devices' names, for a log to say what a pad it missed is called.
 pub fn devices() -> String {
     let devices = std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default();
     let names: Vec<&str> = devices.lines().filter_map(|line| line.strip_prefix("N: Name=")).collect();
     names.join(", ")
 }
 
-/// Anbernic's H700 handhelds, which number their buttons another way and
-/// give the d-pad as a hat.
 fn h700_pad(name: &str) -> bool {
     name == "Deeplay-keys" || name == "ANBERNIC-keys" || (name.starts_with("Anbernic RG") && !name.contains("ARC"))
 }
 
-/// the RK3562 handhelds' own pad (the RG52 Mini, the RG43H Pro), from a
-/// kernel driver that gives the usual gamepad codes and sticks of 32767
-/// either way. /proc/bus/input/devices puts the name in quotes.
 fn rk3562_pad(name: &str) -> bool {
     name.trim_matches('"') == "rk3562-joystick"
 }
 
-/// the Miyoo Flip's pad under spruceOS: the usual gamepad codes (304 to 318,
-/// no 312/313), the d-pad as a hat, the triggers only as ABS_Z and ABS_RZ.
-/// TrimUI's handhelds (the Smart Pro) give theirs the same way.
 fn miyoo_pad(name: &str) -> bool {
     let name = name.trim_matches('"');
     name.starts_with("MIYOO Player") || name.starts_with("TRIMUI Player")
 }
 
-/// the RG351P/M's internal USB gamepad.
 pub fn osh_pb_pad(name: &str) -> bool {
     name == "OpenSimHardware OSH PB Controller"
 }
 
 pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
-    // muOS calls its pad muOS-Keys: on its release the kernel's, numbered as
-    // on the H700 handhelds, and from the next one a pad muOS makes itself,
-    // vendor 756d, with the usual gamepad numbers and the d-pad as a hat
     let event = path.rsplit('/').next().unwrap_or_default();
     let vendor = std::fs::read_to_string(format!("/sys/class/input/{event}/device/id/vendor")).unwrap_or_default();
     let muos = name == "muOS-Keys" && vendor.trim() == "756d";
-    // they come in as the R36S's
     let h700 = h700_pad(&name) || (name == "muOS-Keys" && !muos);
-    // Anbernic's RK3566 handhelds (RG353, RG503) give select, start, the
-    // sticks' buttons and the right stick the usual numbers
     let rk3566 = name.starts_with("retrogame_joypad");
-    // the RK3562 handhelds give them the usual numbers too, with the
-    // sticks on the usual axes
     let rk3562 = rk3562_pad(&name);
     let miyoo = miyoo_pad(&name);
     RADIAL.store(miyoo, std::sync::atomic::Ordering::Relaxed);
-    // any other pad numbering select and start the usual way, as ROCKNIX's
-    // drivers do, its R36S's r36s_Gamepad among them
     let keys = std::fs::read_to_string(format!("/sys/class/input/{event}/device/capabilities/key")).unwrap_or_default();
     let osh_pb = osh_pb_pad(&name);
     let usual = rk3566 || !h700 && !rk3562 && !muos && !miyoo && !osh_pb && usual_numbers(&keys);
     pad.lock().unwrap().osh_pb = osh_pb;
     OSH_PB.store(osh_pb, std::sync::atomic::Ordering::Relaxed);
-    // an RK3562 pad with no R2 button: its Hall triggers on ABS_Z and ABS_RZ
-    // alone, maybe why R2 never touched on the RG52 Mini under AURKNIX (#131)
     let analog_triggers = rk3562 && !keys.is_empty() && !has_bit(&keys, R2);
     log::info!(
         "buttons from {name}{}",
@@ -407,15 +326,11 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
             ""
         }
     );
-    // the R36S's stick each of axes 0 to 5 is, scaled to its travel
     let sticks = if h700 || osh_pb {
-        // left stick on ABS_Z and ABS_RX, right on ABS_RY and ABS_RZ
         Some([None, None, Some(0), Some(1), Some(3), Some(4)])
     } else if rk3566 {
         Some([Some(0), Some(1), Some(3), None, None, Some(4)])
     } else if rk3562 || muos || miyoo {
-        // left stick on ABS_X and ABS_Y, right on ABS_RX and ABS_RY, the
-        // triggers on ABS_Z and ABS_RZ, which are buttons here
         Some([Some(0), Some(1), None, Some(3), Some(4), None])
     } else {
         None
@@ -427,43 +342,26 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
         };
         let ranges: [Option<(i32, i32)>; 6] = std::array::from_fn(|axis| axis_range(&device, axis));
         log::info!("the pad's axes, least and most: {ranges:?}");
-        // how far each way the left stick has gone, logged as it goes
-        // further, for a stick that falls short one way
         let mut furthest = [0i32; 4];
-        // how far each way the left stick has been seen to go, its full
-        // push: the RG DS's under InputPlumber stops at 72 %
-        // of the range down and 75 % left (#110)
         let mut reach = [0.7f32; 4];
-        // InputPlumber's pad, as ROCKNIX gives the RK3566 handhelds from
-        // November 2026, a DualSense with sticks from 0 to 255
         if sticks.is_none() && ranges.iter().flatten().any(|&(least, _)| least >= 0) {
             log::info!("axes from 0 up, taken about their middle: {ranges:?}");
         }
-        // its triggers only on ABS_Z and ABS_RZ, from 0 up, with the right
-        // stick on ABS_RX and ABS_RY: L3+R2 never opened the menu on the
-        // X55 under ROCKNIX (#112)
         let triggers = miyoo || analog_triggers && ranges[2].is_some() && ranges[5].is_some() || usual && ranges[3].is_some() && ranges[4].is_some() && [2, 5].iter().all(|&axis| ranges[axis].is_some_and(|(least, _)| least >= 0));
         if triggers && !miyoo {
             log::info!("L2 and R2 from ABS_Z and ABS_RZ too");
         }
-        // ROCKNIX's driver for them (the RG DS's too) gives the right stick
-        // ABS_RX and ABS_RY, where ArkOS's gives it ABS_Z and ABS_RZ
         let sticks = if rk3566 && ranges[2].is_none() && ranges[5].is_none() && ranges[3].is_some() && ranges[4].is_some() {
             log::info!("the right stick on ABS_RX and ABS_RY");
             Some([Some(0), Some(1), None, Some(3), Some(4), None])
         } else {
             sticks
         };
-        // an H700 pad short of one of ABS_Z to ABS_RZ, as the RG40XXV's
-        // seems to be, has its sticks on the axes it has, in their order, as
-        // RetroArch takes them
         let sticks = if h700 && ranges[2..].iter().any(Option::is_none) && ranges.iter().flatten().count() >= 2 {
             let ordered = sticks_in_order(ranges.map(|range| range.is_some()));
             log::info!("sticks from the axes it has, {ordered:?}");
             Some(ordered)
         } else if rk3566 && ranges[3].is_some() && ranges[4].is_some() {
-            // right stick on ABS_RX and ABS_RY, as on the RK3562 handhelds,
-            // with ABS_Z and ABS_RZ left as the triggers
             log::info!("RK3566 right stick on ABS_RX and ABS_RY");
             Some([Some(0), Some(1), None, Some(3), Some(4), None])
         } else {
@@ -529,8 +427,6 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
                                 furthest[side] = pad.axes[axis].abs();
                                 log::info!("left stick {} as far as {:.0}%", ["left", "right", "up", "down"][side], pad.axes[axis].abs() as f32 / STICK * 100.0);
                             }
-                            // the RG DS's under BananaOS goes 84-92 % of its
-                            // range left and up, a run in Zelda a walk (#99)
                             if !miyoo {
                                 pad.axes[axis] = (reached(&mut reach, axis, pad.axes[axis] as f32 / STICK) * STICK) as i32;
                             }
@@ -552,10 +448,6 @@ pub fn read_pad(path: String, name: String, pad: Arc<Mutex<Pad>>) {
     });
 }
 
-/// the handheld's touch screens, those giving ABS_MT_POSITION_X, and
-/// whether each is the bottom panel's: on the RG DS under ROCKNIX the one on
-/// fe5e0000.i2c, or where ZAKURO_TOUCH_BOTTOM says, BANANA_TOUCH under
-/// BananaOS.
 pub fn touchscreens() -> Vec<(String, bool)> {
     let devices = std::fs::read_to_string("/proc/bus/input/devices").unwrap_or_default();
     let bottom = std::env::var("ZAKURO_TOUCH_BOTTOM").or_else(|_| std::env::var("BANANA_TOUCH")).unwrap_or_else(|_| "fe5e0000.i2c".into());
@@ -579,10 +471,6 @@ const MT_X: u16 = 0x35;
 const MT_Y: u16 = 0x36;
 const MT_TRACKING_ID: u16 = 0x39;
 
-/// whether a bitmask as /proc/bus/input/devices gives it, words of a long
-/// in hex with the highest first, has the bit.
-/// whether a pad's keys, as sysfs lists them, number select and start the
-/// usual way (314, 315) rather than as the R36S's (704, 705).
 fn usual_numbers(keys: &str) -> bool {
     has_bit(keys, 314) && !has_bit(keys, SELECT)
 }
@@ -593,10 +481,6 @@ fn has_bit(mask: &str, bit: u16) -> bool {
     words.get(bit as usize / bits).and_then(|word| u64::from_str_radix(word, 16).ok()).is_some_and(|word| word >> (bit as usize % bits) & 1 == 1)
 }
 
-/// reads a touch screen's fingers into the pad, where they are in the
-/// layout: over all of it, or over its half when the two panels of a
-/// dual-screen handheld are stacked. ZAKURO_TOUCH_FLIP=x, y or xy mirrors
-/// them, for a touch screen mounted the other way round.
 pub fn read_touch(path: String, bottom: bool, pad: Arc<Mutex<Pad>>) {
     log::info!("touch from {path}{}", if bottom { ", the bottom panel's" } else { "" });
     let flip = std::env::var("ZAKURO_TOUCH_FLIP").unwrap_or_default();
@@ -607,12 +491,10 @@ pub fn read_touch(path: String, bottom: bool, pad: Arc<Mutex<Pad>>) {
             return;
         };
         let ranges = [axis_range(&device, MT_X as usize), axis_range(&device, MT_Y as usize)];
-        // each slot's finger, whether it is down and where on the device
         let mut down = [false; 10];
         let mut at = [(0i32, 0i32); 10];
         let mut was = [false; 10];
         let mut slot = 0;
-        // the fingers' ids, apart from the other panel's
         let base = if bottom { 100 } else { 0 };
         let mut event = [0u8; 24];
         while device.read_exact(&mut event).is_ok() {
@@ -665,7 +547,6 @@ fn set_hat_dpad(keys: &mut HashSet<u16>, code: u16, value: i32) {
     }
 }
 
-/// an H700 handheld's button as the R36S numbers it.
 fn h700_button(code: u16) -> u16 {
     match code {
         304 => A,
@@ -684,7 +565,6 @@ fn h700_button(code: u16) -> u16 {
     }
 }
 
-/// An RG351P/M's OSH PB controller button as the R36S numbers it.
 fn osh_pb_button(code: u16) -> u16 {
     match code {
         304 => A,
@@ -703,7 +583,6 @@ fn osh_pb_button(code: u16) -> u16 {
     }
 }
 
-/// An RG351P/M's OSH PB controller axis as the R36S axes, and whether it is inverted.
 fn osh_pb_axis(code: u16) -> Option<(usize, bool)> {
     match code {
         2 => Some((0, true)),
@@ -714,7 +593,6 @@ fn osh_pb_axis(code: u16) -> Option<(usize, bool)> {
     }
 }
 
-/// an RK3566 handheld's button as the R36S numbers it.
 fn rk3566_button(code: u16) -> u16 {
     match code {
         314 => SELECT,
@@ -726,12 +604,6 @@ fn rk3566_button(code: u16) -> u16 {
     }
 }
 
-/// an RK3562 handheld's button as the R36S numbers it: select, start, home
-/// and the sticks' buttons have the usual gamepad codes (314 to 318), as on
-/// the RK3566 handhelds, and the extra FN or back button the first
-/// trigger-happy code (704), which the R36S numbers select, so it is
-/// another FN here. The face buttons, shoulders, triggers and d-pad already
-/// have the R36S's numbers.
 fn rk3562_button(code: u16) -> u16 {
     match code {
         314 => SELECT,
@@ -744,9 +616,6 @@ fn rk3562_button(code: u16) -> u16 {
     }
 }
 
-/// a button of muOS's pad as the R36S numbers it: A and B the other way
-/// round, select, start, home and the sticks' buttons the usual gamepad
-/// codes. X, Y, the shoulders and the triggers already have the R36S's.
 fn muos_button(code: u16) -> u16 {
     match code {
         304 => A,
@@ -760,8 +629,6 @@ fn muos_button(code: u16) -> u16 {
     }
 }
 
-/// the first two axes a pad has as the left stick and the next two as the
-/// right, the R36S's stick each of axes 0 to 5 is.
 fn sticks_in_order(has: [bool; 6]) -> [Option<usize>; 6] {
     let mut sticks = [None; 6];
     let mut targets = [0, 1, 3, 4].into_iter();
@@ -771,17 +638,12 @@ fn sticks_in_order(has: [bool; 6]) -> [Option<usize>; 6] {
     sticks
 }
 
-/// an axis's least and most, as the device gives them.
 fn axis_range(device: &std::fs::File, axis: usize) -> Option<(i32, i32)> {
     let mut info = [0i32; 6];
-    // SAFETY: EVIOCGABS fills the six numbers of the axis's input_absinfo
     let read = unsafe { libc::ioctl(device.as_raw_fd(), (0x8018_4540 + axis) as _, info.as_mut_ptr()) };
     (read >= 0 && info[2] > info[1]).then_some((info[1], info[2]))
 }
 
-/// ZAKURO_KEYS=tick:KEY+KEY,... holds the handheld's keys by name from each
-/// tick of the frontend's loop, which goes on while the game is paused, for
-/// trying the menu without a gamepad.
 pub fn parse_keys(spec: &str) -> Vec<(u64, HashSet<u16>)> {
     let code = |name: &str| match name {
         "A" => Some(A),
@@ -811,12 +673,7 @@ pub fn parse_keys(spec: &str) -> Vec<(u64, HashSet<u16>)> {
         .collect()
 }
 
-/// a vector from an Android device's sensors, on its axes in its natural
-/// orientation, on the 3DS's instead: the device turned by rotation quarter
-/// turns, as its display reports, and held across or upright, the way
-/// Azahar turns them.
 pub fn to_3ds([x, y, z]: [f32; 3], rotation: u8, portrait: bool) -> [f32; 3] {
-    // across and up the screen as shown, out of it
     let (across, up) = match rotation % 4 {
         0 => (x, y),
         1 => (y, -x),
@@ -826,36 +683,27 @@ pub fn to_3ds([x, y, z]: [f32; 3], rotation: u8, portrait: bool) -> [f32; 3] {
     if portrait { [-across, z, up] } else { [across, z, -up] }
 }
 
-/// a left stick axis's position from -1 to 1 over how far that side has
-/// been seen to go, from 70 %, so a stick that falls short one way still
-/// gives a full push.
 fn reached(reach: &mut [f32; 4], axis: usize, along: f32) -> f32 {
     let side = axis * 2 + usize::from(along > 0.0);
     reach[side] = reach[side].max(along.abs());
     along / reach[side]
 }
 
-/// a stick's position from -1 to 1, nothing inside its dead zone.
 fn along(value: i32, dead: i32) -> f32 {
     if value.abs() < dead { 0.0 } else { (value as f32 / STICK).clamp(-1.0, 1.0) }
 }
 
-/// a stick's axes, the left one's 0 and the right one's 1, turned as the
-/// controls say, and its dead zone.
 fn axes_of(axes: &[i32; 8], settings: &Settings, which: usize) -> ((i32, i32), i32) {
     let (x, y, invert, dead) = if which == 0 { (axes[0], axes[1], settings.left_invert, settings.left_dead_zone) } else { (axes[3], axes[4], settings.right_invert, settings.right_dead_zone) };
     let turned = |value: i32, turn: bool| if turn { value.saturating_neg() } else { value };
     ((turned(x, matches!(invert, Invert::X | Invert::Both)), turned(y, matches!(invert, Invert::Y | Invert::Both))), dead.min(90) as i32 * STICK as i32 / 100)
 }
 
-/// a stick's position, across and down from -1 to 1.
 pub fn position(axes: &[i32; 8], settings: &Settings, which: usize) -> (f32, f32) {
     let ((x, y), dead) = axes_of(axes, settings, which);
     (along(x, dead), along(y, dead))
 }
 
-/// the sticks pushed past halfway, as keys among those held; one held stays
-/// held down to 40 %, so a stick on the edge does not flicker.
 pub fn stick_keys(keys: &mut HashSet<u16>, held: &HashSet<u16>, axes: &[i32; 8], settings: &Settings) {
     for (which, codes) in [LEFT_STICK, RIGHT_STICK].into_iter().enumerate() {
         let (x, y) = position(axes, settings, which);
@@ -867,31 +715,16 @@ pub fn stick_keys(keys: &mut HashSet<u16>, held: &HashSet<u16>, axes: &[i32; 8],
     }
 }
 
-/// how far along its travel a stick counts as pushed all the way: the
-/// Miyoo Flip's reaches 93 % of its declared range on an easy spin and
-/// games like A Link Between Worlds drop out of a run below full push.
-/// Measured on a Flip (1757 samples): the gate reaches 1.0–1.2
-/// to the east and north but only 0.89–0.95 to the west and south-west,
-/// and a stick held there jitters down to 0.6–0.7 now and then.
 const REACH: f32 = 0.78;
 
-/// frames a full push is held for once the stick dips below the reach
-/// while still clearly pushed, so a jitter on the gate does not drop a run.
 const HOLD_FRAMES: u8 = 8;
 
-/// how far a dipping stick must still be pushed for the hold to apply.
 const HOLD_FLOOR: f32 = 0.6;
 
 static HELD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// whether the left stick goes through circle, for the Miyoo Flip's pad,
-/// whose gate falls short; every other stick is read per axis as before.
 static RADIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// the left stick as a circle pad position, the dead zone and the reach
-/// taken on the whole vector rather than each axis, so that a diagonal held
-/// against the gate counts as far as a cardinal, and the position never
-/// leaves the unit circle the console's pad is confined to.
 pub fn circle(x: i32, y: i32, dead: i32) -> (f32, f32) {
     use std::sync::atomic::Ordering::Relaxed;
     let (x, y) = (x as f32 / STICK, y as f32 / STICK);
@@ -904,7 +737,6 @@ pub fn circle(x: i32, y: i32, dead: i32) -> (f32, f32) {
     if reached >= 1.0 {
         HELD.store(HOLD_FRAMES, Relaxed);
     } else if length >= HOLD_FLOOR && HELD.load(Relaxed) > 0 {
-        // a dip on the gate: still the full push, for a few frames
         HELD.fetch_sub(1, Relaxed);
         reached = 1.0;
     } else {
@@ -914,14 +746,11 @@ pub fn circle(x: i32, y: i32, dead: i32) -> (f32, f32) {
     (x * scale, y * scale)
 }
 
-/// whether each of a mapping's 3DS inputs is held, with what it does.
 fn held_inputs<'a>(keys: &'a HashSet<u16>, settings: &'a Settings, mapping: &'a BTreeMap<String, Key>) -> impl Iterator<Item = Press> + 'a {
     let cursor = cursor_mode(settings);
     (0..MAPPED.len()).filter(move |&index| bound(index, settings, mapping, cursor).is_some_and(|key| keys.contains(&key))).map(|index| MAPPED[index].2)
 }
 
-/// the title's buttons and circle pad for the keys held and the sticks,
-/// with the game's own mapping over every game's, over the defaults.
 pub fn controls(keys: &HashSet<u16>, axes: &[i32; 8], settings: &Settings, mapping: &BTreeMap<String, Key>) -> (PadState, f32, f32) {
     let mut buttons = PadState::empty();
     let mut pushed = (0.0, 0.0);
@@ -963,7 +792,6 @@ pub fn controls(keys: &HashSet<u16>, axes: &[i32; 8], settings: &Settings, mappi
     (buttons, x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0))
 }
 
-/// the C-stick, from the sticks that are it and the keys that push it.
 pub fn c_stick(keys: &HashSet<u16>, axes: &[i32; 8], settings: &Settings, mapping: &BTreeMap<String, Key>) -> (f32, f32) {
     let mut pushed = (0.0, 0.0);
     for press in held_inputs(keys, settings, mapping) {
@@ -982,18 +810,14 @@ pub fn c_stick(keys: &HashSet<u16>, axes: &[i32; 8], settings: &Settings, mappin
     (pushed.0.clamp(-1.0, 1.0), pushed.1.clamp(-1.0, 1.0))
 }
 
-/// whether the keys held touch where the cursor is.
 pub fn touching(keys: &HashSet<u16>, settings: &Settings, mapping: &BTreeMap<String, Key>) -> bool {
     held_inputs(keys, settings, mapping).any(|press| press == Press::Touch)
 }
 
-/// whether the keys held blow into the microphone.
 pub fn blowing(keys: &HashSet<u16>, settings: &Settings, mapping: &BTreeMap<String, Key>) -> bool {
     keys.contains(&BLOW) || held_inputs(keys, settings, mapping).any(|press| press == Press::Blow)
 }
 
-/// how far the touch cursor goes, across and down from -1 to 1, from the
-/// sticks and the d-pad that are it, still while L2 tilts.
 pub fn cursor_move(keys: &HashSet<u16>, axes: &[i32; 8], settings: &Settings) -> (f32, f32) {
     if cursor_mode(settings) && keys.contains(&L2) {
         return (0.0, 0.0);
@@ -1008,8 +832,6 @@ pub fn cursor_move(keys: &HashSet<u16>, axes: &[i32; 8], settings: &Settings) ->
     (across.clamp(-1.0, 1.0), down.clamp(-1.0, 1.0))
 }
 
-/// how far the right stick tilts the console with L2 held, while it is the
-/// touch cursor.
 pub fn tilt(keys: &HashSet<u16>, axes: &[i32; 8], settings: &Settings) -> (f32, f32) {
     if !cursor_mode(settings) || !keys.contains(&L2) {
         return (0.0, 0.0);
@@ -1017,19 +839,16 @@ pub fn tilt(keys: &HashSet<u16>, axes: &[i32; 8], settings: &Settings) -> (f32, 
     reverse_tilt(position(axes, settings, 1), settings)
 }
 
-/// a tilt the way the player has it, either way reversed or not.
 pub fn reverse_tilt((x, y): (f32, f32), settings: &Settings) -> (f32, f32) {
     let reversed = |reverse: bool| if reverse { -1.0 } else { 1.0 };
     (x * reversed(settings.reverse_tilt_x), y * reversed(settings.reverse_tilt_y))
 }
 
-/// the d-pad held as a stick's position, across and down.
 pub fn dpad(keys: &HashSet<u16>) -> (f32, f32) {
     let axis = |less: u16, more: u16| keys.contains(&more) as i32 as f32 - keys.contains(&less) as i32 as f32;
     (axis(LEFT, RIGHT), axis(UP, DOWN))
 }
 
-/// how far the touch cursor goes a frame with the right stick held over.
 pub fn cursor_step(speed: Speed) -> f32 {
     match speed {
         Speed::Slow => 2.0,
@@ -1038,7 +857,6 @@ pub fn cursor_step(speed: Speed) -> f32 {
     }
 }
 
-/// what a combo of the handheld's buttons does while the game runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
     Menu,
@@ -1055,7 +873,6 @@ pub enum Shortcut {
 impl Shortcut {
     pub const ALL: [Shortcut; 9] = [Shortcut::Menu, Shortcut::Quit, Shortcut::Swap, Shortcut::OneScreen, Shortcut::Layout, Shortcut::Dpad, Shortcut::RightStick, Shortcut::Fps, Shortcut::FastForward];
 
-    /// the name the settings keep it by.
     pub fn name(self) -> &'static str {
         match self {
             Shortcut::Menu => "Menu",
@@ -1070,9 +887,6 @@ impl Shortcut {
         }
     }
 
-    /// its combos unless changed, each the last key pressed with the ones
-    /// before it held, a key alone on a tap where it is held for more; the
-    /// OSH PB's Select and Start quit too.
     pub fn defaults(self, osh: bool) -> Vec<Vec<u16>> {
         match self {
             Shortcut::Menu => vec![vec![FN], vec![L3, R2]],
@@ -1087,28 +901,20 @@ impl Shortcut {
     }
 }
 
-/// whether Start with the function button, or the OSH PB's Select, exits.
 pub fn exit_combo(keys: &HashSet<u16>, start_pressed: bool, osh: bool) -> bool {
     start_pressed && Shortcut::Quit.defaults(osh).iter().any(|combo| combo.ends_with(&[START]) && combo[..combo.len() - 1].iter().all(|key| keys.contains(key)))
 }
 
-/// whether the RG351P/M's OSH PB pad is the one read, whose Select and
-/// Start quit.
 pub static OSH_PB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn osh_pb() -> bool {
     OSH_PB.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// a shortcut's combos, as the settings have them or else its defaults;
-/// the menu's are never none.
 pub fn combos(settings: &Settings, shortcut: Shortcut, osh: bool) -> Vec<Vec<u16>> {
-    // Button combinations are off: a stored one is not set here; the file
-    // keeps it. The code that runs them stays for the day they are back.
     let single = |combos: Vec<Vec<u16>>| combos.into_iter().filter(|combo| combo.len() == 1).collect::<Vec<_>>();
     if let Some(words) = settings.shortcuts.get(shortcut.name()) {
         let set = single(words.iter().filter_map(|words| parse_combo(words)).collect());
-        // turned off, which the menu's can't be
         if !set.is_empty() || words.is_empty() && shortcut != Shortcut::Menu {
             return set;
         }
@@ -1116,8 +922,6 @@ pub fn combos(settings: &Settings, shortcut: Shortcut, osh: bool) -> Vec<Vec<u16
     single(shortcut.defaults(osh))
 }
 
-/// a shortcut changed to one combo, taken from any other that has it, which
-/// the menu's keep: none of its combos can go.
 pub fn set_shortcut(settings: &mut Settings, shortcut: Shortcut, combo: &[u16], osh: bool) -> Result<(), &'static str> {
     if combo.len() != 1 {
         return Err("Button combinations are off. Use one button.");
@@ -1137,8 +941,6 @@ pub fn set_shortcut(settings: &mut Settings, shortcut: Shortcut, combo: &[u16], 
     Ok(())
 }
 
-/// a shortcut turned off, or back to its defaults when it was off; the
-/// menu's only back to its defaults.
 pub fn clear_shortcut(settings: &mut Settings, shortcut: Shortcut) {
     if shortcut == Shortcut::Menu || settings.shortcuts.get(shortcut.name()).is_some_and(Vec::is_empty) {
         settings.shortcuts.remove(shortcut.name());
@@ -1147,7 +949,6 @@ pub fn clear_shortcut(settings: &mut Settings, shortcut: Shortcut) {
     }
 }
 
-/// every shortcut's combos, read once the settings change.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Combos(Vec<(Shortcut, Vec<u16>)>);
 
@@ -1157,33 +958,22 @@ impl Combos {
     }
 }
 
-/// a key let go this soon, with nothing pressed meanwhile, is a tap.
 const TAP: Duration = Duration::from_millis(300);
-/// keys pressed this close together go off as a combo in any order.
 const TOGETHER: Duration = Duration::from_millis(150);
 
-/// the shortcuts as the keys go down and up.
 #[derive(Default)]
 pub struct Hotkeys {
     last: HashSet<u16>,
-    /// each key held, since when, and whether it is still alone: nothing
-    /// pressed since nor the console tilted, no FN or L3 held as it went down.
     down: Vec<(u16, Instant, bool)>,
-    /// the keys of a combo that went off, kept from the game until let go.
     kept: HashSet<u16>,
-    /// FN or L3 held, as more than buttons of the game's, which keeps every
-    /// key from it.
     holding: bool,
 }
 
 impl Hotkeys {
-    /// the shortcuts the keys held set off.
     pub fn update(&mut self, keys: &HashSet<u16>, now: Instant, combos: &Combos, settings: &Settings, mapping: &BTreeMap<String, Key>, tilting: bool) -> Vec<Shortcut> {
         let cursor = cursor_mode(settings);
         let taken = |key: u16| (0..MAPPED.len()).any(|index| bound(index, settings, mapping, cursor) == Some(key));
         let modifier = |key: u16| (key == FN || key == L3) && !taken(key) && combos.0.iter().any(|(_, combo)| combo[..combo.len().saturating_sub(1)].contains(&key));
-        // a key that starts a longer combo, or that L2 tilts while held, goes
-        // off alone only on a tap
         let on_tap = |key: u16| key == FN || cursor && key == L2 || combos.0.iter().any(|(_, combo)| combo[..combo.len().saturating_sub(1)].contains(&key));
         let pressed: Vec<u16> = keys.iter().copied().filter(|key| !self.last.contains(key)).collect();
         let mut tapped = Vec::new();
@@ -1211,7 +1001,6 @@ impl Hotkeys {
             }
         };
         for (key, held_for) in tapped {
-            // a tap of FN always opens the menu, whatever else changed
             if key == FN {
                 fire(Shortcut::Menu, &mut fired);
             }
@@ -1243,16 +1032,12 @@ impl Hotkeys {
         fired
     }
 
-    /// the keys held taken in while the menu waits for a key to bind, which
-    /// set nothing off once it is done.
     pub fn idle(&mut self, keys: &HashSet<u16>) {
         self.down.clear();
         self.last = keys.clone();
         self.kept.retain(|key| keys.contains(key));
     }
 
-    /// the keys that reach the game: none while FN or L3 is held, and none
-    /// of a combo that went off until let go.
     pub fn for_game<'a>(&self, keys: &'a HashSet<u16>) -> Cow<'a, HashSet<u16>> {
         if self.holding {
             Cow::Owned(HashSet::new())
@@ -1275,7 +1060,6 @@ mod tests {
 
     #[test]
     fn a_trimui_pad_is_found_under_spruceos() {
-        // the Smart Pro's devices under spruceOS, as a tester's log named them
         let devices = ["sunxi-keyboard", "pwm-vibrator", "axp2202-pek", "audiocodec Headphones", "TRIMUI Player1", "Microsoft X-Box 360 pad"]
             .iter()
             .enumerate()
@@ -1287,7 +1071,6 @@ mod tests {
 
     #[test]
     fn an_r36s_clones_play_joystick_is_found() {
-        // the devices an R36S clone listed in #126
         let devices = ["rk805 pwrkey", "headset-keys", "rockchip-rk817 Headset", "adc-keys", "play_joystick", "zed_keyboard"]
             .iter()
             .enumerate()
@@ -1299,7 +1082,6 @@ mod tests {
 
     #[test]
     fn the_osh_pb_pad_wins_over_its_keyboard_and_mouse_halves() {
-        // an RG351P's devices under ROCKNIX, the keyboard half listed first
         let devices = ["rk805 pwrkey", "OpenSimHardware OSH PB Controller Keyboard", "OpenSimHardware OSH PB Controller Mouse", "OpenSimHardware OSH PB Controller", "adc-keys"]
             .iter()
             .enumerate()
@@ -1361,16 +1143,12 @@ mod tests {
     #[test]
     fn sensors_turn_to_the_3ds_axes() {
         use super::to_3ds;
-        // lying on a table, screen up: out of the screen, whichever way it turned
         for rotation in 0..4 {
             assert_eq!(to_3ds([0.0, 0.0, 9.8], rotation, rotation % 2 == 0)[1], 9.8);
         }
-        // held across, screen facing the player, gravity's reaction up the
-        // screen whichever way the device's natural axes lie: down the 3DS's z
         assert_eq!(to_3ds([0.0, 9.8, 0.0], 0, false), [0.0, 0.0, -9.8]);
         assert_eq!(to_3ds([-9.8, 0.0, 0.0], 1, false), [0.0, 0.0, -9.8]);
         assert_eq!(to_3ds([9.8, 0.0, 0.0], 3, false), [0.0, 0.0, -9.8]);
-        // as Azahar has a phone in portrait
         assert_eq!(to_3ds([1.0, 2.0, 3.0], 0, true), [-1.0, 3.0, 2.0]);
     }
 
@@ -1387,16 +1165,11 @@ mod tests {
 
     #[test]
     fn sticks_follow_the_axes_a_pad_has() {
-        // ABS_Z to ABS_RZ, as on the H700 handhelds the usual mapping fits
         assert_eq!(sticks_in_order([false, false, true, true, true, true]), [None, None, Some(0), Some(1), Some(3), Some(4)]);
-        // no ABS_RX: the left stick on ABS_Y and ABS_Z, as muOS reads them
         assert_eq!(sticks_in_order([false, true, true, false, true, true]), [None, Some(0), Some(1), None, Some(3), Some(4)]);
-        // one stick only
         assert_eq!(sticks_in_order([false, false, false, true, true, false]), [None, None, None, Some(0), Some(1), None]);
     }
 
-    /// a pad with BTN_SELECT and none of the R36S's trigger-happy codes
-    /// numbers its buttons the usual way.
     #[test]
     fn pads_numbering_select_the_usual_way_are_told_apart() {
         let mask = |bits: &[u16]| {
@@ -1413,14 +1186,10 @@ mod tests {
 
     #[test]
     fn touch_screens_are_told_by_their_axes() {
-        // the RG DS's Goodix touch screen, ABS_MT_POSITION_X among its axes
         assert!(super::has_bit("260800000000003", super::MT_X));
-        // a gamepad's sticks only
         assert!(!super::has_bit("3003b", super::MT_X));
     }
 
-    /// a game's mapping puts one handheld button on another 3DS button and
-    /// turns one off, the rest keep the controls' layout, Xbox's swap too.
     #[test]
     fn a_games_mapping_moves_its_buttons() {
         use crate::settings::{Buttons, Key, Settings};
@@ -1428,14 +1197,11 @@ mod tests {
         let settings = Settings { buttons: Buttons::Xbox, ..Settings::default() };
         let mapping = std::collections::BTreeMap::from([("A".to_owned(), Key::Y), ("Start".to_owned(), Key::Off)]);
         let pressed = |keys: &[u16]| super::controls(&keys.iter().copied().collect(), &[0; 8], &settings, &mapping).0;
-        // one key can press two buttons: Y stays X's as well, as Xbox has it
         assert_eq!(pressed(&[Y]), PadState::A | PadState::X);
         assert_eq!(pressed(&[START]), PadState::empty());
-        // B as the controls have it, from the handheld's A under Xbox
         assert_eq!(pressed(&[A]), PadState::B);
     }
 
-    /// the d-pad as the circle pad works whatever the left stick is set to
     #[test]
     fn the_dpad_moves_the_circle_pad_with_the_stick_elsewhere() {
         use crate::settings::{Dpad, Settings, Stick};
@@ -1447,13 +1213,11 @@ mod tests {
         }
     }
 
-    /// keys held over time, from a start, and the shortcuts each step set off.
     fn shortcuts_over(settings: &crate::settings::Settings, mapping: &std::collections::BTreeMap<String, crate::settings::Key>, steps: &[(u64, &[u16])]) -> Vec<Vec<super::Shortcut>> {
         let (mut hotkeys, combos, start) = (super::Hotkeys::default(), super::Combos::of(settings, false), std::time::Instant::now());
         steps.iter().map(|&(at, keys)| hotkeys.update(&keys.iter().copied().collect(), start + std::time::Duration::from_millis(at), &combos, settings, mapping, false)).collect()
     }
 
-    /// every hotkey there was still does what it did, as it did.
     #[test]
     fn the_hotkeys_there_were_stay() {
         use super::Shortcut::*;
@@ -1461,11 +1225,9 @@ mod tests {
         let settings = Settings::default();
         let none = Default::default();
         let fired = |steps: &[(u64, &[u16])]| shortcuts_over(&settings, &none, steps).concat();
-        // a tap of FN, however long, and FN with another key no tap
         assert_eq!(fired(&[(0, &[FN]), (2000, &[])]), [Menu]);
         assert_eq!(fired(&[(0, &[FN]), (10, &[FN, A]), (20, &[])]), []);
         assert_eq!(fired(&[(0, &[R3])]), [RightStick]);
-        // a quick tap of L2 swaps, a long one or one that tilts does not
         assert_eq!(fired(&[(0, &[L2]), (200, &[])]), [Swap]);
         assert_eq!(fired(&[(0, &[L2]), (400, &[])]), []);
         let (mut hotkeys, combos, start) = (super::Hotkeys::default(), super::Combos::of(&settings, false), std::time::Instant::now());
@@ -1473,13 +1235,10 @@ mod tests {
         hotkeys.update(&keys(&[L2]), start, &combos, &settings, &none, false);
         hotkeys.update(&keys(&[L2]), start + std::time::Duration::from_millis(50), &combos, &settings, &none, true);
         assert_eq!(hotkeys.update(&keys(&[]), start + std::time::Duration::from_millis(100), &combos, &settings, &none, false), []);
-        // L2 is ZL with the right stick the C-stick
         let settings = Settings { right_stick: RightStick::CStick, ..Settings::default() };
         assert_eq!(shortcuts_over(&settings, &none, &[(0, &[L2]), (100, &[])]).concat(), []);
     }
 
-    /// button combinations are off: the old defaults and a stored one do
-    /// nothing, keep no key from the game and take no button's action away.
     #[test]
     fn a_stored_combination_does_nothing_and_takes_no_action_away() {
         use super::Shortcut::*;
@@ -1491,7 +1250,6 @@ mod tests {
         for osh in [false, true] {
             assert!(super::Combos::of(&settings, osh).0.iter().all(|(_, combo)| combo.len() == 1));
         }
-        // the stored combination is not set here, so the default is
         assert_eq!(super::combos(&settings, Swap, false), [vec![L2]]);
         assert_eq!(super::combos(&settings, FastForward, false), [vec![Y]]);
         assert_eq!(super::combos(&settings, Menu, false), [vec![FN]]);
@@ -1502,12 +1260,10 @@ mod tests {
         let keys: HashSet<u16> = [L3, A, START].into();
         hotkeys.update(&keys, std::time::Instant::now(), &combos, &settings, &none, false);
         assert!(!hotkeys.holding() && hotkeys.for_game(&keys).len() == 3);
-        // and no new one can be set
         assert!(super::set_shortcut(&mut settings, Swap, &[SELECT, R1], false).is_err());
         assert_eq!(settings.shortcuts.get("Swap"), Some(&vec!["Select+R1".to_owned()]));
     }
 
-    /// fast forward starts off and goes off once given a button.
     #[test]
     fn fast_forward_starts_off() {
         use super::Shortcut::*;
@@ -1521,8 +1277,6 @@ mod tests {
         assert_eq!(shortcuts_over(&settings, &Default::default(), &[(0, &[R3])]).concat(), [FastForward]);
     }
 
-    /// a button the player sets goes off instead of the one before, kept
-    /// from the game until let go.
     #[test]
     fn a_shortcut_set_takes_over() {
         use super::Shortcut::*;
@@ -1532,7 +1286,6 @@ mod tests {
         assert_eq!(settings.shortcuts.get("Swap"), Some(&vec!["Select".to_owned()]));
         let none = Default::default();
         assert_eq!(shortcuts_over(&settings, &none, &[(0, &[L2]), (100, &[])]).concat(), []);
-        // taken from another that had it, turned off and back
         super::set_shortcut(&mut settings, Fps, &[SELECT], false).unwrap();
         assert!(super::combos(&settings, Swap, false).is_empty());
         super::clear_shortcut(&mut settings, Swap);
@@ -1541,9 +1294,6 @@ mod tests {
         assert!(super::combos(&settings, Swap, false).is_empty());
     }
 
-    /// the menu stays in reach: never off, its button never taken, a tap of
-    /// FN opening it whatever it was set to, and a key alone opening it even
-    /// when the key is a 3DS button's.
     #[test]
     fn the_menu_stays_in_reach() {
         use super::Shortcut::*;
@@ -1558,13 +1308,10 @@ mod tests {
         let none = Default::default();
         assert_eq!(shortcuts_over(&settings, &none, &[(0, &[Y]), (100, &[])]).concat(), [Menu]);
         assert_eq!(shortcuts_over(&settings, &none, &[(0, &[FN]), (100, &[])]).concat(), [Menu]);
-        // a shortcut's key alone does nothing once a 3DS button has it
         let mapping = std::collections::BTreeMap::from([("ZL".to_owned(), Key::R3)]);
         assert_eq!(shortcuts_over(&settings, &mapping, &[(0, &[R3])]).concat(), []);
     }
 
-    /// every 3DS input takes any key or stick push, this game's over every
-    /// game's over the defaults.
     #[test]
     fn every_3ds_input_binds() {
         use crate::settings::{Key, Settings};
@@ -1591,8 +1338,6 @@ mod tests {
         assert!(super::blowing(&keys(&[super::RIGHT_STICK[0]]), &settings, &game) && super::blowing(&keys(&[super::BLOW]), &settings, &game) && !super::blowing(&keys(&[L2]), &settings, &game));
     }
 
-    /// ZL and ZR are L2 and R2 while the right stick is the C-stick, R2
-    /// touching while it is the touch cursor, as before.
     #[test]
     fn zl_zr_and_touching_follow_the_right_stick() {
         use crate::settings::{RightStick, Settings};
@@ -1613,8 +1358,6 @@ mod tests {
         assert_eq!(super::tilt(&keys, &axes, &c_stick), (0.0, 0.0));
     }
 
-    /// each stick drives what it is set to, turned and with its dead zone,
-    /// and its pushes are keys.
     #[test]
     fn sticks_go_where_they_are_set() {
         use crate::settings::{Invert, RightStick, Settings, Stick};
@@ -1628,7 +1371,6 @@ mod tests {
         let mut keys = HashSet::new();
         super::stick_keys(&mut keys, &HashSet::new(), &axes, &Settings::default());
         assert_eq!(keys, [super::RIGHT_STICK[2]].into_iter().collect());
-        // past 40 % stays pushed, from below 50 % not yet
         let axes = [800, 0, 0, 0, 0, 0, 0, 0];
         let mut held = HashSet::new();
         super::stick_keys(&mut held, &HashSet::new(), &axes, &Settings::default());
@@ -1638,8 +1380,6 @@ mod tests {
         assert_eq!(keys, [super::LEFT_STICK[3]].into_iter().collect());
     }
 
-    /// combos and keys go to the settings' words and back, the menu naming
-    /// them by the handheld's buttons.
     #[test]
     fn combos_read_back_as_written() {
         assert_eq!(super::combo_words(&[FN, L1]), "FN+L1");

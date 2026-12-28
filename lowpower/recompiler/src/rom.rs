@@ -1,20 +1,17 @@
-//! reading a decrypted game dump, a .3ds cartridge image, a .cia or a bare .cxi,
-//! for what recompiling needs, the code and its layout from the executable
-//! partition, and the modules and their descriptions from its RomFS. only
-//! what is read is loaded, dumps run to gigabytes.
-
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Mutex;
 
-/// offsets and sizes in NCSD and NCCH headers count these.
 const MEDIA_UNIT: u64 = 0x200;
 const NCCH_HEADER_SIZE: u64 = 0x200;
 const EXEFS_HEADER_SIZE: u64 = 0x200;
-/// the RomFS tables' mark for no entry.
 const NONE: u32 = 0xFFFF_FFFF;
+const LARGEST_CODE: u64 = 256 << 20;
+const LARGEST_ROMFS_TABLE: usize = 64 << 20;
+const LONGEST_ROMFS_NAME: usize = 1024;
 
 #[derive(Debug)]
 pub struct Error(String);
@@ -54,13 +51,10 @@ fn ascii(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-/// where one segment of the code is mapped, from the exheader.
 #[derive(Debug, Clone, Copy)]
 pub struct CodeSetInfo {
     pub address: u32,
-    /// the pages it is mapped in.
     pub num_pages: u32,
-    /// the bytes it really has.
     pub size: u32,
 }
 
@@ -74,11 +68,9 @@ impl CodeSetInfo {
     }
 }
 
-/// the parts of the extended header recompiling cares about.
 #[derive(Debug, Clone)]
 pub struct ExHeader {
     pub title: String,
-    /// the ExeFS .code is compressed.
     pub compress_code: bool,
     pub text: CodeSetInfo,
     pub rodata: CodeSetInfo,
@@ -98,16 +90,12 @@ pub struct DirEntry {
 #[derive(Debug, Clone)]
 pub struct FileEntry {
     next_sibling: u32,
-    /// where its bytes start in the file data.
     data_offset: u64,
     pub data_size: u64,
     pub name: String,
 }
 
-/// the directory tree of a RomFS, the tables read in, the files left in
-/// the dump.
 pub struct RomFs {
-    /// where the file data starts in the dump.
     data: u64,
     dirs: Vec<u8>,
     files: Vec<u8>,
@@ -118,11 +106,15 @@ fn utf16(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
+fn romfs_name_length(entry: &[u8], at: usize) -> Option<usize> {
+    Some(u32_at(entry, at) as usize).filter(|&length| length <= LONGEST_ROMFS_NAME)
+}
+
 impl RomFs {
     fn dir(&self, offset: u32) -> Option<DirEntry> {
         let at = offset as usize;
         let entry = self.dirs.get(at..at + 0x18)?;
-        let length = u32_at(entry, 0x14) as usize;
+        let length = romfs_name_length(entry, 0x14)?;
         Some(DirEntry {
             next_sibling: u32_at(entry, 0x04),
             first_child: u32_at(entry, 0x08),
@@ -134,7 +126,7 @@ impl RomFs {
     fn file(&self, offset: u32) -> Option<FileEntry> {
         let at = offset as usize;
         let entry = self.files.get(at..at + 0x20)?;
-        let length = u32_at(entry, 0x1C) as usize;
+        let length = romfs_name_length(entry, 0x1C)?;
         Some(FileEntry {
             next_sibling: u32_at(entry, 0x04),
             data_offset: u64_at(entry, 0x08),
@@ -147,11 +139,11 @@ impl RomFs {
         self.dir(0).ok_or(Error("the RomFS has no root".into()))
     }
 
-    /// the folders in dir, with where each is in the table.
     pub fn subdirs(&self, dir: &DirEntry) -> Vec<(u32, DirEntry)> {
         let mut out = Vec::new();
+        let mut seen = HashSet::new();
         let mut cursor = dir.first_child;
-        while cursor != NONE {
+        while cursor != NONE && seen.insert(cursor) {
             let Some(entry) = self.dir(cursor) else { break };
             let next = entry.next_sibling;
             out.push((cursor, entry));
@@ -160,11 +152,11 @@ impl RomFs {
         out
     }
 
-    /// the files in dir, with where each is in the table.
     pub fn files(&self, dir: &DirEntry) -> Vec<(u32, FileEntry)> {
         let mut out = Vec::new();
+        let mut seen = HashSet::new();
         let mut cursor = dir.first_file;
-        while cursor != NONE {
+        while cursor != NONE && seen.insert(cursor) {
             let Some(entry) = self.file(cursor) else { break };
             let next = entry.next_sibling;
             out.push((cursor, entry));
@@ -173,12 +165,9 @@ impl RomFs {
         out
     }
 
-    /// a file by its path, / separated, the case ignored.
     pub fn lookup(&self, path: &str) -> Result<FileEntry, Error> {
         let missing = || Error(format!("{path} is not in the RomFS"));
         let mut dir = self.root()?;
-        // the contents hang off a nameless folder under the root, which no
-        // path spells out
         if let Some((_, nameless)) = self.subdirs(&dir).into_iter().find(|(_, d)| d.name.is_empty()) {
             dir = nameless;
         }
@@ -200,12 +189,8 @@ impl RomFs {
     }
 }
 
-/// a .cia's header size, which is also its first field.
 const CIA_HEADER_SIZE: u32 = 0x2020;
 
-/// where the executable content of a .cia starts. the header, certificates,
-/// ticket, TMD and contents each start on 64 bytes, and the contents follow
-/// in the order of the TMD's records, those the header's bitmap has.
 fn cia_executable(header: &[u8], mut read: impl FnMut(u64, usize) -> Result<Vec<u8>, Error>) -> Result<u64, Error> {
     let align = |n: u64| n.next_multiple_of(0x40);
     let bitmap = read(0x20, 0x2000)?;
@@ -214,7 +199,6 @@ fn cia_executable(header: &[u8], mut read: impl FnMut(u64, usize) -> Result<Vec<
     let tmd = read(tmd_offset, u32_at(header, 0x10) as usize)?;
     let be16 = |at: usize| u16::from_be_bytes([tmd[at], tmd[at + 1]]);
     let be64 = |at: usize| u64::from_be_bytes(tmd[at..at + 8].try_into().unwrap());
-    // the signature's size goes by its type, padded to 64 bytes
     let signature = match u32::from_be_bytes(tmd[..4].try_into().unwrap()) & 0xFFFF {
         0x0000 | 0x0003 => 0x240,
         0x0001 | 0x0004 => 0x140,
@@ -239,16 +223,12 @@ fn cia_executable(header: &[u8], mut read: impl FnMut(u64, usize) -> Result<Vec<
     error("the .cia has no executable")
 }
 
-/// a game's executable partition.
 pub struct Title {
     file: Mutex<File>,
     program_id: u64,
     pub exheader: ExHeader,
-    /// where .code is in the dump, and how big.
     code: (u64, u64),
-    /// the code as code mods changed it, read in its place.
     patched: Option<Vec<u8>>,
-    /// modules from mods, in place of the game's of the same name.
     pub mod_modules: Vec<Vec<u8>>,
     pub romfs: Option<RomFs>,
 }
@@ -258,8 +238,6 @@ impl Title {
         Title::open(path.as_ref(), false)
     }
 
-    /// takes the code and how it's laid out from the game's update, the
-    /// game's own RomFS kept, as the console runs an updated game.
     pub fn with_update(&mut self, path: &Path) -> Result<(), Error> {
         let update = Title::open(path, true)?;
         if update.program_id != self.program_id & 0xFFFF_FFFF | 0x0004_000E_0000_0000 {
@@ -272,15 +250,17 @@ impl Title {
 
     fn open(path: &Path, update: bool) -> Result<Title, Error> {
         let mut file = File::open(path)?;
+        let size = file.metadata()?.len();
         let read = |file: &mut File, offset: u64, len: usize| -> Result<Vec<u8>, Error> {
+            if offset.saturating_add(len as u64) > size {
+                return error("the dump is cut short");
+            }
             let mut bytes = vec![0; len];
             file.seek(SeekFrom::Start(offset))?;
             file.read_exact(&mut bytes)?;
             Ok(bytes)
         };
 
-        // a cartridge image holds the executable as its first partition, a
-        // .cia as its first content, and a .cxi is that partition by itself
         let start = read(&mut file, 0, 0x200)?;
         let ncch = match &start[0x100..0x104] {
             b"NCSD" => u32_at(&start, 0x120) as u64 * MEDIA_UNIT,
@@ -293,13 +273,10 @@ impl Title {
             return error("the executable partition has no NCCH header");
         }
         let flags = &header[0x188..0x190];
-        // the partition is readable as it is when it says so, or when it was
-        // never encrypted
         if flags[7] & 0x04 == 0 && flags[3] != 0 {
             return error("the dump is encrypted, it has to be decrypted first");
         }
         let program_id = u64_at(&header, 0x118);
-        // an update or DLC repacked as a .3ds as well as a .cia
         match program_id >> 32 {
             0x0004_000E if !update => return error("this is an update, not a game: build from the game itself"),
             0x0004_008C => return error("this is downloadable content, not a game: build from the game itself"),
@@ -325,7 +302,6 @@ impl Title {
             bss_size: u32_at(&ex, 0x3C),
         };
 
-        // ten files, a name, an offset past the header and a size each
         let table = read(&mut file, exefs, EXEFS_HEADER_SIZE as usize)?;
         let code = table
             .as_chunks::<16>()
@@ -352,10 +328,12 @@ impl Title {
         Ok(bytes)
     }
 
-    /// the code, the three segments one after another, decompressed.
     pub fn code(&self) -> Result<Vec<u8>, Error> {
         if let Some(patched) = &self.patched {
             return Ok(patched.clone());
+        }
+        if self.code.1 > LARGEST_CODE {
+            return error("the game's code is larger than a 3DS can hold");
         }
         let raw = self.read(self.code.0, self.code.1 as usize)?;
         let code = if self.exheader.compress_code { decompress(&raw)? } else { raw };
@@ -365,13 +343,10 @@ impl Title {
         Ok(code)
     }
 
-    /// has code read as this from now on, the code mods' patched.
     pub fn patch_code(&mut self, code: Vec<u8>) {
         self.patched = Some(code);
     }
 
-    /// the console's Mii parts (CFL_Res.dat), which a few titles carry among
-    /// their files, Animal Crossing: New Leaf among them.
     pub fn mii_parts(&self) -> Option<Vec<u8>> {
         let romfs = self.romfs.as_ref()?;
         let mut dirs = vec![romfs.root().ok()?];
@@ -386,7 +361,6 @@ impl Title {
         None
     }
 
-    /// up to len bytes of a RomFS file from offset.
     pub fn read_romfs(&self, file: &FileEntry, offset: u64, len: usize) -> Option<Vec<u8>> {
         let romfs = self.romfs.as_ref()?;
         let len = len.min(file.data_size.saturating_sub(offset) as usize);
@@ -394,13 +368,10 @@ impl Title {
     }
 }
 
-/// whether head starts Mii parts size bytes long: their version, then the
-/// twenty parts' offsets in order, the first just past them.
 pub fn mii_parts(head: &[u8], size: u64) -> bool {
     head.len() >= 0x54 && u32_at(head, 0) == 0x0509_0014 && u32_at(head, 4) == 0x54 && (1..20).all(|k| u32_at(head, 4 * k) <= u32_at(head, 4 * k + 4)) && (u32_at(head, 80) as u64) < size
 }
 
-/// the level 3 tables of the RomFS whose IVFC header is at offset.
 fn read_romfs(
     file: &mut File,
     offset: u64,
@@ -410,8 +381,6 @@ fn read_romfs(
     if &ivfc[..4] != b"IVFC" {
         return error("the RomFS has no IVFC header");
     }
-    // level 3 starts after the header and the master hash, on a block of
-    // its own size
     let master_hash = u32_at(&ivfc, 0x08) as u64;
     let block = 1u64 << u32_at(&ivfc, 0x0C + 2 * 0x18 + 0x10).min(31);
     let level3 = offset + (0x60 + master_hash).next_multiple_of(block);
@@ -420,7 +389,11 @@ fn read_romfs(
         return error("the RomFS level 3 header is not 0x28 bytes");
     }
     let table = |file: &mut File, at: usize| -> Result<Vec<u8>, Error> {
-        read(file, level3 + u32_at(&header, at) as u64, u32_at(&header, at + 4) as usize)
+        let length = u32_at(&header, at + 4) as usize;
+        if length > LARGEST_ROMFS_TABLE {
+            return error("the RomFS has a table no game needs");
+        }
+        read(file, level3 + u32_at(&header, at) as u64, length)
     };
     Ok(RomFs {
         dirs: table(file, 0x0C)?,
@@ -429,13 +402,10 @@ fn read_romfs(
     })
 }
 
-/// GBA Virtual Console code ends in ".CAA" and a 1, ahead of the GBA game it hands to the GBA hardware.
 fn gba_virtual_console(code: &[u8]) -> bool {
     code.len() >= 16 && &code[code.len() - 16..code.len() - 12] == b".CAA" && u32_at(code, code.len() - 12) == 1
 }
 
-/// undoes the backwards LZSS the SDK compresses .code with, which works from
-/// the end of the buffer towards its start.
 pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, Error> {
     let size = compressed.len();
     if size < 8 {
@@ -443,12 +413,13 @@ pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, Error> {
     }
     let out_size = size + u32_at(compressed, size - 4) as usize;
     let footer = u32_at(compressed, size - 8);
-    // the high byte counts the footer and padding, the rest how far back the
-    // compressed part starts
     let footer_size = (footer >> 24) as usize;
     let span = (footer & 0x00FF_FFFF) as usize;
     if footer_size > size || span > size {
         return error("the compressed code's footer points outside it");
+    }
+    if out_size as u64 > LARGEST_CODE {
+        return error("the compressed code unpacks to more than a 3DS can hold");
     }
 
     let mut out = vec![0u8; out_size];
@@ -469,7 +440,6 @@ pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, Error> {
                 }
                 index -= 2;
                 let pair = u16_at(compressed, index) as usize;
-                // runs are never shorter than three, nor closer than two
                 let (length, distance) = ((pair >> 12) + 3, (pair & 0xFFF) + 2);
                 if cursor < length {
                     return error("a run goes past the start");
@@ -509,9 +479,83 @@ mod tests {
         assert!(refused.as_deref().is_some_and(|error| error.contains("an update")), "{refused:?}");
     }
 
+    fn tables(dirs: &[[u32; 6]], files: &[[u32; 8]]) -> RomFs {
+        let bytes = |words: Vec<u32>| words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        RomFs { data: 0, dirs: bytes(dirs.concat()), files: bytes(files.concat()) }
+    }
+
+    #[test]
+    fn entries_in_a_circle_are_listed_once() {
+        let (folder, file) = (0x18, 0x20);
+        let around = tables(&[[0, NONE, folder, 0, NONE, 0], [0, 2 * folder, NONE, NONE, NONE, 0], [0, folder, NONE, NONE, NONE, 0]], &[[0, file, 0, 0, 0, 0, NONE, 0], [0, 0, 0, 0, 0, 0, NONE, 0]]);
+        let root = around.root().unwrap();
+        assert_eq!(around.subdirs(&root).iter().map(|(at, _)| *at).collect::<Vec<_>>(), [folder, 2 * folder]);
+        assert_eq!(around.files(&root).iter().map(|(at, _)| *at).collect::<Vec<_>>(), [0, file]);
+        let itself = tables(&[[0, 0, 0, 0, NONE, 0]], &[[0, 0, 0, 0, 0, 0, NONE, 0]]);
+        let root = itself.root().unwrap();
+        assert_eq!((itself.subdirs(&root).len(), itself.files(&root).len()), (1, 1));
+    }
+
+    #[test]
+    fn a_name_longer_than_any_game_s_ends_the_list() {
+        let mut long = tables(&[[0, NONE, NONE, 0, NONE, 0]], &[[0, NONE, 0, 0, 0, 0, NONE, LONGEST_ROMFS_NAME as u32 + 1]]);
+        long.files.resize(0x1000, 0);
+        assert!(long.files(&long.root().unwrap()).is_empty());
+        long.files[0x1C..0x20].copy_from_slice(&(LONGEST_ROMFS_NAME as u32).to_le_bytes());
+        assert_eq!(long.files(&long.root().unwrap()).len(), 1);
+    }
+
+    fn image(patches: &[(usize, u32)]) -> std::path::PathBuf {
+        static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let mut image = vec![0; 0x1000];
+        image[0x100..0x104].copy_from_slice(b"NCCH");
+        image[0x18F] = 4;
+        image[0x600..0x605].copy_from_slice(b".code");
+        image[0xA00..0xA04].copy_from_slice(b"IVFC");
+        for &(at, word) in [(0x1A0, 3), (0x1B0, 5), (0x1B4, 3), (0x60C, 0x100), (0xC00, 0x28), (0xC10, 0x18)].iter().chain(patches) {
+            image[at..at + 4].copy_from_slice(&u32::to_le_bytes(word));
+        }
+        let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("pn-sizes-{}-{made}.3ds", std::process::id()));
+        std::fs::write(&path, image).unwrap();
+        path
+    }
+
+    #[test]
+    fn oversized_header_sizes_are_refused() {
+        const ROMFS_BLOCK: usize = 0xA00 + 0x4C;
+        const TABLE_SIZES: [usize; 2] = [0xC10, 0xC20];
+        const CODE_SIZE: usize = 0x60C;
+        let opened = |patches: &[(usize, u32)]| {
+            let path = image(&[&[(ROMFS_BLOCK, 9)], patches].concat());
+            let title = Title::load(&path);
+            let _ = std::fs::remove_file(path);
+            title.unwrap()
+        };
+        let whole = opened(&[]);
+        assert!(whole.romfs.is_some() && whole.code().is_ok_and(|code| code.len() == 0x100));
+        for table in TABLE_SIZES {
+            for size in [0x2000, LARGEST_ROMFS_TABLE as u32 + 1, u32::MAX] {
+                assert!(opened(&[(table, size)]).romfs.is_none(), "{table:x} {size:x}");
+            }
+        }
+        for size in [0x2000, LARGEST_CODE as u32 + 1, u32::MAX] {
+            assert!(opened(&[(CODE_SIZE, size)]).code().is_err(), "{size:x}");
+        }
+    }
+
+    #[test]
+    fn code_that_unpacks_past_a_3ds_is_refused() {
+        let mut packed = vec![0; 16];
+        packed[8..12].copy_from_slice(&(8u32 << 24 | 8).to_le_bytes());
+        packed[12..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decompress(&packed).is_err());
+        packed[12..].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(decompress(&packed).unwrap().len(), 32);
+    }
+
     #[test]
     fn mii_parts_are_known_by_their_header() {
-        // the console's and Azahar's open-source placeholder's first words
         let words = |words: [u32; 21]| words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>();
         let console = words([0x0509_0014, 0x54, 0x7D0, 0x2CDC, 0x5F14, 0xA848, 0xA894, 0x76E80, 0x7C1C8, 0x7C790, 0x7DF24, 0x7E92C, 0xBCC1C, 0xC2964, 0xC31B0, 0xC5E68, 0xD0F80, 0xD9034, 0xD90F4, 0xFE2B8, 0xFF728]);
         let placeholder = words([0x0509_0014, 0x54, 0x6C, 0x494, 0xA6C, 0xE94, 0xED4, 0x657C, 0x69D4, 0x6EA4, 0x6EF4, 0x710C, 0x7BBC, 0x7FE4, 0x8070, 0x8288, 0x84A0, 0x8634, 0x8694, 0x8CF8, 0x8E08]);
@@ -535,19 +579,12 @@ mod tests {
         assert!(!gba_virtual_console(b".CAA"));
     }
 
-    /// a literal and a run, the smallest stream that exercises both.
     #[test]
     fn backwards_lzss_decompresses() {
-        // the output ends in "abcabc", three literals, then a run of three
-        // copying them from three bytes further on
         let mut stream = vec![0xFF, 0xFF];
-        // the run, a length and an offset of zero, the shortest there is
         stream.extend_from_slice(&0x0000u16.to_le_bytes());
         stream.extend_from_slice(b"abc");
-        // control, three literals then a run, read from the high bit
         stream.push(0b0001_0000);
-        // footer, 8 bytes of footer, the compressed part spans all but the
-        // two filler bytes, and three more bytes come out
         let span = (stream.len() + 8 - 2) as u32;
         stream.extend_from_slice(&((8u32 << 24) | span).to_le_bytes());
         stream.extend_from_slice(&3u32.to_le_bytes());

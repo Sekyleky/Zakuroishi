@@ -1,9 +1,3 @@
-//! Says in the log what a game that stopped drawing was doing, three times a run at most.
-//!
-//! The emulated threads run on the main loop's own thread, so the loop writes their block itself,
-//! where nothing is changing them. Only when the loop does not come back at all does the watch
-//! thread write, and only what it can read from atomics.
-
 use crate::settings::Advanced;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -12,16 +6,13 @@ use zakuro_core::kernel::{object::KObject, thread::ThreadStatus, Kernel};
 use zakuro_core::System;
 
 const STILL_MS: u64 = 10_000;
-/// a loop away this long was at other work (a state loading, say): the count starts over.
 const GAP_MS: u64 = 5_000;
 const MOST: u32 = 3;
 const THREADS: usize = 32;
 
-/// what the main loop was last seen starting.
 #[derive(Clone, Copy)]
 pub enum Stage {
     Events,
-    /// menu commands: saving and loading states may take long, the watch thread says nothing.
     Commands,
     Between,
     Emulating,
@@ -38,7 +29,6 @@ struct Still {
 }
 
 impl Still {
-    /// the seconds without a picture, the one time a freeze is to be written.
     fn tick(&mut self, now: u64, running: bool, pictures: u64, blocks: u32) -> Option<u64> {
         let away = now.saturating_sub(std::mem::replace(&mut self.last, now)) >= GAP_MS;
         let drew = pictures != self.pictures;
@@ -59,8 +49,6 @@ impl Still {
     }
 }
 
-/// whether the loop, expected to be running, has not come back since `beat`; `said` is the last
-/// beat this was written for.
 fn stuck(now: u64, beat: u64, armed: bool, said: u64, blocks: u32) -> Option<u64> {
     let gone = now.saturating_sub(beat);
     (armed && beat != said && blocks < MOST && gone >= STILL_MS).then_some(gone / 1000)
@@ -85,7 +73,6 @@ impl Watch {
     pub fn new() -> Watch {
         let (start, shared) = (Instant::now(), Arc::new(Shared::default()));
         let seen = shared.clone();
-        // without the thread only a loop that never returns goes unsaid
         let _ = std::thread::Builder::new().name("freeze watch".into()).spawn(move || {
             let mut said = u64::MAX;
             while !seen.over.load(Relaxed) {
@@ -108,8 +95,6 @@ impl Watch {
         self.shared.stage.store(stage as u32, Relaxed);
     }
 
-    /// once a turn of the main loop, before it waits for window events. `running`: nothing
-    /// (pause, menu, background, preparation, keyboard, video) holds the game.
     pub fn look(&mut self, running: bool, system: Option<&System>, settings: &Advanced, resolution: u32) {
         let now = self.start.elapsed().as_millis() as u64;
         let running = running && system.is_some();
@@ -142,7 +127,6 @@ fn yes(on: bool) -> &'static str {
     if on { "yes" } else { "no" }
 }
 
-/// the settings a freeze is most likely to hang on: names and values, no text a user typed.
 fn settings_line(settings: &Advanced, resolution: u32) -> String {
     let mut line = format!("settings resolution={resolution}");
     macro_rules! add {
@@ -150,16 +134,16 @@ fn settings_line(settings: &Advanced, resolution: u32) -> String {
     }
     add!(hardware_renderer custom_driver gpu_readback shader_mode shader_execution shader_compilation
         cpu_shader_jit shade_ahead kept_arrays tile_passes safe_gpu_shaders turnip_sysmem
-        stock_driver_descriptor_sets vsync_pacing
-        short_vsync_queue pooled_uploads upload_size_budget threaded_picture_copy fast_texture_decode skip_unseen_right_eye
-        async_pack_lookup texture_upscale anisotropy warm_vertex_programs warm_pipelines interpolate
+        stock_driver_descriptor_sets vsync_pacing follow_screen
+        short_vsync_queue pooled_uploads upload_size_budget threaded_picture_copy fast_texture_decode skip_unseen_right_eye follow_right_eye_copies
+        async_pack_lookup texture_upscale anisotropy warm_vertex_programs warm_pipelines
+        warm_before_start ready_fallbacks prepare_from_game share_vertex_code exact_ahead interpolate
         frame_generation run_ahead rewind skip_idle_loops aot native_mods new_3ds request_wait_idle
-        speed_limit frame_cap);
+        speed_limit frame_cap third_frame_in_flight pre_rotate fit_resolution half_step_resolution
+        lean_passes cull_first lean_helpers);
     line
 }
 
-/// a line a live emulated thread. `current` is the pc, lr and sp of the one on the core, whose
-/// saved ones are old.
 fn threads(kernel: &Kernel, current: [u32; 3], cycles: u64) -> Vec<String> {
     let live = kernel.threads.iter().enumerate()
         .filter(|(_, thread)| !matches!(thread.status, ThreadStatus::Dead | ThreadStatus::Dormant));
@@ -204,7 +188,6 @@ mod tests {
     use zakuro_core::kernel::sync::{Event, ResetType};
     use zakuro_core::memory::MemoryRegion;
 
-    /// turns every second from `from` to `to`; what was to be written.
     fn turns(still: &mut Still, from: u64, to: u64, running: bool, pictures: u64, blocks: u32) -> Vec<u64> {
         (from..=to).filter_map(|second| still.tick(second * 1000, running, pictures, blocks)).collect()
     }
@@ -214,21 +197,16 @@ mod tests {
         let mut still = Still::default();
         assert!(turns(&mut still, 0, 9, true, 1, 0).is_empty());
         assert_eq!(turns(&mut still, 10, 60, true, 1, 0), [10]);
-        // a pause does not have the same freeze written again
         assert!(turns(&mut still, 61, 70, false, 1, 1).is_empty());
         assert!(turns(&mut still, 71, 90, true, 1, 1).is_empty());
-        // a picture, then another freeze
         assert_eq!(turns(&mut still, 91, 120, true, 2, 1), [10]);
-        // no fourth
         assert!(turns(&mut still, 121, 150, true, 3, MOST).is_empty());
     }
 
     #[test]
     fn a_held_game_is_not_frozen() {
-        // paused, a menu, the background, preparing, the keyboard and a video all come as not running
         let mut still = Still::default();
         assert!(turns(&mut still, 0, 100, false, 1, 0).is_empty());
-        // and the ten seconds start when it runs again
         assert!(turns(&mut still, 101, 109, true, 1, 0).is_empty());
         assert_eq!(turns(&mut still, 110, 112, true, 1, 0), [10]);
     }
@@ -237,7 +215,6 @@ mod tests {
     fn time_the_loop_was_away_does_not_count() {
         let mut still = Still::default();
         assert!(turns(&mut still, 0, 8, true, 1, 0).is_empty());
-        // twelve seconds in one turn: a state loaded
         assert!(turns(&mut still, 20, 29, true, 1, 0).is_empty());
         assert_eq!(turns(&mut still, 30, 30, true, 1, 0), [10]);
     }

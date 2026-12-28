@@ -5,10 +5,6 @@
    E1A00002 E12FFF1E */
 #include "overrides.h"
 
-/* a Yaz0 decompressor, (destination, source), the size it wrote back in
-   r0 and r2, done natively: Mario Kart 7's and Super Mario 3D Land's, and
-   with a rev for the size A Link Between Worlds'.
-   the registers it leaves are the original's, r1 past the source */
 RECOMP_OVERRIDE(ADDRESS) {
 #ifdef RECOMP_FASTMEM
     uint8_t *const view = RECOMP_VIEW(ctx);

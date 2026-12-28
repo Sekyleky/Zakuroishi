@@ -4,7 +4,6 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 
-/** Small ELF64 shared object containing data exports, never executable code. */
 final class NativeFixture {
     static byte[] rom(long length, long titleId) {
         byte[] bytes = new byte[0xA00];
@@ -48,11 +47,9 @@ final class NativeFixture {
     static final long ADDRESS = 0x20000;
     static final String[] EXPORTS = {"recomp_abi", "recomp_entries", "recomp_entry_count",
             "recomp_modules", "recomp_module_count", "recomp_fastmem", "recomp_generation"};
-    /** Where elf() stores recomp_entry_count and recomp_module_count (symbols 3 and 5, 8 bytes apart). */
     static final int ENTRY_COUNT = DATA + 16, MODULE_COUNT = DATA + 32;
     static ByteBuffer buffer(byte[] bytes) { return ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN); }
     static byte[] elf(int abi, boolean fastMemory) { return elf(abi, fastMemory, -1); }
-    /** generation below 0 leaves recomp_generation out, as libraries made before it existed do. */
     static byte[] elf(int abi, boolean fastMemory, int generation) {
         byte[] bytes = new byte[2048];
         ByteBuffer b = buffer(bytes);

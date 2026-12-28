@@ -1,5 +1,3 @@
-//! CRO/CRS dynamic modules, loading, rebasing and linking.
-
 pub mod format;
 
 use serde::{Deserialize, Serialize};
@@ -11,40 +9,27 @@ use zakuro_cpu::Bus;
 use crate::memory::Memory;
 use format::*;
 
-/// a module the loader has linked in.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Module {
     pub name: String,
     pub base: VAddr,
     pub size: u32,
-    /// exported symbol name to address.
     pub exports: HashMap<String, VAddr>,
-    /// exported symbols addressed by index rather than by name.
     pub indexed_exports: Vec<VAddr>,
-    /// addresses of the module's segments, by segment index.
     pub segments: Vec<VAddr>,
     pub auto_link: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CroManager {
-    /// the static module, which holds the symbols the main executable exports.
     pub crs: Option<VAddr>,
-    /// loaded modules, oldest first. The CRS is not in here.
     pub modules: Vec<Module>,
-    /// imports we could not resolve, for diagnostics.
     pub unresolved: Vec<String>,
-    /// modules ldr:ro gave memory of their own, by where they run, the
-    /// buffer the title loaded them from, the memory and how much of the
-    /// module fixing left.
     pub copies: HashMap<VAddr, Copy>,
-    /// the modules the recompiled code runs, and where.
     #[serde(default)]
     pub placed: Vec<(String, VAddr)>,
 }
 
-/// a module running from memory of its own rather than from the title's
-/// buffer.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Copy {
     pub buffer: VAddr,
@@ -61,11 +46,6 @@ pub enum CroError {
 
 type Result<T> = std::result::Result<T, CroError>;
 
-// ---------------------------------------------------------------------------
-// Raw field access
-// ---------------------------------------------------------------------------
-
-/// reads one header field of the module at base.
 fn field(memory: &mut Memory, base: VAddr, offset: u32) -> u32 {
     memory.read32(base + offset)
 }
@@ -74,15 +54,6 @@ fn set_field(memory: &mut Memory, base: VAddr, offset: u32, value: u32) {
     memory.write32(base + offset, value);
 }
 
-// ---------------------------------------------------------------------------
-// The lists the title walks
-// ---------------------------------------------------------------------------
-
-/// puts a module at the end of the list it goes in, which the title walks
-/// from the static module to find what modules export. the static module's
-/// next field heads the modules that link on their own, its previous field
-/// the others. a list's head keeps its tail in its previous field, and the
-/// tail has no next.
 fn register(memory: &mut Memory, crs: VAddr, base: VAddr, auto_link: bool) {
     let head_field = if auto_link { header::NEXT_CRO } else { header::PREVIOUS_CRO };
     let head = field(memory, crs, head_field);
@@ -98,18 +69,14 @@ fn register(memory: &mut Memory, crs: VAddr, base: VAddr, auto_link: bool) {
     set_field(memory, base, header::NEXT_CRO, 0);
 }
 
-/// takes a module out of the list it is in.
 fn unregister(memory: &mut Memory, crs: VAddr, base: VAddr) {
     let next = field(memory, base, header::NEXT_CRO);
     let previous = field(memory, base, header::PREVIOUS_CRO);
-    // one in a list has a previous, itself when alone. one loaded before
-    // the lists were kept, from an older saved state, is in none
     if previous == 0 {
         return;
     }
     let heads = [header::NEXT_CRO, header::PREVIOUS_CRO];
     if let Some(head_field) = heads.into_iter().find(|&head_field| field(memory, crs, head_field) == base) {
-        // the head, the one after it heads the list now and keeps the tail
         if next != 0 {
             set_field(memory, next, header::PREVIOUS_CRO, previous);
         }
@@ -118,7 +85,6 @@ fn unregister(memory: &mut Memory, crs: VAddr, base: VAddr) {
         set_field(memory, previous, header::NEXT_CRO, next);
         set_field(memory, next, header::PREVIOUS_CRO, previous);
     } else {
-        // the tail, the one before it is the tail now
         set_field(memory, previous, header::NEXT_CRO, 0);
         for head_field in heads {
             let head = field(memory, crs, head_field);
@@ -152,7 +118,6 @@ fn set_segment(memory: &mut Memory, base: VAddr, index: u32, value: &Segment) {
     memory.write32(entry + 8, value.kind as u32);
 }
 
-/// resolves a segment tag to an address inside the module.
 fn tag_to_address(memory: &mut Memory, base: VAddr, tag: SegmentTag) -> Option<VAddr> {
     let entry = segment(memory, base, tag.segment())?;
     if tag.offset() >= entry.size {
@@ -168,11 +133,6 @@ fn read_string(memory: &mut Memory, address: VAddr) -> String {
     memory.read_cstring(address, 512)
 }
 
-// ---------------------------------------------------------------------------
-// Relocation
-// ---------------------------------------------------------------------------
-
-/// applies one relocation.
 fn apply_relocation(
     memory: &mut Memory,
     target: VAddr,
@@ -194,15 +154,10 @@ fn apply_relocation(
         RelocationType::RelativeAddress => {
             write(memory, symbol.wrapping_add(addend).wrapping_sub(target_final));
         }
-        // no title has been seen to use these, a module that did would end up
-        // calling the wrong address, so say so rather than writing something
-        // plausible.
         other => log::warn!("CRO relocation type {other:?} is not implemented"),
     }
 }
 
-/// walks a batch of external relocations, applying each with symbol, and
-/// records whether the batch is now resolved.
 fn apply_relocation_batch(
     memory: &mut Memory,
     base: VAddr,
@@ -225,13 +180,11 @@ fn apply_relocation_batch(
             break;
         }
         address += RELOCATION_ENTRY_SIZE;
-        // a malformed table must not loop forever.
         if address > batch + RELOCATION_ENTRY_SIZE * 0x1000 {
             log::warn!("CRO relocation batch at 0x{batch:08X} has no end marker");
             break;
         }
     }
-    // the third byte of the first entry records whether the batch is resolved.
     memory.write8(batch + 6, resolved as u8);
 }
 
@@ -239,15 +192,11 @@ fn batch_is_resolved(memory: &mut Memory, batch: VAddr) -> bool {
     memory.read8(batch + 6) != 0
 }
 
-/// the module's own handler for imports nothing provides, which they point
-/// at until something does and again once it goes.
 fn unresolved_symbol(memory: &mut Memory, base: VAddr) -> VAddr {
     let tag = SegmentTag(field(memory, base, header::ON_UNRESOLVED_SEGMENT_TAG));
     tag_to_address(memory, base, tag).unwrap_or(0)
 }
 
-/// the size of one entry of each table the header lists from the module
-/// name on, one for the ones counted in bytes.
 const TABLE_ENTRY_SIZES: [u32; 15] = [
     1,
     SEGMENT_ENTRY_SIZE,
@@ -266,9 +215,6 @@ const TABLE_ENTRY_SIZES: [u32; 15] = [
     RELOCATION_ENTRY_SIZE,
 ];
 
-/// the first table each fix level drops, what comes after it goes too.
-/// level 1 drops what only loading needed, 2 the imports as well and 3 the
-/// exports.
 const FIX_BARRIERS: [u32; 4] = [
     header::SIZE,
     header::STATIC_ANONYMOUS_SYMBOL_TABLE_OFFSET,
@@ -276,13 +222,7 @@ const FIX_BARRIERS: [u32; 4] = [
     header::EXPORT_NAMED_SYMBOL_TABLE_OFFSET,
 ];
 
-// ---------------------------------------------------------------------------
-// Rebasing
-// ---------------------------------------------------------------------------
-
 impl CroManager {
-    /// prepares a module that the guest has just read into memory, turns every
-    /// stored offset into an address and applies its internal relocations.
     #[allow(clippy::too_many_arguments)]
     fn rebase(
         &mut self,
@@ -301,8 +241,6 @@ impl CroManager {
             return Err(CroError::NotACro);
         }
 
-        // every (offset, size) pair from the code segment onwards holds a file
-        // offset that becomes an address.
         let name_offset = field(memory, base, header::NAME_OFFSET);
         if name_offset != 0 {
             set_field(memory, base, header::NAME_OFFSET, name_offset + base);
@@ -316,8 +254,6 @@ impl CroManager {
             offset_field += 8;
         }
 
-        // segments, code and read-only data stay in the module's buffer, while
-        // data and BSS are given their own.
         let segment_num = field(memory, base, header::SEGMENT_NUM);
         if log::log_enabled!(log::Level::Debug) {
             let table = field(memory, base, header::SEGMENT_TABLE_OFFSET);
@@ -344,9 +280,6 @@ impl CroManager {
             let Some(mut entry) = segment(memory, base, index) else {
                 continue;
             };
-            // the static module's segment table does not describe itself, it
-            // describes the main executable, so its offsets are already
-            // absolute addresses.
             if is_static {
                 continue;
             }
@@ -437,7 +370,6 @@ impl CroManager {
         Ok(())
     }
 
-    /// relocations that point within the module itself.
     fn apply_internal_relocations(
         &self,
         memory: &mut Memory,
@@ -461,9 +393,6 @@ impl CroManager {
                 continue;
             }
             let target_final = target_segment.offset + tag.offset();
-            // a relocation into the data segment has to be written to the copy
-            // still sitting in the module's buffer, because the guest has not
-            // moved it yet.
             let target = if target_segment.kind == SegmentType::Data {
                 previous_data_segment + tag.offset()
             } else {
@@ -477,8 +406,6 @@ impl CroManager {
         }
     }
 
-    /// points every import at the module's unresolved handler and marks it
-    /// unresolved, which is the state a freshly loaded module starts in.
     fn reset_external_relocations(&self, memory: &mut Memory, base: VAddr) {
         let unresolved = unresolved_symbol(memory, base);
         let table = field(memory, base, header::EXTERNAL_RELOCATION_TABLE_OFFSET);
@@ -497,14 +424,10 @@ impl CroManager {
         }
     }
 
-    /// drops the tables the fix level says the module no longer needs, so
-    /// the title can take back the memory they are in, and returns how much
-    /// of the module is left.
     fn fix(&self, memory: &mut Memory, base: VAddr, size: u32, level: u32) -> u32 {
         let Some(&barrier) = FIX_BARRIERS.get(level as usize).filter(|_| level != 0) else {
             return 0;
         };
-        // what is kept ends with the code or the last table before the barrier
         let mut end = field(memory, base, header::CODE_OFFSET) + field(memory, base, header::CODE_SIZE);
         let mut offset = header::MODULE_NAME_OFFSET;
         for entry_size in TABLE_ENTRY_SIZES {
@@ -520,19 +443,16 @@ impl CroManager {
             offset += 8;
         }
         let fixed = zakuro_common::bits::align_up(end.saturating_sub(base), 0x1000).min(size);
-        // the dropped tables point where the module now ends, and are empty
         let mut offset = barrier;
         while offset <= header::STATIC_RELOCATION_TABLE_OFFSET {
             set_field(memory, base, offset, base + fixed);
             offset += 8;
         }
         set_field(memory, base, header::FIXED_SIZE, fixed);
-        // titles copy data back into a module only while it reads CRO0
         memory.write_bytes(base + header::MAGIC, b"FIXD");
         fixed
     }
 
-    /// builds the symbol index for a module that has just been rebased.
     fn index_exports(&self, memory: &mut Memory, base: VAddr) -> (HashMap<String, VAddr>, Vec<VAddr>) {
         let mut named = HashMap::new();
         let table = field(memory, base, header::EXPORT_NAMED_SYMBOL_TABLE_OFFSET);
@@ -573,10 +493,6 @@ impl CroManager {
             .collect()
     }
 
-    // -- linking ------------------------------------------------------------
-
-    /// looks a symbol up in the static module, then in the modules linked
-    /// automatically in the order they were loaded, as ldr:ro does.
     fn lookup(&self, name: &str) -> Option<VAddr> {
         self.modules
             .iter()
@@ -588,7 +504,6 @@ impl CroManager {
         self.modules.iter().find(|m| m.name == name)
     }
 
-    /// resolves the named symbols a module imports.
     fn apply_import_named_symbols(&mut self, memory: &mut Memory, base: VAddr) {
         let table = field(memory, base, header::IMPORT_NAMED_SYMBOL_TABLE_OFFSET);
         let count = field(memory, base, header::IMPORT_NAMED_SYMBOL_NUM);
@@ -612,8 +527,6 @@ impl CroManager {
         }
     }
 
-    /// resolves the indexed and anonymous symbols a module imports from the
-    /// specific modules it names.
     fn apply_module_imports(&mut self, memory: &mut Memory, base: VAddr) {
         let table = field(memory, base, header::IMPORT_MODULE_TABLE_OFFSET);
         let count = field(memory, base, header::IMPORT_MODULE_NUM);
@@ -665,7 +578,6 @@ impl CroManager {
         }
     }
 
-    /// resolves imports in modules already loaded that this module satisfies.
     fn apply_exports_to_loaded(&mut self, memory: &mut Memory, new_index: usize) {
         let new_module = self.modules[new_index].clone();
 
@@ -689,7 +601,6 @@ impl CroManager {
                 }
             }
 
-            // and the indexed/anonymous symbols they import from us by name.
             let table = field(memory, base, header::IMPORT_MODULE_TABLE_OFFSET);
             let count = field(memory, base, header::IMPORT_MODULE_NUM);
             for i in 0..count {
@@ -739,10 +650,6 @@ impl CroManager {
         }
     }
 
-    // -- public API ---------------------------------------------------------
-
-    /// ldr:ro Initialize, registers the static module, whose exports every
-    /// other module links against.
     pub fn initialize(&mut self, memory: &mut Memory, base: VAddr, size: u32) -> Result<()> {
         self.rebase(memory, base, size, 0, 0, 0, 0, true)?;
         self.reset_external_relocations(memory, base);
@@ -751,7 +658,6 @@ impl CroManager {
         let segments = self.read_segments(memory, base);
         let name_offset = field(memory, base, header::MODULE_NAME_OFFSET);
         let name = read_string(memory, name_offset);
-        // no module hangs off it yet
         set_field(memory, base, header::NEXT_CRO, 0);
         set_field(memory, base, header::PREVIOUS_CRO, 0);
 
@@ -773,7 +679,6 @@ impl CroManager {
         Ok(())
     }
 
-    /// ldr:ro LoadCRO, rebases, relocates and links a module.
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         &mut self,
@@ -818,8 +723,6 @@ impl CroManager {
             register(memory, crs, base, auto_link);
         }
 
-        // link it against what is already there, then let what is already
-        // there link against it.
         self.apply_import_named_symbols(memory, base);
         self.apply_module_imports(memory, base);
         self.apply_exports_to_loaded(memory, index);
@@ -830,12 +733,9 @@ impl CroManager {
             self.modules.len()
         );
 
-        // the guest learns from the fixed size how much of its buffer it may
-        // take back.
         Ok(self.fix(memory, base, size, fix_level))
     }
 
-    /// ldr:ro UnloadCRO.
     pub fn unload(&mut self, memory: &mut Memory, base: VAddr) {
         let Some(index) = self.modules.iter().position(|m| m.base == base) else {
             return;
@@ -843,10 +743,6 @@ impl CroManager {
         let module = self.modules.remove(index);
         log::debug!("ldr:ro: unloaded '{}'", module.name);
 
-        // anything that linked against it goes back to its own unresolved
-        // handler, or it would keep calling into memory the guest is about to
-        // reuse. named imports go by the name, the ones by index and the
-        // anonymous ones by the module they name.
         for other in self.modules.clone().iter().filter(|other| other.auto_link) {
             let other_base = other.base;
             let unresolved = unresolved_symbol(memory, other_base);
@@ -895,7 +791,6 @@ impl CroManager {
         unrebase(memory, base);
     }
 
-    /// number of modules currently linked, for the diagnostics overlay.
     pub fn len(&self) -> usize {
         self.modules.len()
     }
@@ -905,7 +800,6 @@ impl CroManager {
     }
 }
 
-/// adds the module's base to a set of offset fields in every entry of a table.
 fn rebase_table(
     memory: &mut Memory,
     base: VAddr,
@@ -917,7 +811,6 @@ fn rebase_table(
     move_table(memory, base, table_field, count_field, entry_size, offsets, true);
 }
 
-/// turns the offsets a table's entries hold into addresses, or back.
 fn move_table(
     memory: &mut Memory,
     base: VAddr,
@@ -944,8 +837,6 @@ fn move_table(
     }
 }
 
-/// the tables whose entries point elsewhere in the module, and where in an
-/// entry the pointers are.
 const POINTER_TABLES: [(u32, u32, u32, &[u32]); 5] = [
     (header::EXPORT_NAMED_SYMBOL_TABLE_OFFSET, header::EXPORT_NAMED_SYMBOL_NUM, EXPORT_NAMED_SYMBOL_ENTRY_SIZE, &[0]),
     (header::IMPORT_MODULE_TABLE_OFFSET, header::IMPORT_MODULE_NUM, IMPORT_MODULE_ENTRY_SIZE, &[0, 4, 12]),
@@ -954,8 +845,6 @@ const POINTER_TABLES: [(u32, u32, u32, &[u32]); 5] = [
     (header::IMPORT_ANONYMOUS_SYMBOL_TABLE_OFFSET, header::IMPORT_ANONYMOUS_SYMBOL_NUM, IMPORT_ANONYMOUS_SYMBOL_ENTRY_SIZE, &[4]),
 ];
 
-/// puts a module back the way its file has it, offsets rather than
-/// addresses, which is how ldr:ro hands the buffer back to the title.
 fn unrebase(memory: &mut Memory, base: VAddr) {
     for (table, count, entry_size, offsets) in POINTER_TABLES {
         move_table(memory, base, table, count, entry_size, offsets, false);
@@ -992,7 +881,6 @@ mod tests {
     use super::*;
     use crate::memory::{MemoryRegion, MemoryState, Permission};
 
-    /// the static module's header and four modules', in memory of their own.
     fn headers() -> (crate::System, VAddr, [VAddr; 4]) {
         let mut system = crate::System::new(crate::Config::default());
         let block = system.memory.phys.allocate(MemoryRegion::Application, 0x1000).unwrap();
@@ -1001,13 +889,10 @@ mod tests {
         (system, at(0), [at(1), at(2), at(3), at(4)])
     }
 
-    /// a header's next and previous fields.
     fn links(memory: &mut Memory, base: VAddr) -> (VAddr, VAddr) {
         (field(memory, base, header::NEXT_CRO), field(memory, base, header::PREVIOUS_CRO))
     }
 
-    /// modules join the end of their list and leave it from anywhere in it,
-    /// and the title walking it from the static module finds them in order.
     #[test]
     fn modules_go_in_and_out_of_the_lists_the_title_walks() {
         let (mut system, crs, [a, b, c, d]) = headers();
@@ -1032,15 +917,11 @@ mod tests {
         unregister(memory, crs, b);
         unregister(memory, crs, d);
         assert_eq!(links(memory, crs), (0, 0), "the last ones");
-        // one in no list, from before the lists were kept, stays out
         register(memory, crs, a, true);
         unregister(memory, crs, c);
         assert_eq!((links(memory, crs), links(memory, a)), ((a, 0), (0, a)), "in none");
     }
 
-    /// a fixed module's magic says so: Smash copies a module's data back
-    /// into its image after unloading it only while it reads CRO0, over
-    /// memory fixing gave back otherwise.
     #[test]
     fn a_fixed_module_says_so() {
         let (mut system, base, _) = headers();

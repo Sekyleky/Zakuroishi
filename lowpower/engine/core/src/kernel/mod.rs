@@ -1,5 +1,3 @@
-//! the high-level-emulated CTR kernel, objects, threads and scheduling.
-
 pub mod ipc;
 pub mod object;
 pub mod svc;
@@ -16,18 +14,12 @@ use object::{Handle, HandleTable, KObject, ObjectId, ObjectStore, CURRENT_PROCES
 use sync::ResetType;
 use thread::{Thread, ThreadId, ThreadStatus, WaitResult};
 
-/// lowest (numerically highest) priority a thread can have.
 pub const LOWEST_PRIORITY: u32 = 0x3F;
 
-/// how long a thread may run without waiting before the threads below it
-/// get a share, four frames.
 const STARVATION_TICKS: u64 = 4 * crate::CYCLES_PER_FRAME;
-/// times in a row a thread is seen at the same registers before it counts as
-/// spinning, and the share of turns it keeps then.
 const SPIN_SAMPLES: u32 = 4;
 const SPIN_SHARE: u32 = 8;
 
-/// the threads, counting each time one could have changed.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Threads {
     list: Vec<Thread>,
@@ -62,80 +54,42 @@ pub struct Kernel {
     pub objects: ObjectStore,
     pub handles: HandleTable,
     pub threads: Threads,
-    /// what outlook found, and what it found it from.
     #[serde(skip)]
     outlook: std::cell::Cell<Option<(OutlookFrom, Outlook)>>,
-    /// what core1_ready found, and from what.
     #[serde(skip)]
     core1: std::cell::Cell<Option<((u64, usize, bool), bool)>>,
-    /// the threads not dead yet, in the order they were made.
     live: Vec<ThreadId>,
     pub current_thread: Option<ThreadId>,
 
-    /// next free slot in the TLS area.
     next_tls_slot: u32,
-    /// the TLS entries of threads that ended, which the next threads get
-    /// before a new slot, as some titles start a thread every few frames.
     free_tls: Vec<VAddr>,
 
     pub process_id: u32,
     pub program_id: u64,
     pub memory_region: MemoryRegion,
 
-    /// current top of the svcControlMemory heap.
     pub heap_top: VAddr,
-    /// current top of the linear heap.
     pub linear_top: VAddr,
     pub linear_base: VAddr,
 
-    /// set when something happened that might make a different thread
-    /// runnable, so the run loop knows to call [Kernel::schedule].
     pub reschedule_pending: bool,
-    /// set when every thread is blocked, so the run loop can idle instead of
-    /// spinning.
     pub all_blocked: bool,
-    /// flips while a thread starves the ones below it, handing every other
-    /// slice to them.
     relief: bool,
-    /// turns a spinning thread was up for, every SPIN_SHARE-th its own.
     spin_turns: u32,
-    /// the core being scheduled, 1 for the threads a title made on the
-    /// console's second, and whether those get one of their own at all.
     pub core: u8,
     pub two_cores: bool,
-    /// the first core's time while the second catches up behind it, the
-    /// earliest the clock reads: both read one clock on the console, and a
-    /// thread taking the time since one the first core read, or the shared
-    /// page's, would go below zero.
     pub clock_floor: u64,
-    /// each core's last clock read and how many came that close in a row.
     pub(crate) spins: [(u64, u32); 3],
-    /// a thread began or stopped waiting, or a mutex changed hands, so the
-    /// priorities lent have to be worked out again.
     priorities_stale: bool,
 
-    /// cached objects backing the pseudo-handles, so that duplicating
-    /// CUR_THREAD_HANDLE twice yields the same object.
     thread_objects: rustc_hash::FxHashMap<ThreadId, ObjectId>,
     process_object: Option<ObjectId>,
-    /// how many threads were made, the next one's id for the title
     created: u32,
 
-    /// the timers, gone through for the next one due instead of every
-    /// object, gathered again each frame.
     pub timers: Vec<ObjectId>,
-    /// a count that moves whenever a timer's next firing does.
     pub timer_changes: u64,
-    /// pulse events and timers signalled since the last schedule, which
-    /// clear once it released whatever waited on them.
     pub pulsed: Vec<ObjectId>,
-    /// the objects' count and the waits' after the last schedule, and the
-    /// earliest a thread it left waiting times out: until one moves, no wait
-    /// can end.
     swept: ((u64, u64), u64),
-    /// counts waits begun and threads ended, either can end a wait at once.
-    /// a sleep only moves the earliest timeout: Kirby: Planet Robobot's
-    /// threads sleep 100 us at a time, every one swept them all.
     waits: u64,
 }
 
@@ -177,9 +131,6 @@ impl Kernel {
         }
     }
 
-    // -- threads ------------------------------------------------------------
-
-    /// allocates the next TLS page slot for a new thread.
     pub fn allocate_tls(&mut self) -> VAddr {
         if let Some(addr) = self.free_tls.pop() {
             return addr;
@@ -198,7 +149,6 @@ impl Kernel {
         priority: u32,
         processor_id: i32,
     ) -> ThreadId {
-        // an ended thread nothing names any more gives its place
         let threads = &self.threads;
         let id = std::iter::from_fn(|| self.objects.ended_threads.pop())
             .find(|&id| threads[id as usize].status == ThreadStatus::Dead)
@@ -218,7 +168,6 @@ impl Kernel {
             "created thread {id} '{}' entry=0x{entry:08X} sp=0x{stack_top:08X} prio={priority}",
             thread.name
         );
-        // ids the title sees are never reused, locks keep them
         thread.guest_id = self.created;
         self.created += 1;
         if id as usize == self.threads.len() {
@@ -250,14 +199,11 @@ impl Kernel {
         Some(self.thread_mut(id))
     }
 
-    /// the object representing a thread, created on first use so that every
-    /// handle to the same thread names the same object.
     pub fn thread_object(&mut self, id: ThreadId) -> ObjectId {
         if let Some(&object) = self.thread_objects.get(&id) {
             return object;
         }
         let object = self.objects.insert(KObject::Thread(id));
-        // kept while the thread runs, every handle names the same object
         self.objects.add_ref(object);
         self.thread_objects.insert(id, object);
         object
@@ -273,14 +219,11 @@ impl Kernel {
         object
     }
 
-    /// registers a thread object so the guest can hold a handle to it.
     pub fn thread_handle(&mut self, id: ThreadId) -> Handle {
         let object = self.thread_object(id);
         self.handles.create(&mut self.objects, object, "Thread")
     }
 
-    /// resolves a handle, including the two pseudo-handles that name the
-    /// calling thread and its process.
     pub fn resolve(&mut self, handle: Handle) -> Option<ObjectId> {
         match handle {
             CURRENT_THREAD => {
@@ -292,13 +235,8 @@ impl Kernel {
         }
     }
 
-    // -- scheduling ---------------------------------------------------------
-
-    /// wakes anything whose wait has been satisfied, then switches to the
-    /// highest-priority runnable thread.
     pub fn schedule(&mut self, cpu: &mut Cpu, tick: u64) -> bool {
         self.fire_timers(tick);
-        // with neither moved only a timeout can end a wait
         let moved = self.swept.0 != (self.objects.changes(), self.waits);
         if moved || tick >= self.swept.1 {
             let mut live = std::mem::take(&mut self.live);
@@ -336,10 +274,6 @@ impl Kernel {
             }
         }
         let mut next = self.pick_next();
-        // a thread back at the same registers time after time is spinning on
-        // work another does, as one on the console's other core can: the
-        // others ready go first, with none the core idles to the next event,
-        // and the spinner gets one turn in SPIN_SHARE to see what changed
         if let Some(chosen) = next.filter(|&id| self.threads[id as usize].spin.1 >= SPIN_SAMPLES) {
             self.spin_turns = self.spin_turns.wrapping_add(1);
             if !self.spin_turns.is_multiple_of(SPIN_SHARE) {
@@ -347,11 +281,6 @@ impl Kernel {
             }
         }
         self.all_blocked = next.is_none();
-        // the console runs strictly by priority, but its threads wait on the
-        // hardware, and on services for as long as their work takes, where
-        // ours wait the same short while for any request, so a thread
-        // spinning on work another does would hang. one that runs this long
-        // without waiting shares the core with the others ready.
         if let Some(chosen) = next {
             let thread = &mut self.threads[chosen as usize];
             if thread.waited {
@@ -394,7 +323,6 @@ impl Kernel {
                 true
             }
             (Some(current), None) => {
-                // everything is blocked.
                 let thread = &mut self.threads[current as usize];
                 thread.context.save_from(cpu);
                 if thread.status == ThreadStatus::Running {
@@ -409,7 +337,6 @@ impl Kernel {
         switched
     }
 
-    /// the most urgent runnable thread besides one, at its priority or below.
     fn pick_other(&self, chosen: ThreadId, priority: u32) -> Option<ThreadId> {
         self.live
             .iter()
@@ -419,8 +346,6 @@ impl Kernel {
             .map(|(id, _)| id)
     }
 
-    /// the highest-priority runnable thread, round-robining within a priority
-    /// by preferring the one after the current thread.
     fn pick_next(&self) -> Option<ThreadId> {
         let best = self
             .live
@@ -430,9 +355,6 @@ impl Kernel {
             .map(|t| t.priority)
             .min()?;
 
-        // the running thread keeps the core unless something strictly more
-        // urgent is ready, waking a thread of its own priority does not hand
-        // over, only waiting or yielding does
         if let Some(current) = self.current_thread {
             let thread = &self.threads[current as usize];
             if thread.status == ThreadStatus::Running && thread.priority <= best {
@@ -448,14 +370,8 @@ impl Kernel {
         self.live.iter().filter(|id| **id >= start).find(ready).or_else(|| self.live.iter().find(ready)).copied()
     }
 
-    /// fires the timers whose time has come, once however many periods went
-    /// by, and arms the periodic ones again for their first period after
-    /// tick, counted from when they came due as the console counts. a pulse
-    /// releases what waits on it then, and clears after. whether any fired.
     fn fire_timers(&mut self, tick: u64) -> bool {
         let mut fired = false;
-        // a timer closed for good leaves the list, its slot may hold another
-        // object since
         let objects = &self.objects;
         self.timers.retain(|&id| matches!(objects.get(id), Some(KObject::Timer(_))));
         for &id in &self.timers {
@@ -477,9 +393,6 @@ impl Kernel {
         fired
     }
 
-    /// fires what came due before a title sets, clears, cancels or waits on
-    /// a timer, as the console's interrupt had by then. a pulse nobody waits
-    /// on is lost.
     pub(crate) fn catch_up_timers(&mut self, tick: u64) {
         if !self.fire_timers(tick) {
             return;
@@ -498,9 +411,6 @@ impl Kernel {
         });
     }
 
-    /// the earliest tick a blocked thread or a timer wants the scheduler at.
-    /// a timer only matters then to a thread waiting on it, the rest fire
-    /// when the scheduler next looks or the title next touches them.
     pub fn next_event(&self) -> Option<u64> {
         let blocked = || self.live.iter().map(|&id| &self.threads[id as usize]).filter(|t| t.status.is_blocked());
         let threads = blocked().filter_map(|t| t.wakeup_at);
@@ -513,10 +423,6 @@ impl Kernel {
         threads.chain(timers).min()
     }
 
-    /// what running code on needs to know, in one pass over the threads
-    /// rather than four: the next tick a blocked thread or a timer one waits
-    /// on is due, as next_event, and whether another thread of this core, one
-    /// of the second core's and one of the third's are ready.
     pub fn outlook(&self) -> Outlook {
         let key = (self.threads.changes, self.current_thread, self.core, self.two_cores, self.live.len(), crate::dual::active(2), self.timer_changes, self.timers.len());
         let reuse = !crate::dual::any_active();
@@ -550,8 +456,6 @@ impl Kernel {
         outlook
     }
 
-    /// checks one blocked thread's condition and unblocks it if satisfied,
-    /// what it waits on only when something moved that could signal it.
     fn try_satisfy_wait(&mut self, id: ThreadId, tick: u64, moved: bool) -> bool {
         let thread = &self.threads[id as usize];
         if !thread.status.is_blocked() {
@@ -605,8 +509,6 @@ impl Kernel {
                 }
             }
             ThreadStatus::WaitArbiter
-                // arbiter waits are released explicitly by a signalling
-                // thread, only the timeout is handled here.
                 if timed_out => {
                     self.end_wait(id);
                     let thread = &mut self.threads[id as usize];
@@ -619,7 +521,6 @@ impl Kernel {
         false
     }
 
-    /// whether waiting on object would succeed right now for waiter.
     pub fn is_signaled(&self, object: ObjectId, waiter: ThreadId) -> bool {
         match self.objects.get(object) {
             Some(KObject::Event(event)) => event.signaled,
@@ -631,8 +532,6 @@ impl Kernel {
             Some(KObject::Thread(id)) => {
                 self.threads[*id as usize].status == ThreadStatus::Dead
             }
-            // with HLE services a request is answered before the syscall
-            // returns, so a session is never something to wait on.
             Some(KObject::ClientSession(_)) | Some(KObject::ClientPort(_)) => true,
             Some(KObject::SharedMemory(_)) | Some(KObject::Process)
             | Some(KObject::ResourceLimit) | Some(KObject::AddressArbiter(_)) => true,
@@ -640,7 +539,6 @@ impl Kernel {
         }
     }
 
-    /// consumes the signal a successful wait picked up.
     fn acquire(&mut self, object: ObjectId, waiter: ThreadId) {
         match self.objects.get_mut(object) {
             Some(KObject::Event(event)) => {
@@ -657,7 +555,6 @@ impl Kernel {
             Some(KObject::Mutex(mutex)) => {
                 mutex.owner = Some(waiter);
                 mutex.lock_count += 1;
-                // only another waiter lends the new owner its priority
                 if self.waited_on(object, Some(waiter)) {
                     self.priorities_stale = true;
                 }
@@ -666,12 +563,10 @@ impl Kernel {
         }
     }
 
-    /// a count that moves whenever a thread's state does.
     pub(crate) fn changes(&self) -> u64 {
         self.threads.changes
     }
 
-    /// whether a live thread besides `except` waits on the object.
     pub(super) fn waited_on(&self, object: ObjectId, except: Option<ThreadId>) -> bool {
         self.live.iter().any(|&id| {
             let thread = &self.threads[id as usize];
@@ -679,7 +574,6 @@ impl Kernel {
         })
     }
 
-    /// blocks the current thread on a set of objects.
     pub fn begin_wait(
         &mut self,
         objects: Vec<ObjectId>,
@@ -688,8 +582,6 @@ impl Kernel {
         tick: u64,
     ) {
         let Some(id) = self.current_thread else { return };
-        // what a thread waits on stays while it does, a handle to it closed
-        // meanwhile can't free it and hand its place to the next object
         for &object in &objects {
             self.objects.add_ref(object);
         }
@@ -704,11 +596,6 @@ impl Kernel {
         self.priorities_stale = true;
     }
 
-    /// a thread holding a mutex runs at the priority of the most urgent
-    /// thread waiting on it when that is higher than its own, as on the
-    /// console, so a low priority thread holding a lock a high one waits on
-    /// gets the core to give it back. lent on along a chain of holders that
-    /// wait in turn.
     fn lend_priorities(&mut self) {
         for &id in &self.live {
             let thread = &mut self.threads[id as usize];
@@ -738,8 +625,6 @@ impl Kernel {
         }
     }
 
-    /// ends a thread's wait, letting go of the objects it kept while it
-    /// waited.
     fn end_wait(&mut self, id: ThreadId) {
         for object in std::mem::take(&mut self.threads[id as usize].wait_objects) {
             self.objects.release(object);
@@ -748,23 +633,15 @@ impl Kernel {
         self.priorities_stale = true;
     }
 
-    /// whether a thread besides the current one could run.
     pub fn others_ready(&self) -> bool {
         self.live.iter().any(|&id| Some(id) != self.current_thread && self.threads[id as usize].is_runnable() && self.here(&self.threads[id as usize]))
     }
 
-    /// whether a thread runs on the core being scheduled: the second core's
-    /// are those a title made on it, a New 3DS's third core's those made
-    /// there once that core has a thread of its own, every other one the
-    /// first's.
     fn here(&self, thread: &Thread) -> bool {
         !self.two_cores || core_of(thread) == self.core
     }
 
-    /// whether a thread of the second core's is ready to run.
     pub fn core1_ready(&self) -> bool {
-        // the step asks on every idle turn, the answer kept until a thread
-        // changes
         let key = (self.threads.changes, self.live.len(), self.two_cores);
         if let Some((seen, ready)) = self.core1.get().filter(|_| !crate::dual::any_active()) {
             if seen == key {
@@ -776,19 +653,14 @@ impl Kernel {
         ready
     }
 
-    /// whether a thread of the third core's is ready to run, on its own
-    /// thread.
     pub fn core2_ready(&self) -> bool {
         self.live.iter().map(|&id| &self.threads[id as usize]).any(|t| core_of(t) == 2 && t.is_runnable())
     }
 
-    /// whether a thread was made on processor.
     pub fn core_used(&self, processor: i32) -> bool {
         self.live.iter().any(|&id| self.threads[id as usize].processor_id == processor)
     }
 
-    /// leaves the thread running for the scheduler to pick up again on its
-    /// own core, which core then schedules.
     pub fn switch_core(&mut self, cpu: &mut Cpu, core: u8) {
         if let Some(current) = self.current_thread.take() {
             let thread = &mut self.threads[current as usize];
@@ -801,7 +673,6 @@ impl Kernel {
         self.reschedule_pending = true;
     }
 
-    /// the earliest tick a blocked thread wants to wake at.
     pub fn next_thread_wakeup(&self) -> Option<u64> {
         self.live.iter().map(|&id| &self.threads[id as usize]).filter(|t| t.status.is_blocked()).filter_map(|t| t.wakeup_at).min()
     }
@@ -816,8 +687,6 @@ impl Kernel {
         self.reschedule_pending = true;
     }
 
-    /// ends a sleep early, the thread running again from tick, a service
-    /// answering a request it made the thread wait on.
     pub fn wake_early(&mut self, id: ThreadId, tick: u64) {
         let thread = &mut self.threads[id as usize];
         if thread.status == ThreadStatus::Sleeping {
@@ -827,11 +696,6 @@ impl Kernel {
         }
     }
 
-    /// ends a thread, which gives back every mutex it holds, all the way
-    /// down, the way the console's kernel does. one held by a dead thread
-    /// would block whoever waits on it next forever.
-    /// a thread waiting no longer than tick, which the next schedule wakes
-    /// once it passes.
     pub(crate) fn timeout_at(&mut self, tick: u64) {
         self.swept.1 = self.swept.1.min(tick);
     }
@@ -847,8 +711,6 @@ impl Kernel {
         thread.status = ThreadStatus::Dead;
         thread.wait_result = None;
         thread.wait_syscall = None;
-        // the kernel's own hold ends with the thread, the object lives on
-        // while the title holds a handle
         match self.thread_objects.remove(&id) {
             Some(object) => self.objects.release(object),
             None if first => self.objects.ended_threads.push(id),
@@ -873,14 +735,9 @@ impl Kernel {
         self.reschedule_pending = true;
     }
 
-    /// signals an event, waking anything waiting on it at the next scheduling
-    /// point.
     pub fn signal_event(&mut self, object: ObjectId) {
-        // only a live thread waits, Pokémon Moon starts thousands that end
         let waited = self.live.iter().map(|&id| &self.threads[id as usize]).any(|t| t.status == ThreadStatus::WaitSync && t.wait_objects.contains(&object));
         if let Some(KObject::Event(event)) = self.objects.get_mut(object) {
-            // a pulse wakes what waits on it now, and is gone after, lost
-            // when nothing does
             if event.reset_type == ResetType::Pulse {
                 if !waited {
                     return;
@@ -898,10 +755,6 @@ impl Kernel {
         }
     }
 
-    /// a handle of the caller's own for an object a service keeps, which make
-    /// gives the first time. as on the console, every request is a handle
-    /// of its own, so a title that closed one and asks again gets one that
-    /// works.
     pub fn service_handle(&mut self, kept: &mut Option<ObjectId>, label: &str, make: impl FnOnce() -> KObject) -> Handle {
         let id = *kept.get_or_insert_with(|| {
             let id = self.objects.insert(make());
@@ -911,8 +764,6 @@ impl Kernel {
         self.handles.create(&mut self.objects, id, label)
     }
 
-    /// creates an event object and a handle for it in one step, which is what
-    /// nearly every caller wants.
     pub fn create_event(&mut self, reset_type: ResetType, name: &str) -> (ObjectId, Handle) {
         let id = self
             .objects
@@ -921,7 +772,6 @@ impl Kernel {
         (id, handle)
     }
 
-    /// describes what a blocked thread is waiting for, for diagnostics.
     pub fn describe_wait(&self, id: ThreadId) -> String {
         let thread = self.thread(id);
         match thread.status {
@@ -949,7 +799,6 @@ impl Kernel {
                             .get(object)
                             .map_or("missing", |o| o.type_name());
                         let signalled = self.is_signaled(object, id);
-                        // who holds a mutex, a waiter stuck on one wants to know
                         let owner = match self.objects.get(object) {
                             Some(KObject::Mutex(mutex)) => match mutex.owner {
                                 Some(owner) => {
@@ -974,7 +823,6 @@ impl Kernel {
         }
     }
 
-    /// number of threads that are not dead, for the diagnostics overlay.
     pub fn live_thread_count(&self) -> usize {
         self.threads
             .iter()
@@ -987,9 +835,6 @@ impl Kernel {
 mod tests {
     use super::*;
 
-    /// a thread that ends holding a mutex, however many times it took it,
-    /// gives it back, so a thread waiting on it wakes and gets it, as on the
-    /// console. Project Mirai DX hung on its first screen without this.
     #[test]
     fn a_thread_that_ends_lets_go_of_its_mutexes() {
         let mut kernel = Kernel::new(0, MemoryRegion::Application, 0x1400_0000);
@@ -999,8 +844,6 @@ mod tests {
         mutex.owner = Some(holder);
         mutex.lock_count = 2;
         let object = kernel.objects.insert(KObject::Mutex(mutex));
-        // a handle the title holds, and the wait's own hold, as begin_wait
-        // takes it
         kernel.objects.add_ref(object);
         kernel.objects.add_ref(object);
         let thread = &mut kernel.threads[waiter as usize];
@@ -1008,7 +851,6 @@ mod tests {
         thread.status = ThreadStatus::WaitSync;
         let mut cpu = Cpu::new();
 
-        // held, the waiter stays blocked
         kernel.schedule(&mut cpu, 0);
         assert_eq!(kernel.thread(waiter).status, ThreadStatus::WaitSync);
 
@@ -1025,9 +867,6 @@ mod tests {
         assert_eq!((mutex.owner, mutex.lock_count), (Some(waiter), 1));
     }
 
-    /// an ended thread's object goes with the last handle to it, and its
-    /// place with it. Pokémon Moon starts a thread every other frame, and
-    /// every one of them stayed.
     #[test]
     fn an_ended_thread_lets_go_of_its_object() {
         let mut kernel = Kernel::new(0, MemoryRegion::Application, 0x1400_0000);
@@ -1047,7 +886,6 @@ mod tests {
         assert!(kernel.handles.close(&mut kernel.objects, handle));
         assert_eq!(kernel.objects.iter().count(), before);
 
-        // and new threads take their places, with ids of their own
         let made = kernel.threads.len();
         let next = [0, 1].map(|_| kernel.create_thread("next", 0x0010_0000, 0x0FE0_0000, 0, 0x30, 0));
         assert_eq!(kernel.threads.len(), made);
@@ -1056,9 +894,6 @@ mod tests {
         assert_eq!(kernel.thread(closed).status, ThreadStatus::Ready);
     }
 
-    /// a low priority thread holding a mutex a high one waits on runs at the
-    /// high one's priority, ahead of a middle one that is ready, and goes
-    /// back to its own once it lets go, as on the console.
     #[test]
     fn a_mutex_holder_runs_at_its_waiters_priority() {
         let mut kernel = Kernel::new(0, MemoryRegion::Application, 0x1400_0000);
@@ -1089,8 +924,6 @@ mod tests {
     }
 }
 
-/// the core a thread runs on: 1 for those a title made on the second, 2 for
-/// a New 3DS's third core's once that has a thread of its own, else 0.
 fn core_of(thread: &Thread) -> u8 {
     match thread.processor_id {
         1 => 1,

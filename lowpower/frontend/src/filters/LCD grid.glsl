@@ -31,8 +31,6 @@ uniform vec2 OutputSize;
 uniform sampler2D Texture;
 COMPAT_VARYING vec2 at;
 uniform float GRID;
-// the dark lines between the panel's pixels, a pixel of the display wide,
-// each display pixel as dark as the part of it a line covers
 void main() {
     vec3 color = COMPAT_TEXTURE(Texture, at).rgb;
     vec2 wide = InputSize / OutputSize;

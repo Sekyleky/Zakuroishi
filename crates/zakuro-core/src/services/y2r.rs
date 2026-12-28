@@ -1,15 +1,8 @@
-//! y2r:u, the hardware that turns YUV video frames into RGB images, which
-//! titles play movies through. a conversion runs as soon as it starts and
-//! signals its end at once, the arithmetic being the hardware's own as
-//! Citra worked it out.
-
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::ObjectId;
 use crate::kernel::sync::ResetType;
 use crate::System;
 
-/// the coefficients of the four standard conversions, ITU-R BT.601 and 709,
-/// full range and scaled.
 const STANDARD: [[i32; 8]; 4] = [
     [0x100, 0x166, 0xB6, 0x58, 0x1C5, -0x166F, 0x10EE, -0x1C5B],
     [0x100, 0x193, 0x77, 0x2F, 0x1DB, -0x1933, 0xA7C, -0x1D51],
@@ -17,8 +10,6 @@ const STANDARD: [[i32; 8]; 4] = [
     [0x12A, 0x1CA, 0x88, 0x36, 0x21C, -0x1F04, 0x99C, -0x2421],
 ];
 
-/// a buffer a conversion reads from or writes to, in pieces of transfer
-/// bytes with gap bytes skipped after each.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 struct Buffer {
     address: u32,
@@ -31,7 +22,6 @@ pub struct Y2rState {
     input_format: u32,
     output_format: u32,
     rotation: u32,
-    /// the output in 8x8 tiles, the way textures are, rather than in rows.
     tiled: bool,
     line_width: u32,
     lines: u32,
@@ -45,27 +35,18 @@ pub struct Y2rState {
     v: Buffer,
     yuyv: Buffer,
     output: Buffer,
-    /// signalled at the end of each conversion.
     event: Option<ObjectId>,
     #[serde(skip)]
     scratch: Scratch,
 }
 
-/// what a conversion works in, kept from one to the next, a movie
-/// converting a frame at a time.
 #[derive(Default)]
 struct Scratch {
-    /// the samples gathered, Y, U and V, or the YUYV stream in the first.
     planes: [Vec<u8>; 3],
-    /// a transfer's worth of 16 bit samples.
     piece: Vec<u8>,
-    /// a YUYV line taken apart into its Y, U and V.
     line: [Vec<u8>; 3],
-    /// the chroma terms of a line, red, green and blue, one a pixel.
     chroma: [Vec<i32>; 3],
-    /// eight lines of pixels in the output format.
     pixels: Vec<u32>,
-    /// the image as it goes to the output buffer.
     out: Vec<u8>,
 }
 
@@ -99,7 +80,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     let word = |system: &mut System, index: u32| buffer.get(&mut system.memory, index);
     let reply = |system: &mut System, values: &[u32]| buffer.reply(&mut system.memory, command, values);
     match command {
-        // SetInputFormat / GetInputFormat
         0x0001 => {
             state(system).input_format = word(system, 1) & 0xFF;
             reply(system, &[]);
@@ -108,7 +88,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let value = state(system).input_format;
             reply(system, &[value]);
         }
-        // SetOutputFormat / GetOutputFormat
         0x0003 => {
             state(system).output_format = word(system, 1) & 0xFF;
             reply(system, &[]);
@@ -117,7 +96,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let value = state(system).output_format;
             reply(system, &[value]);
         }
-        // SetRotation / GetRotation
         0x0005 => {
             state(system).rotation = word(system, 1) & 0xFF;
             reply(system, &[]);
@@ -126,7 +104,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let value = state(system).rotation;
             reply(system, &[value]);
         }
-        // SetBlockAlignment / GetBlockAlignment
         0x0007 => {
             state(system).tiled = word(system, 1) & 0xFF != 0;
             reply(system, &[]);
@@ -135,7 +112,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let value = state(system).tiled as u32;
             reply(system, &[value]);
         }
-        // SetSpacialDithering / SetTemporalDithering and their getters
         0x0009 | 0x000B => {
             state(system).dithering[(command as usize - 0x0009) / 2] = word(system, 1) & 0xFF;
             reply(system, &[]);
@@ -144,7 +120,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let value = state(system).dithering[(command as usize - 0x000A) / 2];
             reply(system, &[value]);
         }
-        // SetTransferEndInterrupt / GetTransferEndInterrupt
         0x000D => {
             state(system).end_interrupt = word(system, 1) & 0xFF != 0;
             reply(system, &[]);
@@ -153,7 +128,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let value = state(system).end_interrupt as u32;
             reply(system, &[value]);
         }
-        // GetTransferEndEvent
         0x000F => {
             let object = event(system);
             let handle = system.kernel.handles.create(&mut system.kernel.objects, object, "y2r:u end event");
@@ -162,8 +136,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.set(&mut system.memory, 2, Descriptor::handles(1));
             buffer.set(&mut system.memory, 3, handle);
         }
-        // SetSendingY / U / V / YUYV(address, image size, transfer unit,
-        // gap, process), SetReceiving the same for the output
         0x0010..=0x0013 | 0x0018 => {
             let target = Buffer {
                 address: word(system, 1),
@@ -180,10 +152,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             }
             reply(system, &[]);
         }
-        // IsFinishedSendingYuv / Y / U / V, IsFinishedReceiving, every
-        // conversion being done as soon as it starts
         0x0014..=0x0017 | 0x0019 => reply(system, &[1]),
-        // SetInputLineWidth / GetInputLineWidth
         0x001A => {
             state(system).line_width = word(system, 1) & 0xFFFF;
             reply(system, &[]);
@@ -192,7 +161,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let value = state(system).line_width;
             reply(system, &[value]);
         }
-        // SetInputLines / GetInputLines
         0x001C => {
             state(system).lines = word(system, 1) & 0xFFFF;
             reply(system, &[]);
@@ -201,7 +169,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let value = state(system).lines;
             reply(system, &[value]);
         }
-        // SetCoefficient(eight halfwords) / GetCoefficient
         0x001E => {
             let words = [word(system, 1), word(system, 2), word(system, 3), word(system, 4)];
             let halves: [i32; 8] = std::array::from_fn(|i| (words[i / 2] >> (16 * (i % 2))) as u16 as i16 as i32);
@@ -212,7 +179,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let c = state(system).coefficients.map(|c| c as u16 as u32);
             reply(system, &[c[0] | c[1] << 16, c[2] | c[3] << 16, c[4] | c[5] << 16, c[6] | c[7] << 16]);
         }
-        // SetStandardCoefficient / GetStandardCoefficient(index)
         0x0020 => {
             let index = word(system, 1) & 0xFF;
             let y2r = state(system);
@@ -224,7 +190,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let c = STANDARD[(word(system, 1) & 3) as usize].map(|c| c as u16 as u32);
             reply(system, &[c[0] | c[1] << 16, c[2] | c[3] << 16, c[4] | c[5] << 16, c[6] | c[7] << 16]);
         }
-        // SetAlpha / GetAlpha
         0x0022 => {
             state(system).alpha = word(system, 1) & 0xFFFF;
             reply(system, &[]);
@@ -233,23 +198,17 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let value = state(system).alpha;
             reply(system, &[value]);
         }
-        // SetDitheringWeightParams / GetDitheringWeightParams, which only
-        // change what dithering does, and dithering is not done
         0x0024 => reply(system, &[]),
         0x0025 => reply(system, &[0; 8]),
-        // StartConversion
         0x0026 => {
             convert(system);
             let object = event(system);
             system.kernel.signal_event(object);
             reply(system, &[]);
         }
-        // StopConversion, IsBusyConversion, PingProcess
         0x0027 => reply(system, &[]),
         0x0028 => reply(system, &[0]),
         0x002A => reply(system, &[0]),
-        // SetPackageParameter(formats, rotation and alignment, line width
-        // and lines, coefficient and alpha)
         0x0029 => {
             let (first, second, third) = (word(system, 1), word(system, 2), word(system, 3));
             let y2r = state(system);
@@ -264,13 +223,11 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             y2r.alpha = third >> 16;
             reply(system, &[]);
         }
-        // DriverInitialize / DriverFinalize
         0x002B | 0x002C => {
             let event = state(system).event;
             system.services.y2r = Y2rState { event, ..Y2rState::default() };
             reply(system, &[]);
         }
-        // GetPackageParameter
         0x002D => {
             let y2r = state(system);
             let first = y2r.input_format | y2r.output_format << 8 | y2r.rotation << 16 | (y2r.tiled as u32) << 24;
@@ -287,7 +244,6 @@ fn state(system: &mut System) -> &mut Y2rState {
     &mut system.services.y2r
 }
 
-/// the end event, made the first time a title asks for it and held on to.
 fn event(system: &mut System) -> ObjectId {
     if let Some(object) = system.services.y2r.event {
         return object;
@@ -301,15 +257,11 @@ fn event(system: &mut System) -> ObjectId {
     object
 }
 
-/// count bytes of a buffer into out, a transfer's worth at a time with the
-/// gaps skipped, keeping one byte of every width. every transfer is read
-/// whole, the last one too.
 fn gather(system: &mut System, from: Buffer, count: usize, width: usize, out: &mut Vec<u8>, piece: &mut Vec<u8>) {
     let transfer = (from.transfer as usize).max(width);
     let step = transfer as u32 + from.gap as u32;
     let mut address = from.address;
     if width == 1 {
-        // every byte kept, the transfers go straight in
         out.resize(count.div_ceil(transfer) * transfer, 0);
         for piece in out.chunks_exact_mut(transfer) {
             system.memory.read_bytes(address, piece);
@@ -327,8 +279,6 @@ fn gather(system: &mut System, from: Buffer, count: usize, width: usize, out: &m
     }
 }
 
-/// writes bytes to a buffer, a transfer's worth at a time with the gaps
-/// skipped.
 fn scatter(system: &mut System, to: Buffer, bytes: &[u8]) {
     let transfer = (to.transfer as usize).max(1);
     let mut address = to.address;
@@ -338,22 +288,13 @@ fn scatter(system: &mut System, to: Buffer, bytes: &[u8]) {
     }
 }
 
-/// the coefficients of a conversion, as the hardware's arithmetic goes once
-/// its shifts are put together: a channel is the term of the pixel's Y and
-/// a term of its U and V added, shifted down eight and clamped to a byte,
-/// bit for bit what the hardware gives. it shifts down three, adds the
-/// channel's offset and shifts down five more, and ((a >> 3) + k) >> 5 is
-/// (a + 8k) >> 8.
 #[derive(Debug, Clone, Copy)]
 struct Terms {
-    /// the coefficients multiplying Y, V for red, V and U for green and U
-    /// for blue, halfwords all, which the vector code does better with.
     luma: i16,
     red_v: i16,
     green_v: i16,
     green_u: i16,
     blue_u: i16,
-    /// eight times the offset of each channel.
     red: i32,
     green: i32,
     blue: i32,
@@ -378,7 +319,6 @@ impl Terms {
         self.luma as i32 * y as i32
     }
 
-    /// the red, green and blue terms of a U and V.
     #[inline(always)]
     fn chroma(&self, u: u8, v: u8) -> [i32; 3] {
         let (u, v) = (u as i32, v as i32);
@@ -390,26 +330,17 @@ impl Terms {
     }
 }
 
-/// a channel from the sum of its terms. the clamp goes through 16 bits,
-/// where the vector unit has a minimum and a maximum, 32 bits having none
-/// before SSE4.1.
 #[inline(always)]
 fn channel(sum: i32) -> u32 {
     ((sum >> 8).clamp(i16::MIN as i32, i16::MAX as i32) as i16).clamp(0, 0xFF) as u32
 }
 
-/// how the input of a conversion is laid out.
 #[derive(Debug, Clone, Copy)]
 enum Layout {
-    /// planes of Y, U and V, a line of U and V going with this many lines
-    /// of Y.
     Planar { lines_per_chroma: usize },
-    /// a pair of pixels in four bytes, their Y, U, Y and V in turn.
     Yuyv,
 }
 
-/// the chroma terms of a line's pixels, the two of a U and V getting the
-/// same.
 fn chroma_terms(terms: &Terms, u: &[u8], v: &[u8], chroma: &mut [Vec<i32>; 3]) {
     let [red, green, blue] = chroma;
     let pairs = u.len();
@@ -422,8 +353,6 @@ fn chroma_terms(terms: &Terms, u: &[u8], v: &[u8], chroma: &mut [Vec<i32>; 3]) {
     }
 }
 
-/// a line's pixels from its Y and chroma terms, as pack puts red, green and
-/// blue together.
 #[inline(always)]
 fn line_pixels(terms: &Terms, luma: &[u8], chroma: &[Vec<i32>; 3], pixels: &mut [u32], pack: impl Fn(u32, u32, u32) -> u32) {
     let width = pixels.len();
@@ -434,16 +363,12 @@ fn line_pixels(terms: &Terms, luma: &[u8], chroma: &[Vec<i32>; 3], pixels: &mut 
     }
 }
 
-/// writes two pixels side by side, BYTES of each.
 #[inline(always)]
 fn put<const BYTES: usize>(pair: &[u32; 2], out: &mut [u8]) {
     let both = pair[0] as u64 | (pair[1] as u64) << (8 * BYTES);
     out.copy_from_slice(&both.to_le_bytes()[..2 * BYTES]);
 }
 
-/// puts a strip's pixels in its part of the output, in rows or in 8x8 tiles
-/// in the order their pixels go in a texture, two at a time, as the two of
-/// an even and odd column are side by side in a tile too.
 fn place<const BYTES: usize>(pixels: &[u32], width: usize, rows: usize, tiled: bool, out: &mut [u8]) {
     use zakuro_gpu::format::morton_interleave;
     if !tiled {
@@ -461,7 +386,6 @@ fn place<const BYTES: usize>(pixels: &[u32], width: usize, rows: usize, tiled: b
             }
         }
     } else {
-        // a last strip of fewer than eight lines, its tiles cut short
         for y in 0..rows {
             let pairs = pixels[y * width..][..width].as_chunks::<2>().0;
             for (x, pair) in (0..width).step_by(2).zip(pairs) {
@@ -472,8 +396,6 @@ fn place<const BYTES: usize>(pixels: &[u32], width: usize, rows: usize, tiled: b
     }
 }
 
-/// converts what was gathered into the output, eight lines at a time, BYTES
-/// a pixel, a line's pixels first and then their places.
 fn convert_strips<const BYTES: usize>(
     scratch: &mut Scratch,
     layout: Layout,
@@ -497,8 +419,6 @@ fn convert_strips<const BYTES: usize>(
             let at = strip + y;
             let luma_line = match layout {
                 Layout::Planar { lines_per_chroma } => {
-                    // the terms of a chroma line once for the two lines of
-                    // 4:2:0 that share it
                     let chroma_line = at / lines_per_chroma;
                     if shared != Some(chroma_line) {
                         let (u, v) = (&chroma_u[chroma_line * half..][..half], &chroma_v[chroma_line * half..][..half]);
@@ -528,7 +448,6 @@ fn convert_strips<const BYTES: usize>(
     }
 }
 
-/// runs the conversion the title set up.
 fn convert(system: &mut System) {
     let state = &system.services.y2r;
     let (width, lines) = (state.line_width as usize, state.lines as usize);
@@ -545,10 +464,8 @@ fn convert(system: &mut System) {
     let pixels = width * lines;
     let mut scratch = std::mem::take(&mut system.services.y2r.scratch);
     let Scratch { planes: [luma, chroma_u, chroma_v], piece, .. } = &mut scratch;
-    // 16 bit samples keep their low byte
     let sample = if format == 2 || format == 3 { 2 } else { 1 };
     let layout = match format {
-        // 4:2:2 and 4:2:0, eight or sixteen bits a sample
         0 | 2 => {
             gather(system, y_buffer, pixels, sample, luma, piece);
             gather(system, u_buffer, pixels / 2, sample, chroma_u, piece);
@@ -567,8 +484,6 @@ fn convert(system: &mut System) {
         }
     };
     let bytes = match output_format {
-        // 32 bit with alpha first in memory and then blue, green and red, 24
-        // bit without the alpha, the way the GPU has them
         0 => {
             let alpha = alpha as u32;
             convert_strips::<4>(&mut scratch, layout, &terms, width, lines, tiled, |r, g, b| alpha | b << 8 | g << 16 | r << 24);
@@ -578,7 +493,6 @@ fn convert(system: &mut System) {
             convert_strips::<3>(&mut scratch, layout, &terms, width, lines, tiled, |r, g, b| b | g << 8 | r << 16);
             3
         }
-        // 16 bit 5-5-5-1 and 5-6-5
         2 => {
             let alpha = (alpha >= 0x80) as u32;
             convert_strips::<2>(&mut scratch, layout, &terms, width, lines, tiled, |r, g, b| (r >> 3) << 11 | (g >> 3) << 6 | (b >> 3) << 1 | alpha);
@@ -603,8 +517,6 @@ mod tests {
     use std::collections::BTreeMap;
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
-    /// the conversion as it was before it went a line at a time, kept to
-    /// check the new one against.
     mod oracle {
         use super::super::{Buffer, System};
 
@@ -651,10 +563,8 @@ mod tests {
             let (format, coefficients, tiled, alpha) = (state.input_format, state.coefficients, state.tiled, state.alpha as u8);
             let (y_buffer, u_buffer, v_buffer, yuyv_buffer, output) = (state.y, state.u, state.v, state.yuyv, state.output);
             let pixels = width * lines;
-            // 16 bit samples keep their low byte
             let sample = if format == 2 || format == 3 { 2 } else { 1 };
             let (luma, chroma_u, chroma_v, interleaved) = match format {
-                // 4:2:2 and 4:2:0, eight or sixteen bits a sample
                 0 | 2 => (
                     gather(system, y_buffer, pixels, sample),
                     gather(system, u_buffer, pixels / 2, sample),
@@ -692,8 +602,6 @@ mod tests {
                 _ => zakuro_gpu::format::ColorFormat::Rgb565,
             };
             let bytes = color.bytes_per_pixel();
-            // eight lines at a time, in rows or in 8x8 tiles in the order their
-            // pixels go in a texture
             let mut out = vec![0u8; pixels * bytes];
             let mut at = 0;
             for strip in (0..lines).step_by(8) {
@@ -723,28 +631,23 @@ mod tests {
         }
     }
 
-    /// one pixel the way a conversion works it out.
     fn rgb(c: &[i32; 8], y: u8, u: u8, v: u8) -> [u8; 3] {
         let terms = Terms::new(c);
         let luma = terms.luma(y);
         terms.chroma(u, v).map(|term| channel(luma + term) as u8)
     }
 
-    /// black, white and grey come out the way BT.601 says, full range.
     #[test]
     fn converts_with_the_hardware_arithmetic() {
         let c = &STANDARD[0];
-        // the coefficients round, a channel can be one off
         assert!(rgb(c, 0, 128, 128).iter().all(|&v| v <= 1));
         assert!(rgb(c, 255, 128, 128).iter().all(|&v| v >= 254));
         let grey = rgb(c, 128, 128, 128);
         assert!(grey.iter().all(|&v| (127..=129).contains(&v)), "{grey:?}");
-        // pure red in YUV
         let red = rgb(c, 76, 85, 255);
         assert!(red[0] > 240 && red[1] < 15 && red[2] < 15, "{red:?}");
     }
 
-    /// numbers for the random cases, the same every run.
     struct Random(u64);
 
     impl Random {
@@ -760,16 +663,12 @@ mod tests {
         fn coefficients(&mut self) -> [i32; 8] {
             match self.below(3) {
                 0 => std::array::from_fn(|_| self.next() as u16 as i16 as i32),
-                // at the ends of a halfword, where sums leave 16 bits
                 1 => std::array::from_fn(|_| [i16::MIN, i16::MAX, -1, 0, 1][self.below(5) as usize] as i32),
                 _ => STANDARD[self.below(4) as usize],
             }
         }
     }
 
-    /// the folded arithmetic gives what the hardware's does for every Y, U
-    /// and V, under the standard coefficients, random ones and ones whose
-    /// sums go past what 16 bits hold.
     #[test]
     fn folds_the_arithmetic_exactly() {
         let mut random = Random(1);
@@ -788,9 +687,6 @@ mod tests {
         }
     }
 
-    /// a strip's pixels go where the GPU looks for them in a texture, a whole
-    /// strip and a last one of four lines alike, and in rows otherwise, at
-    /// every pixel size.
     #[test]
     fn places_pixels_where_textures_have_them() {
         fn check<const BYTES: usize>(width: usize, rows: usize, alignments: &[bool]) {
@@ -812,7 +708,6 @@ mod tests {
                 }
             }
         }
-        // tiles cut short only fit as a strip of four lines one tile wide
         for (width, rows, alignments) in [(8, 8, &[false, true][..]), (40, 8, &[false, true]), (8, 4, &[false, true]), (16, 3, &[false])] {
             check::<4>(width, rows, alignments);
             check::<3>(width, rows, alignments);
@@ -820,7 +715,6 @@ mod tests {
         }
     }
 
-    /// guest memory the cases convert in, the pages around it unmapped.
     const BASE: u32 = 0x0800_0000;
     const SIZE: u32 = 0x10_0000;
 
@@ -831,7 +725,6 @@ mod tests {
         system
     }
 
-    /// noise over all of the memory.
     fn fill(system: &mut System, random: &mut Random) {
         let noise: Vec<u8> = (0..SIZE / 4).flat_map(|_| random.next().to_le_bytes()).collect();
         system.memory.write_bytes(BASE, &noise);
@@ -843,19 +736,14 @@ mod tests {
         bytes
     }
 
-    /// how many times each unmapped page was touched so far.
     fn faults(system: &System) -> BTreeMap<u32, u32> {
         system.memory.fault_summary().into_iter().collect()
     }
 
-    /// how many more times each unmapped page was touched by after than by
-    /// before.
     fn touched(before: &BTreeMap<u32, u32>, after: &BTreeMap<u32, u32>) -> BTreeMap<u32, u32> {
         after.iter().map(|(&page, &count)| (page, count - before.get(&page).copied().unwrap_or(0))).filter(|&(_, count)| count > 0).collect()
     }
 
-    /// a buffer in the mapped memory or running off it, with transfers and
-    /// gaps of every kind.
     fn buffer(random: &mut Random, width: usize) -> Buffer {
         let transfer = match random.below(6) {
             0 => random.below(4),
@@ -871,7 +759,6 @@ mod tests {
             _ => random.below(0x10000),
         } as u16;
         let address = match random.below(10) {
-            // near either end of the memory, the rest unmapped
             0 => BASE + SIZE - random.below(0x2000),
             1 => BASE - random.below(0x2000),
             _ => BASE + random.below(SIZE / 2),
@@ -879,9 +766,6 @@ mod tests {
         Buffer { address, transfer, gap }
     }
 
-    /// converts with the old code and then the new from the same memory and
-    /// settings, and checks the two leave memory the same and touch the same
-    /// unmapped pages as often.
     fn compare(system: &mut System, case: &str) {
         let before = memory(system);
         let first = faults(system);
@@ -898,9 +782,6 @@ mod tests {
         assert_eq!(touched(&first, &second), touched(&second, &third), "{case}: unmapped pages");
     }
 
-    /// conversions of every input and output format, rotation, alignment,
-    /// set of coefficients, alpha and size come out as they did before,
-    /// read from and written to buffers cut up every way.
     #[test]
     fn converts_as_before() {
         let mut system = system();
@@ -915,8 +796,6 @@ mod tests {
                 _ => 8 * (1 + random.below(12)) as usize,
             };
             let mut lines = 1 + random.below(40) as usize;
-            // the shapes the old code ran off its buffers on are checked on
-            // their own
             if (input_format == 1 || input_format == 3) && lines % 2 == 1 {
                 lines += 1;
             }
@@ -931,7 +810,6 @@ mod tests {
             y2r.line_width = width as u32;
             y2r.lines = lines as u32;
             y2r.coefficients = random.coefficients();
-            // the 5-5-5-1 bit turns on at 0x80 of the low byte
             y2r.alpha = [0x7F, 0x80, 0x17F, 0x180, random.below(0x10000)][random.below(5) as usize];
             for target in [&mut y2r.y, &mut y2r.u, &mut y2r.v, &mut y2r.yuyv, &mut y2r.output] {
                 *target = buffer(&mut random, width);
@@ -941,9 +819,6 @@ mod tests {
         }
     }
 
-    /// the frames two titles play their movies in, MH4U's lines one after
-    /// another and Kirby's with gaps, come out as they did before in every
-    /// output format.
     #[test]
     fn converts_movie_frames_as_before() {
         let mut system = system();
@@ -975,9 +850,6 @@ mod tests {
         }
     }
 
-    /// eight and 16 bit samples are gathered as they were, a transfer at a
-    /// time whatever its size, the reads the same down to the unmapped pages
-    /// they touch.
     #[test]
     fn gathers_as_before() {
         let mut system = system();
@@ -999,10 +871,6 @@ mod tests {
         }
     }
 
-    /// the shapes the old code ran off its buffers on, 4:2:0 with an odd
-    /// number of lines and tiles cut short but for a strip of four lines
-    /// one tile wide, still stop a conversion, and the ones it took still
-    /// convert the same.
     #[test]
     fn stops_where_it_stopped() {
         let mut system = system();

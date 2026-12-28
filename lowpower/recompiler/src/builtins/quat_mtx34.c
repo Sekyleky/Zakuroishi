@@ -5,7 +5,6 @@
    ED800A00 ED801A04 ED805A05 ED804A06 EDC02A08 EDC03A09 ED803A0A E2801004 ECC11A02 E12FFF1E */
 #include "overrides.h"
 
-/* a result as the guest's vfp leaves it, as vfp_set_s */
 static inline float result(uint32_t fpscr, float value) {
     union { float f; uint32_t u; } v = {value};
     if (!RECOMP_HARDWARE_FLOAT && (fpscr & FPSCR_FZ) && !(v.u & 0x7F800000u) && (v.u & 0x007FFFFFu)) v.u &= 0x80000000u;
@@ -23,11 +22,6 @@ static inline uint32_t bits(float value) {
     return v.u;
 }
 
-/* the sdk's rotation matrix from a quaternion (out, quaternion, whether to
-   zero the translation), op for op as the original, its constants read
-   from its literal pool past its words, rounded and flushed as each is,
-   leaving its registers as it does. in short vector mode its ops on the
-   upper registers work on more, as the original does */
 RECOMP_OVERRIDE(ADDRESS) {
     uint32_t out = ctx->r[0], q = ctx->r[1], fpscr = *ctx->fpscr;
     if (UNLIKELY(fpscr & FPSCR_LEN)) {

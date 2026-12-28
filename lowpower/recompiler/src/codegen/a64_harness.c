@@ -1,9 +1,3 @@
-/* runs a generated library's code from random contexts through the host's
-   resume loop and prints one digest per trial, for comparing the C alone
-   with the C and the assembly. memory is a view of 4 GiB whose pages come
-   on first use, filled from their address, as the host's fastmem maps
-   them. */
-
 #define _GNU_SOURCE
 #include "recomp.h"
 #include <signal.h>
@@ -20,7 +14,6 @@ extern const Module recomp_modules[];
 #define SPAN ((uint64_t)1 << 32)
 #define SENTINEL 0x7F000000u
 #define MOST_PAGES 65536
-/* where the modules go, one after the other */
 #define MODULE_BASE 0x0DA5C000u
 
 static uint8_t *view;
@@ -102,7 +95,6 @@ static const Host host = { .interpret = interpret, .lookup = lookup, .svc = svc 
 int main(int argc, char **argv) {
     int trials = argc > 1 ? atoi(argv[1]) : 100;
     uint32_t entry = argc > 2 ? (uint32_t)strtoul(argv[2], 0, 16) : 0x00100000u;
-    /* a trial to trace, every resume printed */
     int traced = argc > 3 ? atoi(argv[3]) : -1;
     struct sigaction action;
     memset(&action, 0, sizeof action);
@@ -124,8 +116,6 @@ int main(int argc, char **argv) {
         uint64_t s = mix((uint64_t)t * 7919u + 1);
         for (int i = 0; i < 11; i++) {
             s = mix(s);
-            /* half full width, the rest small, half of those the shift
-               amounts around 32 that change how shifts by a register go */
             ctx.r[i] = i % 2 == 0 ? (uint32_t)s : (s >> 40) & 1 ? (uint32_t)(s & 0x1FF) : (uint32_t)(s % 41);
         }
         s = mix(s);
@@ -141,13 +131,7 @@ int main(int argc, char **argv) {
         ctx.c = (s >> 2) & 1;
         ctx.v = (s >> 3) & 1;
         ctx.budget = 1 + (int32_t)(mix(s) % 3000);
-        /* now and then the first resume right at the depth limit, after
-           which the host starts each at 0 */
         uint32_t depth = mix(s + 5) % 4 == 0 ? 2047 + (uint32_t)(mix(s + 6) & 1) : 0;
-        /* VFP registers mostly ordinary numbers, now and then a zero, a
-           subnormal or anything at all; fpscr mostly flushing to zero with
-           default NaNs as games run, now and then not, now and then a
-           short vector */
         for (int i = 0; i < 32; i++) {
             s = mix(s);
             uint32_t kind = (uint32_t)(s >> 60);
@@ -165,8 +149,6 @@ int main(int argc, char **argv) {
         ctx.fpscr = &fpscr;
         ctx.host = &host;
         int resumes;
-        /* about as many instructions as a frame's worth, past which a loop
-           walking memory would map it all */
         int64_t ran = 0;
         for (resumes = 0; resumes < 4000 && ran < 400000; resumes++) {
             if (!ctx.thumb && ctx.r[15] == SENTINEL) break;
@@ -180,7 +162,6 @@ int main(int argc, char **argv) {
             int32_t given = ctx.budget;
             code(&ctx);
             ran += given - ctx.budget;
-            /* the host counts cycles from what is left of the budget */
             fold(((uint64_t)ctx.exit << 32) | ctx.r[15]);
             fold((uint32_t)ctx.budget | (uint64_t)ctx.depth << 32);
             if (t == traced) {
@@ -188,9 +169,6 @@ int main(int argc, char **argv) {
                 for (int i = 0; i < 15; i++) printf(" %08x", ctx.r[i]);
                 printf(" nzcv %u%u%u%u budget %d depth %u\n", ctx.n, ctx.z, ctx.c, ctx.v, ctx.budget, ctx.depth);
             }
-            /* now and then a little, so that the budget runs out in odd
-               places, mostly as much as the host gives, which a long block
-               needs to start at all */
             if (ctx.exit == EXIT_BUDGET) ctx.budget = resumes % 3 == 0 ? 1 + resumes % 97 : 1000 + resumes % 5000;
         }
         for (int i = 0; i < 16; i++) fold(ctx.r[i]);
@@ -198,9 +176,6 @@ int main(int argc, char **argv) {
         fold(((uint64_t)(uint32_t)ctx.budget << 32) | ctx.depth);
         for (int i = 0; i < 32; i++) fold(vfp[i]);
         fold(fpscr);
-        /* only pages written count, in order of address: a load the C
-           compiler found dead and left out touches no page where the
-           assembly's does, or touches it later */
         qsort(pages, page_count, sizeof pages[0], by_number);
         for (int p = 0; p < page_count; p++) {
             uint64_t offset = (uint64_t)pages[p] << 12;

@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 type CpuImage = (Arc<Vec<u8>>, u32, u32);
 
-/// Keep the Arc alive so a later allocation cannot reuse its identity.
 pub(crate) fn cpu_pixels<'a>(
     last: &mut Option<CpuImage>,
     image: &'a CpuImage,

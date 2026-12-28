@@ -1,5 +1,4 @@
 #version 450
-// A single oversized triangle covers the viewport with no vertex buffer.
 layout(location = 0) out vec2 uv;
 layout(push_constant) uniform Attributes {
     layout(offset = 0) int orientation;

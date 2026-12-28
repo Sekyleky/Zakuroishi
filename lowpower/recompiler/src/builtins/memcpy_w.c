@@ -3,8 +3,6 @@
    24913004 24803004 012FFF1E E1B02F82 20D130B2 44D12001 20C030B2 44C02001 E12FFF1E */
 #include "overrides.h"
 
-/* eight bytes a step, kept a loop rather than made a call to the C
-   library's memcpy, which Android's loader leaves unresolved */
 #ifdef __clang__
 __attribute__((no_builtin("memcpy")))
 #else
@@ -20,11 +18,6 @@ static void copy(uint8_t *dst, const uint8_t *src, uint32_t size) {
         *dst++ = *src++;
 }
 
-/* the runtime's memcpy for aligned regions, (destination, source, size),
-   32 bytes a step through eight registers. it leaves the destination and
-   the source past what it copied, the rest its callers don't count on.
-   regions that overlap go through the original, whose blocks a native
-   copy doesn't repeat */
 RECOMP_OVERRIDE(ADDRESS) {
     uint32_t dst = ctx->r[0], src = ctx->r[1], size = ctx->r[2];
     if (dst - src < size || src - dst < size) {

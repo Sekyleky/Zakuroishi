@@ -1,6 +1,5 @@
 param([string]$JdkHome = $env:JAVA_HOME)
 $ErrorActionPreference = 'Stop'
-# Also runs on Linux under pwsh (CI).
 $sep = [IO.Path]::DirectorySeparatorChar
 $exe = if ($sep -eq [char]92) { '.exe' } else { '' }
 $javac = if ($JdkHome) { Join-Path $JdkHome "bin/javac$exe" } else { 'javac' }

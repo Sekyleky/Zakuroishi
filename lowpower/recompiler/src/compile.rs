@@ -1,6 +1,3 @@
-//! compiling the generated C, one compiler per core as memory allows, into a shared library
-//! a host loads or a static one a program links in.
-
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -8,26 +5,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// floating point has to round exactly the way the interpreter does, so
-/// nothing may be fused into a multiply-add.
 const FLAGS: &[&str] = &["-O2", "-ffp-contract=off", "-fno-math-errno", "-w"];
-/// what only matters for ELF and Mach-O, and that compilers for Windows
-/// refuse or ignore. no stack protector, which would tie the code to one C
-/// library: it calls none, so one build loads on glibc and Android alike.
 const UNIX_FLAGS: &[&str] = &["-fPIC", "-fvisibility=hidden", "-fno-stack-protector"];
 
-/// the target the code is built for as clang names it, RECOMP_TARGET,
-/// aarch64-linux-gnu for the handhelds, or none for this machine.
 fn target() -> Option<String> {
     std::env::var("RECOMP_TARGET").ok().filter(|target| !target.is_empty())
 }
 
-/// whether the library is a Windows one, by the target or this machine.
 fn for_windows() -> bool {
     target().map_or(cfg!(windows), |target| target.contains("windows"))
 }
 
-/// whether the compiler is clang, or zig, whose cc is clang with lld.
 fn clang(compiler: &str) -> bool {
     compiler.contains("clang") || zig(compiler)
 }
@@ -36,9 +24,6 @@ fn zig(compiler: &str) -> bool {
     Path::new(compiler).file_stem().is_some_and(|stem| stem == "zig")
 }
 
-/// a tool to run, through RECOMP_LOADER when there is one: Android runs no
-/// program an app downloaded, but its loader, /system/bin/linker64, runs
-/// one it is given.
 pub fn program(tool: impl AsRef<std::ffi::OsStr>) -> Command {
     match std::env::var_os("RECOMP_LOADER").filter(|loader| !loader.is_empty()) {
         Some(loader) => {
@@ -50,9 +35,6 @@ pub fn program(tool: impl AsRef<std::ffi::OsStr>) -> Command {
     }
 }
 
-/// the compiler, given the target when it is clang, which builds for any.
-/// zig's cc checks for undefined behaviour and writes debug information
-/// unless told not to, plain clang doesn't.
 fn compiler_command(compiler: &str) -> Command {
     let mut command = program(compiler);
     if zig(compiler) {
@@ -64,19 +46,14 @@ fn compiler_command(compiler: &str) -> Command {
     command
 }
 
-/// what progress hears after each file, how many are done and of how
-/// many, answering whether to go on.
 pub type Progress<'a> = &'a (dyn Fn(usize, usize) -> bool + Sync);
 
-/// where a build's notes go, a phone's build log has no stderr.
 pub type Say<'a> = &'a (dyn Fn(String) + Sync);
 
-/// whether a program runs, asked for its version.
 fn runs(program: &str) -> bool {
     self::program(program).arg(if zig(program) { "version" } else { "--version" }).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
-/// the first of the tools that runs, or the one named in variable.
 fn tool(variable: &str, tools: &[&str]) -> String {
     std::env::var(variable)
         .ok()
@@ -85,14 +62,11 @@ fn tool(variable: &str, tools: &[&str]) -> String {
         .unwrap_or_else(|| tools[0].to_owned())
 }
 
-/// the C compiler, from CC or else the first there is. on Windows MinGW's
-/// gcc comes first, it links a DLL with nothing else installed.
 fn compiler() -> String {
     let compilers: &[&str] = if cfg!(windows) { &["gcc", "clang", "cc"] } else { &["cc", "gcc", "clang"] };
     tool("CC", compilers)
 }
 
-/// whether there is a C compiler to build with.
 pub fn check() -> Result<(), String> {
     let compiler = compiler();
     if runs(&compiler) {
@@ -106,30 +80,19 @@ pub fn check() -> Result<(), String> {
     Err(format!("there is no C compiler ({compiler}), {suggestion}, or name it in CC"))
 }
 
-/// compiles sources, file names inside dir, and links them into library,
-/// telling progress how many of them are done after each one and say
-/// what goes wrong or slow.
 pub fn compile(dir: &Path, sources: &[String], library: &Path, progress: Progress, say: Say) -> Result<(), String> {
     shared(&objects(dir, sources, progress, say)?, library)
 }
 
-/// what a compiler takes for a file of recompiled code, about, at most:
-/// gcc 980 MiB over MK7's heaviest, clang on a phone 380 MiB over DKCR's
-/// code files and 640 MiB over its entries.
 fn compiler_kib(compiler: &str) -> usize {
     if clang(compiler) { 512 * 1024 } else { 1280 * 1024 }
 }
 
-/// the most files compiling at once in the last compile, and how many gave
-/// way for memory, for the build's log.
 pub static MOST_AT_ONCE: AtomicUsize = AtomicUsize::new(0);
 pub static GAVE_WAY: AtomicUsize = AtomicUsize::new(0);
 
-/// memory short enough for the newest file compiling to give way, before a
-/// PC without room for them all swaps itself to a standstill.
 const SHORT_KIB: usize = 512 * 1024;
 
-/// the memory there is room for in, where Linux says.
 #[cfg(not(windows))]
 fn available_kib() -> Option<usize> {
     std::fs::read_to_string("/proc/meminfo")
@@ -137,9 +100,6 @@ fn available_kib() -> Option<usize> {
         .and_then(|info| info.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok())
 }
 
-/// the memory there is room for in, the physical memory Windows has free:
-/// without it every core got a compiler, more memory than a PC has on a
-/// big game.
 #[cfg(windows)]
 fn available_kib() -> Option<usize> {
     #[repr(C)]
@@ -155,14 +115,10 @@ fn available_kib() -> Option<usize> {
         fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
     }
     let mut status = MemoryStatus { length: std::mem::size_of::<MemoryStatus>() as u32, load: 0, total: 0, available: 0, rest: [0; 5] };
-    // SAFETY: the length is set to the structure's, as the call wants
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some((status.available / 1024) as usize)
 }
 
-/// how many files compile at once to begin with: one a core, as many as
-/// memory has room for, Docker on Windows giving its VM half the PC's.
 pub fn jobs() -> usize {
-    // a phone sets RECOMP_JOBS from its check, a slow core half a job
     if let Some(jobs) = std::env::var("RECOMP_JOBS").ok().and_then(|jobs| jobs.parse().ok()).filter(|&jobs: &usize| jobs > 0) {
         return jobs;
     }
@@ -171,25 +127,16 @@ pub fn jobs() -> usize {
     available_kib().map_or(cores, |kib| cores.min((kib / per_file).max(1)))
 }
 
-/// the compiler with what every file of dir is compiled with, and more
-/// flags from RECOMP_CFLAGS, -DRECOMP_FASTMEM for code that reaches memory
-/// through the host's view of all of it.
 fn base_command(compiler: &str, dir: &Path) -> Command {
     let extra = std::env::var("RECOMP_CFLAGS").unwrap_or_default();
     let mut command = compiler_command(compiler);
     command.args(FLAGS).args(if for_windows() { &[][..] } else { UNIX_FLAGS }).args(extra.split_whitespace()).arg("-I").arg(dir);
-    // clang makes an atomic for Arm a call to compiler-rt, which a library
-    // linked on its own lacks, unless told to write it out
     if clang(compiler) && target().map_or(cfg!(target_arch = "aarch64"), |target| target.starts_with("aarch64")) {
         command.arg("-mno-outline-atomics");
     }
     command
 }
 
-/// the commands that make a file's object, in turn. with ld.lld run
-/// itself, where no program can start another, an assembly file is
-/// preprocessed and assembled as two: clang's driver runs a compile of
-/// more than one step through programs of its own.
 fn steps(compiler: &str, dir: &Path, source: &str) -> Vec<Command> {
     let (path, object) = (dir.join(source), dir.join(source).with_extension("o"));
     let mut command = base_command(compiler, dir);
@@ -204,38 +151,26 @@ fn steps(compiler: &str, dir: &Path, source: &str) -> Vec<Command> {
     vec![command]
 }
 
-/// what compile would run, unrun: each file's steps, then the link, for a
-/// host that runs them its own way, a web page's compiler.
 pub fn plan(dir: &Path, sources: &[String], library: &Path) -> (Vec<Vec<Command>>, Command) {
     let compiler = compiler();
     let objects: Vec<PathBuf> = sources.iter().map(|source| dir.join(source).with_extension("o")).collect();
     (sources.iter().map(|source| steps(&compiler, dir, source)).collect(), link_command(&objects, library))
 }
 
-/// compiles sources, file names inside dir, each into an object beside it,
-/// stopping when progress says so. another file starts only while memory
-/// has room for it, and one that fails beside others, gcc killed for
-/// memory, or the newest when memory runs short, goes again with fewer at
-/// once until a file done leaves room for two more.
 pub fn objects(dir: &Path, sources: &[String], progress: Progress, say: Say) -> Result<Vec<PathBuf>, String> {
     let compiler = compiler();
     let jobs = jobs();
     let per_file = compiler_kib(&compiler);
     MOST_AT_ONCE.store(0, Ordering::Relaxed);
     GAVE_WAY.store(0, Ordering::Relaxed);
-    // the files left, how many may compile at once, how many are
     let queue = Mutex::new((sources.iter().collect::<VecDeque<_>>(), jobs, 0));
     let changed = Condvar::new();
     let done = AtomicUsize::new(0);
     let stopped = AtomicBool::new(false);
     let failures = Mutex::new(Vec::new());
-    // the files compiling by when they started, the newest the one to give way
     let started = Mutex::new(std::collections::BTreeSet::new());
     let next = AtomicUsize::new(0);
     let command = || base_command(&compiler, dir);
-    // None when it gave way for memory
-    // the files that took longest, for the log: MH3U sat at 215 of 218 for
-    // the best part of an hour on a phone
     let slowest = Mutex::new(Vec::<(Duration, String)>::new());
     let compile = |source: &String, mine: usize| -> Option<bool> {
         let began = Instant::now();
@@ -280,9 +215,6 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress, say: Say) -> 
             return Some(true);
         }
         let errors = String::from_utf8_lossy(&stderr);
-        // the assembly gcc makes of C, or the .S preprocessed, with no line
-        // markers so the assembler's line numbers are its own. a name of its
-        // own, Windows' x.s being x.S
         let assembly = path.with_extension("far.s");
         let to_assembly: &[&str] = if path.extension().is_some_and(|extension| extension == "S") { &["-E", "-P"] } else { &["-S"] };
         if (errors.contains(OUT_OF_RANGE) || errors.contains(OUT_OF_RANGE_LLVM))
@@ -294,8 +226,6 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress, say: Say) -> 
         say(errors.trim_end().to_owned());
         Some(false)
     };
-    // a build cut short keeps what it compiled: an object whose commands,
-    // source and headers are as they were when it was made isn't made again
     let headers = headers(dir);
     let kept = AtomicUsize::new(0);
     let compiles = |source: &String, mine: usize| -> Option<bool> {
@@ -384,8 +314,6 @@ pub fn objects(dir: &Path, sources: &[String], progress: Progress, say: Say) -> 
     Ok(sources.iter().map(|source| dir.join(source).with_extension("o")).collect())
 }
 
-/// what an object is made from, its commands, its source and the headers
-/// beside it, as kept in its .key once it compiled.
 fn key(steps: &[Command], source: &Path, headers: u64) -> Option<String> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
@@ -395,7 +323,6 @@ fn key(steps: &[Command], source: &Path, headers: u64) -> Option<String> {
     Some(format!("{:016x}\n", hasher.finish()))
 }
 
-/// the headers in dir, which its sources include.
 fn headers(dir: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut found: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|extension| extension == "h")).collect();
@@ -407,14 +334,9 @@ fn headers(dir: &Path) -> u64 {
     hasher.finish()
 }
 
-/// what the assembler says of a branch gcc took for in reach and wasn't,
-/// as gcc 8 does somewhere in Super Street Fighter IV's code, and what
-/// clang's says of one in an a64 .S file.
 const OUT_OF_RANGE: &str = "conditional branch out of range";
 const OUT_OF_RANGE_LLVM: &str = "fixup value out of range";
 
-/// a conditional branch to target as the opposite one over a plain branch,
-/// which reaches 128 MB, or None for a line that isn't one.
 fn far(line: &str, over: &str) -> Option<String> {
     const OPPOSITES: [(&str, &str); 10] =
         [("eq", "ne"), ("cs", "cc"), ("hs", "lo"), ("mi", "pl"), ("vs", "vc"), ("hi", "ls"), ("ge", "lt"), ("gt", "le"), ("cbz", "cbnz"), ("tbz", "tbnz")];
@@ -429,8 +351,6 @@ fn far(line: &str, over: &str) -> Option<String> {
     Some(format!("\t{op}\t{kept}{over}\n\tb\t{target}\n{over}:"))
 }
 
-/// assembles assembly into object, each branch the assembler finds out of
-/// reach put over a plain one, until none is.
 fn assemble_far(compiler: &str, assembly: &Path, object: &Path) -> bool {
     for round in 0..8 {
         let Ok(output) = compiler_command(compiler).arg("-c").arg(assembly).arg("-o").arg(object).output() else {
@@ -446,17 +366,12 @@ fn assemble_far(compiler: &str, assembly: &Path, object: &Path) -> bool {
     false
 }
 
-/// a line without the "(1): " an exit status before the output puts on it.
 fn unexited(line: &str) -> &str {
     line.strip_prefix('(').and_then(|rest| rest.split_once("): ")).map_or(line, |(_, rest)| rest)
 }
 
-/// puts each branch the assembler's errors find out of reach over a plain
-/// one in assembly, named as the assembler was given it, false when there
-/// is none to put or one isn't a branch. round keeps the new labels apart.
 pub fn far_branches(assembly: &Path, named: &str, errors: &str, round: usize) -> bool {
     let prefix = format!("{named}:");
-    // gas's "x.s:12: Error: ..." and clang's "x.s:12:3: error: ..."
     let far_lines: std::collections::BTreeSet<usize> = errors
         .lines()
         .filter(|line| line.ends_with(OUT_OF_RANGE) || line.ends_with(OUT_OF_RANGE_LLVM))
@@ -475,17 +390,12 @@ pub fn far_branches(assembly: &Path, named: &str, errors: &str, round: usize) ->
     !far_lines.is_empty() && std::fs::write(assembly, lines.join("\n") + "\n").is_ok()
 }
 
-/// links objects into a shared library. on Windows gcc's runtime goes in
-/// with it, so the DLL needs no other DLL beside it.
 pub fn shared(objects: &[PathBuf], library: &Path) -> Result<(), String> {
     let mut command = link_command(objects, library);
     let first = command.output();
     if first.as_ref().is_ok_and(|output| output.status.success()) {
         return Ok(());
     }
-    // the build image's ld puts no long branch stub in for a call to a
-    // hidden function out of reach, as past 128 MB of a big game's code:
-    // gold does
     if !for_windows() && std::env::var_os("RECOMP_LD").is_none() && compiler().contains("gcc") && command.arg("-fuse-ld=gold").status().is_ok_and(|status| status.success()) {
         return Ok(());
     }
@@ -500,35 +410,27 @@ pub fn shared(objects: &[PathBuf], library: &Path) -> Result<(), String> {
     }
 }
 
-/// the link: ld.lld run itself, RECOMP_LD, where the compiler can't run it,
-/// as on Android, for the handhelds with nothing left to find at load time;
-/// else through the compiler.
 fn link_command(objects: &[PathBuf], library: &Path) -> Command {
     let objects = &linker_objects(objects, library);
     if let Some(ld) = std::env::var_os("RECOMP_LD").filter(|ld| !ld.is_empty()) {
         let mut command = program(ld);
-        command.args(["-shared", "--eh-frame-hdr", "--no-undefined", "-o"]).arg(library).args(objects);
+        command.args(["-shared", "--strip-all", "--eh-frame-hdr", "--no-undefined", "-o"]).arg(library).args(objects);
         return command;
     }
     let compiler = compiler();
     let (windows, clang) = (for_windows(), clang(&compiler));
     let mut command = compiler_command(&compiler);
-    // clang links with lld, which puts in the long branches past 128 MB itself
     if clang {
         command.arg("-fuse-ld=lld");
     }
     if windows && compiler.contains("gcc") {
         command.arg("-static-libgcc");
     }
-    // nothing from a C library, gcc's own helpers linked in after the code
     if !windows {
-        command.arg("-nostdlib");
+        command.arg("-Wl,-s").arg("-nostdlib");
     }
-    // and for the handhelds nothing left to find at load time, which
-    // Android's loader would refuse the whole library over
     if compiler.contains("aarch64") || target().is_some_and(|target| target.contains("aarch64")) {
         command.arg("-Wl,--no-undefined");
-        // and loads where memory pages are 16 KB
         command.arg("-Wl,-z,max-page-size=16384");
     }
     command.arg("-shared").arg("-o").arg(library).args(objects);
@@ -538,8 +440,6 @@ fn link_command(objects: &[PathBuf], library: &Path) -> Command {
     command
 }
 
-/// the objects, in a file the linker reads for an @ argument when there are
-/// more than a Windows command line holds
 fn linker_objects(objects: &[PathBuf], library: &Path) -> Vec<std::ffi::OsString> {
     let length: usize = objects.iter().map(|object| object.as_os_str().len() + 1).sum();
     let list = library.with_extension("objects");
@@ -552,9 +452,7 @@ fn linker_objects(objects: &[PathBuf], library: &Path) -> Vec<std::ffi::OsString
     objects.iter().map(|object| object.clone().into_os_string()).collect()
 }
 
-/// puts objects into a static library.
 pub fn archive(objects: &[PathBuf], library: &Path) -> Result<(), String> {
-    // ar adds to what is there, which could hold objects no longer built
     if library.exists() {
         std::fs::remove_file(library).map_err(|e| format!("could not replace {}, {e}", library.display()))?;
     }
@@ -570,8 +468,6 @@ pub fn archive(objects: &[PathBuf], library: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// a build cut short goes on from the objects it made, and a header
-    /// changed since makes them again.
     #[test]
     fn objects_made_before_are_kept_until_a_header_changes() {
         let dir = std::env::temp_dir().join(format!("pn-compile-kept-{}", std::process::id()));
@@ -611,7 +507,6 @@ mod tests {
         assert!(far_branches(&assembly, "0.s", "0.s:2:2: error: fixup value out of range\n  cbz w1, .L1", 0));
         assert_eq!(std::fs::read_to_string(&assembly).unwrap(), "f:\n\tcbnz\tw1, .Lpn_far0_0\n\tb\t.L1\n.Lpn_far0_0:\n\tret\n");
         std::fs::remove_file(assembly).unwrap();
-        // what DeviceCompiler hands over for one branch: its exit status before the first line
         let exited = std::env::temp_dir().join(format!("far-exited-{}.s", std::process::id()));
         std::fs::write(&exited, "a:\n\tcbz\tw1, .L1\n").unwrap();
         assert!(far_branches(&exited, "0.s", "(1): 0.s:2:2: error: fixup value out of range\n  cbz w1, .L1", 0));
@@ -647,7 +542,6 @@ mod tests {
     fn a_file_gcc_misjudges_still_compiles() {
         let dir = std::env::temp_dir().join(format!("misjudged-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // gcc counts the asm as one instruction, so it branches over it short
         let source = "int g(int);\nint f(int x, int y) {\n    while (y) {\n        if (x & 8) break;\n        if (x > y) goto out;\n        if (!x) goto out;\n        __asm__ volatile(\".space 2000000\");\n        y = g(y);\n    }\n    return y;\nout:\n    return g(x);\n}\n";
         std::fs::write(dir.join("far.c"), source).unwrap();
         if std::env::var("CC").is_err() {

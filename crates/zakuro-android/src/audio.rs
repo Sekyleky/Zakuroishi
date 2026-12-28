@@ -1,4 +1,4 @@
-use crate::audio_queue::{enqueue_shared, Queue as Managed, Stretch};
+use crate::audio_queue::{enqueue_shared, Fill, Pace, Queue as Managed, Stretch};
 use crate::output::Output;
 use ndk::audio::{
     AudioCallbackResult, AudioDirection, AudioFormat, AudioPerformanceMode, AudioStream,
@@ -14,11 +14,12 @@ use std::{
 };
 
 const CAPACITY: usize = 8192;
-/// The 0.2.0 queue (`audio_queue_managed` off): fills to CAPACITY and drops the oldest.
 struct Legacy {
     frames: VecDeque<[i16; 2]>,
     fraction: f64,
     underruns: u64,
+    pace: Pace,
+    fill: Fill,
 }
 enum Shared {
     Legacy(Arc<Mutex<Legacy>>),
@@ -34,14 +35,12 @@ impl Audio {
         let disconnected = Arc::new(AtomicBool::new(false));
         let failed = disconnected.clone();
         let (shared, callback): (Shared, AudioStreamDataCallback) = if managed {
-            // The output rate is not known yet; the callback sets the step from the stream.
             let queue = Arc::new(Mutex::new(Managed::new(1.0)));
             let reader = queue.clone();
             let callback: AudioStreamDataCallback = Box::new(move |stream, data, count| {
                 let output = unsafe {
                     std::slice::from_raw_parts_mut(data.cast::<[f32; 2]>(), count as usize)
                 };
-                // Blocking: push holds the lock only to append one frame's sound.
                 let Ok(mut queue) = reader.lock() else {
                     output.fill([0.0; 2]);
                     return AudioCallbackResult::Continue;
@@ -58,10 +57,11 @@ impl Audio {
                 frames: VecDeque::with_capacity(CAPACITY),
                 fraction: 0.0,
                 underruns: 0,
+                pace: Pace::new(),
+                fill: Fill::default(),
             }));
             let reader = queue.clone();
             let callback: AudioStreamDataCallback = Box::new(move |stream, data, count| {
-                // AAudio supplies exactly count frames in the negotiated stereo float format.
                 let output = unsafe {
                     std::slice::from_raw_parts_mut(data.cast::<[f32; 2]>(), count as usize)
                 };
@@ -69,7 +69,7 @@ impl Audio {
                 let Ok(mut queue) = reader.try_lock() else {
                     return AudioCallbackResult::Continue;
                 };
-                let step = zakuro_core::AUDIO_SAMPLE_RATE / f64::from(stream.sample_rate());
+                let step = zakuro_core::AUDIO_SAMPLE_RATE / f64::from(stream.sample_rate()) * queue.pace.now();
                 for out in output {
                     if queue.frames.len() < 2 {
                         queue.fraction = 0.0;
@@ -94,8 +94,6 @@ impl Audio {
         };
         let mut builder = AudioStreamBuilder::new().map_err(|e| e.to_string())?;
         if low_latency {
-            // Low latency with no session asks for FAST|RAW; this output has FAST only, so
-            // AudioFlinger refuses FAST altogether. An allocated session drops RAW.
             builder = builder.session_id(None).usage(AudioUsage::Game);
         }
         let stream = builder
@@ -132,7 +130,6 @@ impl Audio {
             disconnected,
         })
     }
-    /// speed: what the game runs at in percent, 0 as fast as it can.
     pub fn push(&self, frames: &[[i16; 2]], volume: f32, speed: i32) {
         match &self.shared {
             Shared::Managed(queue, stretch, samples) => {
@@ -143,7 +140,10 @@ impl Audio {
                 enqueue_shared(queue, &mut stretch.borrow_mut(), &samples, speed);
             }
             Shared::Legacy(queue) => {
-                if let Ok(mut queue) = queue.lock() {
+                if let Ok(mut guard) = queue.lock() {
+                    let queue = &mut *guard;
+                    queue.fill.note(queue.frames.len());
+                    queue.pace.advance_one_tick();
                     let frames = &frames[frames.len().saturating_sub(CAPACITY)..];
                     let excess = (queue.frames.len() + frames.len()).saturating_sub(CAPACITY);
                     queue.frames.drain(..excess);
@@ -152,12 +152,36 @@ impl Audio {
                             (f32::from(v) * volume).round().clamp(-32768.0, 32767.0) as i16
                         })
                     }));
+                    queue.fill.note(queue.frames.len());
                 }
             }
         }
     }
-    /// Sound waiting to play (ms, excluding the stretcher's ~20 ms) and times it ran dry
-    /// since the last call, for the benchmark line.
+    pub fn set_pace(&self, pace: f64) {
+        match &self.shared {
+            Shared::Managed(queue, ..) => {
+                if let Ok(mut queue) = queue.lock() {
+                    queue.set_pace(pace);
+                }
+            }
+            Shared::Legacy(queue) => {
+                if let Ok(mut queue) = queue.lock() {
+                    queue.pace.set(pace);
+                }
+            }
+        }
+    }
+    pub fn take_fill(&self) -> (f64, f64) {
+        let (low, high) = match &self.shared {
+            Shared::Managed(queue, ..) => queue.lock().map_or((0, 0), |mut queue| queue.take_fill()),
+            Shared::Legacy(queue) => queue.lock().map_or((0, 0), |mut queue| {
+                let queued = queue.frames.len();
+                queue.fill.note(queued);
+                queue.fill.take(queued)
+            }),
+        };
+        (milliseconds(low), milliseconds(high))
+    }
     pub fn take_stats(&self) -> (f64, u64) {
         let (len, underruns) = match &self.shared {
             Shared::Managed(queue, ..) => queue.lock().map_or((0, 0), |mut q| {
@@ -167,11 +191,14 @@ impl Audio {
                 (q.frames.len(), std::mem::take(&mut q.underruns))
             }),
         };
-        (len as f64 * 1000.0 / zakuro_core::AUDIO_SAMPLE_RATE, underruns)
+        (milliseconds(len), underruns)
     }
     fn disconnected(&self) -> bool {
         self.disconnected.load(Ordering::Relaxed)
     }
+}
+fn milliseconds(samples: usize) -> f64 {
+    samples as f64 * 1000.0 / zakuro_core::AUDIO_SAMPLE_RATE
 }
 impl Output for Audio {
     fn pause(&self) -> bool {
@@ -206,8 +233,6 @@ impl Drop for Audio {
     }
 }
 
-/// Opens the handheld's microphone, mono 16-bit, into heard until what it gives drops. None when it cannot
-/// (RECORD_AUDIO refused, no microphone): the game then hears silence.
 pub fn listen(heard: Arc<Mutex<crate::input::Heard>>) -> Option<Box<dyn Send>> {
     let opened = AudioStreamBuilder::new().and_then(|builder| {
         builder
@@ -216,8 +241,6 @@ pub fn listen(heard: Arc<Mutex<crate::input::Heard>>) -> Option<Box<dyn Send>> {
             .format(AudioFormat::PCM_I16)
             .input_preset(AudioInputPreset::Generic)
             .data_callback(Box::new(move |stream, data, count| {
-                // SAFETY: AAudio hands count frames in the negotiated format, checked mono 16-bit below
-                // before the stream starts.
                 let samples = unsafe { std::slice::from_raw_parts(data.cast::<i16>(), count.max(0) as usize) };
                 if let Ok(mut heard) = heard.lock() {
                     heard.push(f64::from(stream.sample_rate()), samples);
@@ -245,10 +268,7 @@ pub fn listen(heard: Arc<Mutex<crate::input::Heard>>) -> Option<Box<dyn Send>> {
     Some(Box::new(Listening(stream)))
 }
 
-/// An open microphone, stopped and closed when dropped.
 struct Listening(AudioStream);
-// SAFETY: an AAudio stream may be stopped and closed from any thread but its own callback's, and the callback
-// never holds the Listening.
 unsafe impl Send for Listening {}
 impl Drop for Listening {
     fn drop(&mut self) {

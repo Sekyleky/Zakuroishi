@@ -1,9 +1,3 @@
-//! pocket-native --probe <rom> [frames]: runs any game as fast as it goes,
-//! without a gamepad, pressing A now and then and Start once in a while, and
-//! writes what happened into probe-<title id>/: how far it got and how fast,
-//! the warnings and errors it met, which are what the engine still lacks for
-//! it, and both screens every so often.
-
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -14,9 +8,6 @@ use zakuro_core::kernel::thread::ThreadStatus;
 use zakuro_core::services::hid::PadState;
 use zakuro_core::{FrameOutcome, System};
 
-/// passes everything on to env_logger and keeps the warnings and errors,
-/// numbers left out so that alike ones count together, with how often and
-/// the frame each first came at.
 struct Recorder {
     inner: env_logger::Logger,
     seen: Mutex<BTreeMap<String, (u64, u64)>>,
@@ -46,7 +37,6 @@ impl log::Log for Recorder {
     }
 }
 
-/// logs as main does, keeping the warnings for the report.
 pub fn start_logging() {
     let inner = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build();
     let level = inner.filter().max(log::LevelFilter::Warn);
@@ -61,19 +51,12 @@ pub struct Probe {
     out: PathBuf,
     started: Instant,
     shots: Vec<String>,
-    /// ZAKURO_PROBE_SPEED, how fast a handheld would run the game, the frames
-    /// it would be behind, and the frames left out to catch up.
     speed: Option<f64>,
     late: f64,
     skipped: u64,
-    /// for each screen, whether the last two looks found it black, and the
-    /// times it went black for one look between pictures.
     black: [[bool; 2]; 2],
     flashes: [u64; 2],
-    /// for each screen, the hash of the last look and the looks it changed.
     looks: [(u64, u64); 2],
-    /// each look's two hashes, a line a frame, kept in looks.txt for
-    /// comparing two runs frame by frame.
     seen: String,
 }
 
@@ -85,13 +68,10 @@ impl Probe {
         Probe { frames, out, started: Instant::now(), shots: Vec::new(), speed, late: 0.0, skipped: 0, black: [[false; 2]; 2], flashes: [0; 2], looks: [(0, 0); 2], seen: String::new() }
     }
 
-    /// whether a handheld running at the probe's speed would be behind, as
-    /// the frontend judges it.
     pub fn behind(&self) -> bool {
         self.speed.is_some() && self.late > 0.5
     }
 
-    /// a frame done, drawn or skipped, at the probe's speed.
     pub fn ran(&mut self, skipped: bool) {
         self.skipped += skipped as u64;
         if let Some(speed) = self.speed {
@@ -99,7 +79,6 @@ impl Probe {
         }
     }
 
-    /// looks at both screens, counting a black one between two that are not.
     pub fn watch(&mut self, system: &mut System) {
         if std::env::var_os("ZAKURO_PROBE_NO_WATCH").is_some() {
             return;
@@ -116,8 +95,6 @@ impl Probe {
         }
     }
 
-    /// with ZAKURO_PROBE_LOOKS, looks at both screens every frame, counting
-    /// the frames each changed in.
     pub fn look(&mut self, system: &mut System) {
         use std::hash::{Hash, Hasher};
         for (index, screen) in [zakuro_common::Screen::Top, zakuro_common::Screen::Bottom].into_iter().enumerate() {
@@ -127,7 +104,6 @@ impl Probe {
             self.looks[index] = (hash, self.looks[index].1 + u64::from(hash != self.looks[index].0));
         }
         let _ = write!(self.seen, "{:016x} {:016x}", self.looks[0].0, self.looks[1].0);
-        // ZAKURO_PROBE_WORDS=address,address adds the game's words there to each frame's line
         for address in std::env::var("ZAKURO_PROBE_WORDS").unwrap_or_default().split(',').filter_map(|word| u32::from_str_radix(word.trim_start_matches("0x"), 16).ok()) {
             let mut word = [0u8; 4];
             system.memory.read_bytes_quiet(address, &mut word);
@@ -136,7 +112,6 @@ impl Probe {
         let _ = writeln!(self.seen);
     }
 
-    /// A for twenty frames out of forty, Start in place of every tenth.
     pub fn buttons(frame: u64) -> PadState {
         FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
         match (frame / 20 % 2, frame / 20 % 20) {
@@ -146,8 +121,6 @@ impl Probe {
         }
     }
 
-    /// the frames to keep the screens of, eight through the run, or those
-    /// ZAKURO_PROBE_SHOTS lists (10,20-25)
     pub fn shot_frames(&self) -> HashSet<u64> {
         if let Ok(list) = std::env::var("ZAKURO_PROBE_SHOTS") {
             return list.split(',').filter_map(|part| part.split_once('-').map_or_else(|| part.parse().ok().map(|at| at..=at), |(a, b)| Some(a.parse().ok()?..=b.parse().ok()?))).flatten().collect();
@@ -159,7 +132,6 @@ impl Probe {
     pub fn shoot(&mut self, system: &mut System, frame: u64) {
         let top = system.read_screen_scaled(zakuro_common::Screen::Top);
         let bottom = system.read_screen_scaled(zakuro_common::Screen::Bottom);
-        // the two screens stacked, the bottom one centred
         let (width, height) = (top.1.max(bottom.1), top.2 + bottom.2);
         let row = (width as usize * 3).next_multiple_of(4);
         let size = (54 + row * height as usize) as u32;
@@ -199,8 +171,6 @@ impl Probe {
             let _ = writeln!(report, "- Screen changes: {} top, {} bottom", self.looks[0].1, self.looks[1].1);
             let _ = std::fs::write(self.out.join("looks.txt"), &self.seen);
         }
-        // how busy the game keeps the console's CPU, which a lower CPU clock
-        // only helps near the top of
         let instructions = (system.interpreted_instructions + system.recompiled_instructions) / ran.max(1);
         let in_place = system.recompiled.as_ref().map_or(0, |library| library.in_place()) / ran.max(1);
         let _ = writeln!(
@@ -219,7 +189,6 @@ impl Probe {
         for (message, (count, first)) in seen {
             let _ = writeln!(report, "- {count} × (from frame {first}) {message}");
         }
-        // where each thread is and what it waits for, for a game that hangs
         report += "\n## Threads at the end\n\n";
         let kernel = &system.kernel;
         for thread in kernel.threads.iter().filter(|thread| thread.status != ThreadStatus::Dead) {

@@ -1,22 +1,10 @@
-//! guest memory written since the GPU last read it. a title flushes its CPU's
-//! data cache over anything it wrote before the GPU reads it, services and
-//! DMA write memory themselves, and the GPU knows what it wrote: a texture,
-//! mesh or buffer nothing in here touched since it was read is still what it
-//! was, without reading it again. most titles also flush everything every
-//! frame or two, which says nothing about what changed, those are kept
-//! apart.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 struct Log {
     writes: Vec<(u32, u32)>,
-    /// the stamp of the first write kept.
     start: u64,
-    /// per PAGE bytes, the stamp of the last write under BULK over them,
-    /// so that a check of what none went over since skips the writes
     pages: Vec<u64>,
-    /// the writes of BULK or more since start, with their stamps.
     bulk: Vec<(u64, u32, u32)>,
 }
 
@@ -24,19 +12,12 @@ static LOG: Mutex<Log> = Mutex::new(Log { writes: Vec::new(), start: 0, pages: V
 
 const PAGE: u32 = 1 << 14;
 
-/// the stamp of now, read without taking the log, which most checks find
-/// unchanged since their last.
 static NOW: AtomicU64 = AtomicU64::new(0);
 
-/// writes kept before the oldest go, what was read before them is read
-/// again.
 const KEPT: usize = 1 << 14;
 
-/// a flush this big is a title flushing everything, which tells nothing
-/// about what changed.
 pub const BULK: u32 = 16 << 20;
 
-/// len bytes at addr were written.
 pub fn note(addr: u32, len: u32) {
     if len == 0 {
         return;
@@ -64,8 +45,6 @@ pub fn note(addr: u32, len: u32) {
     NOW.store(now, Ordering::Release);
 }
 
-/// everything counts as written since any stamp taken before, for memory
-/// replaced whole.
 pub fn forget() {
     let mut log = LOG.lock().unwrap();
     log.start += log.writes.len() as u64 + 1;
@@ -74,12 +53,10 @@ pub fn forget() {
     NOW.store(log.start, Ordering::Release);
 }
 
-/// the stamp of now, to take before reading what it is to cover.
 pub fn now() -> u64 {
     NOW.load(Ordering::Acquire)
 }
 
-/// what wrote over len bytes at addr since stamp, and the stamp of now.
 pub fn written_since(stamp: u64, addr: u32, len: u32) -> (Written, u64) {
     if NOW.load(Ordering::Acquire) == stamp {
         return (Written::Nothing, stamp);
@@ -110,9 +87,7 @@ pub fn written_since(stamp: u64, addr: u32, len: u32) -> (Written, u64) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Written {
     Nothing,
-    /// a flush of everything, it may have changed or not.
     Everything,
-    /// a write over it.
     Something,
 }
 
@@ -132,7 +107,6 @@ mod tests {
         assert_eq!(written_since(later, 0x7000_0000, 0x100).0, Written::Nothing, "just past it");
         note(0x6F00_0000, BULK + 0x0100_0000);
         assert_eq!(written_since(later, 0x7000_0000, 0x100).0, Written::Everything);
-        // a page written elsewhere, then the range, then past it
         let later = now();
         note(0x7100_0000, 4);
         assert_eq!(written_since(later, 0x7100_0100, 0x100).0, Written::Nothing, "the same page, not the range");

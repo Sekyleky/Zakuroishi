@@ -1,21 +1,13 @@
-//! NintendoWare's models (CGFX): each material's setup as the library makes
-//! it, with the shader it names or the one the title's code binds instead.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{commands, cstr, light_regs, u16_at, u32_at, Found, COORDINATES, DISABLE, ETC1A4, FOG_MODES, STAGES, UNIT_PARAMS};
 use crate::shaders::{self, Shbin};
 
-/// the lookup tables, reflection red, green and blue, distribution 0 and 1
-/// and fresnel: each one's field in the input, scale and absolute registers.
 const FIELDS: [u32; 6] = [6, 5, 4, 0, 1, 3];
 const FRAGMENT_LIGHT: u32 = 0x4000_00A2;
 const CAMERA: u32 = 0x4000_000A;
 
-/// a lookup table's input and scale, and its set's name and its own.
 type Table = (u32, u32, (String, String));
-/// a shader's entries in the vertex list, by how many texture coordinates
-/// each hands out.
 type Variants = HashMap<u32, Vec<String>>;
 
 pub(super) struct Material {
@@ -37,16 +29,13 @@ pub(super) struct Models {
     materials: Vec<Material>,
     absolute: HashMap<(String, String), BTreeSet<bool>>,
     shaders: Vec<(String, String, Shbin)>,
-    /// how many fragment lights the title's light sets have.
     light_counts: BTreeSet<u32>,
-    /// a camera of the title's with a w scale, which draws with the depth
-    /// the fragment shader writes.
     w_buffer: bool,
 }
 
-/// each line, and how many materials give it.
 pub(super) fn lines(seen: &Found, found: &[Shbin], named: &HashSet<Vec<u8>>) -> HashMap<String, usize> {
     let models = &seen.cgfx;
+    let limits = seen.limits;
     let mut shaders: Vec<(&str, &str, Variants)> = Vec::new();
     for (name, source, shbin) in &models.shaders {
         let Some(n) = found.iter().position(|other| other.code == shbin.code && other.descriptors == shbin.descriptors) else { continue };
@@ -58,9 +47,6 @@ pub(super) fn lines(seen: &Found, found: &[Shbin], named: &HashSet<Vec<u8>>) -> 
         }
         shaders.push((name, source, variants));
     }
-    // what a title's code binds in place of the library's default shader:
-    // one it names, that no material does, made like the default, a variant
-    // for each count of texture coordinates
     let referenced: HashSet<&str> = models.materials.iter().map(|material| material.shader.as_str()).collect();
     let substitutes: Vec<usize> = (0..shaders.len()).filter(|&k| named.contains(shaders[k].0.as_bytes()) && !referenced.contains(shaders[k].0) && shaders[k].2.len() >= 3).collect();
     let mut paired: BTreeMap<&str, usize> = BTreeMap::new();
@@ -68,7 +54,6 @@ pub(super) fn lines(seen: &Found, found: &[Shbin], named: &HashSet<Vec<u8>>) -> 
         if material.shader == "DefaultShader" && !substitutes.is_empty() {
             return substitutes.clone();
         }
-        // the one by its name, in its own file else its archive else any
         let named: Vec<usize> = (0..shaders.len()).filter(|&k| shaders[k].0 == material.shader).collect();
         let archive = |source: &str| source.rsplit_once('#').map_or(source, |(archive, _)| archive).to_owned();
         let rank = |k: usize| if shaders[k].1 == material.source { 0 } else if archive(shaders[k].1) == archive(&material.source) { 1 } else { 2 };
@@ -77,6 +62,9 @@ pub(super) fn lines(seen: &Found, found: &[Shbin], named: &HashSet<Vec<u8>>) -> 
     };
     let mut lines = HashMap::new();
     for material in &models.materials {
+        if limits.full_of_lines(lines.len()) {
+            break;
+        }
         let bound = bind(material);
         for &k in &bound {
             *paired.entry(shaders[k].0).or_default() += 1;
@@ -106,11 +94,7 @@ pub(super) fn lines(seen: &Found, found: &[Shbin], named: &HashSet<Vec<u8>>) -> 
         let lit = material.flags & 1;
         let split = (0..3).filter(|&unit| material.textures[unit].as_ref().and_then(|name| seen.formats.get(name)) == Some(&ETC1A4)).fold(0, |bits, unit| bits | 1 << unit);
         let flags = enabled | split << 4 | lit << 17;
-        // shaded, and with the w buffer where a camera has one
         let depths: &[u32] = if models.w_buffer { &[2 << 12, 3 << 12 | 1 << 16] } else { &[2 << 12] };
-        // one light, which titles set up themselves as often as not, and two
-        // where their light sets have two; sets of more are scenes' lights a
-        // draw takes one or two of
         let counts: BTreeSet<u32> = if models.light_counts.is_empty() { BTreeSet::from([1, 2]) } else { models.light_counts.iter().copied().filter(|&count| count <= 2).chain([1]).collect() };
         let lightings = if lit != 0 { lighting(material, &models.absolute, &counts) } else { vec![BTreeMap::new()] };
         let mut own = HashSet::new();
@@ -119,6 +103,9 @@ pub(super) fn lines(seen: &Found, found: &[Shbin], named: &HashSet<Vec<u8>>) -> 
                 out.insert(0xE0, r(0xE0) & 0xFF00 | fog);
                 let regs: Vec<String> = out.iter().chain(light).filter(|&(&register, &value)| value != 0 && register < 0x300).map(|(register, value)| format!("{register:x}={value:x}")).collect();
                 for vertex in &vertices {
+                    if limits.full_of_lines(own.len()) {
+                        break;
+                    }
                     for depth in depths {
                         own.insert(format!("{vertex} {:x} {}", flags | depth, regs.join(" ")));
                     }
@@ -133,8 +120,6 @@ pub(super) fn lines(seen: &Found, found: &[Shbin], named: &HashSet<Vec<u8>>) -> 
     lines
 }
 
-/// the lighting the library sets up for a material: its tables, fresnel
-/// and bump, under as many directional lights as the title's scenes have.
 fn lighting(material: &Material, absolute: &HashMap<(String, String), BTreeSet<bool>>, counts: &BTreeSet<u32>) -> Vec<BTreeMap<usize, u32>> {
     let [flags, layer, fresnel, bump_unit, bump, renormalize] = material.lighting;
     let used = [flags >> 5 & 1 != 0, flags >> 5 & 1 != 0, flags >> 5 & 1 != 0, flags >> 1 & 1 != 0, flags >> 2 & 1 != 0, fresnel != 0];
@@ -166,13 +151,13 @@ fn lighting(material: &Material, absolute: &HashMap<(String, String), BTreeSet<b
     out
 }
 
-/// a CGFX's materials, image textures' formats, lookup tables and shaders.
 pub(super) fn read(d: &[u8], source: &str, seen: &mut Found) {
+    let limits = seen.limits;
     let mut at = 0;
     while let Some(next) = d[at..].windows(4).position(|window| window == b"MTOB") {
         at += next + 4;
         let base = at - 8;
-        if u32_at(d, base) == Some(0x0800_0000) {
+        if u32_at(d, base) == Some(0x0800_0000) && !limits.full(seen.cgfx.materials.len()) {
             seen.cgfx.materials.extend(material(d, base).map(|material| Material { source: source.to_owned(), ..material }));
         }
     }
@@ -180,7 +165,7 @@ pub(super) fn read(d: &[u8], source: &str, seen: &mut Found) {
     while let Some(next) = d[at..].windows(4).position(|window| window == b"TXOB") {
         at += next + 4;
         let base = at - 8;
-        if u32_at(d, base) == Some(0x2000_0011) {
+        if u32_at(d, base) == Some(0x2000_0011) && !limits.full(seen.formats.len()) {
             if let (Some(name), Some(format)) = (rel(d, base + 0xC).and_then(|name| cstr(d, name)), u32_at(d, base + 0x34)) {
                 seen.formats.insert(name, format);
             }
@@ -189,6 +174,9 @@ pub(super) fn read(d: &[u8], source: &str, seen: &mut Found) {
     let models = &mut seen.cgfx;
     let Some(data) = u16_at(d, 6).map(usize::from).filter(|&data| d.get(data..data + 4) == Some(b"DATA")) else { return };
     for (set, at) in dict(d, rel(d, data + 0x1C)) {
+        if limits.full(models.absolute.len()) {
+            break;
+        }
         for (table, sampler) in dict(d, rel(d, at + 0x1C)) {
             if let Some(word) = u32_at(d, sampler + 8) {
                 models.absolute.entry((set.clone(), table)).or_default().insert(word & 1 != 0);
@@ -201,6 +189,9 @@ pub(super) fn read(d: &[u8], source: &str, seen: &mut Found) {
         models.light_counts.insert(lights.min(8));
     }
     for (name, at) in dict(d, rel(d, data + 0x2C)) {
+        if limits.full_of_binaries(models.shaders.len()) {
+            break;
+        }
         if let Some(shbin) = rel(d, at + 0x1C).and_then(|binary| d.get(binary..)).filter(|binary| binary.starts_with(b"DVLB")).and_then(|binary| shaders::dvlb(binary, source)) {
             models.shaders.push((name, source.to_owned(), shbin));
         }
@@ -209,10 +200,10 @@ pub(super) fn read(d: &[u8], source: &str, seen: &mut Found) {
 
 fn material(d: &[u8], base: usize) -> Option<Material> {
     let mut regs = BTreeMap::new();
-    commands(d, base + 0x110, 2, &mut regs)?; // culling
-    commands(d, base + 0x11C, 4, &mut regs)?; // depth
-    commands(d, base + 0x140, 6, &mut regs)?; // blending
-    commands(d, base + 0x158, 4, &mut regs)?; // stencil
+    commands(d, base + 0x110, 2, &mut regs)?;
+    commands(d, base + 0x11C, 4, &mut regs)?;
+    commands(d, base + 0x140, 6, &mut regs)?;
+    commands(d, base + 0x158, 4, &mut regs)?;
     let mappers: [Option<usize>; 3] = std::array::from_fn(|unit| rel(d, base + 0x274 + 4 * unit));
     let mut textures = [None, None, None];
     for (unit, mapper) in mappers.iter().enumerate() {
@@ -226,8 +217,8 @@ fn material(d: &[u8], base: usize) -> Option<Material> {
     for stage in 0..6 {
         commands(d, fragment + 0x2C + 28 * stage + 4, 6, &mut regs)?;
     }
-    commands(d, fragment + 0xD4, 2, &mut regs)?; // alpha test
-    commands(d, fragment + 0xDC, 6, &mut regs)?; // buffer colour and updates
+    commands(d, fragment + 0xD4, 2, &mut regs)?;
+    commands(d, fragment + 0xDC, 6, &mut regs)?;
     let lighting = [0, 1, 2, 3, 4, 5].map(|word| u32_at(d, fragment + 0x10 + 4 * word));
     let tables_at = rel(d, fragment + 0x28);
     let tables = std::array::from_fn(|table| {
@@ -250,14 +241,12 @@ fn material(d: &[u8], base: usize) -> Option<Material> {
     })
 }
 
-/// where a self-relative offset at at points, None for none.
 fn rel(d: &[u8], at: usize) -> Option<usize> {
     let offset = u32_at(d, at)? as i32;
     let to = at.checked_add_signed(offset as isize).filter(|_| offset != 0)?;
     (to < d.len()).then_some(to)
 }
 
-/// a CGFX dictionary's names and what each points at.
 fn dict(d: &[u8], at: Option<usize>) -> Vec<(String, usize)> {
     let Some(at) = at.filter(|&at| d.get(at..at + 4) == Some(b"DICT")) else { return Vec::new() };
     let count = u32_at(d, at + 8).unwrap_or(0) as usize;
@@ -267,11 +256,27 @@ fn dict(d: &[u8], at: Option<usize>) -> Vec<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shaders::Limits;
+
+    #[test]
+    fn a_file_full_of_materials_is_read_up_to_the_limit() {
+        let mut material = vec![0u8; 0x400];
+        material[..8].copy_from_slice(b"\0\0\0\x08MTOB");
+        material[0x288] = 4;
+        let file = material.repeat(20);
+        let read_with = |most_materials: usize, stopped: &dyn Fn() -> bool| {
+            let limits = Limits { most_materials, stopped, ..Limits::DESKTOP };
+            let mut seen = Found::new(&limits);
+            read(&file, "", &mut seen);
+            seen.cgfx.materials.len()
+        };
+        assert_eq!(read_with(usize::MAX, &|| false), 20);
+        assert_eq!(read_with(5, &|| false), 5);
+        assert_eq!(read_with(usize::MAX, &|| true), 0);
+    }
 
     #[test]
     fn a_lit_material_sets_up_lighting_as_the_library_does() {
-        // Mario Kart 7's kart bodies: both distributions, geometric factor 1,
-        // layer config 2, the two tables absolute
         let names = |table: &str| ("body_LUT".to_owned(), table.to_owned());
         let material = Material {
             source: String::new(),

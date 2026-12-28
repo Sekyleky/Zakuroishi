@@ -1,13 +1,7 @@
-//! IPS and BPS, the two patch formats 3DS mods ship changes to a file in.
-
 use crate::FsError;
 
-/// the most a patch may add to its file, as much as all the memory a New 3DS
-/// has. IPS32 and BPS can ask for 4 GiB and more.
 const MOST_GROWTH: usize = 256 << 20;
 
-/// data with an IPS patch applied, PATCH with 24-bit offsets or IPS32 with
-/// 32-bit ones. a record past the end grows the data.
 pub fn ips(patch: &[u8], data: &[u8]) -> Result<Vec<u8>, FsError> {
     let wide = patch.starts_with(b"IPS32");
     if !wide && !patch.starts_with(b"PATCH") {
@@ -24,7 +18,6 @@ pub fn ips(patch: &[u8], data: &[u8]) -> Result<Vec<u8>, FsError> {
         let record = bytes(at, offset_len)?;
         at += offset_len;
         if record == end {
-            // a plain IPS patch can end with the size to cut the data to
             if let Some(size) = patch.get(at..at + 3).filter(|_| !wide) {
                 out.truncate(number(size));
             }
@@ -34,7 +27,6 @@ pub fn ips(patch: &[u8], data: &[u8]) -> Result<Vec<u8>, FsError> {
         let size = number(bytes(at, 2)?);
         at += 2;
         let (len, fill) = if size == 0 {
-            // a run, its length then the byte it repeats
             let run = bytes(at, 3)?;
             at += 3;
             (number(&run[..2]), Some(run[2]))
@@ -55,9 +47,6 @@ pub fn ips(patch: &[u8], data: &[u8]) -> Result<Vec<u8>, FsError> {
     }
 }
 
-/// the target a BPS patch makes from source. the patch carries checksums
-/// of both, so one made for another version of the file is turned down
-/// rather than making garbage.
 pub fn bps(patch: &[u8], source: &[u8]) -> Result<Vec<u8>, FsError> {
     if !patch.starts_with(b"BPS1") || patch.len() < 4 + 12 {
         return Err(FsError::BadPatch("not a BPS patch"));
@@ -89,30 +78,24 @@ pub fn bps(patch: &[u8], source: &[u8]) -> Result<Vec<u8>, FsError> {
     while reader.at < footer {
         let action = reader.number()?;
         let length = (action >> 2) + 1;
-        // no action goes past the target's size, which is within bounds
         if length > target_size.saturating_sub(target.len()) {
             return Err(too_big());
         }
         match action & 3 {
-            // the source's bytes where the target is now
             0 => {
                 let start = target.len();
                 target.extend_from_slice(source.get(start..start + length).ok_or_else(cut_short)?);
             }
-            // bytes from the patch itself
             1 => {
                 target.extend_from_slice(reader.patch.get(reader.at..reader.at + length).ok_or_else(cut_short)?);
                 reader.at += length;
             }
-            // bytes from elsewhere in the source
             2 => {
                 source_at = source_at.checked_add_signed(signed(reader.number()?)).ok_or_else(cut_short)?;
                 let end = source_at.checked_add(length).ok_or_else(cut_short)?;
                 target.extend_from_slice(source.get(source_at..end).ok_or_else(cut_short)?);
                 source_at += length;
             }
-            // bytes from earlier in the target, one at a time, as a copy can
-            // overlap what it is making
             _ => {
                 target_at = target_at.checked_add_signed(signed(reader.number()?)).ok_or_else(cut_short)?;
                 for _ in 0..length {
@@ -137,7 +120,6 @@ fn cut_short() -> FsError {
     FsError::BadPatch("the patch is cut short")
 }
 
-/// reads BPS's variable-length numbers.
 struct Reader<'a> {
     patch: &'a [u8],
     at: usize,
@@ -167,9 +149,7 @@ mod tests {
     #[test]
     fn ips_records_runs_and_growth() {
         let mut patch = b"PATCH".to_vec();
-        // two bytes at 1
         patch.extend_from_slice(&[0, 0, 1, 0, 2, b'X', b'Y']);
-        // a run of four Zs at 6, past the end
         patch.extend_from_slice(&[0, 0, 6, 0, 0, 0, 4, b'Z']);
         patch.extend_from_slice(b"EOF");
         assert_eq!(ips(&patch, b"abcde").unwrap(), b"aXYde\0ZZZZ");
@@ -192,7 +172,6 @@ mod tests {
         assert_eq!(ips(&patch, b"abc").unwrap(), b"ab!");
     }
 
-    /// a BPS number, as the format writes them.
     fn encode(mut value: usize, out: &mut Vec<u8>) {
         loop {
             let low = (value & 0x7F) as u8;
@@ -206,8 +185,6 @@ mod tests {
         }
     }
 
-    /// a BPS patch from source to target made of actions, each its kind,
-    /// its length and what follows it.
     fn bps_patch(source: &[u8], target: &[u8], actions: &[(usize, usize, &[u8])]) -> Vec<u8> {
         let mut patch = b"BPS1".to_vec();
         encode(source.len(), &mut patch);
@@ -220,7 +197,6 @@ mod tests {
         sealed(patch, source, target)
     }
 
-    /// the patch with its three checksums after it.
     fn sealed(mut patch: Vec<u8>, source: &[u8], target: &[u8]) -> Vec<u8> {
         patch.extend_from_slice(&crc32fast::hash(source).to_le_bytes());
         patch.extend_from_slice(&crc32fast::hash(target).to_le_bytes());
@@ -234,7 +210,6 @@ mod tests {
         let source = b"hello world";
         let target = b"hello there world!ababab";
         let mut back = Vec::new();
-        // the source's "world" is at 6, the target's "ab" at 18
         encode(6 << 1, &mut back);
         let mut target_back = Vec::new();
         encode(18 << 1, &mut target_back);
@@ -248,13 +223,11 @@ mod tests {
 
     #[test]
     fn oversized_and_overflowing_patches_are_turned_down() {
-        // IPS32 writing one byte just short of 4 GiB
         let mut patch = b"IPS32".to_vec();
         patch.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xF0, 0, 1, b'!']);
         patch.extend_from_slice(b"EEOF");
         assert!(matches!(ips(&patch, b"abc"), Err(FsError::BadPatch(_))));
 
-        // a BPS that says its target is past the bound
         let mut patch = bps_patch(b"one", b"", &[]);
         patch.truncate(4);
         for value in [3, usize::MAX >> 1, 0] {
@@ -262,14 +235,12 @@ mod tests {
         }
         assert!(matches!(bps(&sealed(patch, b"one", b""), b"one"), Err(FsError::BadPatch(_))));
 
-        // one copy longer than the target, and offsets that overflow
         let patch = bps_patch(b"one", b"two", &[(3, usize::MAX >> 3, b"")]);
         assert!(matches!(bps(&patch, b"one"), Err(FsError::BadPatch(_))));
         let mut far = Vec::new();
         encode(usize::MAX - 1, &mut far);
         let patch = bps_patch(b"one", b"two", &[(2, 1, &far), (2, 3, &[0x80])]);
         assert!(matches!(bps(&patch, b"one"), Err(FsError::BadPatch(_))));
-        // metadata longer than the address space
         let mut patch = b"BPS1".to_vec();
         for value in [3, 0, usize::MAX] {
             encode(value, &mut patch);

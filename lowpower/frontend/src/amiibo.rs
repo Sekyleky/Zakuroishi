@@ -1,6 +1,3 @@
-//! the amiibo dumps in the amiibo folder, beside games, and the one the
-//! menu put on the reader.
-
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -10,9 +7,7 @@ use zakuro_core::System;
 #[derive(Default)]
 struct Shelf {
     folder: Option<PathBuf>,
-    /// the dump on the reader.
     on: Option<PathBuf>,
-    /// the game has yet to see it.
     changed: bool,
 }
 
@@ -22,12 +17,10 @@ fn shelf() -> MutexGuard<'static, Shelf> {
     SHELF.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// the amiibo folder among the folders.
 pub fn load(folders: &zakuro_core::folders::Folders) {
     shelf().folder = Some(std::path::absolute(folders.amiibo()).unwrap_or_else(|_| folders.amiibo()));
 }
 
-/// the dumps in a folder, by name.
 fn dumps(folder: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
     let mut dumps: Vec<PathBuf> = entries
@@ -40,7 +33,6 @@ fn dumps(folder: &Path) -> Vec<PathBuf> {
     dumps
 }
 
-/// the next dump in the folder, or the one before, None among them.
 pub fn step(by: isize) {
     let mut shelf = shelf();
     let mut choices = vec![None];
@@ -52,12 +44,18 @@ pub fn step(by: isize) {
     }
 }
 
-/// what the menu shows, the dump's name or None.
 pub fn label() -> String {
     shelf().on.as_deref().and_then(Path::file_stem).map_or_else(|| "None".into(), |name| name.to_string_lossy().into_owned())
 }
 
-/// the dump picked on the reader, once.
+pub fn choices() -> (Vec<String>, usize) {
+    let shelf = shelf();
+    let dumps = shelf.folder.as_deref().map(dumps).unwrap_or_default();
+    let at = dumps.iter().position(|dump| shelf.on.as_ref() == Some(dump)).map_or(0, |at| at + 1);
+    let names = std::iter::once("None".to_owned()).chain(dumps.iter().map(|dump| dump.file_stem().map_or_else(String::new, |name| name.to_string_lossy().into_owned())));
+    (names.collect(), at)
+}
+
 pub fn apply(system: &mut System) {
     let mut shelf = shelf();
     if !std::mem::take(&mut shelf.changed) {
@@ -75,8 +73,6 @@ pub fn apply(system: &mut System) {
 mod tests {
     use super::*;
 
-    /// the menu goes through the dumps in the amiibo folder, by name, and None,
-    /// leaving out files that are not dumps.
     #[test]
     fn the_menu_goes_through_the_folders_dumps() {
         let root = std::env::temp_dir().join(format!("pn-amiibo-{}", std::process::id()));

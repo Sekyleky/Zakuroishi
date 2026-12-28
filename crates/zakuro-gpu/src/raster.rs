@@ -1,8 +1,7 @@
-//! software rasterization of PICA200 draw calls.
-
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::mem::MaybeUninit;
 use std::ops::Range;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use rayon::prelude::*;
 use wide::{f32x4, i32x4};
@@ -19,20 +18,16 @@ use crate::upscale::TextureUpscale;
 use crate::shader::{self, ShaderUnit, Vec4};
 use crate::{format::ColorFormat, GpuMemory};
 
-/// reads a float24-encoded viewport register.
 pub(crate) fn read_float24(registers: &[u32], index: usize) -> f32 {
     crate::shader::isa::decode_float24(registers[index])
 }
 
-/// decodes a GPUREG_*_LOC register into a physical address.
 fn loc_register(registers: &[u32], index: usize) -> u32 {
     (registers[index] & 0x0FFF_FFFF) << 3
 }
 
 struct AttributeLoader {
     offset: u32,
-    /// for each of the loader's up to twelve components, the attribute
-    /// (0-11) it holds, or 12-15 for four to sixteen bytes of padding.
     components: u64,
     stride: u32,
     component_count: u32,
@@ -43,20 +38,15 @@ fn read_loaders(registers: &[u32]) -> [AttributeLoader; REG_ATTRIBUTE_LOADER_COU
         let base = REG_ATTRIBUTE_LOADER + i * REG_ATTRIBUTE_LOADER_STRIDE;
         let word1 = registers[base + 1];
         let word2 = registers[base + 2];
-        // the third word holds components 8-11 in its low half, the bytes
-        // per vertex in bits [23:16] and the component count in [31:28].
         AttributeLoader {
             offset: registers[base] & 0x0FFF_FFFF,
             components: word1 as u64 | (((word2 & 0xFFFF) as u64) << 32),
-            // bits 16-23, not 24-31. wasted hours on this shit
             stride: (word2 >> 16) & 0xFF,
             component_count: (word2 >> 28) & 0xF,
         }
     })
 }
 
-/// (type, component_count) for attribute slot, from the combined 64-bit
-/// format register.
 fn attribute_format(registers: &[u32], slot: u32) -> (u32, u32) {
     let combined =
         registers[REG_ATTRIBUTE_FORMAT_LOW] as u64 | ((registers[REG_ATTRIBUTE_FORMAT_HIGH] as u64) << 32);
@@ -64,8 +54,6 @@ fn attribute_format(registers: &[u32], slot: u32) -> (u32, u32) {
     (nibble & 0x3, (nibble >> 2) + 1)
 }
 
-/// byte size of one component of the given attribute type (0=byte, 1=ubyte,
-/// 2=short, 3=float).
 fn component_size(ty: u32) -> u32 {
     match ty {
         0 | 1 => 1,
@@ -74,8 +62,6 @@ fn component_size(ty: u32) -> u32 {
     }
 }
 
-/// one component of an attribute, from its bytes, the way LoaderPlan::place
-/// reads them.
 #[cfg(any(test, feature = "vulkan"))]
 fn component(bytes: &[u8], ty: u32) -> f32 {
     match ty {
@@ -86,7 +72,6 @@ fn component(bytes: &[u8], ty: u32) -> f32 {
     }
 }
 
-/// where an attribute sits in a loader's vertex.
 struct Field {
     id: usize,
     offset: u32,
@@ -94,19 +79,14 @@ struct Field {
     count: u32,
 }
 
-/// one attribute array, as a vertex of it is laid out.
 struct LoaderLayout {
-    /// the loader, 0 to 11.
     index: usize,
     offset: u32,
     stride: u32,
-    /// the bytes of a vertex the fields take.
     size: u32,
     fields: Vec<Field>,
 }
 
-/// how the attribute arrays lay out a vertex, worked out once for a draw
-/// rather than for every vertex.
 struct VertexLayout {
     loaders: Vec<LoaderLayout>,
 }
@@ -123,13 +103,11 @@ impl VertexLayout {
                 for slot in 0..loader.component_count.min(12) {
                     let id = ((loader.components >> (slot * 4)) & 0xF) as usize;
                     if id >= 12 {
-                        // padding, aligned to a word, then 4, 8, 12 or 16 bytes.
                         offset = offset.next_multiple_of(4) + (id as u32 - 11) * 4;
                         continue;
                     }
                     let (ty, count) = attribute_format(registers, id as u32);
                     let size = component_size(ty);
-                    // each attribute starts aligned to its component size.
                     offset = offset.next_multiple_of(size);
                     fields.push(Field { id, offset, ty, count });
                     offset += size * count;
@@ -141,29 +119,23 @@ impl VertexLayout {
     }
 }
 
-/// a draw's vertices as the shader takes them, worked out once for the
-/// draw: what each input register holds when no array feeds it, and the
-/// fields the arrays do give, each going straight to its register.
 #[derive(Clone)]
 struct InputPlan {
     template: [Vec4; shader::INPUT_REGISTERS],
-    /// for each input register, the fixed attribute it takes, if one does.
     fixed: [Option<usize>; shader::INPUT_REGISTERS],
     loaders: Vec<LoaderPlan>,
 }
 
-/// the fields one array gives, and where a vertex of it is.
 #[derive(Clone)]
 struct LoaderPlan {
-    /// the loader, 0 to 11, whose register holds the array's offset.
     index: usize,
     offset: u32,
     stride: u32,
     size: u32,
+    reach: usize,
     fields: Vec<PlacedField>,
 }
 
-/// a field of an array's vertex, and the input register it lands in.
 #[derive(Clone)]
 struct PlacedField {
     offset: u32,
@@ -173,13 +145,7 @@ struct PlacedField {
 }
 
 impl InputPlan {
-    /// what fetch_vertex works out for every vertex, the same way: an
-    /// attribute an array gives is read, one flagged fixed takes the value
-    /// the command list set, the rest read (0, 0, 0, 1), and the unit's
-    /// permutation places them, a later attribute over an earlier one in
-    /// the same register.
     fn new(registers: &[u32], layout: &VertexLayout, fixed: &[Vec4; 16]) -> InputPlan {
-        // the array field that gives each attribute, the last when several do
         let mut source = [None; 12];
         for (l, loader) in layout.loaders.iter().enumerate() {
             for (f, field) in loader.fields.iter().enumerate() {
@@ -204,6 +170,7 @@ impl InputPlan {
                 offset: loader.offset,
                 stride: loader.stride,
                 size: loader.size,
+                reach: 0,
                 fields: Vec::new(),
             })
             .collect();
@@ -212,6 +179,7 @@ impl InputPlan {
             match source[id] {
                 Some((l, f)) => {
                     let field = &layout.loaders[l].fields[f];
+                    loaders[l].reach = loaders[l].reach.max(field.offset as usize + FIELD_READ);
                     loaders[l].fields.push(PlacedField { offset: field.offset, ty: field.ty, count: field.count, register });
                 }
                 None if fixed_mask & (1 << id) != 0 => fixed_registers[register] = Some(id),
@@ -224,8 +192,6 @@ impl InputPlan {
         plan
     }
 
-    /// what a draw changes without changing how its vertices are laid
-    /// out, where its arrays start and the values of its fixed attributes.
     fn refresh(&mut self, registers: &[u32], fixed: &[Vec4; 16]) {
         for loader in &mut self.loaders {
             loader.offset = registers[REG_ATTRIBUTE_LOADER + loader.index * REG_ATTRIBUTE_LOADER_STRIDE] & 0x0FFF_FFFF;
@@ -237,11 +203,6 @@ impl InputPlan {
         }
     }
 
-    /// the input registers of each of vertices, into inputs, written where
-    /// they stay: the template for each vertex, then each array's fields
-    /// over it. an array whose vertices sit together in memory, from the
-    /// first one used to the last, is looked up once for them all rather
-    /// than once a vertex.
     fn fetch_all<M: GpuMemory>(&self, memory: &mut M, base: u32, vertices: &[u32], inputs: &mut Vec<[Vec4; shader::INPUT_REGISTERS]>) {
         inputs.clear();
         inputs.resize(vertices.len(), self.template);
@@ -252,24 +213,16 @@ impl InputPlan {
             let size = loader.size as usize;
             let (first, last) = (base + loader.offset + low * loader.stride, base + loader.offset + high * loader.stride);
             let start = memory.translate(first);
-            // the translation goes on in step to the last vertex, a region
-            // ending in between would not
             let along = memory.translate(last) == start.wrapping_add(last - first);
             if let Some(bytes) = along.then(|| memory.slice(start, (last - first) as usize + size)).flatten() {
                 loader.place_all(bytes, low, vertices, inputs);
                 continue;
             }
             for (input, &vertex) in inputs.iter_mut().zip(vertices) {
-                // base is physical, and a loader's offset can carry it from
-                // one region into another, titles point the base at the
-                // start of VRAM and reach vertex data in FCRAM through the
-                // offset.
                 let vertex = memory.translate(base + loader.offset + vertex * loader.stride);
                 match memory.slice(vertex, size) {
                     Some(bytes) => loader.place(bytes, input),
                     None => {
-                        // twelve fields of sixteen bytes, and their
-                        // alignment, fit
                         let mut bytes = [0u8; 256];
                         memory.read(vertex, &mut bytes[..size]);
                         loader.place(&bytes[..size], input);
@@ -279,12 +232,9 @@ impl InputPlan {
         }
     }
 
-    /// each array's bytes from vertex low to high, copied, for decoding on
-    /// another thread with decode. none where an array's vertices do not
-    /// sit together in memory, or the vertices between them make it much
-    /// longer than the count drawn needs.
     fn copy<M: GpuMemory>(&self, memory: &mut M, base: u32, (low, high): (u32, u32), count: u32) -> Option<Vec<Vec<u8>>> {
-        let mut arrays = COPIES.take();
+        let size = |loader: &LoaderPlan| ((high - low) * loader.stride + loader.size) as usize;
+        let mut arrays = COPIES.take(self.loaders.iter().map(size).max().unwrap_or(0));
         arrays.resize_with(self.loaders.len(), Vec::new);
         for (loader, array) in self.loaders.iter().zip(&mut arrays) {
             let size = loader.size as usize;
@@ -297,15 +247,13 @@ impl InputPlan {
             if memory.translate(last) != start.wrapping_add(last - first) {
                 return None;
             }
+            make_room(array, len);
             array.clear();
             array.extend_from_slice(memory.slice(start, len)?);
         }
         Some(arrays)
     }
 
-    /// the input registers of each of vertices, into inputs, from the bytes
-    /// copy made of each array from vertex low on, as fetch_all reads them
-    /// from memory.
     fn decode(&self, arrays: &[Vec<u8>], low: u32, vertices: &[u32], inputs: &mut Vec<[Vec4; shader::INPUT_REGISTERS]>) {
         inputs.clear();
         inputs.resize(vertices.len(), self.template);
@@ -314,7 +262,6 @@ impl InputPlan {
         }
     }
 
-    /// one vertex's input registers.
     #[cfg(test)]
     fn fetch<M: GpuMemory>(&self, memory: &mut M, base: u32, vertex_index: u32) -> [Vec4; shader::INPUT_REGISTERS] {
         let mut inputs = Vec::new();
@@ -323,31 +270,19 @@ impl InputPlan {
     }
 }
 
-/// a field of four vertices into rows, from an array's bytes and where each
-/// vertex's field starts in them, what LoaderPlan::place reads a vertex at
-/// a time.
+const FIELD_READ: usize = 16;
+
+fn padded(bytes: &[u8], at: usize) -> [u8; FIELD_READ] {
+    let mut read = [0; FIELD_READ];
+    let bytes = &bytes[at..];
+    let there = bytes.len().min(FIELD_READ);
+    read[..there].copy_from_slice(&bytes[..there]);
+    read
+}
+
 #[inline(always)]
-fn field_rows(bytes: &[u8], at: [usize; shader::QUAD], ty: u32, count: u32, rows: &mut [[f32; shader::QUAD]; 4]) {
-    /// the bytes at a place, zeros past the array: a field can end there,
-    /// though not the components it does not have.
-    #[inline(always)]
-    fn read<const N: usize>(bytes: &[u8], at: usize, end: &mut [u8; N]) -> [u8; N] {
-        #[cold]
-        fn tail(bytes: &[u8], end: &mut [u8]) {
-            end[..bytes.len()].copy_from_slice(bytes);
-        }
-        let bytes = &bytes[at..];
-        *bytes.first_chunk().unwrap_or_else(|| {
-            tail(bytes, end);
-            end
-        })
-    }
-    /// the words of each a number of bytes in.
-    #[inline(always)]
-    fn words(bytes: &[u8], at: [usize; shader::QUAD], offset: usize) -> i32x4 {
-        let word = |at: usize| i32::from_le_bytes(read(bytes, (at + offset).min(bytes.len()), &mut [0; 4]));
-        i32x4::new([word(at[0]), word(at[1]), word(at[2]), word(at[3])])
-    }
+fn field_rows(read: impl Fn(usize) -> [u8; FIELD_READ], at: [usize; shader::QUAD], ty: u32, count: u32, rows: &mut [[f32; shader::QUAD]; 4]) {
+    let words = |word: usize| i32x4::new(at.map(|at| i32::from_le_bytes(read(at).as_chunks::<4>().0[word])));
     let mut put = |values: [f32x4; 4]| {
         for (row, values) in rows.iter_mut().zip(values) {
             *row = values.to_array();
@@ -356,34 +291,43 @@ fn field_rows(bytes: &[u8], at: [usize; shader::QUAD], ty: u32, count: u32, rows
     let float = i32x4::round_float;
     match ty {
         0 => {
-            let words = words(bytes, at, 0);
+            let words = words(0);
             put([float(words << 24 >> 24), float(words << 16 >> 24), float(words << 8 >> 24), float(words >> 24)]);
         }
         1 => {
-            let (words, byte) = (words(bytes, at, 0), i32x4::splat(0xFF));
+            let (words, byte) = (words(0), i32x4::splat(0xFF));
             put([float(words & byte), float(words >> 8 & byte), float(words >> 16 & byte), float(words >> 24 & byte)]);
         }
         2 => {
-            let (first, second) = (words(bytes, at, 0), words(bytes, at, 4));
+            let (first, second) = (words(0), words(1));
             put([float(first << 16 >> 16), float(first >> 16), float(second << 16 >> 16), float(second >> 16)]);
         }
         _ => {
-            let vertex = |at: usize| {
-                let bytes = read::<16>(bytes, at, &mut [0; 16]);
-                let word = |i: usize| f32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-                f32x4::new([word(0), word(4), word(8), word(12)])
-            };
-            put(f32x4::transpose([vertex(at[0]), vertex(at[1]), vertex(at[2]), vertex(at[3])]));
+            let vertex = |at: usize| f32x4::new(std::array::from_fn(|word| f32::from_le_bytes(read(at).as_chunks::<4>().0[word])));
+            put(f32x4::transpose(at.map(vertex)));
         }
     }
-    for (row, value) in rows.iter_mut().zip([0.0, 0.0, 0.0, 1.0]).skip(count as usize) {
-        *row = [value; shader::QUAD];
+    for (component, (row, value)) in rows.iter_mut().zip([0.0, 0.0, 0.0, 1.0]).enumerate() {
+        if component >= count as usize {
+            *row = [value; shader::QUAD];
+        }
     }
 }
 
 impl LoaderPlan {
-    /// puts the fields of each of vertices in its input registers, from the
-    /// array's bytes starting at vertex low.
+    #[inline(always)]
+    fn rows(&self, bytes: impl Fn(usize) -> [u8; FIELD_READ], at: [usize; shader::QUAD], read: u16, rows: &mut shader::Rows) {
+        for field in self.fields.iter().filter(|field| read & 1 << field.register != 0) {
+            field_rows(&bytes, at.map(|at| at + field.offset as usize), field.ty, field.count, &mut rows[field.register]);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn last_rows(&self, bytes: &[u8], at: [usize; shader::QUAD], read: u16, rows: &mut shader::Rows) {
+        self.rows(|at| padded(bytes, at), at, read, rows);
+    }
+
     fn place_all(&self, bytes: &[u8], low: u32, vertices: &[u32], inputs: &mut [[Vec4; shader::INPUT_REGISTERS]]) {
         let size = self.size as usize;
         for (input, &vertex) in inputs.iter_mut().zip(vertices) {
@@ -392,13 +336,8 @@ impl LoaderPlan {
         }
     }
 
-    /// puts the fields of a vertex's bytes in their registers. components
-    /// an array does not provide read as (0, 0, 0, 1), a two-component
-    /// texture coordinate arrives as (u, v, 0, 1).
     fn place(&self, bytes: &[u8], input: &mut [Vec4; shader::INPUT_REGISTERS]) {
         for field in &self.fields {
-            // the type once a field rather than once a component, as
-            // component reads it
             let (at, count) = (field.offset as usize, field.count as usize);
             let mut value = [0.0f32, 0.0, 0.0, 1.0];
             let slots = value.iter_mut().enumerate().take(count);
@@ -416,27 +355,18 @@ impl LoaderPlan {
     }
 }
 
-/// the words a draw's vertex layout comes from: the attribute formats,
-/// each loader's components, stride and count, and how the vertex shader
-/// takes its inputs. the loaders' offsets are not among them, titles go
-/// from one mesh to the next by changing those alone.
 const PLAN_KEY: usize = 2 + REG_ATTRIBUTE_LOADER_COUNT * 2 + 3;
-/// the vertex layouts kept, more than a busy frame draws with.
 const PLANS: usize = 32;
 
-/// the input plans of the vertex layouts draws used last. working one out
-/// takes longer than the rest of a small draw.
 #[derive(Default)]
 struct Plans {
     keys: Vec<[u32; PLAN_KEY]>,
     plans: Vec<InputPlan>,
-    /// the plan the last draw used, and the one a new layout replaces next.
     current: usize,
     next: usize,
 }
 
 impl Plans {
-    /// the plan for the layout the registers set, brought up to the draw.
     fn update(&mut self, registers: &[u32], fixed: &[Vec4; 16]) -> &InputPlan {
         let mut key = [0; PLAN_KEY];
         key[0] = registers[REG_ATTRIBUTE_FORMAT_LOW];
@@ -477,18 +407,15 @@ impl Plans {
         &self.plans[self.current]
     }
 
-    /// the plan update last gave.
     fn current(&self) -> &InputPlan {
         &self.plans[self.current]
     }
 }
 
-/// fetches one vertex's attributes and lays them out as shader input
 #[cfg(test)]
 fn fetch_vertex<M: GpuMemory>(
     registers: &[u32],
     memory: &mut M,
-    // physical address of the attribute arrays.
     base: u32,
     layout: &VertexLayout,
     fixed: &[Vec4; 16],
@@ -497,8 +424,6 @@ fn fetch_vertex<M: GpuMemory>(
     InputPlan::new(registers, layout, fixed).fetch(memory, base, vertex_index)
 }
 
-/// places attributes in a shader unit's input registers (v0-v15), as the
-/// unit's attribute permutation (in the block at block) assigns them.
 fn map_inputs(registers: &[u32], block: usize, attributes: &[Vec4]) -> [Vec4; shader::INPUT_REGISTERS] {
     let map = registers[block + SHADER_INPUT_MAP_LOW] as u64
         | ((registers[block + SHADER_INPUT_MAP_HIGH] as u64) << 32);
@@ -510,23 +435,17 @@ fn map_inputs(registers: &[u32], block: usize, attributes: &[Vec4]) -> [Vec4; sh
     input
 }
 
-/// one vertex after shading, clip-space position plus varyings.
 #[derive(Clone, Copy)]
 struct Vertex {
     clip: Vec4,
     color: Vec4,
-    /// texture coordinate sets 0-2, each (u, v).
     texcoords: [[f32; 2]; 3],
-    /// the surface's orientation and the vector to the viewer, which
-    /// fragment lighting works from.
     quaternion: Vec4,
     view: [f32; 3],
-    /// set 0's w, which a projected texture divides u and v by.
     texcoord0_w: f32,
 }
 
 impl Vertex {
-    /// a vertex of its values in the order VertexPlan has them.
     fn new(values: [f32; VALUES]) -> Vertex {
         let v = values;
         Vertex {
@@ -545,8 +464,6 @@ impl Vertex {
         [x, y, z, w, r, g, b, a, u0, v0, u1, v1, u2, v2, i, j, k, l, vx, vy, vz, self.texcoord0_w]
     }
 
-    /// the vertex a fraction t of the way from self to other, which is
-    /// how clipping makes new vertices where an edge crosses a plane.
     fn lerp(&self, other: &Vertex, t: f32) -> Vertex {
         let mix = |a: f32, b: f32| a + (b - a) * t;
         Vertex {
@@ -562,14 +479,10 @@ impl Vertex {
     }
 }
 
-/// where each varying the rasterizer needs lives in the shader's output
-/// registers, as GPUREG_SH_OUTMAP_O* describes it.
 #[derive(Debug, Clone, Copy)]
 struct OutputMap {
-    /// (register, component) for each of x, y, z, w.
     position: [(usize, usize); 4],
     color: [Option<(usize, usize)>; 4],
-    /// (u, v) of texture coordinate sets 0, 1 and 2.
     texcoords: [[Option<(usize, usize)>; 2]; 3],
     quaternion: [Option<(usize, usize)>; 4],
     view: [Option<(usize, usize)>; 3],
@@ -578,8 +491,6 @@ struct OutputMap {
 
 impl Default for OutputMap {
     fn default() -> Self {
-        // the layout picasso/nihstro assign when a shader does not say
-        // otherwise, used only when the registers describe nothing at all.
         OutputMap {
             position: [(0, 0), (0, 1), (0, 2), (0, 3)],
             color: [
@@ -615,7 +526,6 @@ fn read_output_map(registers: &[u32]) -> OutputMap {
     for register in 0..total {
         let word = registers[REG_SHADER_OUTPUT_MAP + register];
         for component in 0..4 {
-            // each byte names the semantic that output component carries.
             let semantic = ((word >> (component * 8)) & 0x1F) as usize;
             let slot = (register, component);
             match semantic {
@@ -641,14 +551,7 @@ fn read_output_map(registers: &[u32]) -> OutputMap {
     map
 }
 
-/// runs the vertex shader over one vertex's inputs and returns the
-/// attributes it outputs, packed as the rest of the pipeline sees them.
-/// a stage's output attributes are the output registers its mask enables, in
-/// order, attribute 2 is the third enabled register, which is not necessarily
-/// o2.
 fn pack_outputs(outputs: &[Vec4; shader::OUTPUT_REGISTERS], mask: u32) -> [Vec4; 16] {
-    // a mask of zero is a stage nobody configured, take the registers as
-    // they are rather than dropping everything.
     if mask & 0xFFFF == 0 {
         return *outputs;
     }
@@ -660,39 +563,23 @@ fn pack_outputs(outputs: &[Vec4; shader::OUTPUT_REGISTERS], mask: u32) -> [Vec4;
     packed
 }
 
-/// how many values a vertex has.
 const VALUES: usize = 22;
 
-/// where each of a vertex's values comes from in a stage's output
-/// registers, worked out once a draw from the output map and the stage's
-/// output mask: what packing the outputs and picking the varyings out of
-/// them gives, without packing every vertex.
 #[derive(Clone, Copy)]
 struct VertexPlan {
-    /// the output register times four plus the component, or PLAN_ZERO or
-    /// PLAN_ONE, in the order of clip, color, texcoords, quaternion, view
-    /// and set 0's w.
     from: [u8; VALUES],
 }
 
-/// a value that no output register gives.
 const PLAN_ZERO: u8 = 64;
-/// a color that no output register gives: a shader that writes no color
-/// means "use white", not "use whatever happened to be in that register",
-/// an untextured draw should come out lit rather than black, and a textured
-/// one unmodulated.
 const PLAN_ONE: u8 = 65;
 
 impl VertexPlan {
     fn new(map: &OutputMap, mask: u32) -> VertexPlan {
-        // the output register behind each attribute, as pack_outputs packs
-        // them: a mask of zero takes the registers as they are
         let mut registers = [None; shader::OUTPUT_REGISTERS];
         let enabled = (0..shader::OUTPUT_REGISTERS).filter(|register| mask & 0xFFFF == 0 || mask & (1 << register) != 0);
         for (slot, register) in enabled.enumerate() {
             registers[slot] = Some(register);
         }
-        // an attribute past the enabled registers is packed as zero
         let read = |(attribute, component): (usize, usize)| registers[attribute].map_or(PLAN_ZERO, |register| (register * 4 + component) as u8);
         let or = |slot: Option<(usize, usize)>, missing: u8| slot.map_or(missing, read);
         let mut from = [PLAN_ZERO; VALUES];
@@ -709,12 +596,10 @@ impl VertexPlan {
         for (i, &slot) in map.view.iter().enumerate() {
             from[18 + i] = or(slot, PLAN_ZERO);
         }
-        // a w no register gives divides nothing
         from[21] = or(map.texcoord0_w, PLAN_ONE);
         VertexPlan { from }
     }
 
-    /// picks the rasterizer's varyings out of a vertex's output registers.
     fn vertex(&self, outputs: &[Vec4; shader::OUTPUT_REGISTERS]) -> Vertex {
         let outputs = outputs.as_flattened();
         Vertex::new(self.from.map(|from| match from {
@@ -724,27 +609,24 @@ impl VertexPlan {
         }))
     }
 
-    /// the same for a quad of vertices.
-    fn quad(&self, outputs: &shader::Rows) -> Quad {
-        let outputs = outputs.as_flattened();
-        self.from.map(|from| match from {
-            PLAN_ZERO => [0.0; shader::QUAD],
-            PLAN_ONE => [1.0; shader::QUAD],
-            from => outputs[from as usize],
-        })
+    #[inline(always)]
+    fn quad(&self, outputs: &shader::Rows, quad: &mut Quad) {
+        const MISSING: [[f32; shader::QUAD]; 2] = [[0.0; shader::QUAD], [1.0; shader::QUAD]];
+        let outputs: &[[f32; shader::QUAD]; PLAN_ZERO as usize] = outputs.as_flattened().try_into().expect("four rows a register");
+        for (row, from) in quad.iter_mut().zip(self.from) {
+            let from = from as usize;
+            let written = &outputs[from % outputs.len()];
+            let missing = &MISSING[from % MISSING.len()];
+            *row = *if from < outputs.len() { written } else { missing };
+        }
     }
 }
 
-/// four vertices, each of their values in a row, the way the shader leaves
-/// them.
 type Quad = [[f32; shader::QUAD]; VALUES];
 
-/// a draw's vertices through the shaders.
 #[derive(Default)]
 struct Shaded {
     quads: Vec<Quad>,
-    /// the vertices there are, the last quad's lanes past them being
-    /// anything.
     count: usize,
 }
 
@@ -773,11 +655,9 @@ impl FromIterator<Vertex> for Shaded {
     }
 }
 
-/// where a draw's vertices come from.
 #[derive(Clone, Copy)]
 enum Source<'a> {
     Inputs(&'a [[Vec4; shader::INPUT_REGISTERS]]),
-    /// the vertices named, out of a draw's arrays.
     Arrays(&'a Arrays, &'a [u32]),
 }
 
@@ -789,7 +669,6 @@ impl Source<'_> {
         }
     }
 
-    /// what every vertex's inputs hold before load.
     fn start(&self) -> &[Vec4; shader::INPUT_REGISTERS] {
         match self {
             Source::Inputs(_) => &[shader::ZERO; shader::INPUT_REGISTERS],
@@ -797,8 +676,6 @@ impl Source<'_> {
         }
     }
 
-    /// the registers read of the quad of vertices from first on, as
-    /// run_quads wants them.
     #[inline]
     fn load(&self, first: usize, read: u16, rows: &mut shader::Rows) {
         let (arrays, vertices) = match self {
@@ -808,15 +685,16 @@ impl Source<'_> {
         let vertices: [u32; shader::QUAD] = std::array::from_fn(|lane| vertices[(first + lane).min(vertices.len() - 1)]);
         for (loader, bytes) in arrays.plan.loaders.iter().zip(&arrays.arrays) {
             let at = vertices.map(|vertex| ((vertex - arrays.low) * loader.stride) as usize);
-            for field in loader.fields.iter().filter(|field| read & 1 << field.register != 0) {
-                let [a, b, c, d] = at;
-                let offset = field.offset as usize;
-                field_rows(bytes, [a + offset, b + offset, c + offset, d + offset], field.ty, field.count, &mut rows[field.register]);
+            let last = at[0].max(at[1]).max(at[2]).max(at[3]);
+            if last + loader.reach > bytes.len() {
+                loader.last_rows(bytes, at, read, rows);
+                continue;
             }
+            // SAFETY: `reach` covers FIELD_READ bytes from every field's offset, and `last` is the furthest vertex.
+            loader.rows(|at| unsafe { bytes.as_ptr().add(at).cast::<[u8; FIELD_READ]>().read() }, at, read, rows);
         }
     }
 
-    /// each vertex's inputs on their own.
     fn inputs(&self) -> std::borrow::Cow<'_, [[Vec4; shader::INPUT_REGISTERS]]> {
         match self {
             Source::Inputs(inputs) => (*inputs).into(),
@@ -829,13 +707,6 @@ impl Source<'_> {
     }
 }
 
-/// takes shader inputs through the vertex shader, over threads when there
-/// are enough of them, and the geometry shader when one is enabled,
-/// producing the vertices the rasterizer assembles. order says which input
-/// each vertex comes from when an index buffer repeats them, and comes back
-/// to say which of the vertices made each one is, none for the geometry
-/// shader's, which come in order. split is how many vertices are enough.
-/// the vertices go into shaded, over what it had.
 fn process_vertices<'a>(
     registers: &[u32],
     vertex_shader: &ShaderUnit,
@@ -860,8 +731,6 @@ fn process_vertices<'a>(
     }
     let map = read_output_map(registers);
     if registers[REG_GEOSTAGE_CONFIG] & 0x3 == 2 {
-        // the results in draw order, which repeats vertices an index buffer
-        // names more than once
         let outputs = shade(registers, vertex_shader, &source.inputs(), split);
         let outputs: Box<dyn Iterator<Item = [Vec4; 16]>> = match order {
             Some(order) => Box::new(order.iter().map(|&i| outputs[i as usize])),
@@ -870,10 +739,13 @@ fn process_vertices<'a>(
         *shaded = geometry_stage(registers, geometry_shader, &map, outputs, split).into_iter().collect();
         return None;
     }
-    // each vertex made once, by the threads that shade it
     let plan = VertexPlan::new(&map, registers[REG_VS_OUTPUT_MASK]);
     shaded.count = source.len();
-    shaded.quads.resize(shaded.count.div_ceil(shader::QUAD), [[0.0; shader::QUAD]; VALUES]);
+    let count = shaded.count.div_ceil(shader::QUAD);
+    if shaded.quads.len() < count {
+        shaded.quads = vec![[[0.0; shader::QUAD]; VALUES]; count.next_power_of_two()];
+    }
+    let quads = &mut shaded.quads[..count];
     let shade = |from: usize, quads: &mut [Quad]| {
         let count = (quads.len() * shader::QUAD).min(source.len() - from);
         shader::run_quads(
@@ -881,39 +753,33 @@ fn process_vertices<'a>(
             source.start(),
             count,
             |first, read, rows| source.load(from + first, read, rows),
-            |first, _, rows| quads[first / shader::QUAD] = plan.quad(rows),
+            |first, _, rows| plan.quad(rows, &mut quads[first / shader::QUAD]),
         );
     };
     if shaded.count < split {
-        shade(0, &mut shaded.quads);
+        shade(0, quads);
     } else {
         let chunk = parallel_chunk(shaded.count);
-        shaded.quads.par_chunks_mut(chunk / shader::QUAD).enumerate().for_each(|(i, quads)| shade(i * chunk, quads));
+        quads.par_chunks_mut(chunk / shader::QUAD).enumerate().for_each(|(i, quads)| shade(i * chunk, quads));
     }
     order
 }
 
-/// a draw's vertices, as shader inputs or already through the shaders.
 #[derive(Clone, Copy)]
 enum Vertices<'a> {
     Unshaded {
         vertex_shader: &'a ShaderUnit,
         geometry_shader: &'a ShaderUnit,
         inputs: &'a [[Vec4; shader::INPUT_REGISTERS]],
-        /// which input each vertex is, when an index buffer repeats them.
         order: Option<&'a [u32]>,
     },
-    /// vertex arrays for the GPU to decode and shade.
     #[cfg(feature = "vulkan")]
     Raw {
         vertex_shader: &'a ShaderUnit,
         raw: &'a hardware::RawInputs,
-        /// each vertex of the draw, counted from the first of the arrays.
         order: hardware::RawOrder<'a>,
     },
     Shaded(&'a Shaded),
-    /// through the shaders and placed on the screen by another thread, see
-    /// hand_out.
     Prepared(&'a Lent),
 }
 
@@ -929,76 +795,77 @@ impl Vertices<'_> {
     }
 }
 
-/// a draw's vertices through the shaders, then clipped, culled and placed
-/// on the screen as the GPU or the software fill takes them.
 #[derive(Default)]
 struct Prepared {
     shaded: Shaded,
-    /// which of the shaded vertices each vertex of the draw is, when it is
-    /// ordered, they come in order otherwise.
     order: Vec<u32>,
+    named: Option<Arc<Named>>,
     ordered: bool,
-    /// the vertices drawn, once each, by their number in the arrays.
     vertices: Vec<u32>,
     placement: Placement,
-    /// where place puts each vertex and what it clips with.
     placing: Placing,
 }
 
 impl Prepared {
     fn order(&self) -> Option<&[u32]> {
-        self.ordered.then_some(&self.order[..])
+        self.ordered.then(|| self.named.as_ref().map_or(&self.order[..], |named| &named.names().1))
     }
 
-    /// about how many bytes its buffers are.
     fn size(&self) -> usize {
         let vertices = self.shaded.quads.capacity() * size_of::<Quad>() + self.placement.placed.capacity() * size_of::<Screen>();
         vertices + (self.order.capacity() + self.vertices.capacity() + self.placement.indices.capacity()) * 4 + self.placing.slots.capacity() * size_of::<Slot>()
     }
 }
 
-/// buffers of draws that are done, for the next draws to fill. one thread
-/// fills them and another lets go of them, so no thread could keep its own,
-/// and allocating them each time costs more than some of the work.
 struct Spare<T> {
-    /// the buffers and the bytes they take.
-    kept: Mutex<(Vec<T>, usize)>,
-    /// the most bytes kept.
+    kept: Mutex<([Vec<T>; SIZES], usize)>,
     most: usize,
     size: fn(&T) -> usize,
+    holds: fn(&T) -> usize,
 }
 
+const SIZES: usize = 18;
+
 impl<T: Default> Spare<T> {
-    const fn new(most: usize, size: fn(&T) -> usize) -> Spare<T> {
-        Spare { kept: Mutex::new((Vec::new(), 0)), most, size }
+    const fn new(most: usize, size: fn(&T) -> usize, holds: fn(&T) -> usize) -> Spare<T> {
+        Spare { kept: Mutex::new(([const { Vec::new() }; SIZES], 0)), most, size, holds }
     }
 
-    fn take(&self) -> T {
+    fn take(&self, count: usize) -> T {
+        let least = (count.next_power_of_two().ilog2() as usize).min(SIZES - 1);
         let mut kept = self.kept.lock().unwrap();
-        let buffers = kept.0.pop().unwrap_or_default();
-        kept.1 -= (self.size)(&buffers);
+        let (kept, total) = &mut *kept;
+        let (smaller, enough) = kept.split_at_mut(least);
+        let buffers = enough.iter_mut().chain(smaller.iter_mut().rev()).find_map(Vec::pop).unwrap_or_default();
+        *total -= (self.size)(&buffers);
         buffers
     }
 
     fn give(&self, buffers: T) {
         let size = (self.size)(&buffers);
+        let Some(most) = (self.holds)(&buffers).checked_ilog2() else { return };
         let mut kept = self.kept.lock().unwrap();
         if kept.1 + size <= self.most {
             kept.1 += size;
-            kept.0.push(buffers);
+            kept.0[(most as usize).min(SIZES - 1)].push(buffers);
         }
     }
 }
 
-/// what about 130,000 vertices take, prepared and as their arrays' bytes.
-static SPARE: Spare<Prepared> = Spare::new(24 << 20, Prepared::size);
-static COPIES: Spare<Vec<Vec<u8>>> = Spare::new(8 << 20, |arrays| arrays.iter().map(Vec::capacity).sum());
+fn make_room<T>(buffer: &mut Vec<T>, count: usize) {
+    if buffer.capacity() < count {
+        *buffer = Vec::with_capacity(count.next_power_of_two());
+    }
+}
 
-/// a draw's vertices in buffers that go back to the spare ones.
+static SPARE: Spare<Prepared> = Spare::new(24 << 20, Prepared::size, |prepared| prepared.shaded.quads.len() * shader::QUAD);
+static COPIES: Spare<Vec<Vec<u8>>> = Spare::new(8 << 20, |arrays| arrays.iter().map(Vec::capacity).sum(), |arrays| arrays.iter().map(Vec::capacity).max().unwrap_or(0));
+
 struct Lent(Prepared);
 
 impl Drop for Lent {
     fn drop(&mut self) {
+        self.0.named = None;
         SPARE.give(std::mem::take(&mut self.0));
     }
 }
@@ -1017,43 +884,29 @@ impl std::ops::DerefMut for Lent {
     }
 }
 
-/// the triangles of a draw on the screen. each vertex inside the volume
-/// lands once however many triangles share it, the triangles index those,
-/// and what clipping makes goes after them.
 #[derive(Default)]
 struct Placement {
     placed: Vec<Screen>,
     indices: Vec<u32>,
-    /// the triangles before clipping and culling.
     triangles: usize,
     clipped_away: u32,
     culled: u32,
 }
 
-/// what a draw's vertex work reads besides the vertices, as the walk ahead
-/// of a command list saw it at the draw: what another thread shades with,
-/// and what the real walk checks it reached the draw with.
 struct Seen {
     registers: Box<[u32]>,
     vertex_shader: ShaderUnit,
-    /// none while the geometry stage is off.
     geometry_shader: Option<ShaderUnit>,
     fixed_attributes: [Vec4; 16],
     view: Option<View>,
 }
 
-/// a draw's vertex work, handed to another thread by the walk ahead of a
-/// command list, see Gpu::scout.
 pub struct Handed {
     seen: Arc<Seen>,
-    /// memory's count of writes when the walk read the vertices.
     writes: Option<u64>,
     job: Arc<Job>,
 }
 
-/// a draw's vertex work, which whichever thread gets to it first does: a
-/// thread of the pool, or the real walk when it reaches the draw before
-/// any did, which costs less than waiting for one to start.
 struct Job {
     state: Mutex<Work>,
     done: Condvar,
@@ -1062,14 +915,11 @@ struct Job {
 enum Work {
     Waiting(Fetched),
     Running,
-    /// none for a draw with no viewport to place it in.
     Done(Option<Lent>),
-    /// taken, or not wanted any more.
     Gone,
 }
 
 impl Job {
-    /// does the work, unless another thread took it, and says whether it did.
     fn run(&self, seen: &Seen) -> bool {
         let mut state = self.state.lock().unwrap();
         if !matches!(*state, Work::Waiting(_)) {
@@ -1087,33 +937,19 @@ impl Job {
 }
 
 impl Handed {
-    /// a draw's vertex work, for the pool once start tells it.
     fn new(seen: Arc<Seen>, writes: Option<u64>, fetched: Fetched) -> Handed {
         let job = Arc::new(Job { state: Mutex::new(Work::Waiting(fetched)), done: Condvar::new() });
         Handed { seen, writes, job }
     }
 
-    /// sets the pool's threads on the work of a command list's draws, each
-    /// from the first draw on, past those another thread took. told once a
-    /// list, and not through rayon::spawn: its queue has the pool's threads
-    /// spin for a job that is only half put in, which kept the core from
-    /// the thread putting it in, for 20 to 45 ms. a broadcast goes to each
-    /// thread's own queue, which nothing waits on.
     pub(crate) fn start(ahead: &VecDeque<Option<Handed>>) {
         let jobs: Vec<_> = ahead.iter().flatten().map(|handed| (handed.seen.clone(), handed.job.clone())).collect();
-        // the real walk gets to a lone draw before a thread wakes
         if jobs.len() > 1 {
             rayon::spawn_broadcast(move |_| jobs.iter().for_each(|(seen, job)| _ = job.run(seen)));
         }
     }
 
-    /// the work done, here if no thread started on it yet. while another
-    /// thread is at it, this one does what still waits of the draws ahead
-    /// rather than sleep. none when the draw has no viewport, or the thread
-    /// doing it died.
     fn take(self, ahead: &VecDeque<Option<Handed>>) -> Option<Option<Lent>> {
-        // once started on, a draw's work never waits again, so one pass
-        // over them finds all there is
         let mut ahead = ahead.iter().flatten();
         let mut state = self.job.state.lock().unwrap();
         loop {
@@ -1139,7 +975,6 @@ impl Handed {
 }
 
 impl Drop for Handed {
-    /// work no draw took is left undone.
     fn drop(&mut self) {
         if let Ok(mut state) = self.job.state.lock() {
             if matches!(*state, Work::Waiting(_)) {
@@ -1150,9 +985,6 @@ impl Drop for Handed {
 }
 
 impl Handed {
-    /// whether the walk ahead saw this draw as it is: the same registers,
-    /// shaders and fixed attributes, and memory unwritten since it read the
-    /// vertices.
     fn holds(
         &self,
         registers: &[u32],
@@ -1171,13 +1003,10 @@ impl Handed {
     }
 }
 
-/// whether two runs of vectors hold the same bits, NaNs included.
 pub(crate) fn same_bits(a: &[Vec4], b: &[Vec4]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits))
 }
 
-/// whether draws hand their vertex work to other threads, see Gpu::scout,
-/// unless ZAKURO_SHADE_AHEAD is 0 or the renderer options turn it off.
 #[cfg(feature = "vulkan")]
 fn shading_ahead() -> bool {
     if let Some(options) = crate::backend::renderer_options() {
@@ -1187,10 +1016,6 @@ fn shading_ahead() -> bool {
     *ENABLED.get_or_init(|| std::env::var("ZAKURO_SHADE_AHEAD").map_or(true, |value| value != "0"))
 }
 
-/// the walk ahead of a command list's half of draw: what draw reads of
-/// memory first, the index buffer and the vertices it names, handed with
-/// the state shading takes to another thread, which shades, clips and
-/// places them for the real walk's draw. none for a draw with no vertices.
 pub(crate) fn hand_out<M: GpuMemory>(
     registers: &[u32],
     vertex_shader: &ShaderUnit,
@@ -1208,26 +1033,19 @@ pub(crate) fn hand_out<M: GpuMemory>(
     let scratch = resources.scratch.get_or_insert_with(Box::default);
     read_indices(registers, memory, scratch, indexed);
     let plan = scratch.plans.update(registers, fixed_attributes);
-    // the vertices the draw names, from the first to the last
-    let short = registers[REG_INDEX_ARRAY] & 0x8000_0000 != 0;
-    let range = match (indexed, short) {
-        (false, _) => {
+    let named = indexed.then(|| scratch.named.get(registers, &scratch.bytes));
+    let range = named.as_ref().map_or_else(
+        || {
             let first = registers[REG_VERTEX_OFFSET];
             (first, first + vertex_count - 1)
-        }
-        (true, true) => {
-            let halves = scratch.bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b) as u32);
-            halves.fold((u32::MAX, 0), |(low, high), index| (low.min(index), high.max(index)))
-        }
-        (true, false) => scratch.bytes.iter().fold((u32::MAX, 0), |(low, high), &index| (low.min(index as u32), high.max(index as u32))),
-    };
-    // the bytes the thread decodes the vertices from, or the vertices
-    // decoded here where the arrays do not sit together in memory
+        },
+        |named| named.range,
+    );
     let attribute_base = loc_register(registers, REG_ATTRIBUTE_BASE);
     let fetched = match plan.copy(memory, attribute_base, range, vertex_count) {
         Some(arrays) => Fetched::Arrays(Box::new(Arrays {
             plan: plan.clone(),
-            indices: indexed.then(|| (scratch.bytes.clone(), short)),
+            indices: named,
             first: registers[REG_VERTEX_OFFSET],
             count: vertex_count,
             low: range.0,
@@ -1248,82 +1066,117 @@ pub(crate) fn hand_out<M: GpuMemory>(
     Some(Handed::new(seen, writes, fetched))
 }
 
-/// what the walk ahead read of a draw's vertices: the shader inputs of
-/// each vertex it names, once each, and which one each vertex of the draw
-/// is when it is indexed, or what the thread doing the work decodes them
-/// from.
 enum Fetched {
     Inputs(Vec<[Vec4; shader::INPUT_REGISTERS]>, Option<Vec<u32>>),
     Arrays(Box<Arrays>),
 }
 
-/// a draw's index buffer and the bytes of its arrays from the first vertex
-/// it names to the last, copied, with the plan that decodes them.
 #[cfg_attr(test, derive(Clone))]
 struct Arrays {
     plan: InputPlan,
-    /// the index buffer's bytes and whether they are halfwords, none for a
-    /// draw without one, which takes count vertices from first on.
-    indices: Option<(Vec<u8>, bool)>,
+    indices: Option<Arc<Named>>,
     first: u32,
     count: u32,
-    /// the vertex each array's bytes start at.
     low: u32,
     arrays: Vec<Vec<u8>>,
 }
 
-impl Arrays {
-    /// the vertices the draw names, once each, and which of them each
-    /// vertex of the draw is when it is indexed, and whether it is.
-    fn vertices(&self, vertices: &mut Vec<u32>, order: &mut Vec<u32>) -> bool {
+struct Named {
+    bytes: Vec<u8>,
+    short: bool,
+    range: (u32, u32),
+    names: OnceLock<(Vec<u32>, Vec<u32>)>,
+}
+
+impl Named {
+    fn new(bytes: Vec<u8>, short: bool) -> Named {
+        let range = match short {
+            true => {
+                let halves = bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b) as u32);
+                halves.fold((u32::MAX, 0), |(low, high), index| (low.min(index), high.max(index)))
+            }
+            false => bytes.iter().fold((u32::MAX, 0), |(low, high), &index| (low.min(index as u32), high.max(index as u32))),
+        };
+        Named { bytes, short, range, names: OnceLock::new() }
+    }
+
+    fn names(&self) -> &(Vec<u32>, Vec<u32>) {
         thread_local! {
             static NAMES: std::cell::RefCell<Names> = std::cell::RefCell::default();
         }
-        match &self.indices {
-            Some((bytes, true)) => {
-                let indices = bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b) as u32);
-                NAMES.with_borrow_mut(|names| names.unique(indices, vertices, order));
-            }
-            Some((bytes, false)) => NAMES.with_borrow_mut(|names| names.unique(bytes.iter().map(|&b| b as u32), vertices, order)),
-            None => {
-                vertices.clear();
-                vertices.extend(self.first..self.first + self.count);
-            }
+        if let Some(names) = self.names.get() {
+            return names;
         }
-        self.indices.is_some()
+        let (mut unique, mut order) = (Vec::new(), Vec::new());
+        NAMES.with_borrow_mut(|names| match self.short {
+            true => names.unique(self.bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b) as u32), &mut unique, &mut order),
+            false => names.unique(self.bytes.iter().map(|&b| b as u32), &mut unique, &mut order),
+        });
+        _ = self.names.set((unique, order));
+        self.names.get().expect("just set, here or on another thread")
     }
 }
 
-/// the fewest vertices a draw needs for its work to go to another thread,
-/// fewer cost less to shade than to hand out. 64 and 256 timed the same
-/// in the games measured.
+const KEPT_INDEX_BYTES: usize = 1 << 20;
+
+#[derive(Default)]
+struct KeptNames {
+    kept: HashMap<(u32, u32, usize), Arc<Named>>,
+    size: usize,
+}
+
+impl KeptNames {
+    fn get(&mut self, registers: &[u32], bytes: &[u8]) -> Arc<Named> {
+        let index_array = registers[REG_INDEX_ARRAY];
+        let key = (registers[REG_ATTRIBUTE_BASE], index_array, bytes.len());
+        if let Some(named) = self.kept.get(&key).filter(|named| named.bytes == bytes) {
+            return named.clone();
+        }
+        if self.size + bytes.len() > KEPT_INDEX_BYTES {
+            self.kept.clear();
+            self.size = 0;
+        }
+        let named = Arc::new(Named::new(bytes.to_vec(), index_array & 0x8000_0000 != 0));
+        if self.kept.insert(key, named.clone()).is_none() {
+            self.size += bytes.len();
+        }
+        named
+    }
+}
+
 const HAND_OUT_FROM: u32 = 64;
 
-/// a draw's vertex work, on whichever thread does it: the vertices through
-/// the shaders, then placed on the screen.
 fn prepare(seen: &Seen, fetched: Fetched) -> Option<Lent> {
     static OFF: std::sync::OnceLock<ShaderUnit> = std::sync::OnceLock::new();
     let registers = &seen.registers[..];
     let viewport = viewport(registers)?;
     let geometry_shader = seen.geometry_shader.as_ref().unwrap_or_else(|| OFF.get_or_init(ShaderUnit::new));
-    let mut lent = Lent(SPARE.take());
-    let Prepared { shaded, order, ordered, vertices, placement, placing } = &mut *lent;
-    let source = match &fetched {
-        Fetched::Inputs(inputs, named) => {
-            order.clear();
-            order.extend(named.iter().flatten());
-            *ordered = named.is_some();
-            Source::Inputs(inputs)
-        }
-        Fetched::Arrays(arrays) => {
-            *ordered = arrays.vertices(vertices, order);
-            Source::Arrays(arrays, vertices)
-        }
+    let count = match &fetched {
+        Fetched::Inputs(inputs, _) => inputs.len(),
+        Fetched::Arrays(arrays) => arrays.indices.as_ref().map_or(arrays.count as usize, |named| named.names().0.len()),
     };
-    let given = ordered.then_some(&order[..]);
+    let mut lent = Lent(SPARE.take(count));
+    let Prepared { shaded, order, named, ordered, vertices, placement, placing } = &mut *lent;
+    let (source, given) = match &fetched {
+        Fetched::Inputs(inputs, given) => {
+            order.clear();
+            order.extend(given.iter().flatten());
+            (Source::Inputs(inputs), given.is_some().then_some(&order[..]))
+        }
+        Fetched::Arrays(arrays) => match &arrays.indices {
+            Some(indices) => {
+                let (vertices, order) = named.insert(indices.clone()).names();
+                (Source::Arrays(arrays, vertices), Some(&order[..]))
+            }
+            None => {
+                vertices.clear();
+                vertices.extend(arrays.first..arrays.first + arrays.count);
+                (Source::Arrays(arrays, vertices), None)
+            }
+        },
+    };
     let given = process_vertices(registers, &seen.vertex_shader, geometry_shader, source, given, HANDED_SPLIT, shaded);
     place(registers, shaded, given, viewport, seen.view, placement, placing);
-    // the geometry shader's vertices come in order
     *ordered = given.is_some();
     if let Fetched::Arrays(arrays) = fetched {
         COPIES.give(arrays.arrays);
@@ -1331,20 +1184,12 @@ fn prepare(seen: &Seen, fetched: Fetched) -> Option<Lent> {
     Some(lent)
 }
 
-/// how much narrower than itself the top screen's 3D is drawn, as f32 bits,
-/// see set_wide.
 static NARROW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
 
-/// how much smaller than itself the top screen's 3D is drawn both ways, as
-/// f32 bits, see set_field_of_view.
 static ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
 
 static LATE_SCREENS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// screens a presenter can't take from the renderer's images, a second
-/// display on a device of its own, are shown from the native copy a display
-/// transfer left, one picture late, instead of writing the buffer back and
-/// waiting for the GPU. off, they show the newest picture and wait for it.
 pub fn set_late_screens(on: bool) {
     LATE_SCREENS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1353,27 +1198,15 @@ pub(crate) fn late_screens() -> bool {
     LATE_SCREENS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// the top screen shows this wide, 400 being the console's shape, and games'
-/// 3D is drawn as much narrower, so that it comes out in shape and shows more
-/// to the sides. what games leave out at the sides of the console's screen
-/// can be missing there. after Pocket Native's widescreen (MIT).
 pub fn set_wide(top_width: f32) {
     let narrow = if top_width.is_finite() && top_width > 400.0 { 400.0 / top_width } else { 1.0 };
     NARROW.store(narrow.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// the top screen's 3D shows this much of the scene each way, in percent of
-/// the game's own view, 100 leaving it alone. games choose what to draw by
-/// their own view, so above 100 objects can be missing at the edges, a sky
-/// or a ground can end, and what a game draws over a place in its scene in
-/// 2D or as a texture of the screen stays where the game's view had it.
 pub fn set_field_of_view(percent: i32) {
     ZOOM.store((100.0 / percent.clamp(80, 130) as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// darkens corners and contacts of the top screen's 3D with that many samples
-/// a pixel, 0 for off, and a strength in percent, on the renderers made
-/// after, see hardware::occlusion.
 pub fn set_ambient_occlusion(samples: u32, strength: u32) {
     #[cfg(feature = "vulkan")]
     hardware::occlusion::set_ambient_occlusion(samples, strength);
@@ -1381,8 +1214,6 @@ pub fn set_ambient_occlusion(samples: u32, strength: u32) {
     let _ = (samples, strength);
 }
 
-/// what set_wide and set_field_of_view make of the game's view, (1, 1)
-/// leaving it alone.
 pub type View = (f32, f32);
 
 pub fn view() -> View {
@@ -1390,11 +1221,6 @@ pub fn view() -> View {
     (read(&NARROW), read(&ZOOM))
 }
 
-/// what clip x and y of a draw's vertices in perspective, w not 1, are
-/// multiplied by: in a viewport the top screen's shape, at its size or twice
-/// it one way, as games drawing for smoother edges have it, and testing
-/// depth, the scenery, where fades and bars over it don't and keep to the
-/// screen's edges.
 fn narrows(registers: &[u32], viewport: (f32, f32, f32, f32), kept: Option<View>) -> Option<(f32, f32)> {
     let (narrow, zoom) = kept.unwrap_or_else(view);
     narrows_by(narrow, zoom, registers, viewport)
@@ -1406,7 +1232,6 @@ fn narrows_by(narrow: f32, zoom: f32, registers: &[u32], (_, _, width, height): 
         return None;
     }
     let shaped = |long: f32, short: f32| [(1.0, 1.0), (2.0, 1.0), (1.0, 2.0)].iter().any(|(l, s)| (long / l * 3.0 - short / s * 5.0).abs() < 1.0);
-    // the screen is held on its side
     match (shaped(height, width), shaped(width, height)) {
         (true, _) => Some((zoom, narrow * zoom)),
         (_, true) => Some((narrow * zoom, zoom)),
@@ -1414,16 +1239,10 @@ fn narrows_by(narrow: f32, zoom: f32, registers: &[u32], (_, _, width, height): 
     }
 }
 
-/// the viewport's left, bottom, width and height, none where it has no
-/// extent to draw in.
 fn viewport(registers: &[u32]) -> Option<(f32, f32, f32, f32)> {
-    // the offset is two signed 10-bit fields.
     let signed10 = |value: u32| (((value & 0x3FF) << 22) as i32 >> 22) as f32;
     let viewport_x = signed10(registers[REG_VIEWPORT_XY]);
     let viewport_y = signed10(registers[REG_VIEWPORT_XY] >> 16);
-    // the viewport registers hold *half* the extent, because what the hardware
-    // actually wants is the scale factor that maps clip space (-1..1) onto the
-    // target.
     let viewport_width = read_float24(registers, REG_VIEWPORT_WIDTH) * 2.0;
     let viewport_height = read_float24(registers, REG_VIEWPORT_HEIGHT) * 2.0;
     if viewport_width <= 0.0 || viewport_height <= 0.0 {
@@ -1432,20 +1251,14 @@ fn viewport(registers: &[u32]) -> Option<(f32, f32, f32, f32)> {
     Some((viewport_x, viewport_y, viewport_width, viewport_height))
 }
 
-/// the buffers place works with, kept from one draw to the next.
 #[derive(Default)]
 struct Placing {
-    /// where each vertex is among those placed, OUTSIDE for one that is
-    /// not, and its x and y, in one place for the triangles.
     slots: Vec<Slot>,
     polygon: Vec<Vertex>,
     spare: Vec<Vertex>,
     screen: Vec<Screen>,
 }
 
-/// a draw's shaded vertices assembled into triangles and placed on the
-/// screen, clipped to the volume and culled, into placement, over what it
-/// had.
 fn place(
     registers: &[u32],
     shaded: &Shaded,
@@ -1458,8 +1271,6 @@ fn place(
     let Placement { placed, indices, .. } = placement;
     let Placing { slots, polygon, spare, screen } = placing;
     let narrow = narrows(registers, viewport, kept);
-    // on a buffer upside down the window's rows run from its top, and the
-    // triangles that turns over cull as they would the right way up
     let flip = upside_down(registers).then(|| buffer_size(registers, viewport).1 as f32);
     let to_window = |vertex: &Vertex| {
         to_screen(vertex, viewport).map(|screen| match flip {
@@ -1470,41 +1281,39 @@ fn place(
 
     placed.clear();
     slots.clear();
-    placed.reserve(shaded.count);
-    slots.reserve(shaded.count);
-    let mut screens = [Screen::default(); shader::QUAD];
-    for (i, quad) in shaded.quads.iter().enumerate() {
-        let inside = place_quad(quad, narrow, viewport, flip, &mut screens);
+    make_room(placed, shaded.count + shader::QUAD);
+    make_room(slots, shaded.count + shader::QUAD);
+    for (i, quad) in shaded.quads[..shaded.count.div_ceil(shader::QUAD)].iter().enumerate() {
+        let first = placed.len();
+        let screens = placed.spare_capacity_mut().first_chunk_mut().expect("room for a quad more");
+        let (inside, x, y) = place_quad(quad, narrow, viewport, flip, screens);
         let there = shaded.count - i * shader::QUAD;
-        let first = placed.len() as u32;
         if inside == 0b1111 && there >= shader::QUAD {
-            placed.extend_from_slice(&screens);
-            slots.extend_from_slice(&[0, 1, 2, 3].map(|lane| (first + lane, screens[lane as usize].x, screens[lane as usize].y)));
+            slots.extend_from_slice(&[0, 1, 2, 3].map(|lane| ((first + lane) as u32, x[lane], y[lane])));
+            // SAFETY: a quad with a vertex inside is written whole.
+            unsafe { placed.set_len(first + shader::QUAD) };
             continue;
         }
-        for (lane, screen) in screens.iter().enumerate().take(there) {
+        let mut kept = 0;
+        for lane in 0..there.min(shader::QUAD) {
             if inside & 1 << lane == 0 {
                 slots.push((OUTSIDE, 0.0, 0.0));
                 continue;
             }
-            slots.push((placed.len() as u32, screen.x, screen.y));
-            placed.push(*screen);
+            slots.push(((first + kept) as u32, x[lane], y[lane]));
+            screens[kept] = screens[lane];
+            kept += 1;
         }
+        // SAFETY: a quad with a vertex inside is written whole.
+        unsafe { placed.set_len(first + kept) };
     }
 
-    // GPUREG_PRIMITIVE_CONFIG bits [9:8], 0 = triangle list, 1 = strip,
-    // 2 = fan, 3 = whatever the geometry shader emitted, which is a list.
     let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 0x3;
-    // GPUREG_FACECULLING_CONFIG, 0 keeps everything, 1 keeps triangles
-    // wound clockwise and 2 counter-clockwise, as seen with y pointing up.
     let cull_mode = registers[REG_FACE_CULLING] & 0x3;
-    // which way the triangles left out are wound on the window
     let cull = (cull_mode != 0).then_some((cull_mode == 1) != flip.is_some());
     let count = order.map_or(shaded.count, <[u32]>::len);
     let triangles = if topology == 1 || topology == 2 { count.saturating_sub(2) } else { count / 3 };
     let mut clipped_away = 0u32;
-    // a triangle with a vertex outside, clipped, its triangles' indices
-    // going after the first written of indices, and how many there are then
     let mut clip = |corners: [u32; 3], indices: &mut Vec<u32>, mut written: usize| {
         let corners = corners.map(|i| {
             let mut vertex = shaded.vertex(i as usize);
@@ -1527,7 +1336,6 @@ fn place(
         }
         let first = placed.len() as u32;
         placed.extend_from_slice(screen);
-        // what more triangles than the one take room for
         indices.resize(indices.len() + (screen.len() - 3) * 3, 0);
         for i in 1..screen.len() as u32 - 1 {
             indices[written..written + 3].copy_from_slice(&[first, first + i, first + i + 1]);
@@ -1535,7 +1343,6 @@ fn place(
         }
         written
     };
-    // the vertices of a triangle, as assemble puts them
     let strip = |t: usize| [t + t % 2, t + 1 - t % 2, t + 2];
     let fan = |t: usize| [0, t + 1, t + 2];
     let list = |t: usize| [t * 3, t * 3 + 1, t * 3 + 2];
@@ -1551,21 +1358,15 @@ fn place(
     (placement.triangles, placement.clipped_away, placement.culled) = (triangles, clipped_away, culled);
 }
 
-/// what a vertex outside the volume has for its place among those placed.
 const OUTSIDE: u32 = u32::MAX;
 
-/// where a vertex is among those placed, and its x and y on the screen.
 type Slot = (u32, f32, f32);
 
-/// whether a triangle is wound counter-clockwise as seen with y pointing up.
 #[inline(always)]
 fn counter_clockwise(p: Slot, q: Slot, r: Slot) -> bool {
     (q.1 - p.1) * (r.2 - p.2) - (q.2 - p.2) * (r.1 - p.1) > 0.0
 }
 
-/// the indices of a draw's triangles into indices, but for those wound the
-/// way cull says, the ones with a vertex outside through clip, and how many
-/// of the triangles there is anything of.
 #[inline(always)]
 fn face(
     triangles: usize,
@@ -1575,11 +1376,10 @@ fn face(
     indices: &mut Vec<u32>,
     clip: &mut dyn FnMut([u32; 3], &mut Vec<u32>, usize) -> usize,
 ) -> usize {
-    // room for every triangle still to come, past the ones written
+    make_room(indices, triangles * 3);
     indices.resize(triangles * 3, 0);
     let (mut next, mut written, mut drawn) = (0, 0, 0);
     while next < triangles {
-        // those up to the next with a vertex outside
         let first = written;
         let out = &mut indices[..];
         while next < triangles {
@@ -1587,8 +1387,6 @@ fn face(
             if a.0.max(b.0).max(c.0) == OUTSIDE {
                 break;
             }
-            // written either way and kept or not, a processor has a hard
-            // time guessing which way a triangle faces
             out[written..written + 3].copy_from_slice(&[a.0, b.0, c.0]);
             written += if cull == Some(counter_clockwise(a, b, c)) { 0 } else { 3 };
             next += 1;
@@ -1605,17 +1403,14 @@ fn face(
     drawn
 }
 
-/// puts a quad on the screen, as to_screen puts each of its vertices there,
-/// and gives a bit for each inside the volume, see inside. the others are
-/// anything.
 #[inline]
 fn place_quad(
     quad: &Quad,
     narrow: Option<(f32, f32)>,
     viewport: (f32, f32, f32, f32),
     flip: Option<f32>,
-    screens: &mut [Screen; shader::QUAD],
-) -> u32 {
+    screens: &mut [MaybeUninit<Screen>; shader::QUAD],
+) -> (u32, [f32; shader::QUAD], [f32; shader::QUAD]) {
     let (vx, vy, vw, vh) = viewport;
     let (one, half) = (f32x4::splat(1.0), f32x4::splat(0.5));
     let mut rows = quad.map(f32x4::new);
@@ -1629,10 +1424,9 @@ fn place_quad(
     let inside = (w - f32x4::splat(1e-5)).simd_ge(zero) & z.simd_le(zero) & (z + w).simd_ge(zero);
     let inside = inside.to_bitmask();
     if inside == 0 {
-        return 0;
+        return (0, [0.0; shader::QUAD], [0.0; shader::QUAD]);
     }
     let inv_w = one / w;
-    // on a sixteenth of a pixel, halves away from zero
     let snap = |c: f32x4| f32x4::new((c * f32x4::splat(16.0)).to_array().map(f32::round)) / f32x4::splat(16.0);
     for row in &mut rows[4..] {
         *row *= inv_w;
@@ -1644,38 +1438,28 @@ fn place_quad(
     }
     rows[2] = z * inv_w;
     rows[3] = inv_w;
-    // the rows turned into vertices, four values of each at a time
     let (blocks, rest) = rows.as_chunks::<4>();
+    let mut screens = screens.each_mut().map(screen_values);
     for (i, block) in blocks.iter().enumerate() {
         for (screen, values) in screens.iter_mut().zip(f32x4::transpose(*block)) {
-            screen.values()[i * 4..i * 4 + 4].copy_from_slice(&values.to_array());
+            screen[i * 4..i * 4 + 4].write_copy_of_slice(&values.to_array());
         }
     }
     let &[a, b] = rest else { unreachable!("two values more") };
     for (screen, values) in screens.iter_mut().zip(f32x4::transpose([a, b, zero, zero])) {
-        screen.values()[VALUES - 2..].copy_from_slice(&values.to_array()[..2]);
+        screen[VALUES - 2..].write_copy_of_slice(&values.to_array()[..2]);
     }
-    inside
+    (inside, rows[0].to_array(), rows[1].to_array())
 }
 
-/// whether texture unit 0 is projected, a texture of type 3 in bits 28-30
-/// of its GPUREG_TEXUNIT0_PARAM: its u and v are divided by coordinate set
-/// 0's w, which titles cast reflections and shadows onto a surface with.
 fn projected(registers: &[u32]) -> bool {
     (registers[TEXTURE_UNIT_BASES[0] + 2] >> 28) & 7 == 3
 }
 
-/// whether the framebuffer is upside down, the window's rows running from
-/// the top of the buffer down: bit 24 of GPUREG_FRAMEBUFFER_DIMENSIONS
-/// clear. titles set it, Star Fox 64 3D clears it for some passes.
 pub(super) fn upside_down(registers: &[u32]) -> bool {
     registers[REG_FRAMEBUFFER_DIMENSIONS] & (1 << 24) == 0
 }
 
-/// the buffer's real width and height, which the tile addressing uses. it
-/// is often padded past the viewport, and tiling at the viewport's width
-/// instead reads back as the image repeating down the screen. a viewport
-/// reaching past it makes it that much larger.
 fn buffer_size(registers: &[u32], (x, y, width, height): (f32, f32, f32, f32)) -> (u32, u32) {
     let dimensions = registers[REG_FRAMEBUFFER_DIMENSIONS];
     let right = (x + width).round() as i32;
@@ -1683,15 +1467,10 @@ fn buffer_size(registers: &[u32], (x, y, width, height): (f32, f32, f32, f32)) -
     ((dimensions & 0x7FF).max(right.max(1) as u32), (((dimensions >> 12) & 0x3FF) + 1).max(top.max(1) as u32))
 }
 
-/// where the GPU's vertex shader finds each varying, per semantic
-/// component of position, color, texture coordinates 0, 1 and 2, the
-/// quaternion, the view vector and coordinate set 0's w, the output
-/// register times four plus the component, the way to_vertex reads them.
 #[cfg(feature = "vulkan")]
 fn output_semantics(registers: &[u32]) -> [u32; 24] {
     let map = read_output_map(registers);
     let mask = registers[REG_VS_OUTPUT_MASK] & 0xFFFF;
-    // the output register behind each attribute, as pack_outputs packs them
     let mut enabled = [0; shader::OUTPUT_REGISTERS];
     let mut count = 0;
     for register in (0..shader::OUTPUT_REGISTERS).filter(|r| mask == 0 || mask & (1 << r) != 0) {
@@ -1724,13 +1503,9 @@ fn output_semantics(registers: &[u32]) -> [u32; 24] {
     semantics
 }
 
-/// the output registers that place a vertex, its position, and the normal
-/// and the view the lighting takes, and those of its textures'
-/// coordinates, one bit each.
 pub(crate) fn placing_outputs(registers: &[u32]) -> (u16, u16) {
     let map = read_output_map(registers);
     let mask = registers[REG_VS_OUTPUT_MASK] & 0xFFFF;
-    // the output register behind an attribute, as pack_outputs packs them
     let register = |attribute: usize| (0..shader::OUTPUT_REGISTERS).filter(|r| mask == 0 || mask & (1 << r) != 0).nth(attribute);
     let outputs = |slots: &mut dyn Iterator<Item = (usize, usize)>| {
         slots.filter_map(|(attribute, _)| register(attribute)).fold(0, |outputs, register| outputs | 1 << register)
@@ -1740,9 +1515,6 @@ pub(crate) fn placing_outputs(registers: &[u32]) -> (u16, u16) {
     (placing, coordinates)
 }
 
-/// the semantics output_semantics worked out for the last draw, and the
-/// registers they came from, the output map and mask, which draws mostly
-/// keep.
 #[cfg(feature = "vulkan")]
 #[derive(Default)]
 struct LastSemantics {
@@ -1768,27 +1540,14 @@ impl LastSemantics {
     }
 }
 
-/// vertices a draw needs before shading them is worth splitting over
-/// threads, fewer cost more in handing them out than the threads save, on
-/// a laptop's four cores most of all.
 const PARALLEL_VERTICES: usize = 512;
-/// the same for a draw handed out. the pool has the frame's other draws to
-/// do, and a thread waiting for the rest of a split one starts on those,
-/// nested in it, which keeps the draw the walk waits for from getting done.
 const HANDED_SPLIT: usize = 8192;
-/// the fewest vertices each thread takes at a time, whole batches of the
-/// shader's.
 const PARALLEL_CHUNK: usize = 64;
 
-/// how many of count vertices split over threads go together: a few chunks
-/// a thread, handing out many small ones costs more than the threads
-/// waiting on the last.
 fn parallel_chunk(count: usize) -> usize {
     (count / (rayon::current_num_threads() * 4)).next_multiple_of(8).max(PARALLEL_CHUNK)
 }
 
-/// each vertex's outputs as pack_outputs packs them, in the inputs' order,
-/// over threads when there are split of them.
 fn shade(registers: &[u32], unit: &ShaderUnit, inputs: &[[Vec4; shader::INPUT_REGISTERS]], split: usize) -> Vec<[Vec4; 16]> {
     let mask = registers[REG_VS_OUTPUT_MASK];
     let packed = |inputs| shader::run_vertices(unit, inputs).into_iter().map(|outputs| pack_outputs(&outputs, mask));
@@ -1817,8 +1576,6 @@ fn geometry_stage(
     let per_invocation = ((registers[REG_GS_BLOCK + SHADER_INPUT_CONFIG] & 0xF) + 1) as usize;
     let output_mask = registers[REG_GS_BLOCK + SHADER_OUTPUT_MASK];
 
-    // every invocation's inputs, then all of them through the shader in
-    // batches
     let mut pending: Vec<Vec4> = Vec::with_capacity(16);
     let mut invocations = Vec::new();
     for outputs in vertex_outputs {
@@ -1829,7 +1586,6 @@ fn geometry_stage(
         invocations.push(map_inputs(registers, REG_GS_BLOCK, &pending[..per_invocation]));
         pending.clear();
     }
-    // many primitives go over threads, like many vertices do
     let emitted: Vec<Vec<_>> = if invocations.len() < split / 4 {
         shader::run_geometry_many(unit, &invocations)
     } else {
@@ -1866,10 +1622,6 @@ fn geometry_stage(
     vertices
 }
 
-/// the fixed primitive mode: each vertex's outputs go into the geometry
-/// shader's float uniforms from the one bits 16-23 name on, and the shader
-/// runs, with no inputs, once every vertex count in bits 8-11 has.
-/// Kid Icarus: Uprising draws with it.
 fn fixed_geometry(registers: &[u32], unit: &ShaderUnit, map: &OutputMap, vertex_outputs: impl Iterator<Item = [Vec4; 16]>) -> Vec<Vertex> {
     let config = registers[REG_GS_CONFIG];
     let per_vertex = ((registers[REG_VS_OUTPUT_TOTAL] & 0xF) + 1) as usize;
@@ -1896,15 +1648,11 @@ fn fixed_geometry(registers: &[u32], unit: &ShaderUnit, map: &OutputMap, vertex_
     vertices
 }
 
-/// screen-space vertex, with every varying pre-divided by w so the
-/// rasterizer only has to interpolate linearly and divide once per pixel.
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 struct Screen {
     x: f32,
     y: f32,
-    /// z/w, which is linear in screen space, the depth map turns it into
-    /// the value the depth buffer holds.
     z: f32,
     inv_w: f32,
     color_over_w: Vec4,
@@ -1914,14 +1662,11 @@ struct Screen {
     texcoord0_w_over_w: f32,
 }
 
-impl Screen {
-    /// the values in the order the fields are in.
-    #[inline(always)]
-    fn values(&mut self) -> &mut [f32; VALUES] {
-        const { assert!(size_of::<Screen>() == VALUES * size_of::<f32>()) };
-        // SAFETY: nothing but the values, laid out in order
-        unsafe { &mut *std::ptr::from_mut(self).cast() }
-    }
+#[inline(always)]
+fn screen_values(screen: &mut MaybeUninit<Screen>) -> &mut [MaybeUninit<f32>; VALUES] {
+    const { assert!(size_of::<Screen>() == VALUES * size_of::<f32>()) };
+    // SAFETY: a Screen is VALUES floats in a row, as the assertion above and `repr(C)` hold.
+    unsafe { &mut *std::ptr::from_mut(screen).cast() }
 }
 
 fn to_screen(vertex: &Vertex, viewport: (f32, f32, f32, f32)) -> Option<Screen> {
@@ -1934,9 +1679,6 @@ fn to_screen(vertex: &Vertex, viewport: (f32, f32, f32, f32)) -> Option<Screen> 
     let ndc_x = vertex.clip[0] * inv_w;
     let ndc_y = vertex.clip[1] * inv_w;
 
-    // window coordinates, y points up, from the bottom of the buffer, the
-    // way the PICA's viewport is defined. it places vertices on a sixteenth
-    // of a pixel.
     let snap = |c: f32| (c * 16.0).round() / 16.0;
     Some(Screen {
         x: snap(vx + (ndc_x * 0.5 + 0.5) * vw),
@@ -1951,19 +1693,12 @@ fn to_screen(vertex: &Vertex, viewport: (f32, f32, f32, f32)) -> Option<Screen> 
     })
 }
 
-/// signed distances to the planes of the volume the PICA draws, w
-/// positive, and -w <= z <= 0, a vertex is inside when all are >= 0.
 const CLIP_PLANES: [fn(&Vertex) -> f32; 3] = [|v| v.clip[3] - 1e-5, |v| -v.clip[2], |v| v.clip[2] + v.clip[3]];
 
-/// whether a vertex is inside the volume the PICA draws.
 fn inside(vertex: &Vertex) -> bool {
     CLIP_PLANES.iter().all(|plane| plane(vertex) >= 0.0)
 }
 
-/// a vertex with z on an end of the range the PICA draws when it misses
-/// one only by rounding. the PICA works positions out in 24-bit floats,
-/// which land on 0 and -w, singles can miss them by a little, and 2D drawn
-/// on the near or far plane, a title's video say, lost triangles to it.
 fn held_in_range(mut vertex: Vertex) -> Vertex {
     let [_, _, z, w] = vertex.clip;
     let z_over_w = z / w;
@@ -1975,9 +1710,6 @@ fn held_in_range(mut vertex: Vertex) -> Vertex {
     vertex
 }
 
-/// clips a triangle to the volume the PICA draws.
-/// clips into polygon, with spare as the second buffer: a draw reuses both
-/// for all its triangles, an allocation for each costs more than the clipping.
 fn clip_triangle(triangle: [Vertex; 3], polygon: &mut Vec<Vertex>, spare: &mut Vec<Vertex>) {
     let triangle = triangle.map(held_in_range);
     polygon.clear();
@@ -2005,8 +1737,6 @@ fn clip_triangle(triangle: [Vertex; 3], polygon: &mut Vec<Vertex>, spare: &mut V
     }
 }
 
-/// a texture that is rows of a buffer the GPU drew and still holds, which
-/// the GPU copies instead of guest memory getting the buffer back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DrawnTexture {
     pub(crate) addr: u32,
@@ -2015,54 +1745,36 @@ pub(crate) struct DrawnTexture {
     pub(crate) format: ColorFormat,
 }
 
-/// texture unit 0's configuration and backing data for one draw call.
 struct BoundTexture {
-    /// the texture decoded, row by row from the top, none when it is drawn
-    /// unless it reaches past the rows drawn. its smaller sizes follow.
     texels: Arc<[[u8; 4]]>,
     drawn: Option<DrawnTexture>,
-    /// bilinear rather than point sampling when magnifying.
     linear: bool,
     wrap_s: Wrap,
     wrap_t: Wrap,
     width: u32,
     height: u32,
     border: [f32; 4],
-    /// the texture pack's picture for it, which the host's GPU draws with
-    /// in its place once it has been read.
     replacement: Option<Arc<crate::pack::Material>>,
-    /// how many sizes the texels hold, each half the last.
     levels: u32,
     lod: Lod,
-    /// a shadow or depth map, or a cube's, rather than a picture.
     lookup: bool,
 }
 
-/// how a unit goes between a texture's sizes, from GPUREG_TEXUNITi_LOD and
-/// the filters in GPUREG_TEXUNITi_PARAM: the level of detail the rate the
-/// coordinates change across the screen gives, plus the bias, kept between
-/// the smallest and largest level the unit allows, 0 being the largest
-/// size and each step up half the last.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Lod {
-    /// in 256ths.
     bias: i16,
     min: u8,
     max: u8,
-    /// bilinear rather than point sampling when minifying.
     linear: bool,
-    /// blends the two sizes about the level rather than taking the nearer.
     between: bool,
 }
 
 impl Lod {
-    /// the unit's, for a texture of levels sizes.
     fn read(registers: &[u32], base: usize, levels: u32) -> Lod {
         let config = registers[base + 2];
         let lod = registers[base + 3];
         let max = ((lod >> 16) & 0xF).min(levels - 1);
         Lod {
-            // 13 bits with the sign, 8 of them a fraction
             bias: ((lod << 19) as i32 >> 19) as i16,
             min: ((lod >> 24) & 0xF).min(max) as u8,
             max: max as u8,
@@ -2072,16 +1784,11 @@ impl Lod {
     }
 }
 
-/// how many sizes a unit's texture has: as many as the largest level of
-/// detail GPUREG_TEXUNITi_LOD allows, each half the last, down to 8 texels
-/// a side, the tiles' size.
 fn level_count(registers: &[u32], base: usize, width: u32, height: u32) -> u32 {
     let largest = (registers[base + 3] >> 16) & 0xF;
     1 + largest.min(width.trailing_zeros().min(height.trailing_zeros()).saturating_sub(3))
 }
 
-/// one of a texture's sizes: its width and height, and where it starts in
-/// the texture's bytes and in its texels.
 #[derive(Clone, Copy, Debug)]
 struct Level {
     width: u32,
@@ -2090,8 +1797,6 @@ struct Level {
     texels: usize,
 }
 
-/// a texture's sizes, the largest first, one after the other in memory as
-/// in the decoded texels.
 fn texture_levels(format: TextureFormat, width: u32, height: u32, levels: u32) -> impl Iterator<Item = Level> {
     let bits = format.bits_per_pixel() as u64;
     (0..levels).scan((0, 0), move |(bytes, texels), level| {
@@ -2103,7 +1808,6 @@ fn texture_levels(format: TextureFormat, width: u32, height: u32, levels: u32) -
     })
 }
 
-/// how many bytes a texture's sizes take in memory.
 fn texture_bytes(format: TextureFormat, width: u32, height: u32, levels: u32) -> usize {
     let bits = format.bits_per_pixel() as u64;
     texture_levels(format, width, height, levels)
@@ -2111,54 +1815,34 @@ fn texture_bytes(format: TextureFormat, width: u32, height: u32, levels: u32) ->
         .map_or(0, |last| last.bytes + (last.width as u64 * last.height as u64 * bits).div_ceil(8) as usize)
 }
 
-/// what a draw does for frame interpolation, see crate::interpolation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Pass {
-    /// the title's draw, which also goes into the twins of the buffers it
-    /// draws into or reads, where they have any.
     #[default]
     Real,
-    /// the title's draw, which a draw of its own in between follows, its
-    /// buffers get twins before it.
     Twinned,
-    /// the draw in between, into the twins alone.
     Twin,
 }
 
-/// what draws keep from one to the next.
 #[derive(Default)]
 pub struct Resources {
     pub textures: TextureCache,
     pub light_tables: Tables,
     pub proctex_tables: crate::proctex::Tables,
     pub fog_table: crate::fog::Table,
-    /// see Gpu::set_view.
     pub(crate) view: Option<View>,
-    /// boxed, a draw takes it for itself and puts it back, which moved a
-    /// thousand bytes each way.
     scratch: Option<Box<Scratch>>,
-    /// the bytes of the last memory fill, the next one's buffer.
     pub(crate) fill: Vec<u8>,
-    /// the words of the last command list, the next one's buffer.
     pub(crate) words: Vec<u32>,
-    /// the last draw's triangles as the GPU takes them, the next one's
-    /// buffer.
     triangles: Vec<u32>,
-    /// the last draw's texture environment and lighting, which the next
-    /// mostly keeps.
     tex_env: crate::tev::LastTexEnv,
     lighting: crate::lighting::LastLighting,
-    /// where the last draw's varyings were in the output registers.
     #[cfg(feature = "vulkan")]
     semantics: LastSemantics,
-    /// the host GPU, when draws go to it rather than to the software path.
     #[cfg(feature = "vulkan")]
     pub(crate) hardware: Option<hardware::Hardware>,
 }
 
 impl Resources {
-    /// whether draws hand their vertex work to other threads, see
-    /// Gpu::scout: on the host's GPU while the CPU shades.
     pub(crate) fn hands_out(&self) -> bool {
         #[cfg(feature = "vulkan")]
         return shading_ahead() && self.hardware.as_ref().is_some_and(|hardware| !hardware.shades());
@@ -2166,9 +1850,6 @@ impl Resources {
         false
     }
 
-    /// lets go of the textures decoded, what the last draws left to the
-    /// next and what the host's GPU drew, memory having been put back as a
-    /// saved state had it.
     pub(crate) fn forget(&mut self) {
         self.textures.forget();
         self.tex_env = Default::default();
@@ -2182,7 +1863,6 @@ impl Resources {
         }
     }
 
-    /// what the next draws do for frame interpolation.
     pub(crate) fn set_pass(&mut self, pass: Pass) {
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.hardware.as_mut() {
@@ -2192,8 +1872,6 @@ impl Resources {
         let _ = pass;
     }
 
-    /// whether draws go into twins, frame interpolation drawing the
-    /// pictures in between.
     pub(crate) fn twins(&self) -> bool {
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.hardware.as_ref() {
@@ -2203,10 +1881,6 @@ impl Resources {
     }
 }
 
-/// the buffers a draw fills, kept from one draw to the next. allocating
-/// them for each draw costs more than filling them, far more on Windows,
-/// which hands a large block out fresh from the system every time, its
-/// pages faulting in again as they are first written.
 #[derive(Default)]
 struct Scratch {
     bytes: Vec<u8>,
@@ -2215,24 +1889,18 @@ struct Scratch {
     order: Vec<u32>,
     inputs: Vec<[Vec4; shader::INPUT_REGISTERS]>,
     plans: Plans,
-    /// the arrays a draw hands the GPU to decode.
+    named: KeptNames,
     #[cfg(feature = "vulkan")]
     raw: hardware::RawInputs,
 }
 
-/// which vertices a draw names.
 #[derive(Default)]
 struct Names {
-    /// for each vertex index, the stamp of the last draw that named it and
-    /// its place among that draw's vertices. a draw stamps the entries it
-    /// uses instead of clearing a table as long as its largest index.
     named: Vec<(u32, u32)>,
     stamp: u32,
 }
 
 impl Names {
-    /// the vertices the indices name, each once, in the order they first
-    /// come, and each index's place among them.
     fn unique(&mut self, indices: impl ExactSizeIterator<Item = u32> + Clone, unique: &mut Vec<u32>, order: &mut Vec<u32>) {
         let last = indices.clone().max().unwrap_or(0) as usize;
         if self.named.len() <= last {
@@ -2240,11 +1908,9 @@ impl Names {
         }
         self.stamp = self.stamp.wrapping_add(1);
         if self.stamp == 0 {
-            // the stamps came around, none of the old ones may match
             self.named.fill((0, 0));
             self.stamp = 1;
         }
-        // written whether an index is new or not, which nothing can guess
         unique.resize(indices.len(), 0);
         order.resize(indices.len(), 0);
         let mut count = 0;
@@ -2260,125 +1926,72 @@ impl Names {
     }
 }
 
-/// textures decoded to RGBA, kept across draws for as long as the bytes
-/// they came from stay the same. decoding a texel for every sample, four
-/// of them when filtering, costs far more than looking one up.
 #[derive(Default)]
 pub struct TextureCache {
-    /// by address, format and size, hashed by a multiply rather than
-    /// SipHash, as each draw looks its textures up.
     entries: zakuro_common::hash::IntMap<TextureKey, Decoded>,
     texels: usize,
-    /// counts command lists. nothing but drawing changes memory while one
-    /// runs, so a texture checked during it is not checked again unless a
-    /// draw writes over it.
     list: u64,
-    /// where the draws of this list wrote, as address and length, each with
-    /// how many writes the list had made when it was last written, and how
-    /// many it made. titles draw into a few buffers in turn, which stay a
-    /// few entries rather than one a draw to look through.
     written: Vec<(u32, u32, usize)>,
     writes: usize,
-    /// the texture pack whose pictures replace textures, and where a
-    /// texture is laid out to hash it as Citra did.
     pack: Option<Arc<crate::pack::Pack>>,
     rows: Vec<u8>,
-    /// fast_texture_decode, read on the first decode.
     fast: Option<bool>,
-    /// async_pack_lookup, read on the first decode.
     threaded_lookup: Option<bool>,
-    /// how textures without a pack's picture are upscaled.
     upscale: TextureUpscale,
-    /// whether sheets of text are drawn from their letters' outlines.
     redraw: bool,
-    /// text that was written over since, by hash, as it may come back.
     texts: std::collections::HashMap<u64, Arc<crate::pack::Material>>,
 }
 
-/// address, format, width, height and how many sizes.
 type TextureKey = (u32, TextureFormat, u32, u32, u32);
 
-/// a texture's texels, and the texture pack's picture replacing it.
 type Found = (Arc<[[u8; 4]]>, Option<Arc<crate::pack::Material>>);
 
 struct Decoded {
-    /// the hash of the bytes it was decoded from, and the bytes, so that a
-    /// change decodes again only the tiles it touched.
     hash: u64,
     bytes: Vec<u8>,
     texels: Arc<[[u8; 4]]>,
-    /// the list it was last checked in, and how many writes that list had
-    /// made by then.
     checked: (u64, usize),
     replacement: Lookup,
-    /// what memory gave when the bytes were last read, which tells while
-    /// nothing wrote them since, see GpuMemory::watch.
     watch: Option<u64>,
-    /// how often its bytes changed, and the list they last did in.
     changes: u32,
     changed: u64,
-    /// the longest its bytes stayed the same between two changes, in lists,
-    /// but for pauses too long to be of one writing.
     pause: u64,
-    /// the texture upscaled, for each way it was drawn past its edges and
-    /// blended, and each filter.
     upscaled: Upscaled,
-    /// that of its text before more was written on it.
     before: Upscaled,
-    /// whether what it held before was text.
     text: bool,
 }
 
 type Upscaled = Vec<(([Wrap; 2], bool, TextureUpscale), Arc<crate::pack::Material>)>;
 
-/// the pack's picture for a texture, set once its lookup has run.
 type Lookup = Arc<std::sync::OnceLock<Option<Arc<crate::pack::Material>>>>;
 fn found(lookup: &Lookup) -> Option<Arc<crate::pack::Material>> {
     lookup.get().cloned().flatten()
 }
 
-/// how many texts written over since are kept.
 const KEPT_TEXTS: usize = 32;
 
-/// how long a texture may stay the same, in lists, and still count as being
-/// written.
 const WRITING: u64 = 120;
 
-/// how many texels the cache holds before the longest unused go, 256 MiB of
-/// them.
 const CACHED_TEXELS: usize = 64 * 1024 * 1024;
 
 impl TextureCache {
-    /// replaces textures with the pack's pictures from now on, or with none.
     pub fn set_pack(&mut self, pack: Option<Arc<crate::pack::Pack>>) {
         self.pack = pack;
         self.entries.clear();
         self.texels = 0;
     }
 
-    /// upscales textures the pack has no picture for from now on, or none.
     pub fn set_upscale(&mut self, upscale: TextureUpscale) {
         self.upscale = upscale;
         self.forget();
     }
 
-    /// draws sheets of text from their outlines from now on, or not.
     pub fn set_redraw(&mut self, redraw: bool) {
         self.redraw = redraw;
         crate::upscale::forget_text();
         self.forget();
     }
 
-    /// the texture upscaled, unless the pack has a picture for it or may yet
-    /// find one, it can't be a picture itself, or its bytes changed a short
-    /// while ago, as a video's or a screen's drawn by the CPU do: half a
-    /// second or so the first time, and twice that each time after, up to
-    /// half a minute. text to be redrawn waits a third of a second each
-    /// time, as letters are added to its sheet while the game goes on, or
-    /// twice as long as the writing has paused before, so that a line typed
-    /// out does not go back and forth. more letters on text redrawn already
-    /// come without a wait, and that draws until they do. a texture drawn without a filter is
-    /// redrawn if it is text and otherwise left alone.
     fn upscaled(&mut self, key: TextureKey, wraps: [Wrap; 2], straight: bool, linear: bool) -> Option<Arc<crate::pack::Material>> {
         let (_, format, width, height, levels) = key;
         let filter = if linear { self.upscale } else { TextureUpscale::Off };
@@ -2391,7 +2004,6 @@ impl TextureCache {
         if !matches!(decoded.replacement.get(), Some(None)) {
             return None;
         }
-        // past a border the texture's own edge goes on, see Hardware::sampler
         let wraps = wraps.map(|wrap| if wrap == Wrap::ClampToBorder { Wrap::ClampToEdge } else { wrap });
         let way = (wraps, straight, filter);
         if let Some((_, material)) = decoded.upscaled.iter().find(|(made, _)| *made == way) {
@@ -2400,7 +2012,6 @@ impl TextureCache {
         let mut hash = std::hash::DefaultHasher::new();
         std::hash::Hash::hash(&(decoded.hash, format, width, height, levels, wraps, straight, filter, redraw), &mut hash);
         let hash = std::hash::Hasher::finish(&hash);
-        // the same text as once before needs no wait, nor more of it
         if let Some(material) = self.texts.get(&hash).filter(|_| redraw) {
             material.pass(false);
             decoded.upscaled.push((way, material.clone()));
@@ -2434,22 +2045,18 @@ impl TextureCache {
         Some(material)
     }
 
-    /// lets go of every texture, memory having been put back as a saved
-    /// state had it.
     pub fn forget(&mut self) {
         self.entries.clear();
         self.texts.clear();
         self.texels = 0;
     }
 
-    /// a new command list starts, and memory may have changed since the last.
     pub fn begin_list(&mut self) {
         self.list += 1;
         self.written.clear();
         self.writes = 0;
     }
 
-    /// a draw writes to size bytes at addr.
     fn wrote(&mut self, addr: u32, size: u32) {
         self.writes += 1;
         match self.written.iter_mut().find(|(start, length, _)| (*start, *length) == (addr, size)) {
@@ -2458,8 +2065,6 @@ impl TextureCache {
         }
     }
 
-    /// the texture, when it was checked during this list and nothing drew
-    /// over it since.
     fn checked(&self, key: TextureKey, size: u32) -> Option<Found> {
         let decoded = self.entries.get(&key)?;
         let (list, writes) = decoded.checked;
@@ -2471,8 +2076,6 @@ impl TextureCache {
         (list == self.list && !overwritten).then(|| (decoded.texels.clone(), found(&decoded.replacement)))
     }
 
-    /// the texture, when memory has had nothing written over it since its
-    /// bytes were last read, which then counts as checked in this list too.
     fn unchanged<M: GpuMemory>(&mut self, key: TextureKey, size: u32, memory: &mut M) -> Option<Found> {
         let decoded = self.entries.get_mut(&key)?;
         let watch = decoded.watch?;
@@ -2483,16 +2086,12 @@ impl TextureCache {
         Some((decoded.texels.clone(), found(&decoded.replacement)))
     }
 
-    /// has memory watch the bytes the texture was just read from.
     fn watch<M: GpuMemory>(&mut self, key: TextureKey, size: u32, memory: &mut M) {
         if let Some(decoded) = self.entries.get_mut(&key) {
             decoded.watch = memory.watch(key.0, size);
         }
     }
 
-    /// lets go of the textures checked the longest ago until the cache holds
-    /// no more than most texels. all of them going had every texture on
-    /// screen decoded and uploaded again in one frame.
     fn make_room(&mut self, most: usize) {
         let mut entries: Vec<(u64, TextureKey)> = self.entries.iter().map(|(&key, decoded)| (decoded.checked.0, key)).collect();
         entries.sort_unstable_by_key(|&(list, _)| list);
@@ -2515,9 +2114,6 @@ impl TextureCache {
         let threaded = *self.threaded_lookup.get_or_insert_with(|| crate::backend::renderer_options().is_none_or(|options| options.async_pack_lookup));
         if let Some(decoded) = self.entries.get_mut(&key) {
             if decoded.hash != hash && decoded.bytes.len() == data.len() && width % 8 == 0 && height % 8 == 0 {
-                // a title changing a few sprites of an atlas rewrites a
-                // handful of its 8x8 tiles, those alone are decoded again,
-                // into a copy, as the old texels may still be uploading
                 crate::count(0, 1);
                 let mut copy: Arc<[[u8; 4]]> = Arc::from(&decoded.texels[..]);
                 let texels = Arc::get_mut(&mut copy).expect("a copy no one else holds");
@@ -2529,7 +2125,6 @@ impl TextureCache {
                     for (index, (_, bytes)) in tiles.filter(|(_, (old, new))| old != new) {
                         let columns = level.width / 8;
                         let (tile_x, tile_y) = (index as u32 % columns * 8, index as u32 / columns * 8);
-                        // a tile is stored as a texture of its own 8x8 texels
                         let whole = bytes.len() == tile;
                         let same = (self.fast == Some(true) && whole).then(|| crate::texture::decode_texture(bytes, format, 8, 8)).flatten();
                         if let Some(same) = same {
@@ -2558,8 +2153,6 @@ impl TextureCache {
                     crate::upscale::note_changing(key, decoded.changes + 1, decoded.pause);
                 }
                 decoded.changed = self.list;
-                // what was drawn of text goes on being drawn while more is
-                // added where it was clear, until that has been too
                 let grown = self.redraw && levels == 1 && decoded.texels.iter().zip(copy.iter()).all(|(old, new)| old == new || old[3] == 0);
                 let asked = std::mem::take(&mut decoded.upscaled);
                 asked.iter().for_each(|(_, material)| material.pass(true));
@@ -2583,7 +2176,6 @@ impl TextureCache {
             }
         }
         let fast = *self.fast.get_or_insert_with(|| crate::backend::renderer_options().is_none_or(|options| options.fast_texture_decode));
-        // each size on its own, those not made of 8x8 tiles texel by texel
         let mut texels: Vec<[u8; 4]> = Vec::new();
         for level in texture_levels(format, width, height, levels) {
             let data = &data[level.bytes..];
@@ -2595,7 +2187,6 @@ impl TextureCache {
                 None
             };
             match blocks {
-                // the first size taken whole, not copied
                 Some(blocks) if texels.is_empty() => texels = blocks,
                 Some(blocks) => texels.extend_from_slice(&blocks),
                 None => texels.extend(
@@ -2635,9 +2226,6 @@ impl TextureCache {
     }
 }
 
-/// looks a texture up in the pack, on the lookup thread when threaded (the
-/// picture shows a frame or so later; it is read in the background anyway),
-/// else at once. recording a dump stays here, in draw order.
 fn lookup(pack: &Option<Arc<crate::pack::Pack>>, threaded: bool, rows: &mut Vec<u8>, data: &[u8], texels: &Arc<[[u8; 4]]>, key: TextureKey) -> Lookup {
     let result: Lookup = Arc::default();
     match pack {
@@ -2655,7 +2243,6 @@ fn lookup(pack: &Option<Arc<crate::pack::Pack>>, threaded: bool, rows: &mut Vec<
     result
 }
 
-/// the pack's picture for a texture of these bytes, whenever they change.
 fn picture_for(
     pack: Option<&crate::pack::Pack>,
     data: &[u8],
@@ -2663,7 +2250,6 @@ fn picture_for(
     key: TextureKey,
     rows: &mut Vec<u8>,
 ) -> Option<Arc<crate::pack::Material>> {
-    // packs know textures by their largest size alone
     let (_, format, width, height, _) = key;
     let (data, texels) = (&data[..texture_bytes(format, width, height, 1)], &texels[..(width * height) as usize]);
     if crate::pack::recording() {
@@ -2672,8 +2258,6 @@ fn picture_for(
     pack?.find(data, format, width, height, rows)
 }
 
-/// a quick hash of a texture's bytes, to notice when they change. four
-/// running hashes side by side, which the CPU works on at once.
 fn fingerprint(bytes: &[u8]) -> u64 {
     const K: u64 = 0x517C_C1B7_2722_0A95;
     let step = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(K);
@@ -2688,11 +2272,9 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     rest.iter().fold(hash, |hash, &byte| step(hash, byte as u64))
 }
 
-/// how a texture coordinate outside 0..1 is brought back inside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Wrap {
     ClampToEdge,
-    /// outside the texture, the unit's border color.
     ClampToBorder,
     Repeat,
     MirroredRepeat,
@@ -2700,8 +2282,6 @@ pub(crate) enum Wrap {
 
 impl Wrap {
     fn from_raw(value: u32) -> Wrap {
-        // three bits, of which only the low two are documented, the upper
-        // four encodings behave like these, as Citra established.
         match value & 0x7 {
             0 | 4 => Wrap::ClampToEdge,
             1 | 5 => Wrap::ClampToBorder,
@@ -2710,7 +2290,6 @@ impl Wrap {
         }
     }
 
-    /// maps an integer texel coordinate into 0..size.
     pub(crate) fn apply(self, coordinate: i32, size: u32) -> u32 {
         let size = size as i32;
         let wrapped = match self {
@@ -2730,7 +2309,6 @@ impl Wrap {
 }
 
 impl BoundTexture {
-    /// a texel of one of the sizes, 0 the largest.
     fn texel(&self, level: u32, x: i32, y: i32) -> [f32; 4] {
         let (width, height) = (self.width >> level, self.height >> level);
         let outside = |wrap: Wrap, coordinate: i32, size: u32| {
@@ -2745,23 +2323,17 @@ impl BoundTexture {
         self.texels[(start + y * width + x) as usize].map(|c| c as f32 / 255.0)
     }
 
-    /// samples at (u, v), magnifying the way the unit is configured.
     fn sample(&self, u: f32, v: f32) -> [f32; 4] {
         self.sample_level(0, u, v, self.linear)
     }
 
-    /// samples at (u, v) where the coordinates change by about 2^level
-    /// texels from one pixel to the next, as Vulkan picks and filters the
-    /// sizes, see Lod.
     fn sample_at(&self, u: f32, v: f32, level: f32) -> [f32; 4] {
         let lod = self.lod;
         let level = (level + lod.bias as f32 / 256.0).clamp(lod.min as f32, lod.max as f32);
-        // magnified, or no rate to tell
         if !(level > 0.0) {
             return self.sample(u, v);
         }
         if !lod.between {
-            // the nearer size, the larger one halfway
             let nearest = ((level + 0.5).ceil() - 1.0) as u32;
             return self.sample_level(nearest, u, v, lod.linear);
         }
@@ -2772,9 +2344,7 @@ impl BoundTexture {
         std::array::from_fn(|i| a[i] + (b[i] - a[i]) * blend)
     }
 
-    /// samples one of the sizes at (u, v), filtering it or not.
     fn sample_level(&self, level: u32, u: f32, v: f32, linear: bool) -> [f32; 4] {
-        // PICA texture coordinates have v=0 at the bottom row.
         let fx = u * (self.width >> level) as f32;
         let fy = (1.0 - v) * (self.height >> level) as f32;
 
@@ -2782,7 +2352,6 @@ impl BoundTexture {
             return self.texel(level, fx.floor() as i32, fy.floor() as i32);
         }
 
-        // texel centers sit at half-integer positions.
         let fx = fx - 0.5;
         let fy = fy - 0.5;
         let x0 = fx.floor();
@@ -2803,14 +2372,8 @@ impl BoundTexture {
     }
 }
 
-/// first register of each texture unit's block.
 const TEXTURE_UNIT_BASES: [usize; 3] = [0x081, 0x091, 0x099];
 
-/// what a unit that is on but points at no texture samples: transparent
-/// black. the PICA gives the last color it fetched there, which drawing
-/// can't follow, and transparent comes closest. Pokémon X and Y draw the
-/// male player's cheeks with no texture, squares that an alpha test drops
-/// instead of showing them black.
 fn empty_texture() -> BoundTexture {
     static TEXELS: std::sync::OnceLock<Arc<[[u8; 4]]>> = std::sync::OnceLock::new();
     BoundTexture {
@@ -2829,8 +2392,6 @@ fn empty_texture() -> BoundTexture {
     }
 }
 
-/// reads the configuration of one texture unit and copies its image out of
-/// guest memory, or None when the unit is disabled or unusable.
 fn bind_texture<M: GpuMemory>(
     registers: &[u32],
     memory: &mut M,
@@ -2839,7 +2400,6 @@ fn bind_texture<M: GpuMemory>(
     drawn: Option<DrawnTexture>,
     past: bool,
 ) -> Option<BoundTexture> {
-    // one bit per unit in GPUREG_TEXUNIT_CONFIG.
     if registers[REG_TEXTURE_CONFIG] & (1 << unit) == 0 {
         return None;
     }
@@ -2856,13 +2416,11 @@ fn bind_texture<M: GpuMemory>(
     let format = crate::texture::TextureFormat::from_raw(registers[format_register]);
     let address = loc_register(registers, base + 4);
     if address == 0 {
-        // a unit pointed at nothing.
         return Some(empty_texture());
     }
 
     let addr = memory.translate(address);
     log::trace!("texture unit {unit}: 0x{address:08X} -> 0x{addr:08X}, {width}x{height} {format:?}");
-    // a buffer drawn into has the one size
     let levels = if drawn.is_some() { 1 } else { level_count(registers, base, width, height) };
     let size = texture_bytes(format, width, height, levels);
 
@@ -2887,17 +2445,12 @@ fn bind_texture<M: GpuMemory>(
         },
     };
 
-    // filter mode in bit 1 (magnification) and 2 (minification), the wrap
-    // modes for T and S in bits 8-10 and 12-14.
     let config = registers[base + 2];
     let linear = config & 0x2 != 0;
     let (wrap_t, wrap_s) = (Wrap::from_raw(config >> 8), Wrap::from_raw(config >> 12));
-    // unit 0's type, in 2D, 0, or projected, 3
     let lookup = (unit == 0 && !matches!(config >> 28 & 7, 0 | 3)) || crate::lighting::shadow_unit(registers, unit);
-    // a buffer drawn into is the GPU's, not a pack's picture
     let mut replacement = replacement.filter(|_| drawn.is_none());
     if (cache.upscale != TextureUpscale::Off || cache.redraw) && replacement.is_none() && drawn.is_none() && (linear || cache.redraw) && !lookup && !reads_normals(registers, unit) {
-        // blended as they are over what is there, not by their alpha
         let added = registers[REG_COLOR_OPERATION] & 0x100 != 0 && registers[REG_BLEND_FUNC] >> 16 & 0xF == 1 && registers[REG_BLEND_FUNC] >> 20 & 0xF != 0;
         replacement = cache.upscaled(key, [wrap_s, wrap_t], !added, linear);
     }
@@ -2909,7 +2462,6 @@ fn bind_texture<M: GpuMemory>(
         wrap_s,
         width,
         height,
-        // the border color register comes first in each unit's block, RGBA8
         border: registers[base].to_le_bytes().map(|c| c as f32 / 255.0),
         replacement,
         levels,
@@ -2918,8 +2470,6 @@ fn bind_texture<M: GpuMemory>(
     })
 }
 
-/// whether a unit's texture is directions rather than colors: lighting
-/// bends the surface by it, or a combiner stage takes a dot product of it.
 fn reads_normals(registers: &[u32], unit: usize) -> bool {
     crate::lighting::bump_unit(registers, unit)
         || [0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8].into_iter().any(|stage| {
@@ -2928,8 +2478,6 @@ fn reads_normals(registers: &[u32], unit: usize) -> bool {
         })
 }
 
-/// a texture unit's texture as rows of a color buffer, when it is on and in
-/// a format a color buffer has.
 #[cfg(feature = "vulkan")]
 fn drawn_texture<M: GpuMemory>(registers: &[u32], memory: &M, unit: usize) -> Option<DrawnTexture> {
     use crate::texture::TextureFormat;
@@ -2952,7 +2500,6 @@ fn drawn_texture<M: GpuMemory>(registers: &[u32], memory: &M, unit: usize) -> Op
     (width != 0 && height != 0 && address != 0).then(|| DrawnTexture { addr: memory.translate(address), width, height, format })
 }
 
-/// the guest memory a texture unit reads, when it is on.
 #[cfg(feature = "vulkan")]
 fn texture_range<M: GpuMemory>(registers: &[u32], memory: &M, unit: usize) -> Option<(u32, u32)> {
     if registers[REG_TEXTURE_CONFIG] & (1 << unit) == 0 {
@@ -2971,7 +2518,6 @@ fn texture_range<M: GpuMemory>(registers: &[u32], memory: &M, unit: usize) -> Op
     Some((memory.translate(address), size as u32))
 }
 
-/// where and how depth testing reads/writes, or None when disabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compare {
     Never,
@@ -3012,7 +2558,6 @@ impl Compare {
     }
 }
 
-/// discards fragments whose alpha fails a comparison.
 #[derive(Debug, Clone, Copy)]
 struct AlphaTest {
     function: Compare,
@@ -3033,7 +2578,6 @@ impl AlphaTest {
     }
 }
 
-/// what a stencil update does to the stored value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StencilOp {
     Keep,
@@ -3074,28 +2618,18 @@ impl StencilOp {
     }
 }
 
-/// GPUREG_STENCIL_TEST and GPUREG_STENCIL_OP.
 #[derive(Debug, Clone, Copy)]
 struct Stencil {
     function: Compare,
     reference: u8,
-    /// bits the comparison looks at.
     compare_mask: u8,
-    /// bits an update may change.
     write_mask: u8,
-    /// applied when the stencil test fails, when it passes but the depth
-    /// test fails, and when both pass.
     fail: StencilOp,
     depth_fail: StencilOp,
     pass: StencilOp,
 }
 
 impl Stencil {
-    /// the stencil test, none when it does nothing. with bit 0 of
-    /// GPUREG_STENCIL_TEST clear it passes always, as the depth test does,
-    /// but its operations still change the buffer where it may be written:
-    /// Star Fox 64 3D counts its shadow volumes into the stencil that way,
-    /// having zeroed it with the draws before them.
     fn read(registers: &[u32], writable: bool) -> Option<Stencil> {
         let test = registers[REG_STENCIL_TEST];
         let op = registers[REG_STENCIL_OP];
@@ -3115,7 +2649,6 @@ impl Stencil {
         })
     }
 
-    /// the reference, not the stored value, is on the left of the comparison.
     fn passes(&self, stored: u8) -> bool {
         self.function
             .passes(self.reference & self.compare_mask, stored & self.compare_mask)
@@ -3127,11 +2660,8 @@ impl Stencil {
     }
 }
 
-/// the depth/stencil buffer, and what a draw does with it.
 struct DepthStencil {
     addr: u32,
-    /// bytes per sample, 2 for D16, 3 for D24, 4 for D24S8, which keeps
-    /// the stencil in the top byte.
     bytes: u32,
     test: Option<Compare>,
     write_depth: bool,
@@ -3141,8 +2671,6 @@ struct DepthStencil {
 
 impl DepthStencil {
     fn read<M: GpuMemory>(registers: &[u32], memory: &M) -> Option<DepthStencil> {
-        // GPUREG_DEPTH_COLOR_MASK, bit 0 enables the depth test, bits 4-6
-        // pick the comparison, bit 12 enables writing depth back.
         let mask = registers[REG_DEPTH_COLOR_MASK];
         let writable = registers[REG_DEPTH_STENCIL_WRITE] != 0;
         let format = registers[REG_DEPTH_BUFFER_FORMAT] & 0x3;
@@ -3166,7 +2694,6 @@ impl DepthStencil {
         })
     }
 
-    /// the stored depth, as 0..1, and stencil.
     fn read_sample(&self, surface: &mut Band, index: u32) -> (f32, u8) {
         let mut raw = [0u8; 4];
         raw[..self.bytes as usize].copy_from_slice(surface.at(index));
@@ -3182,7 +2709,6 @@ impl DepthStencil {
         if self.bytes == 2 {
             sample.copy_from_slice(&((depth * 65535.0) as u16).to_le_bytes());
         } else {
-            // only the low three bytes, the stencil shares the word.
             sample[..3].copy_from_slice(&((depth * 16_777_215.0) as u32).to_le_bytes()[..3]);
         }
     }
@@ -3194,13 +2720,10 @@ impl DepthStencil {
     }
 }
 
-/// how clip-space depth becomes the value in the depth buffer, z/w scaled and
-/// offset by GPUREG_DEPTHMAP_SCALE and _OFFSET.
 #[derive(Debug, Clone, Copy)]
 struct DepthMap {
     scale: f32,
     offset: f32,
-    /// a w-buffer multiplies the mapped value by w.
     w_buffer: bool,
 }
 
@@ -3214,25 +2737,17 @@ impl DepthMap {
     }
 }
 
-/// the color buffer a draw renders into.
-/// a copy of the rows of a buffer a draw can reach, so that its pixels do
-/// not each go through guest memory. it goes back when the draw is done.
 struct Surface {
     base: u32,
     bytes: u32,
-    /// where the copy starts inside the buffer, in bytes.
     first: u32,
     data: Vec<u8>,
 }
 
 impl Surface {
-    /// copies buffer rows rows of a tiled buffer, rounded out to whole
-    /// rows of tiles, which is what keeps the copy one piece of memory.
     fn load<M: GpuMemory>(memory: &mut M, base: u32, bytes: u32, width: u32, height: u32, rows: Range<u32>) -> Surface {
         let tile_row = width / 8 * 64 * bytes;
         let total = height.div_ceil(8) * tile_row;
-        // a width that is not a whole number of tiles spills into the
-        // next row of tiles.
         let spill = if width.is_multiple_of(8) { 0 } else { 64 * bytes };
         let first = rows.start / 8 * tile_row;
         let end = (rows.end.div_ceil(8) * tile_row + spill).min(total).max(first);
@@ -3249,7 +2764,6 @@ impl Surface {
         Band { bytes: self.bytes, first: self.first, data: &mut self.data }
     }
 
-    /// the copy cut into one band per row of tiles, top of the buffer first.
     fn tile_rows(&mut self, width: u32) -> Vec<Band<'_>> {
         let tile_row = (width / 8 * 64 * self.bytes) as usize;
         let (bytes, first) = (self.bytes, self.first);
@@ -3261,16 +2775,13 @@ impl Surface {
     }
 }
 
-/// a stretch of a surface's rows, the part one thread fills.
 struct Band<'a> {
     bytes: u32,
-    /// where the stretch starts inside the buffer, in bytes.
     first: u32,
     data: &'a mut [u8],
 }
 
 impl Band<'_> {
-    /// the bytes of the pixel at a tiled index.
     fn at(&mut self, index: u32) -> &mut [u8] {
         let offset = (index * self.bytes - self.first) as usize;
         &mut self.data[offset..offset + self.bytes as usize]
@@ -3279,22 +2790,16 @@ impl Band<'_> {
 
 struct ColorTarget {
     addr: u32,
-    /// the pixels a draw may touch, in window coordinates, the viewport,
-    /// cut to the buffer.
     left: i32,
     bottom: i32,
     right: i32,
     top: i32,
-    /// the buffer's size.
     buffer_width: u32,
     buffer_height: u32,
     format: ColorFormat,
-    /// which of red, green, blue and alpha the draw may change.
     write: [bool; 4],
 }
 
-/// what happened to the fragments of a draw, for tracing why a draw that
-/// covers the screen leaves nothing on it.
 #[derive(Debug, Default, Clone, Copy)]
 struct FillStats {
     written: u32,
@@ -3312,7 +2817,6 @@ impl FillStats {
     }
 }
 
-/// everything about a draw that stays the same from triangle to triangle.
 struct DrawState<'a> {
     target: ColorTarget,
     depth_map: DepthMap,
@@ -3322,13 +2826,10 @@ struct DrawState<'a> {
     blend: Option<crate::blend::Blend>,
     logic_op: Option<crate::blend::LogicOp>,
     textures: &'a [Option<BoundTexture>; 3],
-    /// texture unit 2 can read coordinate set 1 instead of its own.
     texture2_uses_coord1: bool,
-    /// texture unit 0 is projected, see projected.
     texture0_projected: bool,
     lighting: Option<&'a Lighting>,
     tables: &'a Tables,
-    /// texture 3, made up from its coordinates, and its tables.
     proctex: Option<crate::proctex::ProcTex<'a>>,
     proctex_tables: &'a crate::proctex::Tables,
     fog: Option<crate::fog::Fog<'a>>,
@@ -3337,7 +2838,6 @@ struct DrawState<'a> {
 
 #[cfg(feature = "vulkan")]
 impl DrawState<'_> {
-    /// the draw as the GPU takes it.
     fn hardware<'a>(&'a self, registers: &'a [u32], geometry: hardware::Geometry<'a>) -> hardware::Draw<'a> {
         let target = &self.target;
         hardware::Draw {
@@ -3361,9 +2861,6 @@ impl DrawState<'_> {
     }
 }
 
-/// rasterizes one triangle, texturing and the combiners, then the alpha,
-/// stencil and depth tests in the order the hardware runs them, then
-/// blending and the color write.
 fn fill_triangle(
     color_surface: Option<&mut Band>,
     mut depth_surface: Option<&mut Band>,
@@ -3381,8 +2878,6 @@ fn fill_triangle(
         return;
     }
 
-    // q and -q are the same orientation, but halfway between them is not,
-    // so the quaternions all go to the side of the first one.
     let flip = |mut vertex: Screen| {
         let q = vertex.quaternion_over_w;
         if (0..4).map(|i| q[i] * a.quaternion_over_w[i]).sum::<f32>() < 0.0 {
@@ -3392,8 +2887,6 @@ fn fill_triangle(
     };
     let (b, c) = (flip(b), flip(c));
 
-    // wind every triangle the same way, so that "inside" is the positive
-    // side of all three edges.
     let mut area = Edge::new(&a, &b).at(fixed(c.x), fixed(c.y));
     let (b, c) = if area < 0 {
         area = -area;
@@ -3401,14 +2894,11 @@ fn fill_triangle(
     } else {
         (b, c)
     };
-    // zero area means the triangle is degenerate.
     if area == 0 {
         return;
     }
     let inverse_area = 1.0 / area as f32;
     let edges = [Edge::new(&b, &c), Edge::new(&c, &a), Edge::new(&a, &b)];
-    // how the weights change a pixel to the right and a pixel up, for how
-    // fast texture coordinates change across the screen
     let steps = [edges.map(|edge| (-edge.dy * 16) as f32 * inverse_area), edges.map(|edge| (edge.dx * 16) as f32 * inverse_area)];
     let weigh = |weights: &[f32; 3], values: [f32; 3]| weights[0] * values[0] + weights[1] * values[1] + weights[2] * values[2];
 
@@ -3421,18 +2911,14 @@ fn fill_triangle(
 
     for y in min_y..max_y {
         for x in min_x..max_x {
-            // the pixel's center, in sixteenths
             let (px, py) = (x as i64 * 16 + 8, y as i64 * 16 + 8);
 
-            // barycentric weights via the edge functions.
             let values = edges.map(|edge| edge.at(px, py));
             if !edges.iter().zip(values).all(|(edge, value)| edge.covers(value)) {
                 continue;
             }
             let [w0, w1, w2] = values.map(|value| value as f32 * inverse_area);
 
-            // perspective-correct interpolation, interpolate attribute/w and
-            // 1/w linearly in screen space, then divide.
             let inv_w = w0 * a.inv_w + w1 * b.inv_w + w2 * c.inv_w;
             if inv_w.abs() < 1e-8 {
                 continue;
@@ -3449,8 +2935,6 @@ fn fill_triangle(
             let row = target.buffer_height - 1 - y as u32;
             let index = crate::format::morton_offset(x as u32, row, target.buffer_width, 1);
 
-            // with no stencil to update, a fragment that fails the depth
-            // test is gone whatever its color, so skip the shading.
             let stored = state
                 .depth_stencil
                 .as_ref()
@@ -3470,9 +2954,6 @@ fn fill_triangle(
                 interpolate([a.color_over_w[i], b.color_over_w[i], c.color_over_w[i]]).clamp(0.0, 1.0)
             });
 
-            // sample the bound textures, then let the texture environment
-            // decide what the fragment's color actually is, the samples and
-            // the vertex color are only its inputs.
             let mut samples = [[0.0f32, 0.0, 0.0, 1.0]; 4];
             if any_texture {
                 for (unit, texture) in state.textures.iter().enumerate() {
@@ -3484,7 +2965,6 @@ fn fill_triangle(
                     let us = [a.texcoords_over_w[set][0], b.texcoords_over_w[set][0], c.texcoords_over_w[set][0]];
                     let vs = [a.texcoords_over_w[set][1], b.texcoords_over_w[set][1], c.texcoords_over_w[set][1]];
                     let (u, v) = (interpolate(us), interpolate(vs));
-                    // a projected texture divides its coordinates by set 0's w
                     let projected = unit == 0 && state.texture0_projected;
                     let qs = [a.texcoord0_w_over_w, b.texcoord0_w_over_w, c.texcoord0_w_over_w];
                     let (u, v) = match projected {
@@ -3497,11 +2977,6 @@ fn fill_triangle(
                     samples[unit] = match texture.levels {
                         1 => texture.sample(u, v),
                         _ => {
-                            // a coordinate is a numerator over 1/w, or over
-                            // set 0's w over w when projected, both going
-                            // linearly across the screen, so it changes by
-                            // the numerator's change less the coordinate
-                            // times the denominator's, over the denominator
                             let over = if projected { qs } else { [a.inv_w, b.inv_w, c.inv_w] };
                             let denominator = weigh(&[w0, w1, w2], over);
                             let rate = |step: &[f32; 3]| {
@@ -3510,7 +2985,6 @@ fn fill_triangle(
                                 let dv = (weigh(step, vs) - v * change) / denominator * texture.height as f32;
                                 du * du + dv * dv
                             };
-                            // the longer step's length in texels, as a power of 2
                             texture.sample_at(u, v, 0.5 * rate(&steps[0]).max(rate(&steps[1])).log2())
                         }
                     };
@@ -3569,9 +3043,6 @@ fn fill_triangle(
 
             let Some(surface) = color_surface.as_deref_mut() else { continue };
 
-            // combine with what is already in the buffer, the way the output
-            // merger is configured to, and keep the channels the draw may not
-            // change.
             if state.blend.is_some() || state.logic_op.is_some() || partial_write {
                 pixel[..bpp].copy_from_slice(surface.at(index));
                 let existing = target.format.decode(&pixel[..bpp]);
@@ -3598,15 +3069,10 @@ fn fill_triangle(
     }
 }
 
-/// a row of tiles, its color and depth and the window rows it holds.
 type Piece<'a> = (Option<Band<'a>>, Option<Band<'a>>, Range<i32>);
 
-/// pixels a draw has to cover before it is worth splitting over threads.
 const PARALLEL_PIXELS: f32 = 4096.0;
 
-/// fills the triangles on the copies of the buffers, rows being the window
-/// rows they can reach. a big draw is cut into rows of tiles that threads
-/// take on, which never touch the same pixel.
 fn fill(
     color: &mut Option<Surface>,
     depth: &mut Option<Surface>,
@@ -3624,8 +3090,6 @@ fn fill(
             span(x) * span(y)
         })
         .sum();
-    // a width that is not a whole number of tiles spills across rows of
-    // tiles, so those stay on one thread.
     if area < PARALLEL_PIXELS || !target.buffer_width.is_multiple_of(8) {
         let mut color_band = color.as_mut().map(Surface::whole);
         let mut depth_band = depth.as_mut().map(Surface::whole);
@@ -3645,8 +3109,6 @@ fn fill(
     let mut depths = depths.map(|bands| bands.into_iter().map(Some).collect::<Vec<_>>());
     let pieces: Vec<Piece> = (0..count)
         .map(|i| {
-            // tile row t holds buffer rows 8t to 8t+7, window rows counting
-            // from the other end
             let t = first_tile_row + i as i32;
             let band_rows = (height - 8 * t - 8).max(rows.start)..(height - 8 * t).min(rows.end);
             let color_band = colors.as_mut().and_then(|bands| bands[i].take());
@@ -3671,15 +3133,10 @@ fn fill(
     stats.add(total);
 }
 
-/// a screen coordinate in sixteenths of a pixel, the steps the PICA places
-/// vertices on.
 fn fixed(c: f32) -> i64 {
     (c * 16.0).round() as i64
 }
 
-/// one edge of a triangle, as a function that is zero on the edge and positive
-/// on the triangle's side of it, in whole sixteenths so that a pixel exactly on
-/// the edge is known to be.
 #[derive(Debug, Clone, Copy)]
 struct Edge {
     x: i64,
@@ -3693,12 +3150,9 @@ impl Edge {
     fn new(from: &Screen, to: &Screen) -> Edge {
         let (x, y) = (fixed(from.x), fixed(from.y));
         let (dx, dy) = (fixed(to.x) - x, fixed(to.y) - y);
-        // a pixel centered on an edge goes to the triangle on its right, or
-        // above it when the edge is flat, as on the PICA
         Edge { x, y, dx, dy, owns_ties: dy < 0 || (dy == 0 && dx > 0) }
     }
 
-    /// the function at a point in sixteenths.
     #[inline]
     fn at(&self, px: i64, py: i64) -> i64 {
         self.dx * (py - self.y) - self.dy * (px - self.x)
@@ -3710,8 +3164,6 @@ impl Edge {
     }
 }
 
-/// executes a draw call, fetches vertices, shades them, assembles triangles
-/// and fills them. Returns the number of vertices processed.
 pub fn draw<M: GpuMemory>(
     registers: &[u32],
     vertex_shader: &ShaderUnit,
@@ -3720,7 +3172,6 @@ pub fn draw<M: GpuMemory>(
     memory: &mut M,
     resources: &mut Resources,
     indexed: bool,
-    // the draw's vertex work, and that of the draws after it.
     handed: Option<(Handed, &VecDeque<Option<Handed>>)>,
 ) -> u32 {
     let vertex_count = registers[REG_VERTEX_COUNT];
@@ -3728,15 +3179,12 @@ pub fn draw<M: GpuMemory>(
         return 0;
     }
 
-    // the vertex work another thread did, when the walk ahead saw the draw
-    // as it is
     if let Some((handed, ahead)) = handed.filter(|(handed, _)| handed.holds(registers, vertex_shader, geometry_shader, fixed_attributes, memory.writes())) {
         match handed.take(ahead) {
             Some(Some(prepared)) => {
                 rasterize(registers, memory, resources, Vertices::Prepared(&prepared));
                 return vertex_count;
             }
-            // nothing to draw it in
             Some(None) => return vertex_count,
             None => {}
         }
@@ -3744,8 +3192,6 @@ pub fn draw<M: GpuMemory>(
 
     let attribute_base = loc_register(registers, REG_ATTRIBUTE_BASE);
 
-    // an index buffer names most vertices several times, fetch and shade
-    // each of them once.
     let mut scratch = resources.scratch.take().unwrap_or_default();
     read_indices(registers, memory, &mut scratch, indexed);
     let plan = scratch.plans.update(registers, fixed_attributes);
@@ -3756,16 +3202,11 @@ pub fn draw<M: GpuMemory>(
         registers[REG_ATTRIBUTE_FORMAT_LOW],
         plan.loaders.iter().map(|l| (l.offset, l.stride, l.size)).collect::<Vec<_>>(),
     );
-    // the GPU decodes the arrays itself when it shades the draw, from the
-    // first vertex the draw uses to the last
     #[cfg(feature = "vulkan")]
     if resources.hardware.as_ref().is_some_and(|hardware| hardware.shades()) && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 {
         let index_short = registers[REG_INDEX_ARRAY] & 0x8000_0000 != 0;
         let first_vertex = registers[REG_VERTEX_OFFSET];
         let (first, span) = if indexed {
-            // over the index buffer's own bytes or halfwords, which the
-            // vector units compare many at a time, they have no unsigned
-            // comparison of whole words
             let (low, high) = if index_short {
                 let halves = scratch.bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b));
                 let (low, high) = halves.fold((u16::MAX, 0), |(low, high), index| (low.min(index), high.max(index)));
@@ -3779,8 +3220,6 @@ pub fn draw<M: GpuMemory>(
             (first_vertex, vertex_count)
         };
         if raw_inputs(plan, memory, attribute_base, first, span, &mut scratch.raw) {
-            // straight from the index buffer, the draw needs its indices
-            // as words only when the CPU decodes its arrays
             let order = match indexed {
                 true => hardware::RawOrder::Indexed { bytes: &scratch.bytes, short: index_short, first },
                 false => hardware::RawOrder::InARow(vertex_count as usize),
@@ -3800,15 +3239,10 @@ pub fn draw<M: GpuMemory>(
     vertex_count
 }
 
-/// a draw's index buffer into scratch.bytes, the whole of it at once, a
-/// read per index costs far more.
 fn read_indices<M: GpuMemory>(registers: &[u32], memory: &mut M, scratch: &mut Scratch, indexed: bool) {
     if !indexed {
         return;
     }
-    // resolve each of the vertex_count draw indices to an actual vertex
-    // array index, sequential for DrawArrays, looked up in the index buffer
-    // for DrawElements.
     let attribute_base = loc_register(registers, REG_ATTRIBUTE_BASE);
     let index_config = registers[REG_INDEX_ARRAY];
     let index_short = index_config & 0x8000_0000 != 0;
@@ -3826,9 +3260,6 @@ fn read_indices<M: GpuMemory>(registers: &[u32], memory: &mut M, scratch: &mut S
     }
 }
 
-/// the shader inputs of each vertex a draw names, once each, into
-/// scratch.inputs, with scratch.order saying which one each vertex of the
-/// draw is when it is indexed. the plan is the one plans.update made.
 fn fetch<M: GpuMemory>(registers: &[u32], memory: &mut M, scratch: &mut Scratch, indexed: bool) {
     let vertex_count = registers[REG_VERTEX_COUNT];
     if indexed {
@@ -3847,8 +3278,6 @@ fn fetch<M: GpuMemory>(registers: &[u32], memory: &mut M, scratch: &mut Scratch,
     scratch.plans.current().fetch_all(memory, attribute_base, &scratch.unique, &mut scratch.inputs);
 }
 
-/// draws vertices a title sent one attribute at a time through the fixed
-/// attribute registers ("immediate mode") instead of from arrays in memory.
 pub fn draw_immediate<M: GpuMemory>(
     registers: &[u32],
     vertex_shader: &ShaderUnit,
@@ -3857,7 +3286,6 @@ pub fn draw_immediate<M: GpuMemory>(
     resources: &mut Resources,
     vertices: &[[Vec4; 16]],
 ) -> u32 {
-    // immediate mode sizes its vertices by GPUREG_VSH_NUM_ATTR.
     let count = ((registers[REG_VS_ATTRIBUTE_COUNT] & 0xF) + 1) as usize;
     log::trace!("immediate draw: {} vertices of {count} attributes", vertices.len());
     let inputs: Vec<_> = vertices
@@ -3868,9 +3296,6 @@ pub fn draw_immediate<M: GpuMemory>(
     rasterize(registers, memory, resources, vertices).unwrap_or(0)
 }
 
-/// puts a draw's arrays for the GPU to decode in raw, from the first
-/// vertex the draw uses on. false when they cost more to hand over than to
-/// decode on the CPU or do not lie in one piece of memory.
 #[cfg(feature = "vulkan")]
 fn raw_inputs<M: GpuMemory>(
     plan: &InputPlan,
@@ -3880,7 +3305,6 @@ fn raw_inputs<M: GpuMemory>(
     span: u32,
     raw: &mut hardware::RawInputs,
 ) -> bool {
-    // past this the vertices between the ones a draw uses cost too much
     const LIMIT: u64 = 4 << 20;
     raw.arrays.clear();
     raw.fields = [None; shader::INPUT_REGISTERS];
@@ -3893,14 +3317,11 @@ fn raw_inputs<M: GpuMemory>(
         if total > LIMIT {
             return false;
         }
-        // a vertex's address is translated on its own on the CPU, which
-        // comes to the same where the array is in one piece
         let addr = memory.translate(start);
         if memory.slice(addr, len as usize).is_none() {
             return false;
         }
         for field in &loader.fields {
-            // a field fills its components over (0, 0, 0, 1)
             raw.defaults[field.register] = [0.0, 0.0, 0.0, 1.0];
             raw.fields[field.register] = Some(hardware::RawField {
                 array: raw.arrays.len(),
@@ -3915,16 +3336,12 @@ fn raw_inputs<M: GpuMemory>(
     true
 }
 
-/// the vertices of each triangle out of count of them, as assemble puts
-/// them, each the vertex it names, into indices.
 fn assemble_into(topology: u32, count: usize, vertex: impl Fn(usize) -> u32, indices: &mut Vec<u32>) {
     indices.clear();
     if !matches!(topology, 1 | 2) {
         indices.extend((0..count / 3 * 3).map(vertex));
         return;
     }
-    // a strip or a fan a triangle at a time, written in place. pushing
-    // kept the length in memory, each push waiting on the last one's
     indices.resize(count.saturating_sub(2) * 3, 0);
     let triangles = indices.as_chunks_mut::<3>().0;
     if topology == 1 {
@@ -3941,13 +3358,6 @@ fn assemble_into(topology: u32, count: usize, vertex: impl Fn(usize) -> u32, ind
     }
 }
 
-/// the triangles of a draw of count vertices as the GPU takes them. a list
-/// or a strip of raw vertices goes as the guest's index buffer has it, or
-/// with none for vertices in a row, rather than three indices a triangle,
-/// which a strip has three times the vertices of. the rest go three
-/// vertices a triangle, numbered as the raw arrays number them, or by their
-/// place among the vertices order gives, or by their place in the draw. not
-/// every GPU draws fans (MoltenVK), they stay triangles.
 #[cfg(feature = "vulkan")]
 fn primitives<'a>(
     topology: u32,
@@ -3973,8 +3383,6 @@ fn primitives<'a>(
     hardware::Primitives::Triangles(assembled)
 }
 
-/// the vertices of each triangle out of count of them, for a list, a strip
-/// (1) or a fan (2).
 #[cfg(test)]
 fn assemble(topology: u32, count: usize) -> Vec<(usize, usize, usize)> {
     match topology {
@@ -3984,10 +3392,6 @@ fn assemble(topology: u32, count: usize) -> Vec<(usize, usize, usize)> {
     }
 }
 
-/// assembles shaded vertices into triangles the way the primitive configuration
-/// says, and fills them with the current back-end state.
-/// the triangles drawn, none for arrays the GPU could not decode, which the
-/// CPU decodes then.
 fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Resources, vertices: Vertices) -> Option<u32> {
     let vertex_count = vertices.len();
     let Some(viewport) = viewport(registers) else {
@@ -3997,24 +3401,17 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
 
     let color_buffer_raw = loc_register(registers, REG_COLOR_BUFFER_ADDRESS);
     let target_addr = memory.translate(color_buffer_raw);
-    // the format sits in bits 16-18 of the register, not the low bits, the low
-    // half holds how many bytes a pixel takes.
     let target_format = ColorFormat::from_color_buffer((registers[REG_COLOR_BUFFER_FORMAT] >> 16) & 7);
     let viewport_right = (viewport_x + viewport_width).round() as i32;
     let viewport_top = (viewport_y + viewport_height).round() as i32;
     let (buffer_width, buffer_height) = buffer_size(registers, viewport);
     let (target_width, target_height) = (buffer_width, buffer_height);
-    // drawing stays inside the viewport, its rows turned over on a buffer
-    // upside down
     let (bottom, top) = ((viewport_y.round() as i32).max(0), viewport_top.min(buffer_height as i32));
     let (bottom, top) = match upside_down(registers) {
         true => (buffer_height as i32 - top, buffer_height as i32 - bottom),
         false => (bottom, top),
     };
 
-    // draws are far more frequent than fills or transfers (thousands per
-    // second versus dozens), so this stays at trace level to keep debug
-    // usable for spotting the rarer GX commands.
     if log::log_enabled!(log::Level::Trace) {
         log::trace!(
             "draw: {vertex_count} vertices, topology reg 0x{:X}, viewport \
@@ -4028,22 +3425,13 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         );
     }
 
-    // color writes need the buffer to allow them at all, then each
-    // channel's bit in GPUREG_DEPTH_COLOR_MASK.
     let color_writable = registers[REG_COLOR_BUFFER_WRITE] != 0;
     let color_mask = registers[REG_DEPTH_COLOR_MASK] >> 8;
-    // a texture can be a buffer the GPU drew into, guest memory has to have
-    // it before it is read
-    // one the GPU still holds it copies there
     let mut drawn: [Option<DrawnTexture>; 3] = [None; 3];
-    // the rest of one reaching past the rows drawn is read as memory holds
-    // it, as of what was written back last
     let mut past = [false; 3];
     #[cfg(feature = "vulkan")]
     if let Some(hardware) = resources.hardware.as_mut() {
         for (unit, drawn) in drawn.iter_mut().enumerate() {
-            // one memory holds as drawn is still the GPU's to copy, unless
-            // the unit reads smaller sizes after it, which memory has
             let one_size = |texture: &DrawnTexture| level_count(registers, TEXTURE_UNIT_BASES[unit], texture.width, texture.height) == 1;
             *drawn = drawn_texture(registers, memory, unit)
                 .filter(|texture| hardware.holds(texture) || (one_size(texture) && hardware.holds_unchanged(memory, texture)));
@@ -4061,7 +3449,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     let textures: [Option<BoundTexture>; 3] =
         std::array::from_fn(|unit| bind_texture(registers, memory, &mut resources.textures, unit, drawn[unit], past[unit]));
     let tex_env = resources.tex_env.read(registers);
-    // the lighting only matters to a draw whose combiners read it.
     let lighting = if tex_env.reads_lighting() { resources.lighting.read(registers) } else { None };
     let state = DrawState {
         target: ColorTarget {
@@ -4091,16 +3478,12 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         fog: crate::fog::Fog::read(registers, &resources.fog_table),
         fog_table: &resources.fog_table,
     };
-    // what the draw writes, which the textures of later draws in the list
-    // may be
     let pixels = buffer_width * buffer_height;
     resources.textures.wrote(target_addr, pixels * target_format.bytes_per_pixel() as u32);
     if let Some(depth) = &state.depth_stencil {
         resources.textures.wrote(depth.addr, pixels * depth.bytes);
     }
 
-    // the GPU runs the vertex shader itself, unless a geometry shader
-    // comes after it
     #[cfg(feature = "vulkan")]
     if let Some(hardware) = resources.hardware.as_mut() {
         let target = &state.target;
@@ -4113,13 +3496,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
             Vertices::Shaded(_) | Vertices::Prepared(_) => None,
         };
         if let Some((unit, inputs, order, raw)) = unshaded.filter(|_| hardware.shades() && whole && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2) {
-            // GPUREG_PRIMITIVE_CONFIG bits [9:8], 0 = triangle list, 1 =
-            // strip, 2 = fan, 3 = whatever the geometry shader emitted,
-            // which is a list.
             let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 0x3;
-            // GPUREG_FACECULLING_CONFIG, 0 keeps everything, 1 keeps
-            // triangles wound clockwise and 2 counter-clockwise, as seen
-            // with y pointing up.
             let cull_mode = registers[REG_FACE_CULLING] & 0x3;
             let mut assembled = std::mem::take(&mut resources.triangles);
             let primitives = primitives(topology, vertex_count, raw, order, &mut assembled);
@@ -4142,24 +3519,22 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         }
     }
     let mut lent;
-    // the order goes to the software path the GPU falls back on alone
     #[cfg_attr(not(feature = "vulkan"), allow(unused_variables))]
     let (shaded, order, placement) = match vertices {
         Vertices::Prepared(prepared) => (&prepared.shaded, prepared.order(), &prepared.placement),
         Vertices::Shaded(shaded) => {
-            lent = Lent(SPARE.take());
+            lent = Lent(SPARE.take(shaded.count));
             let Prepared { placement, placing, .. } = &mut *lent;
             place(registers, shaded, None, viewport, resources.view, placement, placing);
             (shaded, None, &*placement)
         }
         Vertices::Unshaded { vertex_shader, geometry_shader, inputs, order } => {
-            lent = Lent(SPARE.take());
+            lent = Lent(SPARE.take(inputs.len()));
             let Prepared { shaded, placement, placing, .. } = &mut *lent;
             let order = process_vertices(registers, vertex_shader, geometry_shader, Source::Inputs(inputs), order, PARALLEL_VERTICES, shaded);
             place(registers, shaded, order, viewport, resources.view, placement, placing);
             (&*shaded, order, &*placement)
         }
-        // arrays the GPU did not draw, which the CPU decodes first
         #[cfg(feature = "vulkan")]
         Vertices::Raw { .. } => return None,
     };
@@ -4170,7 +3545,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     #[cfg(feature = "vulkan")]
     if let Some(hardware) = resources.hardware.as_mut() {
         let target = &state.target;
-        // tiles are whole in any buffer a title really draws into
         if target.buffer_width.is_multiple_of(8) && target.buffer_height.is_multiple_of(8) {
             let geometry = hardware::Geometry::Placed { vertices: placed, indices };
             match hardware.draw(memory, &state.hardware(registers, geometry)) {
@@ -4178,21 +3552,14 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
                 Err(error) => log::error!("the GPU could not draw, {error}, drawing in software"),
             }
         }
-        // the draw in between goes into twins alone, which the software
-        // path has none of
         if hardware.pass == Pass::Twin {
             return Some(0);
         }
-        // the software path works on guest memory, which has to hold what
-        // the GPU drew
         if let Err(error) = hardware.flush(memory) {
             log::error!("the GPU could not write back its buffers, {error}");
         }
-        // and on textures read from it, which the ones the GPU was to copy
-        // were not
         if drawn.iter().any(Option::is_some) {
             let hardware = resources.hardware.take();
-            // which of the vertices made each vertex of the draw is
             let at = |i: usize| order.map_or(i, |order| order[i] as usize);
             let in_order: Shaded = (0..order.map_or(shaded.count, <[u32]>::len)).map(|i| shaded.vertex(at(i))).collect();
             let drawn = rasterize(registers, memory, resources, Vertices::Shaded(&in_order));
@@ -4203,8 +3570,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
 
     let triangles: Vec<[Screen; 3]> =
         indices.as_chunks::<3>().0.iter().map(|&[a, b, c]| [placed[a as usize], placed[b as usize], placed[c as usize]]).collect();
-    // the rows the triangles can reach, as window rows and then as rows of
-    // the buffer, which counts from the other end.
     let target = &state.target;
     let low = triangles.iter().map(|t| t.iter().map(|v| v.y).fold(f32::MAX, f32::min).floor() as i32).min();
     let high = triangles.iter().map(|t| t.iter().map(|v| v.y).fold(f32::MIN, f32::max).ceil() as i32).max();
@@ -4266,7 +3631,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
 
 #[cfg(test)]
 mod tests {
-    /// a lookup on the lookup thread finds the picture a direct one does.
     #[test]
     fn threaded_pack_lookup_finds_the_same_picture() {
         let data: Vec<u8> = (0..256).map(|i| (i * 7 % 251) as u8).collect();
@@ -4286,8 +3650,6 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    /// the varyings picked out of packed attributes one by one, the way
-    /// they were before VertexPlan.
     fn picked_vertex(map: &OutputMap, attributes: &[Vec4; 16]) -> Vertex {
         let get = |slot: (usize, usize)| attributes[slot.0][slot.1];
         let color_or = |slot: Option<(usize, usize)>| slot.map_or(1.0, get);
@@ -4306,8 +3668,6 @@ mod tests {
         [&vertex.clip[..], &vertex.color, texcoords, &vertex.quaternion, &vertex.view, &[vertex.texcoord0_w]].concat().iter().map(|v| v.to_bits()).collect()
     }
 
-    /// placing a vertex's fields gives the bits reading each component
-    /// does, for every type and count.
     #[test]
     fn placing_fields_reads_what_each_component_does() {
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
@@ -4326,7 +3686,7 @@ mod tests {
                 fields.push(PlacedField { offset, ty, count, register: register * 3 % shader::INPUT_REGISTERS });
                 offset += size * count;
             }
-            let loader = LoaderPlan { index: 0, offset: 0, stride: offset, size: offset, fields };
+            let loader = LoaderPlan { index: 0, offset: 0, stride: offset, size: offset, reach: offset as usize + FIELD_READ, fields };
             let mut placed = [[f32::from_bits(next()); 4]; shader::INPUT_REGISTERS];
             let mut expected = placed;
             loader.place(&bytes, &mut placed);
@@ -4344,8 +3704,6 @@ mod tests {
         }
     }
 
-    /// a plan gives the same bits as packing the outputs and picking the
-    /// varyings, for any output map and mask, missing values and NaNs too.
     #[test]
     fn a_vertex_plan_picks_what_packing_did() {
         let mut state = 0x2545_F491_4F6C_DD1Du64;
@@ -4357,7 +3715,6 @@ mod tests {
         for case in 0..20_000 {
             registers[REG_SHADER_OUTPUT_TOTAL] = next() % 9;
             for word in &mut registers[REG_SHADER_OUTPUT_MAP..=REG_SHADER_OUTPUT_MAP_END] {
-                // semantics, the unused 0x1F among them
                 *word = u32::from_le_bytes(std::array::from_fn(|_| [0x1F, (next() % 24) as u8][(next() % 4 != 0) as usize]));
             }
             let mask = match case % 4 {
@@ -4379,14 +3736,10 @@ mod tests {
         }
     }
 
-    /// guest memory seen the way the GPU sees it, physical VRAM and FCRAM
-    /// translate to different virtual windows. its first megabytes lie in
-    /// one piece, as the linear heap and VRAM do, unless it is scattered.
     #[derive(Clone)]
     struct ConsoleMemory {
         flat: Vec<u8>,
         rest: HashMap<u32, u8>,
-        /// whether slice hands out the flat bytes.
         whole: bool,
     }
 
@@ -4397,7 +3750,6 @@ mod tests {
     }
 
     impl ConsoleMemory {
-        /// memory nothing is in one piece of, for the paths that copy.
         fn scattered() -> ConsoleMemory {
             ConsoleMemory { whole: false, ..ConsoleMemory::default() }
         }
@@ -4444,18 +3796,15 @@ mod tests {
         }
     }
 
-    /// titles point the attribute base at the start of VRAM and reach their
-    /// vertex data in FCRAM through each loader's offset.
     #[test]
     fn a_loader_offset_can_reach_another_memory_region() {
         let mut memory = ConsoleMemory::default();
-        // vertex data at physical 0x20000100, virtual 0x14000100.
         for (i, value) in [1.5f32, -2.0, 0.25, 1.0].iter().enumerate() {
             memory.write(0x1400_0100 + i as u32 * 4, &value.to_le_bytes());
         }
 
         let mut registers = vec![0u32; 0x300];
-        registers[REG_ATTRIBUTE_FORMAT_LOW] = 0xF; // attribute 0, four floats
+        registers[REG_ATTRIBUTE_FORMAT_LOW] = 0xF;
         registers[REG_ATTRIBUTE_LOADER] = 0x0800_0100;
         registers[REG_ATTRIBUTE_LOADER + 2] = (1 << 28) | (16 << 16);
         let layout = VertexLayout::read(&registers);
@@ -4464,8 +3813,6 @@ mod tests {
         assert_eq!(input[0], [1.5, -2.0, 0.25, 1.0]);
     }
 
-    /// a draw that keeps the last one's layout but moves its array or
-    /// changes a fixed attribute reads its own vertices and values.
     #[test]
     fn a_kept_input_plan_follows_the_draw() {
         let mut memory = ConsoleMemory::default();
@@ -4473,12 +3820,12 @@ mod tests {
             memory.write(0x1400_0100 + i as u32 * 4, &value.to_le_bytes());
         }
         let mut registers = vec![0u32; 0x300];
-        registers[REG_ATTRIBUTE_FORMAT_LOW] = 0xF; // attribute 0, four floats
-        registers[REG_ATTRIBUTE_FORMAT_HIGH] = 1 << 17; // attribute 1 fixed
+        registers[REG_ATTRIBUTE_FORMAT_LOW] = 0xF;
+        registers[REG_ATTRIBUTE_FORMAT_HIGH] = 1 << 17;
         registers[REG_ATTRIBUTE_LOADER] = 0x100;
         registers[REG_ATTRIBUTE_LOADER + 2] = (1 << 28) | (16 << 16);
         registers[REG_VS_NUM_INPUT_ATTRIBUTES] = 1;
-        registers[REG_VS_BLOCK + SHADER_INPUT_MAP_LOW] = 0x10; // attribute 1 in v1
+        registers[REG_VS_BLOCK + SHADER_INPUT_MAP_LOW] = 0x10;
         let mut fixed = [shader::ZERO; 16];
         fixed[1] = [0.5; 4];
 
@@ -4492,7 +3839,6 @@ mod tests {
         assert_eq!(plan.fetch(&mut memory, 0x2000_0000, 0)[..2], [[5.0, 6.0, 7.0, 8.0], [0.25; 4]]);
         assert_eq!(plans.keys.len(), 1);
 
-        // two floats a vertex is another layout
         registers[REG_ATTRIBUTE_FORMAT_LOW] = 0x7;
         let plan = plans.update(&registers, &fixed);
         assert_eq!(plan.fetch(&mut memory, 0x2000_0000, 0)[0], [5.0, 6.0, 0.0, 1.0]);
@@ -4502,17 +3848,15 @@ mod tests {
     const COLOR: u32 = 0x1000;
     const DEPTH: u32 = 0x3000;
 
-    /// the inverse of decode_float24, for normal values.
     pub(super) fn float24(value: f32) -> u32 {
         if value == 0.0 {
             return 0;
         }
         let bits = value.to_bits();
-        let exponent = ((bits >> 23) & 0xFF) - 127 + 63;
+        let exponent = ((bits >> 23) & 0xFF) + 63 - 127;
         ((bits >> 31) << 23) | (exponent << 16) | ((bits >> 7) & 0xFFFF)
     }
 
-    /// an 8x8 RGBA8 target with color writes on and a D24S8 buffer beside it.
     fn rasterize_shaded<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Resources, shaded: &[Vertex]) -> u32 {
         rasterize(registers, memory, resources, Vertices::Shaded(&shaded.iter().copied().collect())).unwrap_or(0)
     }
@@ -4532,7 +3876,6 @@ mod tests {
         registers
     }
 
-    /// a triangle covering the whole target at clip-space depth z.
     fn cover(z: f32, color: Vec4) -> Vec<Vertex> {
         [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]]
             .into_iter()
@@ -4540,17 +3883,14 @@ mod tests {
             .collect()
     }
 
-    /// the fixed primitive mode: three vertices' outputs go into the
-    /// geometry shader's uniforms, c0.. two to a vertex, and one run of its
-    /// program, which emits them as they are, gives the triangle back.
     #[test]
     fn fixed_geometry_runs_once_per_primitive_over_uniforms() {
         let mut registers = target_registers();
         registers[REG_SHADER_OUTPUT_TOTAL] = 2;
         registers[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
         registers[REG_SHADER_OUTPUT_MAP + 1] = 0x0B0A_0908;
-        registers[REG_VS_OUTPUT_TOTAL] = 1; // two outputs a vertex
-        registers[REG_GS_CONFIG] = 2 | 2 << 8; // fixed, three vertices, from c0
+        registers[REG_VS_OUTPUT_TOTAL] = 1;
+        registers[REG_GS_CONFIG] = 2 | 2 << 8;
         let mut unit = ShaderUnit::new();
         unit.descriptors[0] = 0xF | 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
         let mov = |destination: u32, uniform: u32| 0x13 << 26 | destination << 21 | (0x20 + uniform) << 12;
@@ -4592,14 +3932,11 @@ mod tests {
     const GREEN: Vec4 = [0.0, 1.0, 0.0, 1.0];
     const BLUE: Vec4 = [0.0, 0.0, 1.0, 1.0];
 
-    /// titles map depth with a scale of -1, so near is 1, and keep the
-    /// nearer surface with a GREATER test against a buffer cleared to 0.
     #[test]
     fn reversed_depth_keeps_the_nearer_surface() {
         let mut registers = target_registers();
         registers[REG_VIEWPORT_DEPTH_RANGE] = float24(-1.0);
         registers[REG_DEPTHMAP_ENABLE] = 1;
-        // test enabled, GREATER, with writes.
         registers[REG_DEPTH_COLOR_MASK] |= 1 | (6 << 4) | (1 << 12);
 
         let mut memory = ConsoleMemory::default();
@@ -4612,10 +3949,8 @@ mod tests {
     #[test]
     fn the_stencil_test_masks_pixels() {
         let mut registers = target_registers();
-        // stencil, enabled, EQUAL, write mask 0xFF, reference 1, compare 0xFF.
         registers[REG_STENCIL_TEST] = 1 | (2 << 4) | (0xFF << 8) | (1 << 16) | (0xFF << 24);
         let mut memory = ConsoleMemory::default();
-        // half the samples hold a stencil of 1.
         for sample in 0..32 {
             memory.write(DEPTH + sample * 4 + 3, &[1]);
         }
@@ -4623,14 +3958,9 @@ mod tests {
         assert_eq!(written, 32);
     }
 
-    /// with bit 0 of GPUREG_STENCIL_TEST clear the test passes always, but
-    /// its operations still change the stencil, as Star Fox 64 3D's shadow
-    /// volumes need: a draw marks where a later one testing it fills, on
-    /// the CPU and the GPU alike.
     #[test]
     fn the_stencil_changes_with_its_test_off() {
         let vertex = |x: f32, y: f32| Vertex { clip: [x, y, -0.5, 1.0], color: RED, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 3], texcoord0_w: 1.0 };
-        // the lower left, its long edge through no pixel's center
         let triangle = [vertex(-1.0, -1.0), vertex(1.1, -1.0), vertex(-1.0, 1.1)];
         let mut alone = ConsoleMemory::default();
         rasterize_shaded(&target_registers(), &mut alone, &mut Resources::default(), &triangle);
@@ -4645,14 +3975,11 @@ mod tests {
         }
         for (renderer, mut resources) in renderers {
             let mut memory = ConsoleMemory::default();
-            // the triangle with no colors and the test off, replacing the
-            // stencil with 1 where it draws
             let mut marking = target_registers();
             marking[REG_DEPTH_COLOR_MASK] = 0;
             marking[REG_STENCIL_TEST] = (1 << 4) | (0xFF << 8) | (1 << 16);
             marking[REG_STENCIL_OP] = 2 << 8;
             rasterize_shaded(&marking, &mut memory, &mut resources, &triangle);
-            // then all of the target where the stencil is 1
             let mut testing = target_registers();
             testing[REG_STENCIL_TEST] = 1 | (2 << 4) | (1 << 16) | (0xFF << 24);
             rasterize_shaded(&testing, &mut memory, &mut resources, &cover(-0.5, RED));
@@ -4664,15 +3991,10 @@ mod tests {
         }
     }
 
-    /// a buffer upside down, bit 24 of its dimensions clear, gets in its
-    /// first rows what the same draw puts in its last ones, and the same
-    /// triangles cull.
     #[test]
     fn a_buffer_upside_down_has_the_drawing_turned_over() {
         let vertex = |x: f32, y: f32| Vertex { clip: [x, y, -0.5, 1.0], color: RED, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 3], texcoord0_w: 1.0 };
-        // the lower left of the window, wound counter-clockwise
         let triangle = [vertex(-1.0, -1.0), vertex(0.5, -1.0), vertex(-1.0, 0.25)];
-        // which pixels it covers, row after row of memory
         let drawn = |flag: u32, cull: u32| {
             let mut registers = target_registers();
             registers[REG_FRAMEBUFFER_DIMENSIONS] = 8 | (7 << 12) | flag;
@@ -4689,16 +4011,12 @@ mod tests {
         assert!(upright[7].iter().any(|&on| on) && !upright[0].iter().any(|&on| on), "drawn at the bottom of the window");
         let turned: Vec<Vec<bool>> = upright.iter().rev().cloned().collect();
         assert_eq!(drawn(0, 0), turned);
-        // keeping the counter-clockwise ones keeps it either way up, keeping
-        // the clockwise ones drops it
         assert_eq!(drawn(1 << 24, 2), upright);
         assert_eq!(drawn(0, 2), turned);
         assert!(drawn(1 << 24, 1).iter().flatten().all(|&on| !on));
         assert!(drawn(0, 1).iter().flatten().all(|&on| !on));
     }
 
-    /// a floor-like triangle with its far corner behind the camera, the part in
-    /// front of the camera covers everything above its near edge.
     #[test]
     fn a_triangle_crossing_the_camera_is_clipped_not_dropped() {
         let registers = target_registers();
@@ -4716,7 +4034,7 @@ mod tests {
     #[test]
     fn the_color_mask_keeps_channels_it_does_not_write() {
         let mut registers = target_registers();
-        registers[REG_DEPTH_COLOR_MASK] = 1 << 8; // red only
+        registers[REG_DEPTH_COLOR_MASK] = 1 << 8;
         let mut memory = ConsoleMemory::default();
         for i in 0..64 {
             let mut raw = [0u8; 4];
@@ -4727,8 +4045,6 @@ mod tests {
         assert!(pixels(&mut memory).iter().all(|&p| p == [255, 20, 30, 40]));
     }
 
-    /// the two triangles of a quad cover each pixel exactly once, including
-    /// along the diagonal they share.
     #[test]
     fn a_quad_covers_every_pixel_once() {
         let registers = target_registers();
@@ -4745,8 +4061,6 @@ mod tests {
         assert_eq!(rasterize_shaded(&registers, &mut memory, &mut Resources::default(), &quad), 64);
     }
 
-    /// a draw big enough to be split over threads covers the same pixels,
-    /// each once, that it would on one.
     #[test]
     fn a_big_draw_split_over_threads_covers_every_pixel_once() {
         const BIG_COLOR: u32 = 0x10_0000;
@@ -4775,11 +4089,9 @@ mod tests {
         }
     }
 
-    /// culling keeps the winding the register asks for and drops the other.
     #[test]
     fn face_culling_keeps_one_winding() {
         let vertex = |x: f32, y: f32| Vertex { clip: [x, y, -0.5, 1.0], color: RED, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 3], texcoord0_w: 1.0 };
-        // counter-clockwise with y up.
         let triangle = [vertex(-1.0, -1.0), vertex(3.0, -1.0), vertex(-1.0, 3.0)];
         for (mode, expected) in [(0, 64), (1, 0), (2, 64)] {
             let mut registers = target_registers();
@@ -4789,9 +4101,6 @@ mod tests {
         }
     }
 
-    /// window y counts up from the bottom of the buffer, whose rows are
-    /// stored top first, a viewport over the upper half of an 8x8 buffer
-    /// fills its first four rows in memory and leaves the rest alone.
     #[test]
     fn a_viewport_offset_places_the_image_from_the_bottom() {
         let mut registers = target_registers();
@@ -4833,13 +4142,9 @@ mod tests {
         assert_eq!(texture(Wrap::ClampToEdge).texel(0, -1, 3), white);
     }
 
-    /// a texture drawn at half its size samples the half size after it in
-    /// memory, when GPUREG_TEXUNIT0_LOD lets it, the nearer size or a blend
-    /// of the two, the bias moving the level, on the CPU and the GPU alike.
     #[test]
     fn a_minified_texture_samples_its_smaller_sizes() {
         const TEXTURE: u32 = 0x10000;
-        // the 8x8 target, the texture across it once
         let quad: Vec<Vertex> = [[-1.0, -1.0, 0.0, 0.0], [3.0, -1.0, 2.0, 0.0], [-1.0, 3.0, 0.0, 2.0]]
             .into_iter()
             .map(|[x, y, u, v]| Vertex {
@@ -4851,12 +4156,9 @@ mod tests {
                 texcoord0_w: 1.0,
             })
             .collect();
-        // the largest level, the bias in 256ths, whether it blends, and the
-        // color it comes out
         let cases = [
             (0, 0, false, [255, 0, 0, 255]),
             (1, 0, false, [0, 255, 0, 255]),
-            // levels of about 0.6 and 0.4
             (1, -102, false, [0, 255, 0, 255]),
             (1, -154, false, [255, 0, 0, 255]),
             (1, -128, true, [127, 127, 0, 255]),
@@ -4868,7 +4170,6 @@ mod tests {
             renderers.push(("the GPU", Resources { hardware: Some(hardware), ..Default::default() }));
         }
         for (renderer, mut resources) in renderers {
-            // 16x16 red, then 8x8 green, A, B, G and R a texel
             let mut memory = ConsoleMemory::default();
             memory.write(TEXTURE, &[0xFF, 0, 0, 0xFF].repeat(16 * 16));
             memory.write(TEXTURE + 16 * 16 * 4, &[0xFF, 0, 0xFF, 0].repeat(8 * 8));
@@ -4896,16 +4197,11 @@ mod tests {
         }
     }
 
-    /// draws a 64x64 RGBA8 texture, its smaller sizes averaged after it,
-    /// over a 64x64 target, so many times across and down, and gives the red
-    /// of each pixel, by rows of memory.
     #[cfg(feature = "vulkan")]
     fn drawn_times(resources: &mut Resources, times: [f32; 2], parameters: u32, levels: u32, texel: impl Fn(u32, u32) -> u8) -> Vec<u8> {
         drawn_channel(resources, times, parameters, levels, 0, texel)
     }
 
-    /// that, the texel being the red of an opaque texture, shown by operand
-    /// 0, or the alpha of a black one, shown by 2.
     #[cfg(feature = "vulkan")]
     fn drawn_channel(
         resources: &mut Resources,
@@ -4942,7 +4238,6 @@ mod tests {
         registers[REG_TEXTURE_CONFIG] = 1;
         registers[REG_TEXTURE0_DIMENSIONS] = 64 | (64 << 16);
         registers[REG_TEXTURE0_ADDRESS] = TEXTURE >> 3;
-        // repeating both ways
         registers[REG_TEXTURE0_PARAMETERS] = parameters | 2 << 8 | 2 << 12;
         registers[REG_TEXTURE0_LOD] = (levels - 1) << 16;
         registers[0x0C0] = 0x3 | (0x3 << 16);
@@ -4964,7 +4259,6 @@ mod tests {
         rasterize_shaded(&registers, &mut memory, resources, &quad);
         let hardware = resources.hardware.as_mut().unwrap();
         hardware.flush(&mut memory).unwrap();
-        // each a frame with its own time to upload in
         hardware.refresh_done();
         (0..64 * 64)
             .map(|i| {
@@ -4975,15 +4269,11 @@ mod tests {
             .collect()
     }
 
-    /// how far apart the darkest and the brightest are.
     #[cfg(feature = "vulkan")]
     fn contrast(pixels: &[u8]) -> u8 {
         pixels.iter().max().unwrap() - pixels.iter().min().unwrap()
     }
 
-    /// anisotropic filtering keeps the stripes of a texture squeezed along
-    /// them, which its smaller sizes blur away, evens out the rows of one
-    /// without smaller sizes, and leaves a point sampled texture alone.
     #[cfg(feature = "vulkan")]
     #[test]
     fn anisotropic_filtering_keeps_what_is_not_squeezed() {
@@ -5001,20 +4291,16 @@ mod tests {
         let Some(sharp) = drawn(16.0, LINEAR, 4, stripes) else { return };
         let blurred = drawn(1.0, LINEAR, 4, stripes).unwrap();
         assert!(contrast(&blurred) < 8 && contrast(&sharp) > 200, "{} and {}", contrast(&blurred), contrast(&sharp));
-        // one size only, noise from row to row
         let rows = |_: u32, y: u32| (y.wrapping_mul(0x9E37_79B1) >> 24) as u8;
         let (plain, even) = (drawn(1.0, LINEAR, 1, rows).unwrap(), drawn(16.0, LINEAR, 1, rows).unwrap());
         assert!(contrast(&even) <= contrast(&plain), "{} without, {} with", contrast(&plain), contrast(&even));
         assert_eq!(drawn(1.0, 0, 4, stripes), drawn(16.0, 0, 4, stripes));
     }
 
-    /// a texture upscaled takes its place once it is ready, looks as it did
-    /// from a distance, and never comes without room for it.
     #[cfg(feature = "vulkan")]
     #[test]
     fn an_upscaled_texture_takes_its_place_when_ready() {
         const LINEAR: u32 = 0x2 | 0x4 | 1 << 24;
-        // a slanted edge, which upscaled has no steps
         let slanted = |x: u32, y: u32| if x * 2 > y + 17 { 230 } else { 20 };
         let (near, far) = ([0.25; 2], [3.0; 2]);
         let start = |upscale: TextureUpscale, budget: Option<u64>| {
@@ -5038,7 +4324,6 @@ mod tests {
                     }
                     assert!(began.elapsed().as_secs() < 10, "{upscale:?} never came");
                 };
-                // crisp has fewer pixels in between the edge's two sides
                 let between = |pixels: &[u8]| pixels.iter().filter(|red| (30..220).contains(*red)).count();
                 let narrower = |pixels: &[u8]| upscale == TextureUpscale::Smooth || between(pixels) < between(&plain[0]) * 3 / 4;
                 assert!(narrower(&upscaled), "{} against {}", between(&upscaled), between(&plain[0]));
@@ -5046,9 +4331,7 @@ mod tests {
                 if levels > 1 {
                     assert!(distant.iter().zip(&plain[1]).all(|(a, b)| a.abs_diff(*b) <= 2), "{upscale:?} from a distance");
                 }
-                // nor where the game samples points
                 assert!(drawn_times(&mut resources, near, 0, levels, slanted) == drawn_times(&mut off, near, 0, levels, slanted));
-                // with anisotropic filtering on top
                 let hardware = resources.hardware.as_mut().unwrap();
                 hardware.anisotropy = hardware.device_anisotropy();
                 assert!(narrower(&drawn_times(&mut resources, near, LINEAR, levels, slanted)));
@@ -5062,9 +4345,6 @@ mod tests {
         }
     }
 
-    /// text is redrawn also where the game samples points, and once it has
-    /// been its letters never go back to what they were while more are added,
-    /// nor come out otherwise than in a texture that had them all at once.
     #[cfg(feature = "vulkan")]
     #[test]
     fn letters_added_to_redrawn_text_leave_the_others_as_they_are() {
@@ -5073,16 +4353,13 @@ mod tests {
             resources.textures.set_redraw(true);
             Some(resources)
         };
-        // slanted strokes of their own height each, eight texels apart
         let letters = |count: u32| {
             move |x: u32, y: u32| {
-                // the first row drawn is the texture's last
                 let y = 63 - y;
                 let (letter, from) = (x / 8, x as f32 % 8.0 - (y as f32 - 4.0) / 6.0);
                 if letter < count && (4..14 + letter).contains(&y) { ((1.5 - (from - 1.5).abs()).clamp(0.0, 1.0) * 255.0) as u8 } else { 0 }
             }
         };
-        // a quarter of the texture, each texel two pixels wide
         let shown = |resources: &mut Resources, count: u32| drawn_channel(resources, [0.5; 2], 0, 1, 2, letters(count));
         let redrawn = |count: u32| {
             let mut resources = start()?;
@@ -5109,24 +4386,19 @@ mod tests {
             assert!(drawn == three, "the letters before, until all are redrawn");
             assert!(began.elapsed().as_secs() < 10, "the fourth never came");
         }
-        // the old text back is there at once
         resources.textures.begin_list();
         assert!(shown(&mut resources, 3) == three);
     }
 
-    /// textures upscaled keep to their room, and one drawn no longer makes
-    /// way for another.
     #[cfg(feature = "vulkan")]
     #[test]
     fn upscaled_textures_keep_to_their_room() {
         let Ok(mut hardware) = hardware::Hardware::new() else { return };
-        // room for two at twice 64x64 and their own size
         const BUDGET: u64 = 170_000;
         hardware.upscaled_budget = BUDGET;
         let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
         resources.textures.set_upscale(TextureUpscale::Crisp);
         for step in 0..5u32 {
-            // another texture in the place of the last
             resources.textures.forget();
             let slanted = |x: u32, y: u32| if x * 2 > y + 17 + step * 4 { 230 } else { 20 };
             let plain = drawn_times(&mut resources, [0.25; 2], 0x2, 1, slanted);
@@ -5138,8 +4410,6 @@ mod tests {
         }
     }
 
-    /// a full cache lets go of what was drawn the longest ago and keeps what
-    /// is on screen.
     #[test]
     fn a_full_cache_drops_idle_textures_first() {
         let key = |n: u32| (0x1000 * (n + 1), TextureFormat::Rgba8, 8, 8, 1);
@@ -5148,7 +4418,6 @@ mod tests {
             cache.begin_list();
             cache.decoded(key(n), &[n as u8; 256]);
         }
-        // the oldest is drawn again, which leaves the second the longest unused
         cache.begin_list();
         let kept = cache.decoded(key(0), &[0; 256]).0;
         cache.make_room(3 * 64);
@@ -5158,8 +4427,6 @@ mod tests {
         assert!(Arc::ptr_eq(&kept, &cache.decoded(key(0), &[0; 256]).0), "not decoded again");
     }
 
-    /// the pack's picture comes first, and a texture that keeps changing is
-    /// left alone until it has stayed the same for a while, longer each time.
     #[test]
     fn changing_textures_and_those_in_the_pack_are_not_upscaled() {
         let key = (0x1000, TextureFormat::Rgba8, 16, 16, 1);
@@ -5187,15 +4454,12 @@ mod tests {
         assert!(cache.decoded(key, &bytes(3)).1.is_some() && cache.upscaled(key, wraps, true, true).is_none(), "the pack has it");
         cache.set_upscale(TextureUpscale::Off);
         assert!(cache.decoded(key, &bytes(9)).1.is_none());
-        // redrawing text takes only the formats letters come in, and with
-        // letters added waits no longer each time
         cache.set_pack(None);
         cache.set_redraw(true);
         cache.begin_list();
         let opaque = (0x3000, TextureFormat::Rgb565, 16, 16, 1);
         cache.decoded(opaque, &bytes(3)[..512]);
         assert!(cache.upscaled(opaque, wraps, true, true).is_none(), "not a format of text");
-        // nor one with smaller sizes in a format pictures come in, or mirrored
         let mipped = (0x4000, TextureFormat::Rgba8, 16, 16, 2);
         cache.decoded(mipped, &[bytes(3), bytes(3)[..256].to_vec()].concat());
         assert!(cache.upscaled(mipped, wraps, true, true).is_none());
@@ -5218,8 +4482,6 @@ mod tests {
             assert!(cache.upscaled(sheet, wraps, true, true).is_some());
             (0..WRITING).for_each(|_| cache.begin_list());
         }
-        // but a line typed out with a pause in it is not redrawn in the next
-        // pause as long, only once it is done
         for lists in [3, 3, 40, 3, 3, 40, 3, 60, 3] {
             change(&mut cache);
             (0..lists).for_each(|_| cache.begin_list());
@@ -5230,7 +4492,6 @@ mod tests {
             cache.begin_list();
         }
         assert!(cache.upscaled(sheet, wraps, true, true).is_some());
-        // text drawn without a filter is redrawn too, but nothing upscaled
         cache.set_upscale(TextureUpscale::Crisp);
         cache.decoded(sheet, &bytes(3)[..256]);
         cache.decoded(opaque, &bytes(3)[..512]);
@@ -5245,10 +4506,8 @@ mod tests {
     fn units_read_for_normals_and_shadows_are_told_from_pictures() {
         let mut registers = target_registers();
         assert!((0..3).all(|unit| !reads_normals(&registers, unit) && !crate::lighting::shadow_unit(&registers, unit)));
-        // the second stage, the dot product of texture 1 and the primary color
         (registers[0x0C8], registers[0x0CA]) = (0x4, 0x6);
         assert_eq!([0, 1, 2].map(|unit| reads_normals(&registers, unit)), [false, true, false]);
-        // lit, normals from texture 2, a shadow from texture 0
         registers[0x0CA] = 1;
         registers[crate::lighting::REG_ENABLE] = 1;
         registers[0x1C3] = 1 << 28 | 2 << 22 | 1;
@@ -5256,9 +4515,6 @@ mod tests {
         assert_eq!([0, 1, 2].map(|unit| crate::lighting::shadow_unit(&registers, unit)), [true, false, false]);
     }
 
-    /// within a command list memory changes only where draws write, so a
-    /// texture is checked once, and again after a draw over it or in the
-    /// next list.
     #[test]
     fn textures_are_checked_once_a_list_unless_drawn_over() {
         let mut cache = TextureCache::default();
@@ -5273,7 +4529,6 @@ mod tests {
         assert!(cache.checked(key, 256).is_none(), "a draw over it");
         cache.decoded(key, &[0x11; 256]);
         assert!(cache.checked(key, 256).is_some(), "checked again after the draw");
-        // buffers drawn into in turn, the one over it again after
         cache.wrote(0x5000, 0x100);
         assert!(cache.checked(key, 256).is_some(), "drawn over before it was checked");
         cache.wrote(0x1080, 0x10);
@@ -5282,18 +4537,13 @@ mod tests {
         assert!(cache.checked(key, 256).is_none(), "a new list");
     }
 
-    /// a few tiles of a texture rewritten, as a title animating sprites in
-    /// an atlas, come out the same as the whole texture decoded again, in
-    /// its smaller size too.
     #[test]
     fn a_partly_changed_texture_decodes_as_a_whole_one_would() {
         for format in [TextureFormat::Etc1, TextureFormat::Etc1A4, TextureFormat::Rgba8] {
             let (width, height) = (32, 16);
             let size = (width * height * format.bits_per_pixel() / 8) as usize;
-            // the half size after the whole
             let before: Vec<u8> = (0..size + size / 4).map(|i| (i * 7 % 251) as u8).collect();
             let mut after = before.clone();
-            // the third tile of the second row, and the second of the half
             let tile = size / 8;
             let change = |bytes: &mut [u8]| bytes.iter_mut().for_each(|byte| *byte = byte.wrapping_mul(3).wrapping_add(1));
             change(&mut after[6 * tile..7 * tile]);
@@ -5304,7 +4554,6 @@ mod tests {
             let updated = cache.decoded(key, &after).0;
             let whole = TextureCache::default().decoded(key, &after).0;
             assert_eq!(updated, whole, "{format:?}");
-            // the fast decode of every size gives what sampling each texel does
             let sampled = TextureCache { fast: Some(false), ..TextureCache::default() }.decoded(key, &after).0;
             assert_eq!(sampled, whole, "{format:?} fast");
             let changed = old.iter().zip(updated.iter()).enumerate().filter(|(_, (a, b))| a != b);
@@ -5333,8 +4582,6 @@ mod tests {
         assert_ne!(first[0], changed[0]);
     }
 
-    /// a pixel centered on an edge goes to the triangle on its right, or
-    /// above a flat edge, and a corner a hair off a center counts as on it.
     #[test]
     fn edges_through_pixel_centers_follow_the_pica() {
         let registers = target_registers();
@@ -5350,7 +4597,6 @@ mod tests {
             let quad = [(left, 1.5), (right, 1.5), (right, 3.5), (left, 1.5), (right, 3.5), (left, 3.5)];
             let mut memory = ConsoleMemory::default();
             rasterize_shaded(&registers, &mut memory, &mut Resources::default(), &quad.map(|(x, y)| corner(x, y)));
-            // the rows as the window counts them, from the bottom
             let covered: Vec<(u32, u32)> = (0..8)
                 .flat_map(|y| (0..8).map(move |x| (x, y)))
                 .filter(|&(x, y)| {
@@ -5363,8 +4609,6 @@ mod tests {
         }
     }
 
-    /// a pixel whose center sits on an edge, or just beside a steep one,
-    /// goes to the same triangle on the GPU as in software.
     #[cfg(feature = "vulkan")]
     #[test]
     fn the_gpu_covers_the_same_pixels() {
@@ -5380,8 +4624,6 @@ mod tests {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 8) % range
         };
-        // corners on a sixteenth of a pixel, which every GPU places exactly,
-        // half of them on pixel centers
         let mut coordinate = || {
             let sixteenths = random(SIZE * 16 + 1);
             let sixteenths = if random(2) == 0 { sixteenths / 8 * 8 + 8 } else { sixteenths };
@@ -5391,7 +4633,6 @@ mod tests {
         let mut gpu = ConsoleMemory::default();
         let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
         let mut differing = 0;
-        // one at a time over a cleared buffer, so that every edge shows
         for _ in 0..200 {
             let triangle: Vec<Vertex> = (0..3)
                 .map(|_| Vertex {
@@ -5421,16 +4662,11 @@ mod tests {
         assert_eq!(differing, 0);
     }
 
-    /// blending, color masks and logic ops come out on the GPU as in
-    /// software, over draws one after another that each do something else,
-    /// as draws sharing a pipeline do when the GPU sets that as it goes.
-    /// each draw covers a row of its own, so none blends over another's.
     #[cfg(feature = "vulkan")]
     #[test]
     fn the_gpu_blends_and_masks_like_the_cpu() {
         const REG_BLEND_COLOR: usize = 0x103;
         let Ok(hardware) = hardware::Hardware::new() else { return };
-        // a device without logic ops draws without them
         let logic_ops = hardware.logic_ops();
         let mut seed = 7u32;
         let mut random = move |range: u32| {
@@ -5456,8 +4692,6 @@ mod tests {
             let start: Vec<u8> = (0..64 * 4).map(|_| random(256) as u8).collect();
             software.write(COLOR, &start);
             gpu.write(COLOR, &start);
-            // software blends in floats and truncates, GPUs round, so a
-            // blended row can be a step off, a logic op's not at all
             let mut steps = [0u8; 8];
             for (k, steps) in steps.iter_mut().enumerate() {
                 let mut registers = target_registers();
@@ -5474,8 +4708,6 @@ mod tests {
                     registers[REG_LOGIC_OP] = random(16);
                 }
                 registers[REG_DEPTH_COLOR_MASK] = random(16) << 8;
-                // a quarter above a byte, which software truncates and the
-                // GPU rounds to the same byte
                 let color = std::array::from_fn(|_| (random(255) as f32 + 0.25) / 255.0);
                 rasterize_shaded(&registers, &mut software, &mut Resources::default(), &row(k as u32, color));
                 rasterize_shaded(&registers, &mut gpu, &mut resources, &row(k as u32, color));
@@ -5494,15 +4726,10 @@ mod tests {
         }
     }
 
-    /// draws in a row in one batch read their own uniforms, whether they
-    /// are the last draw's or not, the ones the combiners take when the CPU
-    /// placed the vertices and the vertex shader's when the GPU shades them,
-    /// and so does a draw like the last one in the batch before.
     #[cfg(feature = "vulkan")]
     #[test]
     fn draws_in_a_row_read_their_own_uniforms() {
         let Ok(hardware) = hardware::Hardware::new() else { return };
-        // the position from v0 and the color from c0
         const IDENTITY: u32 = 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
         let mut unit = ShaderUnit::new();
         unit.descriptors[0] = 0xF | IDENTITY;
@@ -5514,14 +4741,10 @@ mod tests {
         registers[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
         registers[REG_SHADER_OUTPUT_MAP + 1] = 0x0B0A_0908;
         registers[REG_VS_OUTPUT_MASK] = 0b11;
-        // the first combiner stage takes the vertex color or its constant,
-        // the others hand it on
         for base in [0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8] {
             registers[base] = 0x000F_000F;
         }
         let colors = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]];
-        // a row each, with the last row's color now and then, the last
-        // being the first
         let picks = [1, 0, 1, 0, 2, 2, 1, 1];
         let corners = |k: usize| {
             let (bottom, top) = (k as f32 / 4.0 - 1.0, (k + 1) as f32 / 4.0 - 1.0);
@@ -5577,7 +4800,6 @@ mod tests {
         }
     }
 
-    /// 3D the top screen's shape that tests depth is narrowed, nothing else.
     #[test]
     fn only_the_top_screens_scenery_is_narrowed() {
         let top = (0.0, 0.0, 240.0, 400.0);
@@ -5594,9 +4816,6 @@ mod tests {
         assert_eq!(narrows_by(0.8, 0.8, &registers, top), None, "a fade over it");
     }
 
-    /// the field of view moves the top screen's vertices in perspective both
-    /// ways, with the widescreen's factor, shaded on the CPU and on the GPU,
-    /// and at 100 percent, in 2D and on the bottom screen nothing.
     #[test]
     fn the_field_of_view_scales_the_scenery_both_ways() {
         let mut unit = ShaderUnit::new();
@@ -5604,7 +4823,6 @@ mod tests {
         let mov = |destination: u32, source: u32| 0x13 << 26 | destination << 21 | source << 12;
         unit.program[..3].copy_from_slice(&[mov(0, 0), mov(1, 1), 0x22 << 26]);
         unit.prepare();
-        // the same quad, its x and y times what the view should do to them
         let quad = |w: f32, (x, y): (f32, f32)| -> Vec<[Vec4; shader::INPUT_REGISTERS]> {
             [(-0.5, -0.5), (0.75, -0.5), (0.75, 0.625), (-0.5, -0.5), (0.75, 0.625), (-0.5, 0.625)]
                 .map(|(px, py)| {
@@ -5665,9 +4883,6 @@ mod tests {
         }
     }
 
-    /// draws going back and forth between two buffers, with clears between
-    /// them, come out the same when each buffer gets them in a pass of its
-    /// own, and in fewer passes.
     #[cfg(feature = "vulkan")]
     #[test]
     fn lighter_passes_draw_the_same() {
@@ -5683,7 +4898,6 @@ mod tests {
             }
             for k in 0..24usize {
                 if k == 10 || k == 11 || k == 17 {
-                    // a fill of one buffer halfway, the other's draws go on
                     let (addr, fill) = (if k == 11 { OTHER } else { COLOR }, [k as u8 * 9, 3, 200, 255].repeat(64));
                     gpu.write(addr, &fill);
                     resources.hardware.as_mut().unwrap().filled(addr, &fill).unwrap();
@@ -5693,7 +4907,6 @@ mod tests {
                     registers[REG_COLOR_BUFFER_ADDRESS] = OTHER >> 3;
                     registers[REG_DEPTH_BUFFER_ADDRESS] = (DEPTH + 0x1000) >> 3;
                 }
-                // a triangle over part of the ones before, in a color of its own
                 let (x, y) = ((k % 5) as f32 * 0.3 - 1.0, (k % 7) as f32 * 0.2 - 1.0);
                 let color = [(k * 10) as f32 / 255.0, 1.0 - (k * 7) as f32 / 255.0, (k % 3) as f32 / 2.0, 1.0];
                 let vertex = |x: f32, y: f32| Vertex { clip: [x, y, -0.5, 1.0], color, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 3], texcoord0_w: 1.0 };
@@ -5712,9 +4925,6 @@ mod tests {
         assert!(drawn[1].2 < drawn[0].2 / 2, "{} passes against {}", drawn[1].2, drawn[0].2);
     }
 
-    /// draws big enough that the ring passes RING_FLUSH, so the batch is
-    /// handed over at the start of a draw whose uniform and shading words
-    /// equal the draw before's, still read their own words.
     #[cfg(feature = "vulkan")]
     #[test]
     fn uniforms_survive_a_ring_flush_between_draws() {
@@ -5724,8 +4934,6 @@ mod tests {
         unit.descriptors[0] = 0xF | IDENTITY;
         let mov = |destination: u32, source: u32| 0x13 << 26 | destination << 21 | source << 12;
         unit.program[..3].copy_from_slice(&[mov(0, 0x00), mov(1, 0x20), 0x22 << 26]);
-        // left unprepared, so all 16 input registers are staged, 256 bytes
-        // a vertex, and 65536 vertices take 16 MB of the ring each draw
         let mut registers = target_registers();
         registers[REG_SHADER_OUTPUT_TOTAL] = 2;
         registers[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
@@ -5734,14 +4942,10 @@ mod tests {
         for base in [0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8] {
             registers[base] = 0x000F_000F;
         }
-        // the vertex color times a constant, which only the uniform block
-        // carries, so a block read from the wrong place shows
         registers[0x0C0] = 0x00E0_00E0;
         registers[0x0C2] = 0x0001_0001;
         registers[0x0C3] = 0xFF80_40C0;
         let colors = [[1.0, 0.5, 0.25, 1.0], [0.5, 1.0, 0.75, 1.0], [0.25, 0.5, 1.0, 1.0]];
-        // runs of the same color, so a draw after a flush has the words of
-        // the one before it
         let picks = [1, 1, 1, 0, 0, 0, 2, 2];
         let corners = |k: usize| {
             let (bottom, top) = (k as f32 / 4.0 - 1.0, (k + 1) as f32 / 4.0 - 1.0);
@@ -5772,9 +4976,6 @@ mod tests {
         assert!(a == b, "{a:?} against {b:?}");
     }
 
-    /// what copy_drawn gives, run late on another thread, is what a flush
-    /// at its time writes: several pictures, CPU writes beside the drawing
-    /// kept, and nothing of what was drawn or written since.
     #[cfg(feature = "vulkan")]
     #[test]
     fn a_later_write_back_gives_what_a_flush_would_have() {
@@ -5795,10 +4996,8 @@ mod tests {
             rasterize_shaded(&first, &mut memory, &mut resources, &half(-0.5, RED));
             rasterize_shaded(&second, &mut memory, &mut resources, &half(-0.25, GREEN));
 
-            // twice, the first not yet read when the second is taken
             let mut taken = Vec::new();
             for round in 0..2u8 {
-                // written since the images matched memory, which stays
                 memory.write(COLOR + 4 * u32::from(round), &[9, 8, 7, round]);
                 let before = memory.flat.clone();
                 let hardware = resources.hardware.as_mut().unwrap();
@@ -5813,8 +5012,6 @@ mod tests {
                 .map(|(later, before)| (std::thread::spawn(later).join().unwrap().unwrap(), before))
                 .collect();
 
-            // the same again on another device with a flush where each copy was
-            // taken
             for (rounds, (pieces, mut held)) in pieces.into_iter().enumerate() {
                 let Ok(mut hardware) = hardware::Hardware::new() else { return };
                 hardware.set_scale(scale);
@@ -5827,7 +5024,6 @@ mod tests {
                 rasterize_shaded(&second, &mut memory, &mut resources, &half(-0.25, GREEN));
                 memory.write(COLOR, &[9, 8, 7, 0]);
                 if rounds == 1 {
-                    // the batch ended there, so the next draw looks at memory
                     resources.hardware.as_mut().unwrap().copy_drawn(&mut memory).unwrap();
                     memory.write(COLOR + 64, &[0; 8]);
                     rasterize_shaded(&first, &mut memory, &mut resources, &half(-0.75, GREEN));
@@ -5843,10 +5039,6 @@ mod tests {
         }
     }
 
-    /// the GPU has the CPU's reads of the depth it draws ask for it first,
-    /// once until guest memory gets it, and again after. the color buffer
-    /// the same draws go to is read as memory holds it. writes over either
-    /// ask the same way.
     #[cfg(feature = "vulkan")]
     #[test]
     fn the_gpu_guards_what_it_draws() {
@@ -5867,47 +5059,37 @@ mod tests {
         }
         let Ok(hardware) = hardware::Hardware::new() else { return };
         let mut registers = target_registers();
-        // depth written, with no test
         registers[REG_DEPTH_COLOR_MASK] |= 1 << 12;
         let mut memory = ConsoleMemory::default();
         let mut guarded = Guarded(&mut memory, Vec::new(), Vec::new());
         let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
         rasterize_shaded(&registers, &mut guarded, &mut resources, &cover(-0.5, RED));
-        // the whole 8 by 8 depth buffer, of four bytes a pixel
         assert_eq!(guarded.1, [(DEPTH, 8 * 8 * 4)]);
         assert_eq!(guarded.2, [(COLOR, 8 * 8 * 4), (DEPTH, 8 * 8 * 4)]);
         rasterize_shaded(&registers, &mut guarded, &mut resources, &cover(-0.5, RED));
         assert_eq!((guarded.1.len(), guarded.2.len()), (1, 2));
         resources.hardware.as_mut().unwrap().flush(&mut guarded).unwrap();
-        // depth memory the next draw writes over
         guarded.0.write(DEPTH, &[0xFF; 8 * 8 * 4]);
         rasterize_shaded(&registers, &mut guarded, &mut resources, &cover(-0.5, GREEN));
         assert_eq!((guarded.1.len(), guarded.2.len()), (2, 4));
 
-        // what the CPU's read brings back is the depth, the color stays as
-        // memory had it, red from the flush
         let hardware = resources.hardware.as_mut().unwrap();
         hardware.sync_depth(&mut memory, COLOR, DEPTH + 8 * 8 * 4 - COLOR).unwrap();
         assert!(pixels(&mut memory).iter().all(|&p| p == [255, 0, 0, 255]));
         let mut depth = [0u8; 8 * 8 * 4];
         memory.read(DEPTH, &mut depth);
-        // the stencil byte stays, nothing wrote it
         assert!(depth.as_chunks::<4>().0.iter().all(|sample| sample[..3] != [0xFF; 3]), "the depth drawn came back");
     }
 
-    /// fog mixes into what the combiners made by the fragment's depth, on
-    /// the GPU as the software path does it.
     #[test]
     fn fog_mixes_in_by_depth() {
         let mut registers = target_registers();
-        // a z-buffer, depth 0.5 at clip z -0.5
         registers[REG_DEPTHMAP_ENABLE] = 1;
         registers[REG_VIEWPORT_DEPTH_RANGE] = float24(-1.0);
         registers[REG_VIEWPORT_DEPTH_NEAR] = float24(0.0);
         registers[crate::fog::REG_MODE] |= 5;
         registers[crate::fog::REG_COLOR] = 0x00_80_40_20;
         let mut resources = Resources::default();
-        // a factor falling from 1 to 0 across the table, a half at 0.5
         for entry in 0..crate::fog::ENTRIES as u32 {
             let factor = (2048 - entry * 16).min(2047);
             resources.fog_table.write(&mut registers, (factor << 13) | (0x2000 - 16));
@@ -5926,15 +5108,12 @@ mod tests {
         }
     }
 
-    /// the target at another size, the viewport over all of it.
     fn sized(registers: &mut [u32], width: u32, height: u32) {
         registers[REG_VIEWPORT_WIDTH] = float24(width as f32 / 2.0);
         registers[REG_VIEWPORT_HEIGHT] = float24(height as f32 / 2.0);
         registers[REG_FRAMEBUFFER_DIMENSIONS] = width | ((height - 1) << 12) | 1 << 24;
     }
 
-    /// a screen is shown from the buffer the last transfer wrote, not from an
-    /// older one of another height at the same address.
     #[cfg(feature = "vulkan")]
     #[test]
     fn a_screen_comes_from_the_newest_buffer_at_its_address() {
@@ -5964,7 +5143,6 @@ mod tests {
             assert!(resources.hardware.as_mut().unwrap().display_transfer(&mut memory, &transfer).unwrap());
         }
         let hardware = resources.hardware.as_mut().unwrap();
-        // while the GPU alone has the picture, and once memory has it too
         for written_back in [false, true] {
             if written_back {
                 hardware.flush(&mut memory).unwrap();
@@ -5976,8 +5154,6 @@ mod tests {
         }
     }
 
-    /// a fill over every row the GPU drew leaves the buffer as memory holds
-    /// it, and the next draw there has the CPU's writes ask first again.
     #[cfg(feature = "vulkan")]
     #[test]
     fn a_fill_over_all_that_was_drawn_guards_the_next_draw_again() {
@@ -5996,7 +5172,6 @@ mod tests {
         let Ok(hardware) = hardware::Hardware::new() else { return };
         let mut registers = target_registers();
         sized(&mut registers, 8, 16);
-        // the window's top half, the first rows of memory
         registers[REG_VIEWPORT_XY] = 8 << 16;
         registers[REG_VIEWPORT_HEIGHT] = float24(4.0);
         let mut memory = ConsoleMemory::default();
@@ -6011,8 +5186,6 @@ mod tests {
         assert_eq!(guarded.1, [(COLOR, 256), (COLOR, 256)]);
     }
 
-    /// a buffer drawn over rows a fill left of a taller one, which still has
-    /// other rows drawn, is the one a transfer of those rows reads.
     #[cfg(feature = "vulkan")]
     #[test]
     fn rows_drawn_after_a_fill_come_from_the_buffer_that_drew_them() {
@@ -6022,7 +5195,6 @@ mod tests {
         sized(&mut tall, 8, 16);
         tall[REG_DEPTH_COLOR_MASK] |= 1 << 12;
         let mut short = target_registers();
-        // a depth buffer of its own keeps it apart from the taller one
         short[REG_DEPTH_COLOR_MASK] |= 1 << 12;
         short[REG_DEPTH_BUFFER_ADDRESS] = 0x5000 >> 3;
         let mut memory = ConsoleMemory::default();
@@ -6033,8 +5205,6 @@ mod tests {
         resources.hardware.as_mut().unwrap().filled(COLOR, &fill).unwrap();
         rasterize_shaded(&short, &mut memory, &mut resources, &cover(-0.5, GREEN));
         let hardware = resources.hardware.as_mut().unwrap();
-        // a texture of those rows is copied from the shorter buffer on the
-        // GPU, one over both comes from memory
         let texture = |height| DrawnTexture { addr: COLOR, width: 8, height, format: ColorFormat::Rgba8 };
         assert!(hardware.holds(&texture(8)));
         assert!(!hardware.holds(&texture(16)));
@@ -6059,8 +5229,6 @@ mod tests {
         assert!(out.as_chunks::<4>().0.iter().all(|p| ColorFormat::Rgba8.decode(p) == [0, 255, 0, 255]));
     }
 
-    /// a buffer used for some of its rows and then, in the same batch, for
-    /// others another buffer drew, has what that one drew there.
     #[cfg(feature = "vulkan")]
     #[test]
     fn rows_another_buffer_drew_are_there_when_a_later_draw_reaches_them() {
@@ -6075,12 +5243,9 @@ mod tests {
             let mut memory = ConsoleMemory::default();
             let on_gpu = hardware.is_some();
             let mut resources = Resources { hardware, ..Default::default() };
-            // the first eight rows of memory, through the shorter buffer
             rasterize_shaded(&short, &mut memory, &mut resources, &cover(-0.5, GREEN));
-            // the taller one's last eight, which leave those alone
             tall[REG_VIEWPORT_HEIGHT] = float24(4.0);
             rasterize_shaded(&tall, &mut memory, &mut resources, &cover(-0.5, RED));
-            // then a corner of the first eight, the rest of them still green
             tall[REG_VIEWPORT_XY] = 8 << 16;
             tall[REG_VIEWPORT_WIDTH] = float24(2.0);
             rasterize_shaded(&tall, &mut memory, &mut resources, &cover(-0.5, RED));
@@ -6095,9 +5260,6 @@ mod tests {
         assert_eq!(draw(Some(hardware)), draw(None));
     }
 
-    /// a screen shown late from the native copy of a transfer's output is the
-    /// picture writing the buffer back would have shown, and memory is left
-    /// to be written back when something reads it.
     #[cfg(feature = "vulkan")]
     #[test]
     fn a_late_screen_is_the_picture_the_written_back_buffer_shows() {
@@ -6109,7 +5271,6 @@ mod tests {
         let mut memory = ConsoleMemory::default();
         let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
         rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, RED));
-        // green over part of it, so that a turned or mirrored picture shows
         registers[REG_VIEWPORT_WIDTH] = float24(2.0);
         registers[REG_VIEWPORT_HEIGHT] = float24(2.0);
         rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, GREEN));
@@ -6140,7 +5301,6 @@ mod tests {
         assert_eq!(scale2, 2, "native size");
         hardware.sync(&mut memory, OUTPUT, 512).unwrap();
         memory.read(OUTPUT, &mut guest);
-        // a row of the buffer is a column of the screen, from its bottom
         let expected: Vec<u8> = (0..8)
             .flat_map(|y| (0..16).map(move |x| (x * 8 + (7 - y)) * 4))
             .flat_map(|at| ColorFormat::Rgba8.decode(&guest[at..at + 4]))
@@ -6149,9 +5309,6 @@ mod tests {
         assert_eq!(*pixels, expected);
     }
 
-    /// memory written over rows a fill cleared of a buffer still drawn
-    /// elsewhere, a DMA after the GPU was synced, is what a texture of those
-    /// rows shows, and what the buffer holds once used again.
     #[cfg(feature = "vulkan")]
     #[test]
     fn rows_written_after_a_fill_reach_textures_and_the_buffer() {
@@ -6172,7 +5329,6 @@ mod tests {
             memory.write(COLOR, &green.repeat(64));
             let texture = DrawnTexture { addr: COLOR, width: 8, height: 8, format: ColorFormat::Rgba8 };
             assert!(!hardware.holds(&texture), "the texture comes from memory");
-            // the rest of the drawing comes down, and the buffer is used again
             hardware.sync(&mut memory, COLOR + 256, 256).unwrap();
             let transfer = hardware::Transfer {
                 input: COLOR,
@@ -6198,11 +5354,6 @@ mod tests {
         }
     }
 
-    /// a buffer written back for a read that could not copy it on the GPU,
-    /// such as a texture of it narrower than it was drawn, is still copied
-    /// on the GPU for a texture of it, at the scale it was drawn, while
-    /// memory holds what it wrote, and comes from memory once the CPU writes
-    /// there.
     #[cfg(feature = "vulkan")]
     #[test]
     fn a_buffer_written_back_unchanged_is_still_copied_on_the_gpu() {
@@ -6224,10 +5375,6 @@ mod tests {
         assert!(!hardware.holds_unchanged(&mut memory, &texture), "the CPU wrote over it");
     }
 
-    /// a buffer written back and unchanged since that a unit reads with
-    /// smaller sizes after it comes from memory, which has them, not from
-    /// the GPU's copy of the one size: drawn at half its size, it shows the
-    /// half size memory holds.
     #[cfg(feature = "vulkan")]
     #[test]
     fn a_buffer_written_back_read_with_smaller_sizes_comes_from_memory() {
@@ -6240,12 +5387,10 @@ mod tests {
         let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
         rasterize_shaded(&drawing, &mut memory, &mut resources, &cover(-0.5, RED));
         resources.hardware.as_mut().unwrap().sync(&mut memory, BUFFER, 16 * 16 * 4).unwrap();
-        // the half size after it, green
         let mut green = [0u8; 4];
         ColorFormat::Rgba8.encode([0, 255, 0, 255], &mut green);
         memory.write(BUFFER + 16 * 16 * 4, &green.repeat(8 * 8));
 
-        // the 8x8 target, the buffer across it once with both sizes
         let mut sampling = target_registers();
         sampling[REG_TEXTURE_CONFIG] = 1;
         sampling[REG_TEXTURE0_DIMENSIONS] = 16 | (16 << 16);
@@ -6271,9 +5416,6 @@ mod tests {
         assert!(pixels(&mut memory).iter().all(|&p| p == [0, 255, 0, 255]), "{:?}", pixels(&mut memory)[0]);
     }
 
-    /// a narrower buffer drawn over rows a fill left of a wider one does not
-    /// cost the wider one the rows it drew elsewhere, which memory lacks,
-    /// when it is used again.
     #[cfg(feature = "vulkan")]
     #[test]
     fn a_buffer_used_again_keeps_the_rows_it_drew() {
@@ -6285,7 +5427,6 @@ mod tests {
         let mut memory = ConsoleMemory::default();
         let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
         rasterize_shaded(&wide, &mut memory, &mut resources, &cover(-0.5, RED));
-        // its first row of tiles, 8 rows of 16 pixels
         let fill = [0u8; 512];
         memory.write(COLOR, &fill);
         resources.hardware.as_mut().unwrap().filled(COLOR, &fill).unwrap();
@@ -6312,15 +5453,11 @@ mod tests {
         assert!(rest.as_chunks::<4>().0.iter().all(|p| ColorFormat::Rgba8.decode(p) == [255, 0, 0, 255]), "the rows it drew stay red");
     }
 
-    /// a fill over the first rows of a buffer the GPU drew leaves only the
-    /// rest of the drawing to come down, so a buffer of another shape over
-    /// the filled rows does not have it written back first.
     #[cfg(feature = "vulkan")]
     #[test]
     fn a_fill_leaves_only_the_rest_of_the_drawing() {
         let Ok(hardware) = hardware::Hardware::new() else { return };
         let mut registers = target_registers();
-        // eight by sixteen, two rows of tiles
         registers[REG_VIEWPORT_HEIGHT] = float24(8.0);
         registers[REG_FRAMEBUFFER_DIMENSIONS] = 8 | (15 << 12) | 1 << 24;
         let mut memory = ConsoleMemory::default();
@@ -6342,10 +5479,6 @@ mod tests {
         assert_eq!(first[..], fill[..], "and the fill stays");
     }
 
-    /// a fill over the start of a buffer the GPU drew, in a pattern its
-    /// pixels can't take, does not have the drawing come down then, which
-    /// waits for the GPU. once it does come down, the bytes the fill wrote
-    /// stay, even ones the fill left as memory held them.
     #[cfg(feature = "vulkan")]
     #[test]
     fn a_fill_over_part_of_a_drawing_leaves_the_rest_on_the_gpu() {
@@ -6353,7 +5486,6 @@ mod tests {
         let mut memory = ConsoleMemory::default();
         let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
         rasterize_shaded(&target_registers(), &mut memory, &mut resources, &cover(-0.5, RED));
-        // a three byte pattern of zeros, as memory held them, over 100 bytes
         let hardware = resources.hardware.as_mut().unwrap();
         hardware.before_fill(&mut memory, COLOR, 100, 3).unwrap();
         memory.write(COLOR, &[0; 100]);
@@ -6367,17 +5499,12 @@ mod tests {
         assert!(all[100..].as_chunks::<4>().0.iter().all(|p| ColorFormat::Rgba8.decode(p) == [255, 0, 0, 255]), "the rest of the drawing comes down");
     }
 
-    /// a texture reaching past the rows of the buffer drawn into it, as its
-    /// sides are powers of two, samples the same from a copy the GPU makes,
-    /// without the buffer coming down first, as from memory once it has the
-    /// buffer, the rows past the buffer as memory holds them either way.
     #[cfg(feature = "vulkan")]
     #[test]
     fn a_texture_reaching_past_a_drawing_samples_like_memory() {
         let (Ok(first), Ok(second)) = (hardware::Hardware::new(), hardware::Hardware::new()) else { return };
         const SIZE: u32 = 32;
         const TARGET: u32 = 0x10_0000;
-        // a buffer half as tall as the texture drawn into
         let mut drawing = target_registers();
         drawing[REG_VIEWPORT_WIDTH] = float24(SIZE as f32 / 2.0);
         drawing[REG_VIEWPORT_HEIGHT] = float24(SIZE as f32 / 4.0);
@@ -6415,7 +5542,6 @@ mod tests {
                     .collect()
             })
             .collect();
-        // the rows past the buffer, whatever memory holds there
         let past: Vec<u8> = (0..SIZE * SIZE / 2 * 4).map(|_| (random() * 256.0) as u8).collect();
         let quad: Vec<Vertex> = [[-1.0, -1.0, 0.0, 0.0], [3.0, -1.0, 2.0, 0.0], [-1.0, 3.0, 0.0, 2.0]]
             .into_iter()
@@ -6456,16 +5582,11 @@ mod tests {
         assert!(colors.len() > 8, "only {} colors", colors.len());
     }
 
-    /// a transfer out of the last rows of a buffer the GPU drew stays on
-    /// the GPU when its output lies over the buffer's first rows, which it
-    /// does not read, as Monster Hunter 3 Ultimate's bottom screen does.
-    /// over rows it reads, the CPU does it in order.
     #[cfg(feature = "vulkan")]
     #[test]
     fn a_transfer_over_rows_it_does_not_read_stays_on_the_gpu() {
         let Ok(hardware) = hardware::Hardware::new() else { return };
         let mut registers = target_registers();
-        // eight by sixteen, two rows of tiles
         registers[REG_VIEWPORT_HEIGHT] = float24(8.0);
         registers[REG_FRAMEBUFFER_DIMENSIONS] = 8 | (15 << 12) | 1 << 24;
         let mut memory = ConsoleMemory::default();
@@ -6486,18 +5607,14 @@ mod tests {
             input_format: ColorFormat::Rgba8,
             output_format: ColorFormat::Rgba8,
         };
-        // the second row of tiles to a plain buffer over the first
         assert!(hardware.display_transfer(&mut memory, &transfer(COLOR + 256, COLOR)).unwrap(), "the CPU did it");
         hardware.flush(&mut memory).unwrap();
         let mut out = [0u8; 256];
         memory.read(COLOR, &mut out);
         assert!(out.as_chunks::<4>().0.iter().all(|p| ColorFormat::Rgba8.decode(p) == [255, 0, 0, 255]));
-        // over the rows it reads
         assert!(!hardware.display_transfer(&mut memory, &transfer(COLOR + 256, COLOR + 384)).unwrap());
     }
 
-    /// a transfer on the GPU of an 8 pixel wide buffer at COLOR, of rows
-    /// pixels, to a plain one at OUTPUT, and the pixels it leaves there.
     #[cfg(feature = "vulkan")]
     fn transferred(memory: &mut ConsoleMemory, resources: &mut Resources, rows: u32) -> Vec<[u8; 4]> {
         const OUTPUT: u32 = 0x10_0000;
@@ -6523,9 +5640,6 @@ mod tests {
         out.as_chunks::<4>().0.iter().map(|p| ColorFormat::Rgba8.decode(p)).collect()
     }
 
-    /// a pixel written over a buffer a fill cleared, as the CPU writes one,
-    /// is in the buffer the next time it is used, the fill's pixel standing
-    /// in for its shadow notices it as the bytes would.
     #[cfg(feature = "vulkan")]
     #[test]
     fn a_pixel_written_after_a_fill_reaches_the_buffer() {
@@ -6546,9 +5660,6 @@ mod tests {
         }
     }
 
-    /// memory of one pixel but for one past the first few kilobytes is not
-    /// kept as that pixel, the drawing over it reaches memory when written
-    /// back, rather than looking like a write made after it.
     #[cfg(feature = "vulkan")]
     #[test]
     fn a_drawing_over_a_pixel_past_the_first_group_reaches_memory() {
@@ -6574,9 +5685,6 @@ mod tests {
         }
     }
 
-    /// a buffer over memory all of one pixel, which its shadow keeps as that
-    /// pixel, has a pixel changed there the next time it is used, with the
-    /// rows it drew.
     #[cfg(feature = "vulkan")]
     #[test]
     fn a_pixel_changed_in_memory_of_one_pixel_reaches_the_buffer() {
@@ -6584,7 +5692,6 @@ mod tests {
             let Ok(hardware) = hardware::Hardware::new() else { return };
             let mut registers = target_registers();
             sized(&mut registers, 8, 16);
-            // the window's top half, the first rows of memory
             registers[REG_VIEWPORT_XY] = 8 << 16;
             registers[REG_VIEWPORT_HEIGHT] = float24(4.0);
             let (mut gray, mut green) = ([0u8; 4], [0u8; 4]);
@@ -6593,7 +5700,6 @@ mod tests {
             memory.write(COLOR, &gray.repeat(128));
             let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
             rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, RED));
-            // a sync of rows it did not draw, which has it look at memory again
             resources.hardware.as_mut().unwrap().sync(&mut memory, COLOR + 256, 256).unwrap();
             memory.write(COLOR + 256 + 4 * 5, &green);
             let pixels = transferred(&mut memory, &mut resources, 16);
@@ -6603,8 +5709,6 @@ mod tests {
         }
     }
 
-    /// memory written after the GPU drew over it by something that does not
-    /// wait for the drawing stays when the drawing is written back.
     #[cfg(feature = "vulkan")]
     #[test]
     fn writes_after_drawing_survive_the_write_back() {
@@ -6622,10 +5726,6 @@ mod tests {
         }
     }
 
-    /// a service that has the drawing written back before it writes, as a
-    /// file read does, keeps every byte it wrote, those equal to what memory
-    /// held under the drawing too, when a write of the CPU later asks for
-    /// the drawing again.
     #[cfg(feature = "vulkan")]
     #[test]
     fn writes_after_the_drawing_came_down_stay() {
@@ -6636,7 +5736,6 @@ mod tests {
         rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, RED));
         let hardware = resources.hardware.as_mut().unwrap();
         hardware.sync(&mut memory, COLOR, 16).unwrap();
-        // zeros, as memory held before the drawing
         memory.write(COLOR, &[0; 16]);
         hardware.sync(&mut memory, COLOR, 8 * 8 * 4).unwrap();
         let mut start = [0xFFu8; 16];
@@ -6645,9 +5744,6 @@ mod tests {
         assert!(pixels(&mut memory)[4..].iter().all(|&p| p == [255, 0, 0, 255]), "and the drawing is the rest");
     }
 
-    /// vertices the GPU shades come out as the CPU shades them, clipped and
-    /// culled the same, through a program with a loop, a call, both kinds
-    /// of if, indexed uniforms and an output past a gap in the mask.
     #[cfg(feature = "vulkan")]
     #[test]
     fn the_gpu_shades_like_the_cpu() {
@@ -6661,12 +5757,9 @@ mod tests {
             0x4 | IDENTITY,
             0x2 | IDENTITY,
             0x1 | IDENTITY,
-            // w, a.w times b.x plus c.y
             0x1 | 0x1B << 5 | 0x55 << 23,
-            // x, the first source's z
             0x8 | 0xAA << 5,
             0xE | IDENTITY,
-            // the second source's x everywhere
             0xF | 0x1B << 5,
         ];
         unit.descriptors[..descriptors.len()].copy_from_slice(&descriptors);
@@ -6678,19 +5771,16 @@ mod tests {
         };
         let program = [
             op(0x12, 0, 0x02, 0, 0, 1),
-            // the matrix at c1 through a0.x, which v2 sets to one
             op(0x02, 0, 0x20, 0x00, 1, 1),
             op(0x02, 0, 0x21, 0x00, 1, 2),
             op(0x02, 0, 0x22, 0x00, 1, 3),
             op(0x02, 0, 0x23, 0x00, 1, 4),
             op(0x13, 0x10, 0x2A, 0, 0, 0),
-            // r0 is c5 + c6 + c7
             flow(0x29, 0, 7, 0),
             op(0x00, 0x10, 0x25, 0x10, 3, 0),
             flow(0x27, 0, 10, 1),
             op(0x08, 2, 0x01, 0x10, 0, 0),
             op(0x13, 2, 0x01, 0, 0, 0),
-            // c8.x < v1.x and c8.y > v1.y
             0x2E << 26 | 2 << 24 | 4 << 21 | 0x28 << 12 | 0x01 << 7,
             flow(0x28, 0b1010, 14, 0),
             0x38 << 26 | 2 << 24 | 0x01 << 17 | 0x29 << 10 | 0x10 << 5 | 5,
@@ -6741,9 +5831,6 @@ mod tests {
         let (mut differing, mut drawn, mut deepest) = (0, 0, 0);
         for case in 0..36 {
             let (topology, cull) = (case % 3, case / 3 % 3);
-            // half the cases reach past the near and far planes, where the
-            // CPU places the vertices clipping makes on a sixteenth of a
-            // pixel and the GPU the ones it clipped, which moves depth a bit
             let clipped = case >= 18;
             let (near, depth_range) = if clipped { (-1.3, 1.6) } else { (-0.7, 0.6) };
             registers[REG_PRIMITIVE_CONFIG] = topology << 8;
@@ -6787,18 +5874,11 @@ mod tests {
         assert!(deepest < 1 << 8, "depth differs by {deepest}");
     }
 
-    /// guest memory with a stretch of it in one piece, from the linear
-    /// heap's start, which slice hands out the way a title's vertex arrays
-    /// lie, so draws from it go to the GPU as they are.
     #[cfg(feature = "vulkan")]
     struct ArrayMemory {
         rest: ConsoleMemory,
         arrays: Vec<u8>,
-        /// how long each slice handed out was, a whole array's for the GPU
-        /// among them, a vertex's when the CPU decodes them.
         sliced: Vec<usize>,
-        /// the writes so far, and the one each 256 bytes of the arrays last
-        /// had, which watches go by as the console's pages.
         writes: u64,
         written: Vec<u64>,
     }
@@ -6867,9 +5947,6 @@ mod tests {
         }
     }
 
-    /// a draw's arrays, once they stayed the same, go to the GPU once and
-    /// are drawn from there in later batches, until a title writes over
-    /// them, the draws coming out as those whose vertices the CPU decodes.
     #[cfg(feature = "vulkan")]
     #[test]
     fn arrays_kept_on_the_gpu_draw_what_memory_has() {
@@ -6878,11 +5955,10 @@ mod tests {
         const INDICES: u32 = 0x6000;
         const VERTICES: u32 = 24;
         const IDENTITY: u32 = 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
-        let Ok(hardware) = hardware::Hardware::new() else { return };
+        let Some(hardware) = hardware_that_shades_vertices() else { return };
         let mut unit = ShaderUnit::new();
         unit.descriptors[0] = 0xF | IDENTITY;
         let op = |opcode: u32, destination: u32, src1: u32, src2: u32| opcode << 26 | destination << 21 | src1 << 12 | src2 << 7;
-        // o0 = c0 * v0, o1 = c1 * v1
         let program = [op(0x08, 0x00, 0x20, 0x00), op(0x08, 0x01, 0x21, 0x01), 0x22 << 26];
         unit.program[..program.len()].copy_from_slice(&program);
         unit.float_uniforms[0] = [0.9, 0.9, 1.0, 1.0];
@@ -6900,8 +5976,6 @@ mod tests {
         registers[REG_ATTRIBUTE_BASE] = BASE >> 3;
         registers[REG_VS_NUM_INPUT_ATTRIBUTES] = 1;
         registers[REG_VS_BLOCK + SHADER_INPUT_MAP_LOW] = 0x10;
-        // two floats of position from one array, four bytes of color from
-        // another, drawn as a strip
         registers[REG_ATTRIBUTE_FORMAT_LOW] = (1 << 2 | 3) | (3 << 2 | 1) << 4;
         registers[REG_ATTRIBUTE_FORMAT_HIGH] = 1 << 28;
         for (i, (offset, stride, id)) in [(0x100u32, 8u32, 0u32), (0x800, 4, 1)].into_iter().enumerate() {
@@ -6934,7 +6008,6 @@ mod tests {
         let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
         let mut kept = Vec::new();
         for round in 0..6 {
-            // a title moving what it draws writes over the arrays
             if round == 3 {
                 decoded.write(0x1400_0000 + 0x100, &moved);
                 raw.write(0x1400_0000 + 0x100, &moved);
@@ -6953,8 +6026,6 @@ mod tests {
             assert!(a == b, "round {round}: the kept arrays draw differently");
             kept.push(resources.hardware.as_ref().unwrap().heap_used());
         }
-        // new, then the same twice and kept, then written over and new,
-        // then kept again where the heap goes on
         assert_eq!(kept[0], 0);
         assert!(kept[1] > 0);
         assert_eq!((kept[2], kept[3]), (kept[1], kept[1]));
@@ -6962,11 +6033,6 @@ mod tests {
         assert_eq!(kept[5], kept[4]);
     }
 
-    /// draws from vertex arrays the GPU decodes itself come out as those
-    /// whose vertices the CPU decodes, for each type of component, one to
-    /// four of them, a fixed attribute, padding, one array or several,
-    /// strides and offsets off a word, u8 and u16 indices and none, and
-    /// lists, strips and fans.
     #[cfg(feature = "vulkan")]
     #[test]
     fn the_gpu_decodes_vertex_arrays_like_the_cpu() {
@@ -6977,11 +6043,9 @@ mod tests {
         }
     }
 
-    /// the arrays drawn through one GPU, translating programs or not.
     #[cfg(feature = "vulkan")]
     fn gpu_decodes_vertex_arrays_like_the_cpu(hardware: hardware::Hardware) {
         const SIZE: u32 = 32;
-        // the arrays' base, physical FCRAM, at the linear heap's start
         const BASE: u32 = 0x2000_0000;
         const INDICES: u32 = 0x6000;
         const VERTICES: u32 = 24;
@@ -6989,7 +6053,6 @@ mod tests {
         let mut unit = ShaderUnit::new();
         unit.descriptors[0] = 0xF | IDENTITY;
         let op = |opcode: u32, destination: u32, src1: u32, src2: u32| opcode << 26 | destination << 21 | src1 << 12 | src2 << 7;
-        // o0 = c0 * v0, o1 = c1 * v1 + c2 + v2, v2 the fixed attribute
         let program = [op(0x08, 0x00, 0x20, 0x00), op(0x08, 0x10, 0x21, 0x01), op(0x00, 0x10, 0x22, 0x10), op(0x00, 0x01, 0x10, 0x02), 0x22 << 26];
         unit.program[..program.len()].copy_from_slice(&program);
         unit.prepare();
@@ -7005,30 +6068,21 @@ mod tests {
         registers[REG_SHADER_OUTPUT_MAP + 1] = 0x0B0A_0908;
         registers[REG_VS_OUTPUT_MASK] = 0b11;
         registers[REG_ATTRIBUTE_BASE] = BASE >> 3;
-        // three attributes, the third fixed, each to the register of its
-        // number
         registers[REG_VS_NUM_INPUT_ATTRIBUTES] = 2;
         registers[REG_VS_BLOCK + SHADER_INPUT_MAP_LOW] = 0x210;
 
         struct Case {
-            /// each array's offset from the base, stride, and attribute ids
-            /// or padding in order.
             loaders: Vec<(u32, u32, Vec<u32>)>,
-            /// type and count of the position and of the color.
             position: (u32, u32),
             color: (u32, u32),
-            /// u16 indices, u8 or none, and the first vertex used.
             indices: Option<bool>,
             first: u32,
         }
         let cases = [
             Case { loaders: vec![(0x100, 8, vec![0]), (0x800, 4, vec![1])], position: (3, 2), color: (1, 4), indices: Some(true), first: 0 },
-            // a short at odd addresses, and a vertex longer than its stride
             Case { loaders: vec![(0x1001, 9, vec![0, 1, 12])], position: (2, 2), color: (0, 3), indices: Some(false), first: 0 },
             Case { loaders: vec![(0x2003, 3, vec![0]), (0x3002, 10, vec![1])], position: (0, 2), color: (2, 4), indices: None, first: 3 },
-            // floats off a word, and one component of color
             Case { loaders: vec![(0x4001, 13, vec![0]), (0x5002, 6, vec![1])], position: (3, 2), color: (3, 1), indices: Some(true), first: 5 },
-            // byte indices from well into the arrays, as a strip
             Case { loaders: vec![(0x1001, 9, vec![0, 1, 12])], position: (2, 2), color: (0, 3), indices: Some(false), first: 6 },
         ];
         let mut seed = 11u32;
@@ -7056,7 +6110,6 @@ mod tests {
             registers[REG_VERTEX_COUNT] = VERTICES;
             registers[REG_VERTEX_OFFSET] = case.first;
             registers[REG_INDEX_ARRAY] = INDICES | if case.indices == Some(true) { 1 << 31 } else { 0 };
-            // scales that bring each type to the screen and to colors
             let scale = |ty: u32| match ty {
                 0 => 1.0 / 128.0,
                 1 => 1.0 / 255.0,
@@ -7070,8 +6123,6 @@ mod tests {
             unit.float_uniforms[1] = [cs; 4];
             unit.float_uniforms[2] = [offset; 4];
 
-            // the arrays' bytes, floats kept to the screen and to colors,
-            // and how long each array's vertex is
             let mut bytes = vec![0u8; 0x6000];
             let mut sizes = Vec::new();
             for (offset, stride, entries) in &case.loaders {
@@ -7107,8 +6158,6 @@ mod tests {
                 _ => indices.iter().map(|&index| index as u8).collect(),
             };
 
-            // the buffer the right way up and upside down, and culling
-            // either way round, which the GPU turns over with the window
             for (flip, cull) in [(1 << 24, 0), (0, 0), (0, 1), (0, 2), (1 << 24, 1)] {
                 registers[REG_FRAMEBUFFER_DIMENSIONS] = SIZE | ((SIZE - 1) << 12) | flip;
                 registers[REG_FACE_CULLING] = cull;
@@ -7125,7 +6174,6 @@ mod tests {
                 resources.hardware.as_mut().unwrap().flush(&mut decoded).unwrap();
                 draw(&registers, &unit, &unit, &fixed, &mut raw, &mut resources, indexed, None);
                 resources.hardware.as_mut().unwrap().flush(&mut raw).unwrap();
-                // the first array whole, from the first vertex used to the last
                 let span = match indexed {
                     true => indices.iter().max().unwrap() - indices.iter().min().unwrap() + 1,
                     false => VERTICES,
@@ -7144,7 +6192,6 @@ mod tests {
         }
     }
 
-    /// memory that counts its writes, which handing a draw out takes.
     struct Counted(ConsoleMemory, u64);
 
     impl GpuMemory for Counted {
@@ -7175,9 +6222,6 @@ mod tests {
         }
     }
 
-    /// a draw whose vertex work another thread did draws what it draws on
-    /// its own, and work done for a draw that changed since, or with
-    /// memory written since, is done again by the draw.
     #[test]
     fn draws_handed_out_draw_as_they_would() {
         const SIZE: u32 = 32;
@@ -7188,7 +6232,6 @@ mod tests {
         let mut unit = ShaderUnit::new();
         unit.descriptors[0] = 0xF | IDENTITY;
         let op = |opcode: u32, destination: u32, src1: u32, src2: u32| opcode << 26 | destination << 21 | src1 << 12 | src2 << 7;
-        // o0 = c0 * v0, o1 = c1 * v1
         let program = [op(0x08, 0x00, 0x20, 0x00), op(0x08, 0x01, 0x21, 0x01), 0x22 << 26];
         unit.program[..program.len()].copy_from_slice(&program);
         unit.float_uniforms[0] = [0.9, 0.9, 1.0, 1.0];
@@ -7207,8 +6250,6 @@ mod tests {
         registers[REG_ATTRIBUTE_BASE] = BASE >> 3;
         registers[REG_VS_NUM_INPUT_ATTRIBUTES] = 1;
         registers[REG_VS_BLOCK + SHADER_INPUT_MAP_LOW] = 0x10;
-        // float positions, two of them, and four byte colors, each in an
-        // array of its own
         registers[REG_ATTRIBUTE_FORMAT_LOW] = (1 << 2 | 3) | (3 << 2 | 1) << 4;
         registers[REG_ATTRIBUTE_FORMAT_HIGH] = 1 << 28;
         registers[REG_ATTRIBUTE_LOADER] = 0x100;
@@ -7243,8 +6284,6 @@ mod tests {
             pixels
         };
 
-        // arrays in the part of memory that is in one piece, which go to
-        // the thread as bytes, and past it, which are decoded first
         for base in [0x0010_0000, BASE] {
             registers[REG_ATTRIBUTE_BASE] = base >> 3;
             let memory = || {
@@ -7258,8 +6297,6 @@ mod tests {
                 draw(registers, &unit, &unit, &fixed, &mut memory, &mut Resources::default(), true, None);
                 pixels(&mut memory)
             };
-            // the draw as handed out, culled since, and with memory
-            // written in between
             let mut culled = registers.clone();
             culled[REG_FACE_CULLING] = 1;
             for (drawn, write, holds) in [(&registers, false, true), (&culled, false, false), (&registers, true, false)] {
@@ -7277,8 +6314,6 @@ mod tests {
         }
     }
 
-    /// a list's handed out draws wait until the pool is told of them, and
-    /// then all get done with no draw taking them.
     #[test]
     fn the_pool_does_a_lists_draws_once_told() {
         let seen = || {
@@ -7301,17 +6336,12 @@ mod tests {
         }
     }
 
-    /// how long a handed out draw's vertices take to copy on the walk and
-    /// decode on the thread doing the work, for a small draw and a large
-    /// one. a measurement, run on its own with --ignored --nocapture.
     #[test]
     #[ignore]
     fn vertex_copy_speed() {
         const BASE: u32 = 0x0010_0000;
         let fixed = [shader::ZERO; 16];
         for vertices in [64u32, 4096] {
-            // float positions, two of them, and four byte colors, each in
-            // an array of its own, drawn through halfword indices
             let mut registers = target_registers();
             registers[REG_VS_NUM_INPUT_ATTRIBUTES] = 1;
             registers[REG_VS_BLOCK + SHADER_INPUT_MAP_LOW] = 0x10;
@@ -7328,14 +6358,15 @@ mod tests {
             let plan = plans.update(&registers, &fixed).clone();
             let (count, range) = (vertices * 3 / 2, (0, vertices - 1));
             let mut times = Vec::new();
-            let (mut unique, mut order, mut rows) = (Vec::new(), Vec::new(), [[[0.0; shader::QUAD]; 4]; shader::INPUT_REGISTERS]);
+            let mut rows = [[[0.0; shader::QUAD]; 4]; shader::INPUT_REGISTERS];
             for _ in 0..5 {
                 let start = std::time::Instant::now();
                 for _ in 0..1000 {
                     let arrays = plan.copy(&mut memory, BASE, range, count).expect("in one piece");
-                    let job = Arrays { plan: plan.clone(), indices: Some((indices.clone(), true)), first: 0, count, low: range.0, arrays };
-                    job.vertices(&mut unique, &mut order);
-                    let source = Source::Arrays(&job, &unique);
+                    let named = Arc::new(Named::new(indices.clone(), true));
+                    let job = Arrays { plan: plan.clone(), indices: Some(named.clone()), first: 0, count, low: range.0, arrays };
+                    let unique = &named.names().0;
+                    let source = Source::Arrays(&job, unique);
                     for first in (0..unique.len()).step_by(shader::QUAD) {
                         source.load(first, !0, &mut rows);
                         std::hint::black_box(&rows);
@@ -7348,14 +6379,9 @@ mod tests {
         }
     }
 
-    /// how long a draw's vertex work on the CPU takes, shading and then
-    /// placing (clip, cull, to the screen), for 4096 vertices an index
-    /// buffer names 9216 times as a mesh does, its triangles facing the
-    /// viewer. a measurement, run on its own with --release --ignored --nocapture.
     #[test]
     #[ignore]
     fn vertex_work_speed() {
-        // the position from v0 and the color from v1
         const IDENTITY: u32 = 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
         let mut unit = ShaderUnit::new();
         unit.descriptors[0] = 0xF | IDENTITY;
@@ -7367,7 +6393,6 @@ mod tests {
         registers[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
         registers[REG_SHADER_OUTPUT_MAP + 1] = 0x0B0A_0908;
         registers[REG_VS_OUTPUT_MASK] = 0b11;
-        // culling the triangles facing away, which the grid's are not
         registers[REG_FACE_CULLING] = 2;
         let mut seed = 7u32;
         let mut next = || {
@@ -7377,15 +6402,12 @@ mod tests {
         let inputs: Vec<[Vec4; shader::INPUT_REGISTERS]> = (0..4096)
             .map(|k| {
                 let mut input = [shader::ZERO; shader::INPUT_REGISTERS];
-                // the grid's vertices a little off their places, over the whole volume
                 let (x, y) = ((k % 64) as f32 / 31.5 - 1.0, (k / 64) as f32 / 31.5 - 1.0);
                 input[0] = [x + next() * 0.004, y + next() * 0.004, next() * 0.4 - 0.5, 1.0];
                 input[1] = [0.5, 0.25, 1.0, 1.0];
                 input
             })
             .collect();
-        // the first 1536 squares of a grid of 64 by 64 vertices as a mesh
-        // names them, two triangles a square
         let order: Vec<u32> = (0..1536)
             .map(|k| k / 63 * 64 + k % 63)
             .flat_map(|v| [v, v + 1, v + 64, v + 1, v + 65, v + 64])
@@ -7413,8 +6435,6 @@ mod tests {
         eprintln!("vertex_work_speed 4096 vertices: shade {shade:?}, place {place:?} a draw, median of 5");
     }
 
-    /// a random number generator for the translation tests, the same
-    /// numbers every run.
     #[cfg(feature = "vulkan")]
     struct Random(u64);
 
@@ -7425,8 +6445,6 @@ mod tests {
             (self.0 >> 33) as u32
         }
 
-        /// an arithmetic instruction of any kind, writing a temporary or
-        /// the color, o2.
         fn arithmetic(&mut self) -> u32 {
             let (wide, narrow, index, descriptor) = (self.next() % 0x80, self.next() % 0x20, self.next() % 4, 1 + self.next() % 127);
             let destination = if self.next().is_multiple_of(4) { 2 } else { 0x10 + self.next() % 16 };
@@ -7440,18 +6458,14 @@ mod tests {
             }
         }
 
-        /// a condition of any kind for a flow instruction, in its bits.
         fn condition(&mut self) -> u32 {
             (self.next() % 16) << 22
         }
     }
 
-    /// the side of the square the translation tests draw into.
     #[cfg(feature = "vulkan")]
     const TRANSLATION_SIZE: u32 = 32;
 
-    /// what the translation tests draw with, the position from o0 and the
-    /// color from o2.
     #[cfg(feature = "vulkan")]
     fn translation_registers() -> Vec<u32> {
         let mut registers = target_registers();
@@ -7470,9 +6484,6 @@ mod tests {
         registers
     }
 
-    /// a unit running the program made some random words in, its flow moved
-    /// along with it so the entry point matters, with random descriptors and
-    /// uniforms, prepared, and all its words.
     #[cfg(feature = "vulkan")]
     fn random_unit(random: &mut Random, program: impl FnOnce(&mut Random) -> Vec<u32>) -> (ShaderUnit, Vec<u32>) {
         const IDENTITY: u32 = 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
@@ -7492,7 +6503,6 @@ mod tests {
             *integer = [(random.next() % 3) as u8, (random.next() % 8) as u8, (random.next() % 3) as u8, 0];
         }
         unit.bool_uniforms = random.next() as u16;
-        // past instructions never run
         let skip = random.next() % 8;
         let mut words: Vec<u32> = (0..skip).map(|_| random.arithmetic()).collect();
         words.extend(program(random).into_iter().map(|word| match word >> 26 {
@@ -7505,7 +6515,6 @@ mod tests {
         (unit, words)
     }
 
-    /// random inputs for a translation test's draw.
     #[cfg(feature = "vulkan")]
     fn random_inputs(random: &mut Random) -> Vec<[shader::Vec4; shader::INPUT_REGISTERS]> {
         let mut inputs = vec![[shader::ZERO; shader::INPUT_REGISTERS]; 24];
@@ -7519,7 +6528,6 @@ mod tests {
         inputs
     }
 
-    /// the color and then the depth a draw leaves on the GPU.
     #[cfg(feature = "vulkan")]
     fn draw_on_gpu(registers: &[u32], resources: &mut Resources, unit: &ShaderUnit, inputs: &[[shader::Vec4; shader::INPUT_REGISTERS]]) -> Vec<u8> {
         let bytes = (TRANSLATION_SIZE * TRANSLATION_SIZE * 4) as usize;
@@ -7535,13 +6543,19 @@ mod tests {
         out
     }
 
-    /// draws programs made by program with the GPU interpreting them and
-    /// with them translated, and checks color and depth come out the same
-    /// to the bit, at least so many programs translated, and any other one
-    /// only because it can run on past its end.
+    #[cfg(feature = "vulkan")]
+    fn hardware_that_shades_vertices() -> Option<hardware::Hardware> {
+        let hardware = hardware::Hardware::new().ok()?;
+        if !hardware.shades() {
+            eprintln!("skipped: {} has its vertices shaded on the CPU", hardware.name());
+            return None;
+        }
+        Some(hardware)
+    }
+
     #[cfg(feature = "vulkan")]
     fn draws_like_the_interpreter(cases: u32, least: u32, seed: u64, program: impl Fn(&mut Random) -> Vec<u32>) {
-        let (Ok(mut translating), Ok(mut interpreting)) = (hardware::Hardware::new(), hardware::Hardware::new()) else {
+        let (Some(mut translating), Ok(mut interpreting)) = (hardware_that_shades_vertices(), hardware::Hardware::new()) else {
             return;
         };
         translating.set_translates(true, true);
@@ -7553,8 +6567,6 @@ mod tests {
         let mut drawn = 0;
         for case in 0..cases {
             let (unit, program) = random_unit(&mut random, &program);
-            // the only program left to the interpreter is one that can run
-            // on into the words after it
             if let Err(error) = unit.translate(&output_semantics(&registers)) {
                 assert!(error.contains("reachable instructions"), "case {case} not translated, {error}, program {program:08X?}");
             }
@@ -7572,15 +6584,10 @@ mod tests {
         assert_eq!(interpreters.hardware.as_ref().unwrap().translations(), 0);
     }
 
-    /// 2D drawn on the near or far plane is drawn when z misses the plane
-    /// only by rounding, as it would on the console, and clipped when it is
-    /// really outside, the same on the CPU, on the GPU interpreting the
-    /// program and with it translated.
     #[cfg(feature = "vulkan")]
     #[test]
     fn geometry_on_the_ends_of_the_z_range_is_drawn() {
         let mut registers = translation_registers();
-        // color only, nothing but the clipping keeps a pixel out
         registers[REG_DEPTH_COLOR_MASK] = 0xF << 8;
         const IDENTITY: u32 = 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
         let mut unit = ShaderUnit::new();
@@ -7621,13 +6628,10 @@ mod tests {
         }
     }
 
-    /// a program is interpreted while the compiler thread translates it and
-    /// compiles its pipeline, then runs translated, drawing the same to the
-    /// bit throughout, and the compiler stops with the GPU while it works.
     #[cfg(feature = "vulkan")]
     #[test]
     fn programs_translate_while_drawing_goes_on() {
-        let (Ok(mut translating), Ok(mut interpreting)) = (hardware::Hardware::new(), hardware::Hardware::new()) else {
+        let (Some(mut translating), Ok(mut interpreting)) = (hardware_that_shades_vertices(), hardware::Hardware::new()) else {
             return;
         };
         translating.set_translates(true, false);
@@ -7636,7 +6640,6 @@ mod tests {
         let registers = translation_registers();
         let mut translators = Resources { hardware: Some(translating), ..Default::default() };
         let mut interpreters = Resources { hardware: Some(interpreting), ..Default::default() };
-        // a loop around a call to after the end, then an if
         let (unit, _) = random_unit(&mut random, |random| {
             let mut arithmetic = || random.arithmetic();
             vec![
@@ -7656,7 +6659,6 @@ mod tests {
         let started = std::time::Instant::now();
         let mut draws = 0;
         loop {
-            // a pipeline made before the draw is the one it uses
             let translated = translators.hardware.as_ref().unwrap().translated_pipelines() > 0;
             assert!(draws > 0 || !translated, "the first draw waited for its program to be translated");
             let a = draw_on_gpu(&registers, &mut translators, &unit, &inputs);
@@ -7670,17 +6672,12 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         eprintln!("translated after {draws} draws, {:?}", started.elapsed());
-        // and one more the compiler is still busy with when everything goes
         let (unit, _) = random_unit(&mut random, |random| {
             std::iter::once(0x13 << 26).chain((0..60).map(|_| random.arithmetic())).chain([0x22 << 26]).collect()
         });
         draw_on_gpu(&registers, &mut translators, &unit, &inputs);
     }
 
-    /// random fragment stages, every combiner source, operand, operation
-    /// and scale, buffer updates, the three texture units over the texels at
-    /// textures, procedural textures, lighting, the alpha test and both depth
-    /// modes.
     #[cfg(feature = "vulkan")]
     fn random_fragment_stages(random: &mut Random, registers: &mut [u32], textures: u32) {
         for base in [0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8] {
@@ -7690,30 +6687,21 @@ mod tests {
             registers[base + 3] = random.next();
             registers[base + 4] = random.next() & 0x0003_0003;
         }
-        // the buffer updates and the buffer's first color
         registers[0x0E0] = random.next() & 0xFF00;
         registers[0x0FD] = random.next();
-        // any of the units, unit 2 reading either coordinates, now and then a
-        // procedural texture
         registers[REG_TEXTURE_CONFIG] = random.next() & 0x2307 | (random.next().is_multiple_of(4) as u32) << 10;
         for (unit, base) in TEXTURE_UNIT_BASES.into_iter().enumerate() {
             registers[base] = random.next();
             registers[base + 1] = 8 | 8 << 16;
-            // the filters and the wrap modes
             registers[base + 2] = (random.next() % 4) << 1 | (random.next() % 4) << 8 | (random.next() % 4) << 12;
             registers[base + 4] = (textures + unit as u32 * 0x100) >> 3;
             registers[if unit == 0 { base + 13 } else { base + 5 }] = 0;
         }
         registers[crate::lighting::REG_ENABLE] = random.next().is_multiple_of(3) as u32;
-        // on or off, a function and a reference
         registers[REG_ALPHA_TEST] = random.next() & 0xFF71;
         registers[REG_DEPTHMAP_ENABLE] = random.next() & 1;
     }
 
-    /// the generic fragment shader, which draws while the one made for a
-    /// combination compiles, draws what that one draws, to the bit, over
-    /// random fragment stages, with the triangles placed by the CPU and with
-    /// the vertices shaded on the GPU.
     #[cfg(feature = "vulkan")]
     #[test]
     fn the_generic_fragment_shader_draws_like_the_specialized_ones() {
@@ -7766,9 +6754,6 @@ mod tests {
                     results.push(out);
                 }
             } else {
-                // all that lighting and the units read, each output register
-                // moved from the input register of its number, the position,
-                // the quaternion, the color, the view and the coordinates
                 registers[REG_SHADER_OUTPUT_TOTAL] = 6;
                 let map = [0x0302_0100, 0x0706_0504, 0x0B0A_0908, 0x1F14_1312, 0x0F0E_0D0C, 0x1F1F_1716];
                 registers[REG_SHADER_OUTPUT_MAP..REG_SHADER_OUTPUT_MAP + 6].copy_from_slice(&map);
@@ -7790,11 +6775,6 @@ mod tests {
                     results.push(out);
                 }
             }
-            // the coordinates the units and the procedural texture read are
-            // interpolated as the driver sees fit for each shader, which now
-            // and then puts a texel's weight a hair apart and a channel a
-            // step off. everything else comes out the same to the bit, the
-            // combiners, lighting, the tests and depth
             let coordinates = registers[REG_TEXTURE_CONFIG] & 0x407 != 0;
             let stages: Vec<u32> = [0x0C0, 0x0C1, 0x0C2, 0x0C4, 0x0E0, REG_TEXTURE_CONFIG, REG_ALPHA_TEST].map(|r| registers[r]).to_vec();
             for (i, (a, b)) in results[0].chunks(4).zip(results[1].chunks(4)).enumerate() {
@@ -7810,16 +6790,10 @@ mod tests {
         assert!(differing * 100 < drawn, "{differing} of {drawn} pixels a step off");
     }
 
-    /// programs of every instruction, with flow of every kind going
-    /// forward, draw the same translated as interpreted, to the bit.
     #[cfg(feature = "vulkan")]
     #[test]
     fn translated_shaders_draw_like_the_interpreter() {
         draws_like_the_interpreter(200, 200, 21, |random| {
-            // the position as it comes, then instructions of every kind,
-            // flow only going forward so every program ends, and blocks
-            // ending within the program, past it are words of zero that
-            // run to the end of the program memory
             let length = 4 + random.next() % 28;
             let mut program = vec![0x13 << 26];
             for at in 1..length {
@@ -7838,10 +6812,6 @@ mod tests {
         });
     }
 
-    /// programs that run on until the interpreter gives up on them, a body
-    /// writing the color repeated by a jump back, stop at the same
-    /// instruction translated, however long the body, so the color comes
-    /// out the same to the bit.
     #[cfg(feature = "vulkan")]
     #[test]
     fn programs_that_never_end_draw_like_the_interpreter() {
@@ -7849,21 +6819,12 @@ mod tests {
             let body = 1 + random.next() % 9;
             let mut program = vec![0x13 << 26];
             program.extend((0..body).map(|_| random.arithmetic()));
-            // back to the body's start when its boolean says so, which half
-            // the time is always
             program.push((0x2D << 26) | ((random.next() % 16) << 22) | (1 << 10) | (random.next() % 2));
             program.push(0x22 << 26);
             program
         });
     }
 
-    /// programs laid out the way the SDK's compiler lays them out, a main
-    /// part calling subroutines after its end, each running into the next
-    /// one where its call ends it, with ifs, loops, breaks and calls of
-    /// their own, draw the same translated as interpreted, to the bit. a
-    /// jump out of a loop leaves the loop's block over the call's, which
-    /// then never ends, and execution runs on to the end of the program
-    /// memory, so some of them stay interpreted, as they should.
     #[cfg(feature = "vulkan")]
     #[test]
     fn subroutines_draw_like_the_interpreter() {
@@ -7880,13 +6841,11 @@ mod tests {
                 })
                 .collect();
             let call = |random: &mut Random, after: u32| -> Option<u32> {
-                // only routines further on, so nothing calls itself
                 let first = starts.iter().position(|&start| start > after)?;
                 let routine = first + (random.next() as usize % (starts.len() - first));
                 let opcode = [0x24, 0x25, 0x26][(random.next() % 3) as usize];
                 Some(opcode << 26 | random.condition() | starts[routine] << 10 | lengths[routine])
             };
-            // the position as it comes, then the main part
             let mut program = vec![0x13 << 26];
             for at in 1..main {
                 program.push(match random.next() % 4 {
@@ -7895,9 +6854,6 @@ mod tests {
                 });
             }
             program.push(0x22 << 26);
-            // the subroutines, ifs and jumps forward within themselves, and
-            // breaks within their loops, a break with no loop open would
-            // close the call too and run on into the next subroutine
             for (&start, &length) in starts.iter().zip(&lengths) {
                 let end = start + length;
                 let mut looped = 0;
@@ -7926,9 +6882,6 @@ mod tests {
         });
     }
 
-    /// a texture that is rows of a buffer the GPU just drew samples the
-    /// same from a copy the GPU makes as from memory once it has the buffer,
-    /// whether the buffer holds colors or depth and stencil.
     #[cfg(feature = "vulkan")]
     #[test]
     fn textures_drawn_on_the_gpu_sample_like_memory() {
@@ -7947,15 +6900,10 @@ mod tests {
         drawing[REG_VIEWPORT_HEIGHT] = float24(SIZE as f32 / 2.0);
         drawing[REG_FRAMEBUFFER_DIMENSIONS] = SIZE | ((SIZE - 1) << 12) | 1 << 24;
         if depth {
-            // depth written always, the stencil as it comes, the depth
-            // being -z as titles map it
             drawing[REG_DEPTH_COLOR_MASK] |= 1 << 12;
             drawing[REG_VIEWPORT_DEPTH_RANGE] = float24(-1.0);
             drawing[REG_DEPTHMAP_ENABLE] = 1;
         }
-        // the second draw fills a buffer half as tall with rows 8 to 23 of
-        // the first, or of its depth buffer read as colors, as its texture,
-        // straight from the combiners
         let mut sampling = target_registers();
         sampling[REG_COLOR_BUFFER_ADDRESS] = TARGET >> 3;
         sampling[REG_VIEWPORT_WIDTH] = float24(SIZE as f32 / 2.0);
@@ -7990,7 +6938,6 @@ mod tests {
                     .collect()
             })
             .collect();
-        // a triangle over the whole target, the texture spread across it
         let quad: Vec<Vertex> = [[-1.0, -1.0, 0.0, 0.0], [3.0, -1.0, 2.0, 0.0], [-1.0, 3.0, 0.0, 2.0]]
             .into_iter()
             .map(|[x, y, u, v]| Vertex {
@@ -8003,8 +6950,6 @@ mod tests {
             })
             .collect();
 
-        // once with the texture copied on the GPU, once with memory given
-        // the drawing back first
         let mut results = Vec::new();
         for (hardware, back_first) in [(first, false), (second, true)] {
             let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
@@ -8026,9 +6971,6 @@ mod tests {
         assert!(colors.len() > 8, "only {} colors", colors.len());
     }
 
-    /// a display transfer out of a buffer drawn on the GPU leaves the same
-    /// bytes as the CPU's, whatever the formats, flip, downscale and layout,
-    /// and from rows into the buffer as well as its start.
     #[cfg(feature = "vulkan")]
     #[test]
     fn transfers_on_the_gpu_match_the_cpu() {
@@ -8048,7 +6990,6 @@ mod tests {
             registers[REG_VIEWPORT_HEIGHT] = float24(SIZE as f32 / 2.0);
             registers[REG_FRAMEBUFFER_DIMENSIONS] = SIZE | ((SIZE - 1) << 12) | 1 << 24;
             registers[REG_COLOR_BUFFER_FORMAT] = input_format.color_buffer_raw() << 16;
-            // triangles in all sorts of colors over each other
             let mut drawn = ConsoleMemory::default();
             for _ in 0..40 {
                 let color = [random(), random(), random(), random()];
@@ -8064,7 +7005,6 @@ mod tests {
                     .collect();
                 rasterize_shaded(&registers, &mut drawn, &mut resources, &triangle);
             }
-            // memory gets what the GPU drew, which stays on the GPU too
             resources.hardware.as_mut().unwrap().flush(&mut drawn).unwrap();
             for output_format in [Rgba8, Rgb8, Rgb565, Rgb5A1, Rgba4] {
                 let cases = [(false, 0, false, 0), (true, 0, true, 0), (false, 1, false, 0), (true, 2, false, 0), (false, 0, false, 1), (true, 2, false, 2)];
@@ -8096,7 +7036,6 @@ mod tests {
                         | (hardware::format_index(input_format) as u32) << 8
                         | (hardware::format_index(output_format) as u32) << 12
                         | (downscale as u32) << 24;
-                    // the output's size in the register counts input pixels
                     let output_size = (width * scale_x) | ((height * scale_y) << 16);
                     let input_size = SIZE | input_height << 16;
                     crate::Gpu::new().display_transfer(&mut cpu, input, OUTPUT, input_size, output_size, flags);
@@ -8105,7 +7044,6 @@ mod tests {
                     cpu.read(OUTPUT, &mut a);
                     gpu.read(OUTPUT, &mut b);
                     assert!(a == b, "{input_format:?} to {output_format:?}, flip {flip}, downscale {downscale}, rows {tile_rows}");
-                    // something worth comparing
                     let colors: std::collections::HashSet<&[u8]> = a.chunks(output_format.bytes_per_pixel()).collect();
                     assert!(colors.len() > 8);
                 }
@@ -8113,15 +7051,11 @@ mod tests {
         }
     }
 
-    /// a texture copy of whole tiles out of a buffer drawn on the GPU leaves the same bytes as the CPU's,
-    /// cropped, w/ gaps after the lines on either side, in one run and at a scale,
-    /// and copies that aren't whole tiles stay the CPU's
     #[cfg(feature = "vulkan")]
     #[test]
     fn texture_copies_on_the_gpu_match_the_cpu() {
         use crate::format::ColorFormat::*;
         const OUTPUT: u32 = 0x10_0000;
-        // 8 tiles across, 4 rows of them
         const WIDTH: u32 = 64;
         const HEIGHT: u32 = 32;
         let mut seed = 5u32;
@@ -8139,21 +7073,14 @@ mod tests {
                 registers[REG_VIEWPORT_HEIGHT] = float24(HEIGHT as f32 / 2.0);
                 registers[REG_FRAMEBUFFER_DIMENSIONS] = WIDTH | ((HEIGHT - 1) << 12) | 1 << 24;
                 registers[REG_COLOR_BUFFER_FORMAT] = format.color_buffer_raw() << 16;
-                // out of the color buffer's way
                 registers[REG_DEPTH_BUFFER_ADDRESS] = 0x8_0000 >> 3;
                 let tile = 64 * format.bytes_per_pixel() as u32;
                 let row = 8 * tile;
-                // where it starts, the size, the input's line and gap, the output's, all in bytes
                 let cases = [
-                    // 4 tiles from the 3rd, 2 rows of tiles from the 2nd
                     (COLOR + row + 2 * tile, 8 * tile, (4 * tile, 4 * tile), (4 * tile, 0)),
-                    // into lines w/ gaps after them
                     (COLOR, 12 * tile, (3 * tile, 5 * tile), (3 * tile, 2 * tile)),
-                    // one run
                     (COLOR, 4 * row, (0, 0), (0, 0)),
-                    // a zero width on one side skips nothing on either
                     (COLOR + row, 2 * row, (2 * tile, 6 * tile), (0, 0)),
-                    // whole rows of tiles into longer lines
                     (COLOR + row, 3 * row, (row, 0), (row, 2 * tile)),
                 ];
                 let gap = |(line, skip): (u32, u32)| line / 16 | (skip / 16) << 16;
@@ -8163,8 +7090,6 @@ mod tests {
                     let before: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
                     let mut memory = ConsoleMemory::default();
                     memory.write(OUTPUT, &before);
-                    // rectangles on the console's pixels, so scaled up each pixel is all one color and comes back the same
-                    // from either buffer, edges across them come back as whichever sample the blit lands on
                     for _ in 0..40 {
                         let color = [random(), random(), random(), random()];
                         let (x, y) = ((random() * WIDTH as f32).floor(), (random() * HEIGHT as f32).floor());
@@ -8185,7 +7110,6 @@ mod tests {
                     let copy = hardware::TileCopy { input, output: OUTPUT, size, input_line, output_line };
                     assert!(hardware.texture_copy(&mut memory, &copy).unwrap(), "{format:?} at {input:X}, scale {scale}");
                     hardware.flush(&mut memory).unwrap();
-                    // the CPU's from what the GPU drew
                     let mut cpu = memory.clone();
                     cpu.write(OUTPUT, &before);
                     crate::Gpu::new().texture_copy(&mut cpu, input, OUTPUT, size, gap(input_line), gap(output_line));
@@ -8196,7 +7120,6 @@ mod tests {
                     let colors: std::collections::HashSet<&[u8]> = a[..size as usize].chunks(format.bytes_per_pixel()).collect();
                     assert!(colors.len() > 8, "only {} colors", colors.len());
                 }
-                // parts of tiles, lines of another length, and a start inside a tile, out of a buffer just drawn
                 let mut memory = ConsoleMemory::default();
                 rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, RED));
                 let hardware = resources.hardware.as_mut().unwrap();
@@ -8208,7 +7131,6 @@ mod tests {
                     let copy = hardware::TileCopy { input, output: OUTPUT, size: 4 * input_line.0, input_line, output_line };
                     assert!(!hardware.texture_copy(&mut memory, &copy).unwrap(), "{format:?} {input_line:?} into {output_line:?}");
                 }
-                // which the GPU would've taken whole
                 let copy = hardware::TileCopy { input: COLOR, output: OUTPUT, size: 16 * tile, input_line: (4 * tile, 4 * tile), output_line: (4 * tile, 0) };
                 assert!(hardware.texture_copy(&mut memory, &copy).unwrap());
                 hardware.flush(&mut memory).unwrap();
@@ -8216,8 +7138,6 @@ mod tests {
         }
     }
 
-    /// the triangles assemble_into puts down are assemble's, for a list,
-    /// a strip and a fan of any length, each through the vertex it names.
     #[test]
     fn both_assemblers_make_the_same_triangles() {
         for topology in 0..4 {
@@ -8231,17 +7151,10 @@ mod tests {
         }
     }
 
-    /// the triangles the GPU takes are the ones assemble_into puts down, the
-    /// same three vertices wound the same way, for lists and strips of raw
-    /// arrays as Vulkan puts them together from the guest's indices or
-    /// from vertices in a row, and as they are for fans, vertices in an
-    /// order and vertices in a row.
     #[cfg(feature = "vulkan")]
     #[test]
     fn the_gpu_takes_the_triangles_the_assembler_makes() {
         use hardware::{Primitives, RawOrder};
-        // as Vulkan takes them, a strip's triangle k the vertices k,
-        // k + 1 + k % 2 and k + 2 - k % 2
         fn taken(primitives: Primitives) -> Vec<[u32; 3]> {
             let Primitives::Raw { strip, order } = primitives else {
                 let Primitives::Triangles(indices) = primitives else { unreachable!() };
@@ -8283,7 +7196,6 @@ mod tests {
                     for (&triangle, &wanted) in triangles.iter().zip(expected.as_chunks::<3>().0) {
                         assert!(turned(triangle).contains(&wanted), "{what}, {triangle:?} for {wanted:?}");
                     }
-                    // raw lists and strips go as the guest has them
                     let raw_kept = raw.is_some() && topology != 2;
                     assert_eq!(matches!(primitives, Primitives::Raw { .. }), raw_kept, "{what}");
                 }
@@ -8291,13 +7203,10 @@ mod tests {
         }
     }
 
-    /// the semantics kept from the last draw are the ones the output map
-    /// and mask give, through changes to those registers and to others.
     #[cfg(feature = "vulkan")]
     #[test]
     fn kept_semantics_follow_the_output_registers() {
         let mut seed = 11u32;
-        // the high bits, the low ones of the sequence repeat soon
         let mut random = move || {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             seed >> 8
@@ -8305,7 +7214,6 @@ mod tests {
         let mut registers = vec![0u32; 0x300];
         let read: Vec<usize> =
             [REG_SHADER_OUTPUT_TOTAL, REG_VS_OUTPUT_MASK].into_iter().chain(REG_SHADER_OUTPUT_MAP..=REG_SHADER_OUTPUT_MAP_END).collect();
-        // a map naming every semantic, which the changes below take apart
         registers[REG_SHADER_OUTPUT_TOTAL] = 7;
         for (i, register) in (REG_SHADER_OUTPUT_MAP..=REG_SHADER_OUTPUT_MAP_END).enumerate() {
             registers[register] = u32::from_le_bytes(std::array::from_fn(|c| (i * 4 + c) as u8));
@@ -8317,17 +7225,11 @@ mod tests {
                 0 => (random() % 0x300) as usize,
                 _ => read[(random() as usize) % read.len()],
             };
-            // the low bits most of the time, which are what the map reads
             registers[register] ^= 1 << (random() % if random() % 4 == 0 { 32 } else { 5 });
             assert_eq!(kept.get(&registers), output_semantics(&registers), "step {step}, register {register:#X}");
         }
     }
 
-    /// a drawing a transfer turned into a linear buffer, and another
-    /// transfer turned back into one to sample, as titles do with a frame
-    /// for their effects, stays on the GPU the whole way and leaves the bytes
-    /// the CPU's two transfers do. a linear buffer only memory has the CPU
-    /// transfers.
     #[cfg(feature = "vulkan")]
     #[test]
     fn transfers_out_of_linear_buffers_the_gpu_holds_match_the_cpu() {
@@ -8424,7 +7326,6 @@ mod tests {
                 }
             }
         }
-        // nothing the GPU holds there
         let hardware = resources.hardware.as_mut().unwrap();
         let elsewhere = hardware::Transfer {
             input: 0x0C_0000,
@@ -8441,14 +7342,10 @@ mod tests {
             output_format: Rgb565,
         };
         assert!(!hardware.display_transfer(&mut drawn.clone(), &elsewhere).unwrap());
-        // an output of part of a tile is the CPU's too
         let partial = hardware::Transfer { input: LINEAR, output_height: SIZE - 4, copy: (SIZE, SIZE - 4), ..elsewhere };
         assert!(!hardware.display_transfer(&mut drawn.clone(), &partial).unwrap());
     }
 
-    /// a fill over a whole linear buffer the GPU wrote, with a pattern that
-    /// does not line up with its pixels, is what a transfer out of it reads,
-    /// also when memory had that pattern already.
     #[cfg(feature = "vulkan")]
     #[test]
     fn a_transfer_reads_the_fill_over_a_linear_buffer_the_gpu_wrote() {
@@ -8478,7 +7375,6 @@ mod tests {
         let hardware = resources.hardware.as_mut().unwrap();
         hardware.flush(&mut gpu).unwrap();
         let mut cpu = gpu.clone();
-        // halves of a pixel that differ
         let pattern: Vec<u8> = [0xFF, 0xFF, 0x00, 0x00].repeat((SIZE * SIZE / 2) as usize);
         let fill = |hardware: &mut hardware::Hardware, memory: &mut ConsoleMemory| {
             hardware.before_fill(memory, LINEAR, pattern.len() as u32, 4).unwrap();
@@ -8505,7 +7401,6 @@ mod tests {
         fill(hardware, &mut gpu);
         assert!(hardware.display_transfer(&mut gpu, &back).unwrap());
         hardware.flush(&mut gpu).unwrap();
-        // the CPU's, the drawing gone under the fill
         let mut software = crate::Gpu::new();
         cpu.write(LINEAR, &pattern);
         let size = SIZE | SIZE << 16;
@@ -8517,16 +7412,12 @@ mod tests {
         assert!(a == b, "the transfer read what the GPU drew under the fill");
     }
 
-    /// a screen shown straight from the GPU's image is the picture the host
-    /// gets a copy of otherwise, where the image says the screen lies in it,
-    /// for a screen some rows into a buffer with longer rows than it shows.
     #[cfg(feature = "vulkan")]
     #[test]
     fn screens_shown_from_the_gpu_match_the_copies() {
         use crate::format::ColorFormat::Rgba8;
         const SIZE: u32 = 32;
         const OUTPUT: u32 = 0x10_0000;
-        // 0 is 0.5x
         for scale in [1, 3, 0] {
             let Ok(copied) = hardware::Hardware::new() else { return };
             let device = hardware::own_device().unwrap();
@@ -8575,7 +7466,6 @@ mod tests {
                     output_format: Rgba8,
                 };
                 assert!(hardware.display_transfer(&mut memory, &transfer).unwrap());
-                // 20 rows from the fourth, of 24 pixels each
                 let screen = hardware.screen(OUTPUT + 4 * SIZE * 4, (24, 20), SIZE, Rgba8, &[]).expect("drawn on the GPU");
                 let picture = match hardware.screen_image(screen).unwrap() {
                     Some(image) => {
@@ -8584,7 +7474,6 @@ mod tests {
                         let [x, y, w, h] = image.area.map(f64::from);
                         let [left, top] = [(x * width as f64).round() as usize, (y * height as f64).round() as usize];
                         let [right, bottom] = [((x + w) * width as f64).round() as usize, ((y + h) * height as f64).round() as usize];
-                        // the bounds half a texel in from the area's edges
                         let [l, t, r, b] = image.bounds.map(f64::from);
                         let half = [0.5 / width as f64, 0.5 / height as f64];
                         assert!((l - x - half[0]).abs() < 1e-6 && (t - y - half[1]).abs() < 1e-6);
@@ -8603,17 +7492,12 @@ mod tests {
         }
     }
 
-    /// a draw in between goes into twins of the buffers it draws into, which
-    /// start as the buffers were, after the title's own draw, and a transfer
-    /// turns the twin's picture upright beside the screen's. a draw that did
-    /// not move goes into both.
     #[cfg(feature = "vulkan")]
     #[test]
     fn pictures_in_between_go_into_twins() {
         use crate::format::ColorFormat::Rgba8;
         const SIZE: u32 = 32;
         const OUTPUT: u32 = 0x10_0000;
-        // a band over x from left, half the target wide
         let band = |left: f32, color: Vec4| -> Vec<Vertex> {
             [[left, -1.0], [left + 1.0, -1.0], [left, 1.0], [left + 1.0, -1.0], [left + 1.0, 1.0], [left, 1.0]]
                 .into_iter()
@@ -8638,7 +7522,6 @@ mod tests {
             input_format: Rgba8,
             output_format: Rgba8,
         };
-        // each scene drawn plainly, and with what moved in between
         let scene = |red: f32, between: Option<f32>| -> Option<(Vec<u8>, Option<Vec<u8>>)> {
             let device = hardware::own_device().ok()?;
             let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
@@ -8674,8 +7557,6 @@ mod tests {
         assert!(own != between);
     }
 
-    /// frames of the top screen's 3D with ambient occlusion, a floor going
-    /// away from the camera and a box that may stand on it.
     #[cfg(feature = "vulkan")]
     struct Occluded {
         resources: Resources,
@@ -8695,6 +7576,7 @@ mod tests {
         fn new(samples: u32, scale: u32) -> Option<Occluded> {
             let device = hardware::own_device().ok()?;
             let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).ok()?;
+            hardware.half_step = false;
             hardware.set_scale(scale);
             hardware.set_occlusion(samples, 100);
             let mut registers = target_registers();
@@ -8720,13 +7602,10 @@ mod tests {
             self.hardware().filled(addr, &zeros).unwrap();
         }
 
-        /// two triangles over four points of the scene, right, up and away,
-        /// through a projection with a near end at 1 and a far one at 100.
         fn quad(points: [[f32; 3]; 4], color: Vec4) -> Vec<Vertex> {
             [0, 1, 2, 0, 2, 3]
                 .map(|i| {
                     let [x, y, away] = points[i];
-                    // held on its side, the screen's up runs along x
                     let clip = [y / 0.42, x / 0.7, (away - 100.0) / 99.0, away];
                     Vertex { clip, color, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 3], texcoord0_w: 1.0 }
                 })
@@ -8744,7 +7623,6 @@ mod tests {
             }
         }
 
-        /// a 2D square over part of the box and the floor.
         fn flat(&mut self) {
             let mut registers = self.registers.clone();
             registers[REG_DEPTH_COLOR_MASK] = 0xF << 8;
@@ -8752,7 +7630,6 @@ mod tests {
             rasterize_shaded(&registers, &mut self.memory, &mut self.resources, &vertices);
         }
 
-        /// the picture a transfer makes of it, and how often it was darkened.
         fn show(&mut self) -> (Vec<[u8; 4]>, u32) {
             use crate::format::ColorFormat::Rgba8;
             let transfer = hardware::Transfer {
@@ -8787,8 +7664,6 @@ mod tests {
         }
     }
 
-    /// screens for a video come a few calls later, as the screen shows them,
-    /// in order and with their own times, large ones made smaller.
     #[cfg(feature = "vulkan")]
     #[test]
     fn filmed_screens_come_later_in_order() {
@@ -8799,14 +7674,11 @@ mod tests {
             let (mut shown, mut filmed) = (Vec::new(), Vec::new());
             for at in 0..12u64 {
                 if at < 8 {
-                    // the picture changes each time
                     shown.push(scene.frame(at % 2 == 0, at % 3 == 0).0);
                 }
                 let screen = scene.hardware().screen(Occluded::OUTPUT, (240, 400), 240, Rgba8, &[]).unwrap();
                 let image = scene.hardware().screen_image(screen).unwrap().unwrap();
                 filmed.extend(scene.hardware().film(at, [Ok(image), Err(cpu.clone())]).unwrap());
-                // a readback waits for the GPU, so the next call has this
-                // one: film itself never waits, a busy machine loses pictures
                 scene.hardware().upright_pixels(screen, false).unwrap();
             }
             assert_eq!(filmed.len(), 11, "at {scale}x");
@@ -8831,8 +7703,6 @@ mod tests {
         }
     }
 
-    /// a box on a floor darkens where they meet and nowhere else, a floor
-    /// alone nowhere, and what is drawn flat over the scene keeps its colors.
     #[cfg(feature = "vulkan")]
     #[test]
     fn occlusion_darkens_contacts_alone() {
@@ -8861,7 +7731,6 @@ mod tests {
                         assert!(after[..3].iter().zip(&before).all(|(a, b)| a <= b) && after[3] == before[3], "nothing gets lighter");
                         darker += (before[1] - after[1] > 25) as u32;
                         if before != after {
-                            // both the floor and the box are near
                             let near = 13 * n;
                             let around = |other: bool| (0..=near).any(|d| [(d, 0), (0, d), (d, d)].iter().flat_map(|&(dx, dy)| [(x + dx, y + dy), (x.wrapping_sub(dx), y.wrapping_sub(dy)), (x + dx, y.wrapping_sub(dy)), (x.wrapping_sub(dx), y + dy)]).any(|(x, y)| x < width && y < height && front(x, y) == other));
                             assert!(around(true) && around(false), "{x} {y} away from the contact, {before:?} to {after:?}");
@@ -8882,34 +7751,27 @@ mod tests {
         }
     }
 
-    /// a frame whose scene is not sure to be a new one, or to have ended
-    /// where it seems to, stays as it was drawn.
     #[cfg(feature = "vulkan")]
     #[test]
     fn occlusion_leaves_doubtful_frames_alone() {
         let Some(mut on) = Occluded::new(6, 1) else { return };
         let (first, ran) = on.frame(true, true);
         assert_eq!(ran, 1);
-        // the same picture shown again, and drawn over without clearing its
-        // depth, darkens no further
         assert!(on.show() == (first.clone(), 1));
         on.scene(true);
         assert_eq!(on.show().1, 1);
-        // a 3D interface over the flat one is part of no scene
         on.fill(Occluded::DEPTH);
         on.scene(true);
         on.flat();
         on.fill(Occluded::DEPTH);
         on.scene(true);
         assert_eq!(on.show().1, 2);
-        // one drawn flat, though it tests depth
         let own = on.registers.clone();
         on.fill(Occluded::DEPTH);
         for (z, color) in [(-0.2, RED), (-0.6, GREEN)] {
             on.draw(&cover(z, color));
         }
         assert_eq!(on.show().1, 2);
-        // and a w-buffer, or a second depth map within the scene
         for (register, value) in [(REG_DEPTHMAP_ENABLE, 0), (REG_VIEWPORT_DEPTH_RANGE, float24(-1.5))] {
             on.fill(Occluded::DEPTH);
             if register == REG_VIEWPORT_DEPTH_RANGE {
@@ -8923,8 +7785,6 @@ mod tests {
         assert!(on.frame(true, true) == (first, 3), "and the next frame has it again");
     }
 
-    /// no fill comes where a title draws over its depth to start it afresh,
-    /// and a draw testing the other way ends no scene.
     #[cfg(feature = "vulkan")]
     #[test]
     fn occlusion_takes_depth_drawn_over_and_a_turned_test() {
@@ -8946,8 +7806,6 @@ mod tests {
         assert_eq!(on.show().1, 2, "a test turned within the scene");
     }
 
-    /// the title's fog lies over the corners: its share of a color stays, the
-    /// surface's own darkens as it does without fog.
     #[cfg(feature = "vulkan")]
     #[test]
     fn occlusion_darkens_under_the_fog() {
@@ -8955,7 +7813,6 @@ mod tests {
         let (clear, _) = on.frame(true, false);
         let mut off = Occluded::new(0, 1).unwrap();
         let (bare, _) = off.frame(true, false);
-        // half of every color is the fog's, light grey
         for scene in [&mut on, &mut off] {
             for _ in 0..crate::fog::ENTRIES {
                 scene.resources.fog_table.write(&mut scene.registers, 1024 << 13);
@@ -8976,7 +7833,6 @@ mod tests {
         assert!(darker > 100, "{darker}");
     }
 
-    /// the picture in between gets the same as the title's own.
     #[cfg(feature = "vulkan")]
     #[test]
     fn occlusion_darkens_the_picture_in_between() {
@@ -9000,7 +7856,6 @@ mod tests {
         assert!(own != plain.frame(true, true).0);
     }
 
-    /// how long the GPU takes for it, run with --ignored --nocapture.
     #[cfg(feature = "vulkan")]
     #[test]
     #[ignore = "a measurement"]

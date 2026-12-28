@@ -1,13 +1,13 @@
-//! NativeActivity frontend. Java owns import and launch; this crate owns the runtime.
 #[cfg(target_os = "android")]
 mod audio;
-// The desktop frontend's managed queue and time stretcher, shared by path (no cpal in it).
 #[cfg(any(target_os = "android", test))]
-#[allow(dead_code)] // hold is the desktop's
+#[allow(dead_code)]
 #[path = "../../zakuro/src/audio/queue.rs"]
 mod audio_queue;
 #[cfg(target_os = "android")]
 mod bridge;
+#[cfg(any(target_os = "android", test))]
+mod fit;
 #[cfg(any(target_os = "android", test))]
 mod clips;
 #[cfg(target_os = "android")]
@@ -56,7 +56,6 @@ mod transform;
 pub fn android_main(app: android_activity::AndroidApp) {
     platform::init_log();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime::run(&app)));
-    // however the game was left, a playback's error or panic too: the buttons it hid come back
     platform::clip_state(&app, 0);
     platform::video_state(&app, 0, 0, "");
     match result {

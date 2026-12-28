@@ -17,23 +17,11 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 
-/**
- * Lists each game's in-game saves (SaveArchive.userDir: the folder the game really uses) in the system file picker, so save editors can open and
- * write them in place. Document ids are "TITLE_ID" or "TITLE_ID/path/below/user". Reads are
- * always allowed; a write takes the game's save lock (refused while the game runs), backs the
- * saves up to a timestamped backup first (the newest 3 are kept, shown read-only under each game's
- * ":backups" folder, so one can be copied out without adb), and holds the lock until the editor
- * closes the file. Files can't be created, renamed or deleted here, and quick save states are not listed.
- */
 public final class SavesProvider extends DocumentsProvider {
     private static final String ROOT = "saves";
-    // ':' can't occur in a real save name (SaveArchive.validateName), so this never shadows a save file.
     private static final String BACKUPS = ":backups";
-    /** SaveArchive.olderCopy, read-only. */
     private static final String OLDER = ":older";
-    /** SaveArchive.lowCopies: ZIPs the ordinary restore takes, read-only. */
     private static final String BEFORE_LOW = ":before-low";
-    /** SaveArchive.autoCopies: ZIPs the ordinary restore takes, read-only. */
     private static final String AUTO = ":automatic";
     private static final String[] ROOT_COLUMNS = {Root.COLUMN_ROOT_ID, Root.COLUMN_FLAGS, Root.COLUMN_TITLE, Root.COLUMN_DOCUMENT_ID, Root.COLUMN_ICON};
     private static final String[] DOCUMENT_COLUMNS = {Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED};
@@ -58,7 +46,6 @@ public final class SavesProvider extends DocumentsProvider {
         MatrixCursor result = new MatrixCursor(projection != null ? projection : DOCUMENT_COLUMNS);
         try {
             if (ROOT.equals(parent)) {
-                // one folder per game that has in-game saves
                 Path saves = getContext().getFilesDir().toPath().toRealPath().resolve("savedata");
                 if (!Files.isDirectory(saves, LinkOption.NOFOLLOW_LINKS)) return result;
                 try (DirectoryStream<Path> games = Files.newDirectoryStream(saves)) {
@@ -104,19 +91,18 @@ public final class SavesProvider extends DocumentsProvider {
             if (isBackup(id) || isOlder(id) || isCopy(id)) throw new FileNotFoundException("Backups and older saves are read-only");
             String title = title(id);
             File files = getContext().getFilesDir();
-            SaveExport.waitAside(title); // an export may be reading them for a moment
+            SaveExport.waitAside(title);
             SaveArchive.Guard guard = SaveArchive.lock(files, title);
             try {
-                Path file = saveFile(id); // under the lock: a re-import cannot move the saves from here on
+                Path file = saveFile(id);
                 SaveArchive.backup(files, title);
                 return ParcelFileDescriptor.open(file.toFile(), access, new Handler(Looper.getMainLooper()), failure -> {
-                    try { guard.close(); } catch (IOException ignored) { /* the lock goes with the process */ }
+                    try { guard.close(); } catch (IOException ignored) { }
                 });
             } catch (IOException | RuntimeException e) { guard.close(); throw e; }
         } catch (IOException e) { throw notFound(e); }
     }
 
-    /** An existing file only: nothing can be created here. */
     private Path saveFile(String id) throws IOException {
         Path file = path(id);
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) throw new FileNotFoundException("Not a save file");
@@ -140,7 +126,6 @@ public final class SavesProvider extends DocumentsProvider {
         } catch (IOException e) { throw notFound(e); }
     }
 
-    /** "before-start-MILLIS-DIGEST.zip" as a date a person can pick by. */
     private static String copyName(String file) {
         boolean start = file.startsWith(SaveArchive.START_PREFIX);
         int at = (start ? SaveArchive.START_PREFIX : SaveArchive.RESTORE_PREFIX).length();
@@ -154,7 +139,6 @@ public final class SavesProvider extends DocumentsProvider {
     }
 
     private String gameName(String title) {
-        // the library's name, else the ROM's own (as DebugSettings), else just the title ID
         String name = GameSettings.preferences(getContext()).getString(title + ".name", "").trim();
         if (name.isEmpty()) try { name = GameMetadata.name(GameImport.active(getContext(), title), title); } catch (Exception e) { name = ""; }
         return name == null || name.isEmpty() ? title : name + " (" + title + ")";
@@ -163,7 +147,6 @@ public final class SavesProvider extends DocumentsProvider {
     private static boolean isBackup(String id) { return id.contains("/" + BACKUPS); }
     private static boolean isOlder(String id) { return id.contains("/" + OLDER); }
     private static boolean isCopy(String id) { return id.contains("/" + BEFORE_LOW) || id.contains("/" + AUTO); }
-    /** One game with an unsafe folder must not empty the whole list. */
     private boolean hasSaves(String title) {
         try {
             return Files.isDirectory(SaveArchive.userDir(getContext().getFilesDir(), title), LinkOption.NOFOLLOW_LINKS)
@@ -177,10 +160,10 @@ public final class SavesProvider extends DocumentsProvider {
         if (id == null || ROOT.equals(id)) throw new IOException("Not a save");
         int slash = id.indexOf('/');
         String relative = slash < 0 ? "" : id.substring(slash + 1);
-        if (relative.equals(BACKUPS)) return SaveArchive.saveFile(getContext().getFilesDir(), title(id), ""); // the listing itself is virtual
-        if (relative.equals(BEFORE_LOW)) return SaveArchive.saveFile(getContext().getFilesDir(), title(id), ""); // virtual too
+        if (relative.equals(BACKUPS)) return SaveArchive.saveFile(getContext().getFilesDir(), title(id), "");
+        if (relative.equals(BEFORE_LOW)) return SaveArchive.saveFile(getContext().getFilesDir(), title(id), "");
         if (relative.startsWith(BEFORE_LOW + "/")) return SaveArchive.lowCopy(getContext().getFilesDir(), title(id), relative.substring(BEFORE_LOW.length() + 1));
-        if (relative.equals(AUTO)) return SaveArchive.saveFile(getContext().getFilesDir(), title(id), ""); // virtual too
+        if (relative.equals(AUTO)) return SaveArchive.saveFile(getContext().getFilesDir(), title(id), "");
         if (relative.startsWith(AUTO + "/")) return SaveArchive.autoCopy(getContext().getFilesDir(), title(id), relative.substring(AUTO.length() + 1));
         if (relative.equals(OLDER)) return SaveArchive.olderFile(getContext().getFilesDir(), title(id), "");
         if (relative.startsWith(OLDER + "/")) return SaveArchive.olderFile(getContext().getFilesDir(), title(id), relative.substring(OLDER.length() + 1));

@@ -1,4 +1,3 @@
-//! Platform-independent controller mapping and motion/cursor configuration.
 use crate::settings::{Advanced, Binding, DpadMode, LeftStick, RightStick, TouchBindings};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,43 +6,36 @@ use std::time::{Duration, Instant};
 use zakuro_core::microphone::{Microphone, Noise};
 use zakuro_core::services::hid::{InputState, MotionSample, PadState};
 
-/// Whether a key is the emulator's to take; any other falls back to Android. `binding` is None
-/// for a key with a touch spot, so that is asked too.
 pub fn accepts(settings: &Advanced, code: i32) -> bool {
     settings.touch_bindings.contains_key(&code) || settings.binding(code).is_some() || settings.uses_chord(code) || settings.tilt_button.keycode() == Some(code)
 }
 
-/// With the Turbo key held, A, B, X and Y pulse 2 frames down, 2 up: 15 presses a second at 60 fps.
 pub fn turbo(buttons: PadState, held: bool, frame: u32) -> PadState {
     if held && frame % 4 >= 2 { buttons - (PadState::A | PadState::B | PadState::X | PadState::Y) } else { buttons }
 }
 
-/// How far behind the handheld's microphone a game may fall, in seconds, before the oldest of what it heard goes, down to KEEP.
+#[cfg(any(test, target_os = "android"))]
+pub fn right_stick(z: f32, rz: f32, rx: f32, ry: f32) -> (f32, f32) {
+    if z == 0.0 && rz == 0.0 { (rx, ry) } else { (z, rz) }
+}
+
 const MOST: f64 = 0.25;
 const KEEP: f64 = 0.05;
 
-/// EnlargeScreen held shorter than this stays as it switched, longer it goes back on release.
 const TAP: Duration = Duration::from_millis(300);
 
-/// How close to the bottom screen's edge a dragged stylus goes before it lifts and starts again.
 const EDGE: f32 = 10.0;
 
-/// The finger that may be swiping the quick menu in from the left edge. Only one that came down there, off the
-/// bottom screen, is followed; the Java side has the same rule for the on-screen console (QuickMenu.swipe).
 #[cfg(any(test, target_os = "android"))]
 #[derive(Default)]
 pub struct EdgeSwipe {
-    /// its pointer id, where it came down, how far it must go, and whether it has opened the menu.
     finger: Option<(i32, f32, f32, f32, bool)>,
 }
 #[cfg(any(test, target_os = "android"))]
 impl EdgeSwipe {
-    /// The first finger came down. `edge` is how wide the zone is, 0 turns the swipe off; `on_screen` says the
-    /// finger is on the bottom screen, whose touches are always the game's.
     pub fn down(&mut self, (edge, drag): (f32, f32), id: i32, x: f32, y: f32, on_screen: bool) {
         self.finger = (edge > 0.0 && (0.0..edge).contains(&x) && !on_screen).then_some((id, x, y, drag, false));
     }
-    /// Whether this move opens the menu. One that goes up or down instead is the game's from here on.
     pub fn moved(&mut self, id: i32, x: f32, y: f32) -> bool {
         let Some((finger, from_x, from_y, drag, opened)) = &mut self.finger else {
             return false;
@@ -59,7 +51,6 @@ impl EdgeSwipe {
         }
         open
     }
-    /// Whether the finger is kept from the game: while it may still open the menu, and until it lifts once it has.
     pub fn holds(&self, id: i32) -> bool {
         self.finger.is_some_and(|finger| finger.0 == id)
     }
@@ -68,40 +59,29 @@ impl EdgeSwipe {
     }
 }
 
-/// Who held the stylus down in the last frame.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Pen {
     #[default]
     Up,
-    /// a finger.
     Finger,
-    /// the ZR tap of the cursor.
     Cursor,
-    /// the HoldStylus key.
     Hold,
-    /// the right stick, dragging.
     Drag,
-    /// a key of touch_bindings.
     Spot(i32),
 }
 impl Pen {
-    /// whether going from this to another lifts the stylus for a frame, so the game sees two
-    /// touches and not a drag between them. finger and ZR tap go on as they always did.
     fn lifts(self, next: Pen) -> bool {
         let mine = |pen| !matches!(pen, Pen::Up | Pen::Finger | Pen::Cursor);
         self != Pen::Up && next != Pen::Up && self != next && (mine(self) || mine(next))
     }
 }
 
-/// What the handheld's microphone heard and the game has not, one channel at its own rate.
 #[derive(Default)]
 pub struct Heard {
     samples: VecDeque<f32>,
-    /// its samples a second, none until something is heard.
     rate: f64,
 }
 impl Heard {
-    /// Adds 16-bit samples heard at rate a second; past MOST seconds the oldest go, down to KEEP.
     pub fn push(&mut self, rate: f64, samples: &[i16]) {
         self.rate = rate;
         self.samples.extend(samples.iter().map(|&sample| f32::from(sample) / 32768.0));
@@ -110,8 +90,6 @@ impl Heard {
             self.samples.drain(..excess);
         }
     }
-    /// Fills out at rate samples a second from position between the first two samples, silence where nothing was
-    /// heard yet; drops what it used and gives where it got to.
     fn take(&mut self, mut position: f64, rate: f64, out: &mut [f32]) -> f64 {
         if self.rate <= 0.0 || rate <= 0.0 {
             out.fill(0.0);
@@ -121,7 +99,6 @@ impl Heard {
         for sample in out.iter_mut() {
             let first = position as usize;
             if first + 1 >= self.samples.len() {
-                // ran dry, the game is ahead of the microphone
                 *sample = 0.0;
                 continue;
             }
@@ -135,24 +112,17 @@ impl Heard {
     }
 }
 
-/// Opens the handheld's microphone into heard; it stays open until what it gives drops. None when it cannot.
 pub type Listen = fn(Arc<Mutex<Heard>>) -> Option<Box<dyn Send>>;
 
-/// The handheld's microphone while it is open, shared with the loop that runs the game, which closes it
-/// whenever the game does not run.
 #[derive(Default)]
 pub struct Line {
     open: Option<Box<dyn Send>>,
-    /// the game samples, and the microphone is to be opened at the next read.
     wanted: bool,
     closed: bool,
-    /// a helper thread is opening it: an input takes too long to open for the game's thread.
     opening: bool,
-    /// goes up when what is being opened is no longer wanted.
     ticket: u64,
 }
 impl Line {
-    /// Closes the microphone, or lets the game's next read open it again.
     #[cfg(any(test, target_os = "android"))]
     pub fn close(&mut self, closed: bool) {
         self.closed = closed;
@@ -160,7 +130,6 @@ impl Line {
             self.wanted = true;
         }
     }
-    /// Closes it, on a helper thread too, or drops what is being opened. Whether there was either.
     fn let_go(&mut self) -> bool {
         let had = self.open.is_some() || std::mem::take(&mut self.opening);
         self.ticket += 1;
@@ -171,30 +140,23 @@ impl Line {
     }
 }
 
-/// The game's microphone on Android: the handheld's own while the game samples when listen is given, else silence,
-/// and noise over it while the Blow key is held.
 pub struct BlowMicrophone {
     blowing: Arc<AtomicBool>,
     noise: Noise,
     listen: Option<Listen>,
     pub line: Arc<Mutex<Line>>,
     heard: Arc<Mutex<Heard>>,
-    /// where between the first two samples heard the next one read falls.
     position: f64,
 }
 impl BlowMicrophone {
     pub fn new(blowing: Arc<AtomicBool>, listen: Option<Listen>) -> Self {
-        // a breath on a microphone is about as loud as it gets, as the desktop's
         Self { blowing, noise: Noise::new(zakuro_core::clip::BREATH), listen, line: Arc::default(), heard: Arc::default(), position: 0.0 }
     }
-    /// Opens the microphone if the game waits for it and may have it, on nothing heard before. The game hears
-    /// silence until it is open.
     fn open(&mut self) {
         let Ok(mut line) = self.line.lock() else { return };
         if line.wanted && !line.closed {
             line.wanted = false;
             let Some(listen) = self.listen else { return };
-            // its own, so one dropped meanwhile cannot be heard
             self.heard = Arc::default();
             self.position = 0.0;
             line.opening = true;
@@ -228,7 +190,6 @@ impl Microphone for BlowMicrophone {
     }
     fn read(&mut self, rate: f64, out: &mut [f32]) {
         self.open();
-        // taken while blowing too, so the microphone does not fall behind meanwhile
         match self.heard.lock() {
             Ok(mut heard) => self.position = heard.take(self.position, rate, out),
             Err(_) => out.fill(0.0),
@@ -248,10 +209,9 @@ impl Microphone for BlowMicrophone {
 #[derive(Clone, Default)]
 pub struct VirtualInput {
     pub buttons: u32,
+    pub tapped: u32,
     pub touch: Option<(u16, u16)>,
-    /// a finger on a screen of the on-screen console, as a share of the main window.
     pub screen: Option<[f32; 2]>,
-    /// where a finger on a screen of the console or the second display is, which wins over every other touch.
     pub over: Option<(u16, u16)>,
     pub sticks: [Option<[f32; 2]>; 2],
     pub keys: BTreeSet<i32>,
@@ -273,15 +233,12 @@ mod tests {
         assert!(swipe.holds(7), "the rest of the swipe is no touch");
         swipe.up();
         assert!(!swipe.holds(7));
-        // on the bottom screen, off the edge, or turned off: never followed
         for (limits, x, on_screen) in [(ON, 5.0, true), (ON, 24.0, false), ((0.0, 48.0), 0.0, false)] {
             swipe.down(limits, 1, x, 100.0, on_screen);
             assert!(!swipe.holds(1) && !swipe.moved(1, 500.0, 100.0));
         }
-        // up or down: let go to the game, and too late to open afterwards
         swipe.down(ON, 1, 5.0, 100.0, false);
         assert!(!swipe.moved(1, 10.0, 130.0) && !swipe.holds(1) && !swipe.moved(1, 500.0, 130.0));
-        // a steep diagonal is no swipe either
         swipe.down(ON, 1, 5.0, 100.0, false);
         assert!(!swipe.moved(1, 65.0, 131.0) && !swipe.holds(1));
     }
@@ -299,7 +256,6 @@ mod tests {
         assert!(input.keys.is_empty() && input.latched_touch.is_none());
         input.edge.up();
         assert!(!input.edge.holds(3));
-        // another finger tapped under the menu
         input.latched_touch = Some((10, 20));
         input.unpaused();
         assert_eq!(input.configured(&settings, &VirtualInput::default(), None).touch, None);
@@ -356,7 +312,6 @@ mod tests {
         input.keys.clear();
         assert_eq!(input.toggle_fast_forward(&settings,&virtual_input),None);
         assert!(input.fast_forward(&settings,&virtual_input));
-        // held fast-forward and the toggle together: off only when both are off
         input.keys.insert(107);
         assert_eq!(input.toggle_fast_forward(&settings,&virtual_input),None);
         input.keys.insert(106);
@@ -364,7 +319,6 @@ mod tests {
         assert!(input.fast_forward(&settings,&virtual_input));
         input.keys.clear();
         assert!(!input.fast_forward(&settings,&virtual_input));
-        // the toggle key never reaches the guest
         input.keys.insert(106);
         assert!(input.configured(&settings,&virtual_input,None).buttons.is_empty());
     }
@@ -376,7 +330,6 @@ mod tests {
         let mut input = Input::default();
         input.keys.insert(106);
         assert_eq!(input.toggle_fast_forward(&settings, &none), Some(true));
-        // a tap leaves the screen big
         input.keys.insert(99);
         assert!(input.enlarge(&settings, &none, start));
         input.keys.clear();
@@ -385,7 +338,6 @@ mod tests {
         assert_eq!(input.toggle_fast_forward(&settings, &none), None);
         assert_eq!(input.speed(&settings, &none), settings.fast_forward_speed);
         assert!(input.enlarge(&settings, &none, start + Duration::from_secs(1)));
-        // the keys were bound anew under the menu, or given a touch spot
         assert!(!input.drop_unbound(&settings));
         for json in [r#"{}"#, r#"{"controller_bindings":{"106":"fast_forward_toggle","99":"enlarge_screen"},"touch_bindings":{"106":[1,2],"99":[3,4]}}"#] {
             let mut input = Input { toggled: true, enlarged: true, ..Input::default() };
@@ -394,12 +346,10 @@ mod tests {
             assert_eq!(input.speed(&settings, &none), settings.speed_limit);
             assert!(!input.enlarge(&settings, &none, start));
         }
-        // held while it pauses: as before the press
         input.keys.insert(99);
         assert!(!input.enlarge(&settings, &none, start + Duration::from_secs(2)));
         input.let_go_all();
         assert!(input.enlarge(&settings, &none, start + Duration::from_secs(3)));
-        // and held fast-forward ends with the key
         let mut held = Input::default();
         held.keys.insert(107);
         assert!(held.fast_forward(&settings, &none));
@@ -408,7 +358,6 @@ mod tests {
     }
     #[test]
     fn hotkeys_fire_once_per_press_and_never_reach_the_guest() {
-        // 106 is also the default tilt gate: a hotkey there must not gate stick motion either
         let settings=Advanced::parse(r#"{"stick_motion":true,"controller_bindings":{"106":"quick_save","104":"pause_menu","99":"screenshot"}}"#).unwrap();
         let mut input=Input::default();
         let none=VirtualInput::default();
@@ -419,14 +368,14 @@ mod tests {
         let guest=input.configured(&settings,&none,None);
         assert!(guest.buttons.is_empty());
         assert_eq!(guest.tilt,[0.0,0.0]);
-        assert!(input.hotkeys(&settings,&none).is_empty()); // still held
+        assert!(input.hotkeys(&settings,&none).is_empty());
         input.keys.clear();
         assert!(input.hotkeys(&settings,&none).is_empty());
-        input.axes.insert(104); // a trigger axis
+        input.axes.insert(104);
         assert_eq!(input.hotkeys(&settings,&none),["pause_menu"]);
         assert!(input.hotkeys(&settings,&none).is_empty());
         input.axes.clear(); input.hotkeys(&settings,&none);
-        input.latched.insert(99); // down and up between two frames
+        input.latched.insert(99);
         assert_eq!(input.hotkeys(&settings,&none),["screenshot"]);
         assert!(input.configured(&settings,&none,None).buttons.is_empty());
         assert!(input.hotkeys(&settings,&none).is_empty());
@@ -445,7 +394,6 @@ mod tests {
     fn a_press_released_before_the_frame_still_counts_for_that_frame() {
         let settings = Advanced::parse(r#"{"controller_bindings":{"96":"a"}}"#).unwrap();
         let mut input = Input::default();
-        // down and up between two frames, as Input::read leaves it with latching on
         input.latched.insert(96);
         input.latched_touch = Some((10, 20));
         let first = input.configured(&settings, &VirtualInput::default(), None);
@@ -517,10 +465,9 @@ mod tests {
         let result = input.configured(&settings, &VirtualInput::default(), None);
         assert_eq!((result.circle_x, result.circle_y, result.c_stick_x, result.c_stick_y), (-1.0, 1.0, 0.0, -1.0));
         assert!(result.buttons.is_empty());
-        input.keys = [21, 22].into_iter().collect(); // opposite keys cancel to the stick's own position, centred here
+        input.keys = [21, 22].into_iter().collect();
         let result = input.configured(&settings, &VirtualInput::default(), None);
         assert_eq!((result.circle_x, result.circle_y), (0.0, 0.0));
-        // with the left stick as a D-pad, a Circle Pad key turns into the D-pad direction like the stick would
         let dpad = Advanced::parse(r#"{"left_stick":"dpad","controller_bindings":{"19":"circle_up"}}"#).unwrap();
         input.keys = [19].into_iter().collect();
         let result = input.configured(&dpad, &VirtualInput::default(), None);
@@ -539,17 +486,14 @@ mod tests {
         assert!((result.circle_x - diagonal).abs() < 1e-6 && (result.circle_y - diagonal).abs() < 1e-6);
         let result = input.configured(&settings, &dpad(0), None);
         assert_eq!((result.circle_x, result.circle_y), (0.0, 0.0));
-        // opposite directions cancel
         let result = input.configured(&settings, &dpad((PadState::LEFT | PadState::RIGHT).bits()), None);
         assert_eq!((result.circle_x, result.circle_y), (0.0, 0.0));
-        // the real stick is kept while the D-pad is idle and loses to a held D-pad direction
         let stick = VirtualInput { sticks: [Some([0.5, -0.5]), None], ..VirtualInput::default() };
         let result = input.configured(&settings, &stick, None);
         assert_eq!((result.circle_x, result.circle_y), (settings.axis(0.5), settings.axis(-0.5)));
         let both = VirtualInput { buttons: PadState::LEFT.bits(), ..stick };
         let result = input.configured(&settings, &both, None);
         assert_eq!((result.circle_x, result.circle_y), (-1.0, 0.0));
-        // the default mode leaves the D-pad alone
         let result = input.configured(&Advanced::default(), &dpad(PadState::UP.bits()), None);
         assert!(result.buttons.contains(PadState::UP) && result.circle_y == 0.0);
     }
@@ -571,7 +515,6 @@ mod tests {
             result.buttons,
             PadState::A | PadState::X | PadState::Y | PadState::ZR
         );
-        // Two physical inputs bound to one guest button must release independently.
         let settings = Advanced::parse(r#"{"controller_bindings":{"96":"a","97":"a"}}"#).unwrap();
         input.keys = [96, 97].into_iter().collect();
         input.axes.clear();
@@ -625,7 +568,6 @@ mod tests {
         assert!(pattern.iter().all(|b| b.contains(PadState::L | PadState::UP)), "other buttons stay held");
         assert!((0..8).all(|frame| turbo(held, false, frame) == held), "no turbo, no pulse");
         assert!((0..8).all(|frame| turbo(PadState::L, true, frame) == PadState::L), "turbo alone does nothing");
-        // through configured: the frame counter drives it
         let settings = Advanced::parse(r#"{"controller_bindings":{"1":"turbo"}}"#).unwrap();
         let mut input = Input::default();
         input.keys.extend([96, 1]);
@@ -654,7 +596,6 @@ mod tests {
         assert!(out.iter().all(|sample| *sample == 0.0));
     }
 
-    /// a stand-in for the handheld's microphone: hears four samples at 16 kHz when opened.
     fn four_samples(heard: Arc<Mutex<Heard>>) -> Option<Box<dyn Send>> {
         heard.lock().unwrap().push(16000.0, &[16384, -16384, 8192, 0]);
         Some(Box::new(()))
@@ -689,7 +630,6 @@ mod tests {
         assert_eq!(out, [0.0; 4], "what was heard goes when sampling stops");
     }
 
-    /// waits for the helper thread.
     fn until(done: impl Fn() -> bool) {
         let since = Instant::now();
         while !done() {
@@ -698,7 +638,6 @@ mod tests {
         }
     }
 
-    /// (microphones open now, all there were), and whether opening one may return.
     static OPEN: (AtomicU32, AtomicU32, AtomicBool) = (AtomicU32::new(0), AtomicU32::new(0), AtomicBool::new(true));
     struct Counted;
     impl Drop for Counted {
@@ -724,7 +663,6 @@ mod tests {
         let counts = |open, all| until(|| (OPEN.0.load(Ordering::SeqCst), OPEN.1.load(Ordering::SeqCst)) == (open, all));
         let is_open = || line.lock().unwrap().open.is_some();
         let mut out = [1.0; 2];
-        // a game that does not sample never opens it
         close(true);
         close(false);
         microphone.read(16000.0, &mut out);
@@ -736,7 +674,6 @@ mod tests {
         close(true);
         assert!(!is_open(), "closed under the menu");
         counts(0, 1);
-        // a state loaded there starts the sampling again
         microphone.sampling(true);
         assert!(!is_open() && !line.lock().unwrap().opening, "and stays closed");
         microphone.heard.lock().unwrap().push(16000.0, &[-8192; 4]);
@@ -752,8 +689,6 @@ mod tests {
         microphone.read(16000.0, &mut out);
         assert!(!line.lock().unwrap().opening, "the game stopped sampling meanwhile");
         counts(0, 2);
-        // the menu comes up while a slow one is still opening: the game's thread does not wait, and it
-        // is closed as soon as it is there
         OPEN.2.store(false, Ordering::SeqCst);
         microphone.sampling(true);
         microphone.sampling(true);
@@ -763,7 +698,6 @@ mod tests {
         OPEN.2.store(true, Ordering::SeqCst);
         counts(0, 3);
         assert!(!is_open());
-        // and the game still waits for it
         close(false);
         microphone.read(16000.0, &mut out);
         until(is_open);
@@ -784,19 +718,16 @@ mod tests {
 
     #[test]
     fn a_key_with_a_touch_spot_is_taken_and_one_with_nothing_is_not() {
-        // F1 has a spot only, A has a spot and a button, L2 and the hat have spots and arrive as axes too
         let mut settings = Advanced::parse(r#"{"touch_bindings":{"131":[10,20],"96":[30,40],"104":[50,60],"19":[70,80]}}"#).unwrap();
         for code in [131, 96, 104, 19, 97] {
             assert!(accepts(&settings, code), "{code}");
         }
         assert!(!accepts(&settings, 132));
-        // a spot sent to the running game counts at once
         Input::default().set_touch_bindings(&mut settings.touch_bindings, [(132, [1, 2])].into());
         assert!(accepts(&settings, 132));
         assert!(!accepts(&settings, 131));
     }
 
-    /// Key events as runtime.rs notes them, then a frame: the bottom screen's share of a 1280x720 window.
     #[test]
     fn enlarging_changes_the_layout_by_the_keys_own_time_however_long_a_frame_takes() {
         use crate::geometry::{enlarged, places};
@@ -805,7 +736,6 @@ mod tests {
             let none = VirtualInput::default();
             let start = Instant::now();
             let mut input = Input::default();
-            // one frame a second; events (down, ms) that arrived since the last one
             let mut frame = |second: u64, events: &[(bool, i64)]| {
                 for &(down, ms) in events {
                     if down { input.keys.insert(99); input.latched.insert(99); } else { input.keys.remove(&99); }
@@ -817,16 +747,12 @@ mod tests {
                 shown.iter().find(|(_, shown)| *shown == zakuro_gpu::backend::Shown::Bottom).map(|(v, _)| v.width * v.height).unwrap()
             };
             let small = frame(0, &[]);
-            // a tap seen down in one frame and up in the next stays
             assert!(frame(1, &[(true, 1000)]) > small, "{layout}");
             assert!(frame(2, &[(false, 1080)]) > small, "{layout}: a tap");
-            // a tap inside one frame takes it back
             assert_eq!(frame(3, &[(true, 3000), (false, 3080)]), small, "{layout}: a tap within a frame");
-            // a hold shows while held and goes on release
             assert!(frame(4, &[(true, 4000)]) > small, "{layout}");
             assert!(frame(5, &[]) > small, "{layout}");
             assert_eq!(frame(6, &[(false, 6000)]), small, "{layout}: a hold");
-            // a hold over within one frame changes nothing
             assert_eq!(frame(7, &[(true, 6100), (false, 6900)]), small, "{layout}");
         }
     }
@@ -842,26 +768,70 @@ mod tests {
             input.enlarge(&settings, &none, start + Duration::from_millis(ms))
         };
         assert!(!at(&mut input, false, 0));
-        // held long: big while held, back on release
         assert!(at(&mut input, true, 10));
         assert!(at(&mut input, true, 500));
         assert!(!at(&mut input, false, 510));
-        // short press: stays big until the next short press
         assert!(at(&mut input, true, 1000));
         assert!(at(&mut input, false, 1299));
         assert!(!at(&mut input, true, 2000));
         assert!(!at(&mut input, false, 2100));
-        // holding it while big shows the normal screens until release
         at(&mut input, true, 3000);
         at(&mut input, false, 3100);
         assert!(!at(&mut input, true, 4000));
         assert!(at(&mut input, false, 5000));
         at(&mut input, true, 6000);
         at(&mut input, false, 6100);
-        // a press and release between two frames toggles too
         input.latched.insert(106);
         assert!(at(&mut input, false, 7000));
         assert!(input.configured(&settings, &none, None).buttons.is_empty());
+    }
+
+    #[test]
+    fn an_on_screen_tap_shorter_than_a_frame_reaches_one_frame() {
+        let mut input = Input::default();
+        let tap = VirtualInput { tapped: PadState::A.bits(), ..VirtualInput::default() };
+        let mut settings = Advanced::default();
+        assert_eq!(input.configured(&settings, &tap, None).buttons, PadState::A);
+        assert_eq!(input.configured(&settings, &VirtualInput::default(), None).buttons, PadState::empty());
+        settings.latch_short_presses = false;
+        assert_eq!(input.configured(&settings, &tap, None).buttons, PadState::empty());
+    }
+
+    #[test]
+    fn a_held_key_repeating_is_one_press() {
+        let mut input = Input::default();
+        input.key_down(96, 1);
+        input.configured(&Advanced::default(), &VirtualInput::default(), None);
+        input.key_down(96, 2);
+        assert!(input.latched.is_empty());
+    }
+
+    #[test]
+    fn a_trigger_tapped_inside_a_batch_of_samples_still_counts() {
+        let (mut input, settings) = (Input::default(), Advanced::default());
+        input.hat_and_triggers([0.0, 0.0, 0.0, 1.0], 1);
+        input.hat_and_triggers([0.0; 4], 2);
+        assert_eq!(input.configured(&settings, &VirtualInput::default(), None).buttons, PadState::ZR);
+        assert_eq!(input.configured(&settings, &VirtualInput::default(), None).buttons, PadState::empty());
+    }
+
+    #[test]
+    fn a_pad_that_goes_away_holds_nothing() {
+        let (mut input, settings) = (Input::default(), Advanced::default());
+        input.keys.insert(96);
+        input.axes.insert(105);
+        input.latched.insert(96);
+        input.state.circle_x = 1.0;
+        input.state.c_stick_y = -1.0;
+        input.release_pad();
+        let state = input.configured(&settings, &VirtualInput::default(), None);
+        assert_eq!((state.buttons, state.circle_x, state.c_stick_y), (PadState::empty(), 0.0, 0.0));
+    }
+
+    #[test]
+    fn the_right_stick_falls_back_to_rx_and_ry() {
+        assert_eq!(right_stick(0.5, 0.0, 0.9, 0.9), (0.5, 0.0));
+        assert_eq!(right_stick(0.0, 0.0, 0.9, -0.9), (0.9, -0.9));
     }
 
     fn stick(x: f32, y: f32) -> VirtualInput {
@@ -874,14 +844,11 @@ mod tests {
         let mut input = Input::default();
         let run = |input: &mut Input, virtual_input: &VirtualInput| input.configured(&settings, virtual_input, None);
         assert_eq!(run(&mut input, &stick(0.0, 0.0)).touch, None);
-        // full right, 20 pixels a frame: centre, seven steps, up at the edge, centre again
         let touches: Vec<_> = (0..11).map(|_| run(&mut input, &stick(1.0, 0.0))).map(|s| { assert_eq!(s.c_stick_x, 0.0); s.touch.map(|t| t.0) }).collect();
         assert_eq!(touches, [Some(160), Some(180), Some(200), Some(220), Some(240), Some(260), Some(280), Some(300), None, Some(160), Some(180)]);
-        // up on the stick is up on the screen
         assert_eq!(run(&mut input, &stick(0.0, 0.0)).touch, None);
         assert_eq!(run(&mut input, &stick(0.0, 1.0)).touch, Some((160, 120)));
         assert_eq!(run(&mut input, &stick(0.0, 1.0)).touch, Some((160, 100)));
-        // a finger takes over at once after a lift, and the stick starts again at the centre after one
         let both = VirtualInput { touch: Some((5, 5)), ..stick(1.0, 0.0) };
         assert_eq!(run(&mut input, &both).touch, None);
         assert_eq!(run(&mut input, &both).touch, Some((5, 5)));
@@ -897,7 +864,6 @@ mod tests {
         let mut input = Input::default();
         input.keys.insert(107);
         assert_eq!(input.configured(&settings, &VirtualInput::default(), None).touch, Some((160, 120)));
-        // the cursor moves with the stylus down
         let moved = input.configured(&settings, &stick(1.0, 0.0), None);
         assert_eq!(moved.touch, Some((164, 120)));
         assert!(moved.buttons.is_empty());
@@ -908,7 +874,6 @@ mod tests {
         assert_eq!(input.configured(&settings, &VirtualInput::default(), None).touch, Some((164, 120)));
         input.keys.clear();
         assert_eq!(input.configured(&settings, &VirtualInput::default(), None).touch, None);
-        // only the cursor has somewhere to put it
         input.keys.insert(107);
         let c_stick = Advanced { right_stick: RightStick::CStick, ..settings };
         assert_eq!(input.configured(&c_stick, &VirtualInput::default(), None).touch, None);
@@ -924,7 +889,6 @@ mod tests {
         assert!(input.hotkeys(&settings, &none).is_empty());
         let state = run(&mut input, &settings);
         assert_eq!((state.touch, state.buttons), (Some((30, 40)), PadState::empty()));
-        // the second takes over after a lift, and gives back when released
         input.keys.insert(96);
         assert!(input.hotkeys(&settings, &none).is_empty(), "a touch key runs no hotkey");
         assert_eq!(run(&mut input, &settings).touch, None);
@@ -932,13 +896,11 @@ mod tests {
         input.keys.remove(&96);
         assert_eq!(run(&mut input, &settings).touch, None);
         assert_eq!(run(&mut input, &settings).touch, Some((30, 40)));
-        // a short press while another holds still arrives
         input.latched.insert(96);
         assert_eq!(run(&mut input, &settings).touch, None);
         assert_eq!(run(&mut input, &settings).touch, Some((10, 20)));
         assert_eq!(run(&mut input, &settings).touch, None);
         assert_eq!(run(&mut input, &settings).touch, Some((30, 40)));
-        // a changed or removed spot lets go until the key is pressed again, and presses no button
         let mut bindings = settings.touch_bindings.clone();
         input.set_touch_bindings(&mut bindings, TouchBindings::from([(97, [50, 60])]));
         settings.touch_bindings = bindings;
@@ -953,7 +915,6 @@ mod tests {
         settings.touch_bindings = bindings;
         let state = run(&mut input, &settings);
         assert_eq!((state.touch, state.buttons), (None, PadState::empty()));
-        // no finger is overridden
         input.keys.clear();
         run(&mut input, &settings);
         settings.touch_bindings.insert(96, [10, 20]);
@@ -1007,34 +968,21 @@ pub struct Input {
     pub state: InputState,
     pub keys: BTreeSet<i32>,
     pub axes: BTreeSet<i32>,
-    /// Keys/axes that went down, and the touch made, since the last frame: a press and
-    /// release between two frames still reaches the game for one (`latch_short_presses`).
     pub latched: BTreeSet<i32>,
     pub latched_touch: Option<(u16, u16)>,
-    /// Android's time, ns, each key or axis bit went down at, and how long those let go since the last frame were down.
     down_at: BTreeMap<i32, i64>,
     lasted: BTreeMap<i32, Duration>,
-    /// Presses that went down and up between two frames, for the benchmark line.
     pub short_presses: u32,
-    /// Hotkey binding identities down at the last `hotkeys` call, so holding one does not repeat it.
     held_hotkeys: BTreeSet<String>,
-    /// Fast-forward toggle binding identities down at the last `toggle_fast_forward` call.
     held_toggles: BTreeSet<String>,
-    /// Fast-forward switched on by the toggle binding.
     toggled: bool,
-    /// Complete overlapping chords stay selected until all their keys are released.
     active_chords: BTreeSet<String>,
     pen: Pen,
-    /// keys of touch_bindings down, the last pressed at the end.
     spots: Vec<i32>,
-    /// keys whose spot changed while down: nothing until released.
     let_go: BTreeSet<i32>,
-    /// where the right stick drags the stylus, while it is down.
     drag: Option<[f32; 2]>,
-    /// the screens are the other way round, and since when the EnlargeScreen key has been down.
     enlarged: bool,
     enlarge_since: Option<Instant>,
-    /// `configured` calls, one an emulation frame, for the turbo pulse.
     frame: u32,
     #[cfg(target_os = "android")]
     pub finger: Option<i32>,
@@ -1073,8 +1021,6 @@ impl Default for Input {
     }
 }
 impl Input {
-    /// Everything let go, as when the game pauses. The finger that swiped the menu in stays no touch until it lifts,
-    /// and what a press switched on stays on; a screen only held big goes back.
     #[cfg(any(test, target_os = "android"))]
     pub fn let_go_all(&mut self) {
         *self = Self {
@@ -1084,8 +1030,6 @@ impl Input {
             ..Self::default()
         };
     }
-    /// What a press switched on goes when no key is left to switch it off, as after new bindings from the menu.
-    /// Whether that ended fast-forward.
     #[cfg(any(test, target_os = "android"))]
     pub fn drop_unbound(&mut self, settings: &Advanced) -> bool {
         let bound = |binding| settings.controller_bindings.keys().filter_map(|key| key.parse().ok()).any(|code| settings.binding(code) == Some(binding));
@@ -1094,18 +1038,48 @@ impl Input {
         self.toggled &= !ended;
         ended
     }
-    /// The paused game goes on: a touch made and lifted under the menu was not for it. One from before the
-    /// pause is gone already, let_go_all took it.
+    #[cfg(any(test, target_os = "android"))]
+    pub fn key_down(&mut self, code: i32, ns: i64) {
+        if self.keys.insert(code) {
+            self.latched.insert(code);
+            self.timed(code, true, ns);
+        }
+    }
+    #[cfg(any(test, target_os = "android"))]
+    pub fn hat_and_triggers(&mut self, [x, y, left, right]: [f32; 4], ns: i64) {
+        let before = std::mem::take(&mut self.axes);
+        for (pressed, bit) in [(x < -0.5, 21), (x > 0.5, 22), (y < -0.5, 19), (y > 0.5, 20), (left > 0.5, 104), (right > 0.5, 105)] {
+            if pressed {
+                self.axes.insert(bit);
+                if !before.contains(&bit) {
+                    self.latched.insert(bit);
+                    self.timed(bit, true, ns);
+                }
+            }
+        }
+        for &bit in before.difference(&self.axes.clone()) {
+            self.timed(bit, false, ns);
+        }
+    }
+    #[cfg(any(test, target_os = "android"))]
+    pub fn release_pad(&mut self) {
+        self.keys.clear();
+        self.axes.clear();
+        self.latched.clear();
+        self.down_at.clear();
+        self.lasted.clear();
+        self.state.circle_x = 0.0;
+        self.state.circle_y = 0.0;
+        self.state.c_stick_x = 0.0;
+        self.state.c_stick_y = 0.0;
+    }
     #[cfg(any(test, target_os = "android"))]
     pub fn unpaused(&mut self) {
         self.latched_touch = None;
     }
-    /// Fast-forward is on while its key is held or after the toggle key was pressed an odd number of times.
     pub fn fast_forward(&mut self, settings: &Advanced, virtual_input: &VirtualInput) -> bool {
         self.toggled || self.held(settings, virtual_input, Binding::FastForward)
     }
-    /// The speed to run at, percent, 0 unlimited: fast-forward, else slow motion while its key is held
-    /// and never faster than the speed limit, else the speed limit.
     pub fn speed(&mut self, settings: &Advanced, virtual_input: &VirtualInput) -> i32 {
         if self.fast_forward(settings, virtual_input) {
             settings.fast_forward_speed
@@ -1117,8 +1091,6 @@ impl Input {
             settings.slow_motion_speed.min(settings.speed_limit)
         }
     }
-    /// Flips the fast-forward toggle once per press of its key, however long held; call once a frame
-    /// before `configured`. Returns the new state when it changed.
     pub fn toggle_fast_forward(&mut self, settings: &Advanced, virtual_input: &VirtualInput) -> Option<bool> {
         let down: BTreeSet<i32> = self.keys.union(&virtual_input.keys).chain(&self.axes).copied().collect();
         let resolved = settings.resolve_chords(&down, &mut self.active_chords);
@@ -1131,10 +1103,7 @@ impl Input {
         self.held_toggles = held;
         if pressed { self.toggled = !self.toggled; Some(self.toggled) } else { None }
     }
-    /// Whether the small screen shows big: while the EnlargeScreen key is held, and from one short press
-    /// to the next; call once a frame before `configured`.
     pub fn enlarge(&mut self, settings: &Advanced, virtual_input: &VirtualInput, now: Instant) -> bool {
-        // the key's own time down when Android gave it: a slow frame must not make a tap a hold
         let down: BTreeSet<i32> = self.keys.union(&virtual_input.keys).chain(&self.axes).chain(self.lasted.keys()).chain(&self.latched).copied().collect();
         let resolved = settings.resolve_chords(&down, &mut self.active_chords);
         let lasted = self.lasted.iter().find(|(code, _)| settings.binding_resolved(**code, &resolved) == Some(Binding::EnlargeScreen)).map(|(_, held)| *held);
@@ -1148,19 +1117,15 @@ impl Input {
                 self.enlarged = !self.enlarged;
             }
         } else if self.latched.iter().any(|code| settings.binding_resolved(*code, &resolved) == Some(Binding::EnlargeScreen)) {
-            // down and up between two frames; a hold that short of a frame is over already
             if lasted.is_none_or(|held| held < TAP) {
                 self.enlarged = !self.enlarged;
             }
         }
         self.enlarged
     }
-    /// The dragged stylus this frame: down at the centre, then on by the stick each frame, up at
-    /// the edge or with the stick let go. `free` is false while something else holds the stylus.
     fn drag_stylus(&mut self, [x, y]: [f32; 2], speed: f32, free: bool) -> Option<[f32; 2]> {
         self.drag = match self.drag {
             _ if !free || (x == 0.0 && y == 0.0) => None,
-            // only after a frame with the stylus up
             None => (self.pen == Pen::Up).then_some([160.0, 120.0]),
             Some([at_x, at_y]) => {
                 let next = [at_x + x * speed * 4.0, at_y - y * speed * 4.0];
@@ -1169,13 +1134,11 @@ impl Input {
         };
         self.drag
     }
-    /// Replaces touch_bindings in a running game; a key down whose spot changed or went away lets go.
     pub fn set_touch_bindings(&mut self, bindings: &mut TouchBindings, new: TouchBindings) {
         self.let_go.extend(self.spots.iter().copied().filter(|code| new.get(code) != bindings.get(code)));
         self.spots.retain(|code| !self.let_go.contains(code));
         *bindings = new;
     }
-    /// Notes a key or axis bit going down or up at Android's event time.
     pub fn timed(&mut self, code: i32, down: bool, ns: i64) {
         if down {
             self.down_at.entry(code).or_insert(ns);
@@ -1183,14 +1146,11 @@ impl Input {
             self.lasted.insert(code, Duration::from_nanos(ns.saturating_sub(at).max(0) as u64));
         }
     }
-    /// Whether a key bound to `binding` is down.
     pub fn held(&mut self, settings: &Advanced, virtual_input: &VirtualInput, binding: Binding) -> bool {
         let down: BTreeSet<i32> = self.keys.union(&virtual_input.keys).chain(&self.axes).copied().collect();
         let resolved = settings.resolve_chords(&down, &mut self.active_chords);
         down.iter().any(|code| settings.binding_resolved(*code, &resolved) == Some(binding))
     }
-    /// Hotkeys that went down since the last call, each once per press however long it is held;
-    /// call before `configured`, which forgets the presses already released.
     pub fn hotkeys(&mut self, settings: &Advanced, virtual_input: &VirtualInput) -> Vec<&'static str> {
         let down: BTreeSet<i32> = self.keys.union(&virtual_input.keys).chain(&self.axes).copied().collect();
         let resolved = settings.resolve_chords(&down, &mut self.active_chords);
@@ -1225,12 +1185,12 @@ impl Input {
         self.latched.clear();
         self.lasted.clear();
         let short = if settings.latch_short_presses { short } else { Vec::new() };
-        input.buttons = PadState::from_bits_truncate(virtual_input.buttons);
+        let tapped = if settings.latch_short_presses { virtual_input.tapped } else { 0 };
+        input.buttons = PadState::from_bits_truncate(virtual_input.buttons | tapped);
         let selected_gate = settings.tilt_button.keycode();
         let gated = settings.stick_motion && settings.stick_motion_gate;
         let mut motion_gate = selected_gate.is_none()
             || (settings.tilt_button.guest_bits() & virtual_input.buttons != 0);
-        // keys bound to a stick direction, summed per stick; opposite keys cancel
         let mut pushed = [[0.0f32; 2]; 2];
         let down: BTreeSet<i32> = self.keys.union(&virtual_input.keys).chain(&self.axes).chain(&short).copied().collect();
         let resolved = settings.resolve_chords(&down, &mut self.active_chords);
@@ -1241,9 +1201,8 @@ impl Input {
                 self.spots.push(*code);
             }
         }
-        // the 3DS has one touch point: the last pressed has it
         let spot = self.spots.last().and_then(|code| Some((*code, *settings.touch_bindings.get(code)?)));
-        for code in self.keys.union(&virtual_input.keys).chain(&self.axes).chain(&short) {
+        for code in &down {
             if settings.touch_bindings.contains_key(code) || self.let_go.contains(code) {
                 continue;
             }
@@ -1276,12 +1235,10 @@ impl Input {
         let [right_x, right_y] = virtual_input.sticks[1]
             .unwrap_or([input.c_stick_x, input.c_stick_y])
             .map(|v| settings.axis(v));
-        // a held direction key wins over the stick, like a full push; ponytail: diagonals are not normalised
         let pick = |stick: [f32; 2], push: [f32; 2]| if push == [0.0, 0.0] { stick } else { push.map(|v| v.clamp(-1.0, 1.0)) };
         [input.circle_x, input.circle_y] = pick([left_x, left_y], pushed[0]);
         [input.c_stick_x, input.c_stick_y] = pick([right_x, right_y], pushed[1]);
         if settings.dpad_mode == DpadMode::CirclePad {
-            // the physical D-pad is a full push of the Circle Pad, diagonals normalised; like a direction key it wins over the stick
             let held = |bit| if input.buttons.contains(bit) { 1.0f32 } else { 0.0 };
             let push = [held(PadState::RIGHT) - held(PadState::LEFT), held(PadState::UP) - held(PadState::DOWN)];
             input.buttons.remove(PadState::UP | PadState::DOWN | PadState::LEFT | PadState::RIGHT);
@@ -1363,7 +1320,6 @@ impl Input {
             pen = Pen::Finger;
         }
         if self.pen.lifts(pen) {
-            // a short press must not be lost to the lift: it touches in the next frame
             if let Pen::Spot(code) = pen {
                 if short.contains(&code) {
                     self.latched.insert(code);

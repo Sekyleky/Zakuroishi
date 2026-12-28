@@ -1,21 +1,12 @@
-//! What the room settings mean and what a failed room says, apart from the sockets in
-//! zakuro_core::room so the host tests reach it.
 use std::net::Ipv4Addr;
 
 use crate::settings::{Advanced, RoomMode};
 use zakuro_core::room::{Connection, Server, DEFAULT_PORT};
 
-/// a room joined (and opened here when hosting), with what to tell the player.
 pub type Joined = (Option<Server>, Connection, String);
 
-/// where a hosted room listens: every interface, in tests only the loopback
-/// one, which no firewall asks about.
 const BIND: Ipv4Addr = if cfg!(test) { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
 
-/// opens and joins the room the settings ask for, as the desktop's host_room and join_room do.
-/// Blocks up to the core's connect and answer timeouts (and the address lookup), so the runtime
-/// runs it on a thread of its own: the native thread must keep reading input, or Android
-/// reports the app as not responding. Off is an error no one shows.
 pub fn open(settings: &Advanced) -> Result<Joined, String> {
     let nickname = nickname(settings);
     let (server, address) = match settings.room_mode {
@@ -31,7 +22,6 @@ pub fn open(settings: &Advanced) -> Result<Joined, String> {
     let connection = Connection::join(&address, &nickname, &settings.room_password).map_err(|error| join_error(&error))?;
     let said = match &server {
         Some(server) => {
-            // connecting a UDP socket sends nothing; it only picks the interface the LAN route uses
             let ip = std::net::UdpSocket::bind((BIND, 0))
                 .and_then(|socket| socket.connect("192.0.2.1:9").and_then(|_| socket.local_addr()))
                 .map_or_else(|_| "this device's address".to_owned(), |local| local.ip().to_string());
@@ -42,7 +32,6 @@ pub fn open(settings: &Advanced) -> Result<Joined, String> {
     Ok((server, connection, said))
 }
 
-/// the line the pause menu's room dialog shows: the room's name and who is in it, playing what.
 pub fn status(room: Option<(&str, &[zakuro_core::room::Member])>, joining: bool) -> String {
     match room {
         _ if joining => "Joining a room…".into(),
@@ -58,19 +47,16 @@ pub fn status(room: Option<(&str, &[zakuro_core::room::Member])>, joining: bool)
     }
 }
 
-/// open on a thread of its own; the runtime polls the receiver once a frame.
 pub fn open_in_background(settings: &Advanced) -> Option<std::sync::mpsc::Receiver<Result<Joined, String>>> {
     if settings.room_mode == RoomMode::Off {
         return None;
     }
     let (send, receive) = std::sync::mpsc::channel();
     let settings = settings.clone();
-    // a send to a receiver that was dropped (the player left first) drops the room with it
     std::thread::Builder::new().name("room joining".into()).spawn(move || send.send(open(&settings))).ok()?;
     Some(receive)
 }
 
-/// the name the player goes by in the room, the console's too, as on the desktop.
 pub fn nickname(settings: &Advanced) -> String {
     match settings.room_nickname.trim() {
         "" => "Player".into(),
@@ -78,7 +64,6 @@ pub fn nickname(settings: &Advanced) -> String {
     }
 }
 
-/// the hosted room's name, "<nickname>'s room" when none is set.
 pub fn name(settings: &Advanced) -> String {
     match settings.room_name.trim() {
         "" => format!("{}'s room", nickname(settings)),
@@ -86,7 +71,6 @@ pub fn name(settings: &Advanced) -> String {
     }
 }
 
-/// where to join: Room address as host:port, the default port when it has none.
 pub fn join_address(settings: &Advanced) -> Result<String, String> {
     match settings.room_address.trim() {
         "" => Err("Room not joined: set the host's address in Settings → Advanced → Room address.".into()),
@@ -95,20 +79,17 @@ pub fn join_address(settings: &Advanced) -> Result<String, String> {
     }
 }
 
-/// the port to host on: Room address as a port (or anything ending in :port), the default when empty.
 pub fn host_port(settings: &Advanced) -> Result<u16, String> {
     let address = settings.room_address.trim();
     if address.is_empty() {
         return Ok(DEFAULT_PORT);
     }
-    // Android lets an app listen only on 1024 and up
     match address.rsplit(':').next().and_then(|port| port.trim().parse::<u16>().ok()) {
         Some(port) if port >= 1024 => Ok(port),
         _ => Err(format!("Room not opened: when hosting, Room address is a port from 1024 to 65535, or empty for {DEFAULT_PORT}.")),
     }
 }
 
-/// why the room could not be opened on port, in words a player can act on.
 pub fn host_error(port: u16, error: &std::io::Error) -> String {
     match error.kind() {
         std::io::ErrorKind::AddrInUse => format!("Room not opened: port {port} is in use by another app. Set another port in Room address."),
@@ -117,7 +98,6 @@ pub fn host_error(port: u16, error: &std::io::Error) -> String {
     }
 }
 
-/// zakuro_core::room's join error, with what to change.
 pub fn join_error(error: &str) -> String {
     let hint = if error.contains("has that nickname") {
         " Set another Nickname in Settings → Advanced."
@@ -184,7 +164,6 @@ mod tests {
         assert_eq!(status(Some(("Den", &[member("Thor", "Ultra Moon"), member("Pc", "")])), false), "In the room Den: Thor (Ultra Moon), Pc.");
     }
 
-    /// open() hosts on a free port and joins its own room, and joins another one by address
     #[test]
     fn open_hosts_and_joins_a_real_room() {
         let free = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
@@ -200,7 +179,6 @@ mod tests {
         assert!(open(&with(r#"{"room_mode":"join"}"#)).err().unwrap().contains("set the host's address"));
     }
 
-    /// a real room on this machine: a wrong password is refused with the hint, the right one joins
     #[test]
     fn a_wrong_password_reads_as_a_hint() {
         use zakuro_core::room::{Connection, Server};

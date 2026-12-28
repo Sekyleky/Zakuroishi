@@ -1,13 +1,7 @@
-//! building GL programs: the cache on disk and the manifest of what a
-//! game used, the compiler threads and their queue, separable stages, and
-//! noting a shader the driver's compiler crashed on.
-
 use super::*;
 
 pub(super) const MANIFEST_HEADER: &str = "zakuro-gles 5";
 
-/// the vertex programs' words, kept by fingerprint, so a run translates
-/// them again with its own translator.
 pub(super) fn vertex_path(manifest: &std::path::Path, fingerprint: u64) -> std::path::PathBuf {
     let mut dir = manifest.as_os_str().to_owned();
     dir.push(".vertex");
@@ -21,8 +15,6 @@ pub(super) fn manifest_path() -> Option<std::path::PathBuf> {
     Some(cache_dir()?.join("gles").join("programs.txt"))
 }
 
-/// the pipelines a run made through Vulkan, kept beside the manifest for
-/// the next start to make before the game draws
 pub(super) const PIPELINES_HEADER: &str = "zakuro-vk-pipelines 1";
 
 pub(super) fn pipelines_path() -> Option<std::path::PathBuf> {
@@ -39,8 +31,6 @@ pub(super) fn program_cache_path(renderer: &str, vertex: &str, fragment: &str) -
     Some(cache_dir()?.join("gles").join(format!("{:016x}.bin", fnv(&[renderer, vertex, fragment]))))
 }
 
-/// a program as the driver saved it. one not used for a week is marked as
-/// used now, for trim_cache to go by.
 fn saved_program(path: &std::path::Path) -> Option<Vec<u8>> {
     let bytes = std::fs::read(path).ok().filter(|bytes| bytes.len() > 4)?;
     let used = std::fs::metadata(path).and_then(|about| about.modified()).ok();
@@ -50,14 +40,9 @@ fn saved_program(path: &std::path::Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// keeps the saved programs to 512 MB, and to half the room there is
-/// besides them, the ones used longest ago going first. a new version's
-/// shaders leave the old ones' behind, and a handheld's cache is on the
-/// storage its system is on.
 pub(super) fn trim_cache() {
     let Some(dir) = cache_dir().map(|dir| dir.join("gles")) else { return };
     let room = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_or(u64::MAX, |path| {
-        // SAFETY: a path with its end and a place for the answer
         unsafe {
             let mut about: libc::statvfs = std::mem::zeroed();
             if libc::statvfs(path.as_ptr(), &mut about) == 0 { about.f_bavail as u64 * about.f_frsize as u64 } else { u64::MAX }
@@ -81,7 +66,6 @@ fn trim(dir: &std::path::Path, most: impl Fn(u64) -> u64) {
     }
     let before = total;
     saved.sort();
-    // some more than it has to, so it isn't at every start
     for (_, size, path) in saved {
         if total <= most / 4 * 3 {
             break;
@@ -93,83 +77,86 @@ fn trim(dir: &std::path::Path, most: impl Fn(u64) -> u64) {
     log::info!("saved programs took {} MB, the ones used longest ago let go to {} MB", before >> 20, total >> 20);
 }
 
-/// what a draw gives back while the program it needs is still compiling, the
-/// vertices then shaded on the CPU.
 pub(crate) const COMPILING: &str = "its program is compiling";
 
-/// programs the compiler thread has yet to build, not those it loads as the
-/// driver saved them, which the start doesn't wait for.
 pub(super) static BUILDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// how many programs are still being built, for the screen to say so.
 pub fn waited_draws() -> [usize; 2] {
     WAITED.each_ref().map(|count| count.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// draws made while their own programs built: left out, and shaded on the
-/// CPU for the generic stand-in.
 pub(crate) static WAITED: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+const BUILT_IN_BACKGROUND: usize = 0;
+const WAITS_ON_DRAW: usize = 1;
+const WAITED_ON_DRAW_NS: usize = 2;
+const STAND_IN_DRAWS: usize = 3;
+static COMPILE_WORK: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub fn take_compile_work() -> [u64; 4] {
+    COMPILE_WORK.each_ref().map(|count| count.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+fn count_compile_work(slot: usize, add: u64) {
+    COMPILE_WORK[slot].fetch_add(add, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn count_stand_in_draw() {
+    count_compile_work(STAND_IN_DRAWS, 1);
+}
+
+pub(super) struct WaitOnDraw(std::time::Instant);
+
+impl WaitOnDraw {
+    pub(super) fn start() -> WaitOnDraw {
+        WaitOnDraw(std::time::Instant::now())
+    }
+}
+
+impl Drop for WaitOnDraw {
+    fn drop(&mut self) {
+        count_compile_work(WAITS_ON_DRAW, 1);
+        count_compile_work(WAITED_ON_DRAW_NS, self.0.elapsed().as_nanos() as u64);
+    }
+}
 
 pub fn compiling() -> usize {
     BUILDING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// the programs the start handed out: the game's list, the vertex list's
-/// and the stand-ins.
 pub(super) static PREPARING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// the precache list's lines not handed out yet: the screens going up hand
-/// them out a few at a time, for the start to show how far along it is.
 pub(super) static PRECACHE_LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// the pipelines an earlier run kept that the start has still to make.
 pub(super) static PIPELINES_LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// the programs the start has to build and how many of them are still to
-/// come, for the frontend to show before the game starts.
 pub fn preparing() -> (usize, usize) {
     let total = PREPARING.load(std::sync::atomic::Ordering::Relaxed);
     let left = BUILDING.load(std::sync::atomic::Ordering::Relaxed) + PRECACHE_LEFT.load(std::sync::atomic::Ordering::Relaxed) + PIPELINES_LEFT.load(std::sync::atomic::Ordering::Relaxed);
     (total, left.min(total))
 }
 
-/// what the compiler threads give back for a start's program they let go.
 pub(super) const SKIPPED: &str = "skipped at the start";
-/// what they give back for a precache list's program, let go once saved.
 pub(super) const SAVED: &str = "saved for later";
-/// under Vulkan, its stages saved as SPIR-V for the GL thread to take up
 pub(super) const TRANSLATED: &str = "translated";
-/// one the driver turned down in an earlier start, which said why then.
 pub(super) const REFUSED: &str = "the driver turned this program down before";
 pub(super) static SKIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// the game starts now: the start's programs not built yet are left to be
-/// built as the game needs them.
 pub fn skip_preparing() {
     SKIP.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// the generic stand-ins of those, which a first run, or one after an
-/// update, builds once for every game, the slowest programs there are.
 pub(super) static BUILDING_STAND_INS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// how many of the generic stand-ins are still being built, and how many
-/// there are, for the screen to say so: a long wait the first time is them.
 pub fn compiling_stand_ins() -> (usize, usize) {
     (BUILDING_STAND_INS.load(std::sync::atomic::Ordering::Relaxed), STAND_IN_COUNT)
 }
 
-/// the stand-ins prepare_stand_ins makes: with and without depth written,
-/// with and without the border, with and without lighting.
 pub(super) const STAND_IN_COUNT: usize = 8;
 
-/// held while the GL thread or the compiler thread compiles: Mali's driver
-/// on the RX6H crashed in the compiler thread with both at it.
+// driver bug: Mali crashes when two threads compile at once
 pub(super) static COMPILER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// the sources the driver compiles or links and the thread at it, for a
-/// crash in its compiler to name them in the log and keep them out of the
-/// next runs: Mali's r13p0 crashes on the same source every time.
 pub(super) struct AtCompiler {
     pub(super) thread: std::sync::atomic::AtomicI64,
     pub(super) fingerprint: std::sync::atomic::AtomicU64,
@@ -185,15 +172,12 @@ pub(super) static AT_COMPILER: AtCompiler = AtCompiler {
     ],
 };
 
-/// where the fingerprints of what the compiler crashed on go, for the crash
-/// handler to open.
 pub(super) static CRASHED_PATH: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
 
 pub(super) fn crashed_path() -> Option<std::path::PathBuf> {
     manifest_path().map(|path| path.with_file_name("shaders-crashed.txt"))
 }
 
-/// the fingerprints a driver crashed on in an earlier run.
 pub(super) fn crashed() -> rustc_hash::FxHashSet<u64> {
     let Some(path) = crashed_path() else { return Default::default() };
     if let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
@@ -203,7 +187,6 @@ pub(super) fn crashed() -> rustc_hash::FxHashSet<u64> {
     text.lines().filter_map(|line| u64::from_str_radix(line.trim(), 16).ok()).collect()
 }
 
-/// marks what the driver is about to compile, nothing once it is done.
 pub(super) fn at_compiler(sources: [&str; 2]) {
     use std::sync::atomic::Ordering::Relaxed;
     let present: Vec<&str> = sources.into_iter().filter(|source| !source.is_empty()).collect();
@@ -212,14 +195,10 @@ pub(super) fn at_compiler(sources: [&str; 2]) {
         pointer.store(source.as_ptr().cast_mut(), Relaxed);
         len.store(source.len(), Relaxed);
     }
-    // SAFETY: gettid has no arguments and cannot fail
     let thread = if present.is_empty() { 0 } else { unsafe { libc::syscall(libc::SYS_gettid) } };
     AT_COMPILER.thread.store(thread, Relaxed);
 }
 
-/// clears at_compiler's mark once a build is over, however it ends: the
-/// driver may do the work when asked how it went or at first use, not only
-/// in the compile and link calls.
 pub(super) struct Watched;
 
 impl Drop for Watched {
@@ -228,11 +207,8 @@ impl Drop for Watched {
     }
 }
 
-/// the program the GL thread draws with, by its sources' fingerprint, and
-/// that thread: PowerVR's compiler finishes a program at its draws.
 static DRAWING: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicI64) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicI64::new(0));
 
-/// clears drawing's mark however a draw's submit ends.
 pub(super) struct Drawing;
 
 impl Drop for Drawing {
@@ -241,11 +217,9 @@ impl Drop for Drawing {
     }
 }
 
-/// marks the program a draw uses, 0 once it's sent.
 pub(super) fn drawing(fingerprint: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     thread_local! {
-        // SAFETY: gettid has no arguments and cannot fail
         static THREAD: i64 = unsafe { libc::syscall(libc::SYS_gettid) };
     }
     if fingerprint != 0 {
@@ -254,15 +228,6 @@ pub(super) fn drawing(fingerprint: u64) {
     DRAWING.0.store(fingerprint, Relaxed);
 }
 
-/// from a fatal signal's handler: when the crashing thread was in the
-/// driver's compiler, writes what it compiled into the log and its
-/// fingerprint into the list the next runs leave out. a draw counts when
-/// the crash is in a library of the driver's compiler.
-///
-/// # Safety
-///
-/// on the crashing thread in its signal handler, log a file to write to, pc
-/// where it crashed; nothing here allocates
 pub unsafe fn note_compiler_crash(log: libc::c_int, pc: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let write = |file: libc::c_int, bytes: &[u8]| {
@@ -297,8 +262,6 @@ pub unsafe fn note_compiler_crash(log: libc::c_int, pc: u64) {
     }
 }
 
-/// whether pc is in a driver's shader compiler library: PowerVR's libusc,
-/// its glslcompiler, Adreno's llvm-glnext.
 unsafe fn in_compiler(pc: u64) -> bool {
     let mut found: libc::Dl_info = std::mem::zeroed();
     if libc::dladdr(pc as *const libc::c_void, &mut found) == 0 || found.dli_fname.is_null() {
@@ -309,24 +272,13 @@ unsafe fn in_compiler(pc: u64) -> bool {
     [&b"libusc"[..], b"glslcompiler", b"llvm-glnext"].iter().any(|part| name.windows(part.len()).any(|window| window == *part))
 }
 
-/// the GPU and its driver as GL names them, set when drawing starts.
 pub(super) static RENDERER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// how many threads compile programs, ZAKURO_COMPILERS, 1 to 4: more build
-/// a first run's programs sooner on a driver that takes them at once, which
-/// not all do. One with the older Malis on Linux, the RX6H's having crashed
-/// with two, and on four cores; more with more cores, and at least three on
-/// Android, where the RG DS's Mali-G52 built its stand-ins in 15 s rather
-/// than 36 with them. One on Adreno, whose driver turned down one link in
-/// three with no reason and then aborted in a compiler thread with three
-/// (#108).
 pub(super) fn compilers() -> usize {
     static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *COUNT.get_or_init(|| {
         let renderer = RENDERER.get().map_or("", String::as_str);
         let bifrost = ["Mali-G31", "Mali-G51", "Mali-G52", "Mali-G57", "Mali-G71", "Mali-G72", "Mali-G76"].iter().any(|mali| renderer.contains(mali));
-        // a thread for every two cores past the two the game and drawing keep
-        // busy
         let spare = std::thread::available_parallelism().map_or(1, |cores| cores.get()).saturating_sub(2) / 2;
         let default = match () {
             _ if renderer.contains("Adreno") => 1,
@@ -342,8 +294,16 @@ pub(super) fn compilers() -> usize {
     })
 }
 
-/// COMPILER_LOCK, held while compiling, unless several compiler threads
-/// are asked for, which only works where the driver lets them all at it.
+static FEW_IN_PLAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn few_compilers_in_play(on: bool) {
+    FEW_IN_PLAY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn most_in_play(forced: Option<usize>, few: bool, cores: usize) -> usize {
+    forced.map_or(if !few { 4 } else if cores > 4 { 2 } else { 1 }, |count| count.clamp(1, 4))
+}
+
 pub(super) fn compiler_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
     (compilers() == 1).then(|| COMPILER_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
 }
@@ -352,7 +312,6 @@ pub(super) fn link(gl: &glow::Context, vertex: &str, fragment: &str) -> Result<g
     let _compiling = compiler_lock();
     let _watched = Watched;
     at_compiler([vertex, fragment]);
-    // SAFETY: on the GL thread, the shaders are deleted once linked
     unsafe {
         let program = gl.create_program()?;
         let mut shaders = Vec::new();
@@ -383,9 +342,6 @@ pub(super) fn link(gl: &glow::Context, vertex: &str, fragment: &str) -> Result<g
     }
 }
 
-/// the program pipeline calls separable programs need, which glow does not
-/// wrap, as the loader found them, in this order.
-/// The last three only check a pipeline, in the tests.
 pub(super) const PIPELINE_NAMES: [&str; 8] = ["glProgramParameteri", "glGenProgramPipelines", "glDeleteProgramPipelines", "glUseProgramStages", "glBindProgramPipeline", "glValidateProgramPipeline", "glGetProgramPipelineiv", "glGetProgramPipelineInfoLog"];
 pub(super) static PIPELINE_FNS: [std::sync::atomic::AtomicUsize; 8] = [const { std::sync::atomic::AtomicUsize::new(0) }; 8];
 pub(super) const PIPELINE_NEEDED: usize = 5;
@@ -394,13 +350,6 @@ pub(super) fn pipeline_fn(index: usize) -> usize {
     PIPELINE_FNS[index].load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// ZAKURO_SEPARABLE_SHADERS: each program's two stages built as programs of
-/// their own and put together at draw time in a program pipeline, as
-/// Azahar's OpenGL renderer does on desktops, rather than linked together
-/// for every pairing: a vertex stage is linked once whatever fragment
-/// stages it meets, which on Mali took 300 ms to 1.8 s a pairing. Azahar
-/// keeps it off on OpenGL ES, where drivers have had trouble with it, so it
-/// is off unless asked for, and needs the driver's pipeline calls.
 pub(super) fn separable() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -420,28 +369,17 @@ pub(super) const FRAGMENT_SHADER_BIT: u32 = 0x2;
 pub(super) type StagePrograms = rustc_hash::FxHashMap<(usize, u32, u64), glow::Program>;
 pub(super) type Separate = rustc_hash::FxHashMap<(usize, glow::Program), (glow::Program, glow::Program)>;
 
-/// the stage programs built, by the contexts sharing them, stage and
-/// source, shared by every thread that builds programs.
 pub(super) static STAGE_PROGRAMS: std::sync::Mutex<Option<StagePrograms>> = std::sync::Mutex::new(None);
 
-/// the stand-in program a separable program goes by, everywhere a linked
-/// one does, and the stage programs it stands for, by the contexts sharing
-/// them too: two renderers' programs can have the same name.
 pub(super) static SEPARATE: std::sync::Mutex<Option<Separate>> = std::sync::Mutex::new(None);
 
-/// the renderer's name, which the program cache's file names start from.
 pub(super) static RENDERER_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 thread_local! {
-    /// the contexts this thread's shares objects with, the EGL they came
-    /// from, which stage programs are kept by.
     pub(super) static SHARE_GROUP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// the GL thread's pipelines, which unlike programs are its context's
-    /// own, by the stand-in they are for.
     pub(super) static PIPELINES: std::cell::RefCell<rustc_hash::FxHashMap<glow::Program, u32>> = std::cell::RefCell::new(Default::default());
 }
 
-/// a stage of a separable program, built or loaded once and kept.
 pub(super) fn stage_program(gl: &glow::Context, stage: u32, source: &str) -> Result<glow::Program, String> {
     let key = (SHARE_GROUP.get(), stage, fnv(&[source]));
     if let Some(&found) = STAGE_PROGRAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(Default::default).get(&key) {
@@ -451,8 +389,6 @@ pub(super) fn stage_program(gl: &glow::Context, stage: u32, source: &str) -> Res
     let _watched = Watched;
     let started = std::time::Instant::now();
     let cached = RENDERER_NAME.get().and_then(|name| program_cache_path(name, if stage == glow::VERTEX_SHADER { "separable vertex" } else { "separable fragment" }, source));
-    // SAFETY: the context is current on this thread, the pipeline calls
-    // were loaded from it and take the program's name
     let program = unsafe {
         let program = gl.create_program()?;
         let parameter: extern "system" fn(u32, u32, i32) = std::mem::transmute(pipeline_fn(0));
@@ -511,11 +447,9 @@ pub(super) fn stage_program(gl: &glow::Context, stage: u32, source: &str) -> Res
         }
         program
     };
-    // another thread may have built the same stage meanwhile, its stays
     let mut stages = STAGE_PROGRAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let stages = stages.get_or_insert_with(Default::default);
     if let Some(&found) = stages.get(&key) {
-        // SAFETY: the context is current, nothing has used this one
         unsafe { gl.delete_program(program) };
         return Ok(found);
     }
@@ -523,14 +457,7 @@ pub(super) fn stage_program(gl: &glow::Context, stage: u32, source: &str) -> Res
     Ok(program)
 }
 
-/// a separable program: its stages, built once each, behind a stand-in
-/// program that goes by the program's name everywhere else.
 pub(super) fn build_separable(gl: &glow::Context, vertex: &str, fragment: &str) -> Result<glow::Program, String> {
-    // a separable program's stages meet as they are declared, which OpenGL
-    // ES has match in precision too: fast mode takes colors and the
-    // quaternion in at half, so the vertex stage hands them on at half,
-    // which loses nothing the fragment stage kept. Left at full, the
-    // pipeline does not validate and Mali leaves out every draw
     let vertex = if fragment.contains("precision mediump float;") {
         vertex.replace("out vec4 out_color;", "out mediump vec4 out_color;").replace("out vec4 out_quaternion;", "out mediump vec4 out_quaternion;")
     } else {
@@ -539,11 +466,8 @@ pub(super) fn build_separable(gl: &glow::Context, vertex: &str, fragment: &str) 
     let keys = [(SHARE_GROUP.get(), glow::VERTEX_SHADER, fnv(&[vertex.as_str()])), (SHARE_GROUP.get(), glow::FRAGMENT_SHADER, fnv(&[fragment]))];
     for _ in 0..3 {
         let stages = (stage_program(gl, glow::VERTEX_SHADER, &vertex)?, stage_program(gl, glow::FRAGMENT_SHADER, fragment)?);
-        // a stage whose last program the GL thread let go of meanwhile went
-        // with it, and is loaded again
         let kept = STAGE_PROGRAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if kept.as_ref().is_some_and(|kept| kept.get(&keys[0]) == Some(&stages.0) && kept.get(&keys[1]) == Some(&stages.1)) {
-            // SAFETY: the context is current on this thread
             let token = unsafe { gl.create_program()? };
             SEPARATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(Default::default).insert((SHARE_GROUP.get(), token), stages);
             return Ok(token);
@@ -552,13 +476,8 @@ pub(super) fn build_separable(gl: &glow::Context, vertex: &str, fragment: &str) 
     Err("a shader stage kept being let go while its program was put together".to_owned())
 }
 
-/// makes a program current to draw with: a linked one as it is, a separable
-/// one's stages through the GL thread's pipeline for them, made the first
-/// time.
 pub(super) fn bind_program(gl: &glow::Context, program: glow::Program) {
     let stages = if separable() { SEPARATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().and_then(|separate| separate.get(&(SHARE_GROUP.get(), program)).copied()) } else { None };
-    // SAFETY: on the GL thread, the program and stages were made in contexts
-    // sharing its objects, the pipeline in its own
     unsafe {
         let Some((vertex, fragment)) = stages else {
             gl.use_program(Some(program));
@@ -581,9 +500,6 @@ pub(super) fn bind_program(gl: &glow::Context, program: glow::Program) {
     }
 }
 
-/// deletes a program a draw used, a separable one's stand-in and pipeline,
-/// and its stages once no other program has them: kept, they held the
-/// driver's memory for good, as the linked programs let go of do not.
 pub(super) fn delete_program(gl: &glow::Context, program: glow::Program) {
     #[cfg(feature = "vulkan")]
     if super::vulkan() {
@@ -592,7 +508,6 @@ pub(super) fn delete_program(gl: &glow::Context, program: glow::Program) {
     let group = SHARE_GROUP.get();
     let mut gone = Vec::new();
     let separate = {
-        // the stages first, then the programs, as build_separable takes them
         let mut stages = STAGE_PROGRAMS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut separate = SEPARATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let removed = separate.as_mut().and_then(|separate| separate.remove(&(group, program)));
@@ -608,7 +523,6 @@ pub(super) fn delete_program(gl: &glow::Context, program: glow::Program) {
         }
         removed.is_some()
     };
-    // SAFETY: on the GL thread, after every draw that used it
     unsafe {
         if separate {
             if let Some(pipeline) = PIPELINES.with(|pipelines| pipelines.borrow_mut().remove(&program)) {
@@ -623,10 +537,6 @@ pub(super) fn delete_program(gl: &glow::Context, program: glow::Program) {
     }
 }
 
-/// what building programs costs, in the log every 10 the driver compiled:
-/// the wait for the compiler lock, compiling each stage and linking, and how
-/// often a stage's source was one compiled before, which a cache of compiled
-/// shaders would save. Tells where a faster compile has to come from.
 pub(super) fn count_build(vertex: &str, fragment: &str, waited: std::time::Duration, stages: [std::time::Duration; 3]) {
     struct Counts {
         built: u32,
@@ -652,8 +562,6 @@ pub(super) fn count_build(vertex: &str, fragment: &str, waited: std::time::Durat
         *total += stage;
     }
     counts.slowest = counts.slowest.max(stages[1] + stages[2]);
-    // a program the driver takes long over is what a player sees stall: the
-    // first few each run say what it is made of
     static SLOW_LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if stages[1] + stages[2] >= std::time::Duration::from_millis(100) && SLOW_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
         let form = if vertex.contains("switch (pc)") { "a dispatch loop" } else if vertex.contains("void run()") { "translated" } else { "the generic one" };
@@ -688,15 +596,8 @@ pub(super) fn count_build(vertex: &str, fragment: &str, waited: std::time::Durat
     }
 }
 
-/// stages compiled a shader each on this thread, by stage and source, to
-/// link into the next program that has the same one: programs share their
-/// vertex stages far more than not, and each was compiled anew. The objects
-/// belong to the context, shared with the GL thread's.
 pub(super) const KEPT_SHADERS: usize = 512;
 
-/// Panfrost on a handheld of 1 GB: Mesa's compiler works in this process and
-/// the memory it and its programs take stays taken, until the system has none
-/// left. fewer of both are kept there. ZAKURO_LOW_RAM=1 or 0 to choose.
 pub(super) fn low_ram() -> bool {
     static LOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *LOW.get_or_init(|| match std::env::var("ZAKURO_LOW_RAM").as_deref() {
@@ -706,12 +607,9 @@ pub(super) fn low_ram() -> bool {
     })
 }
 
-/// hands the memory the compiler freed back to the system, which glibc keeps
-/// for later otherwise.
 pub(super) fn trim_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if low_ram() {
-        // SAFETY: only lets go of free pages, from any thread
         unsafe { libc::malloc_trim(0) };
     }
 }
@@ -728,12 +626,7 @@ pub(super) fn compiled_shader(stage: u32, source: &str) -> Option<glow::Shader> 
     SHADERS.with(|shaders| shaders.borrow().get(&(stage, fnv(&[source]))).copied())
 }
 
-/// keeps a stage that compiled for the next program with the same source,
-/// or deletes it, when it failed or reuse is off. Past KEPT_SHADERS kept,
-/// they all go and the count starts again.
 pub(super) fn keep_shader(gl: &glow::Context, stage: u32, source: &str, shader: glow::Shader) {
-    // SAFETY: the context is current on this thread, a shader only goes
-    // once detached from the program just linked
     unsafe {
         if !gl.get_shader_compile_status(shader) || std::env::var_os("ZAKURO_NO_SHADER_REUSE").is_some() {
             gl.delete_shader(shader);
@@ -755,9 +648,6 @@ pub(super) fn keep_shader(gl: &glow::Context, stage: u32, source: &str, shader: 
 
 pub(super) type ProgramKey = ([u32; FRAGMENT_CONSTANTS], bool, Vec<u32>, u64);
 
-/// compiles and links a program, or loads it from the program binary cache
-/// when it was made before, its samplers on the texture units.
-/// microseconds spent in build_program, for prewarm's breakdown.
 pub(super) static BUILD_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, cached: Option<&std::path::Path>) -> Result<glow::Program, String> {
@@ -772,16 +662,12 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
     if separable() {
         return build_separable(gl, vertex, fragment);
     }
-    // one the driver turned down before isn't built again, the driver's own
-    // version in the saved copy's name
     let refused = cached.map(|path| path.with_extension("refused"));
     if refused.as_deref().and_then(|path| std::fs::read_to_string(path).ok()).is_some_and(|why| !unexplained(&why)) {
         return Err(REFUSED.to_owned());
     }
     let _compiling = compiler_lock();
     let _watched = Watched;
-    // SAFETY: the context is current on this thread, the shaders are deleted
-    // once linked into the program
     unsafe {
         let program = gl.create_program()?;
         let loaded = cached.and_then(saved_program).is_some_and(|bytes| {
@@ -793,9 +679,6 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
         if !loaded {
             let mut stages = [std::time::Duration::ZERO; 3];
             let sources = [(glow::VERTEX_SHADER, vertex), (glow::FRAGMENT_SHADER, fragment)];
-            // both stages handed to the driver before waiting on either,
-            // so that one compiling in parallel works on them together, and
-            // a stage compiled before taken as it is
             let began = std::time::Instant::now();
             let mut shaders = Vec::with_capacity(2);
             for (stage, source) in sources {
@@ -844,9 +727,7 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
             if !linked {
                 let error = format!("could not link a program, {}", gl.get_program_info_log(program));
                 gl.delete_program(program);
-                // no reason given, as Adreno 735's driver does in bursts
-                // (#108): once more from a new program and both stages
-                // compiled again, the kept ones let go
+                // driver bug: Adreno 735 fails links in bursts with no reason; retry once with new stages
                 if unexplained(&error) && (cached.is_some() || shaders.iter().any(|&(_, kept)| kept)) {
                     SHADERS.with(|kept| {
                         for (stage, source) in sources {
@@ -858,9 +739,6 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
                     drop(_compiling);
                     let again = build_program(gl, vertex, fragment, None);
                     log::warn!("a program the driver turned down with no reason, from fresh stages: {}, on {}", if again.is_ok() { "linked" } else { "turned down again" }, std::thread::current().name().unwrap_or("?"));
-                    // twice is the program, not a burst: Dream Team's last
-                    // half on Adreno 735 every start, until the driver
-                    // aborted. Mali r13p0 says nothing when short of memory
                     if again.is_err() && !RENDERER.get().is_some_and(|renderer| renderer.contains("Mali")) {
                         refuse(refused.as_deref(), "could not link a program, turned down twice with no reason");
                         if crate::raster::first_time("turned down twice") {
@@ -889,9 +767,6 @@ pub(super) fn build_program(gl: &glow::Context, vertex: &str, fragment: &str, ca
     }
 }
 
-/// remembers a program the driver turned down, so that the next starts
-/// don't build it again, unless it was short of memory, which may pass, or
-/// gave no reason, as Mali r13p0 does when short of memory.
 fn refuse(path: Option<&std::path::Path>, error: &str) {
     if let Some(path) = path.filter(|_| !error.to_lowercase().contains("memory") && !unexplained(error)) {
         let _ = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(path, error));
@@ -902,39 +777,38 @@ fn unexplained(error: &str) -> bool {
     error.split_once(", ").is_some_and(|(_, why)| why.trim().is_empty())
 }
 
-/// a program for the compiler thread to make.
 pub(super) struct Compile {
     pub(super) key: ProgramKey,
     pub(super) vertex: String,
     pub(super) fragment: String,
     pub(super) cached: Option<std::path::PathBuf>,
-    /// one the start prepares, which a skip lets go unless it loads.
     pub(super) preload: bool,
-    /// one from the precache list, wanted for its saved copy alone.
     pub(super) saved: bool,
-    /// one the driver saved before, loaded rather than built.
     pub(super) load: bool,
 }
 
-/// where a job goes among the others: those a draw needs, then the start's
-/// to build, then the start's to load, which go on behind the game.
 fn rank(job: &Compile) -> u8 {
     u8::from(job.preload) + u8::from(job.preload && job.load)
 }
 
-/// the programs waiting for a compiler thread: those a draw needs now first,
-/// the generic stand-ins after them, which the driver takes seconds over
-/// each and which draws only use while their own programs build, unless
-/// ZAKURO_STAND_INS has draws use them, when they come first. By rank
-/// otherwise, in arrival order within one.
 pub(super) struct Queue {
     pub(super) jobs: std::sync::Mutex<(std::collections::VecDeque<Compile>, std::collections::VecDeque<Compile>, bool)>,
     pub(super) ready: std::sync::Condvar,
+    playing: std::sync::atomic::AtomicBool,
+    forced_in_play: Option<usize>,
+    cores: usize,
 }
 
 impl Queue {
     pub(super) fn new() -> Queue {
-        Queue { jobs: std::sync::Mutex::new((Default::default(), Default::default(), false)), ready: std::sync::Condvar::new() }
+        let forced_in_play = std::env::var("ZAKURO_PLAY_COMPILERS").ok().and_then(|value| value.parse().ok());
+        let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+        Queue { jobs: std::sync::Mutex::new((Default::default(), Default::default(), false)), ready: std::sync::Condvar::new(), playing: Default::default(), forced_in_play, cores }
+    }
+
+    fn may_take(&self, compiler: usize, closed: bool) -> bool {
+        let few = FEW_IN_PLAY.load(std::sync::atomic::Ordering::Relaxed);
+        closed || compiler < most_in_play(self.forced_in_play, few, self.cores) || !self.playing.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(super) fn send(&self, job: Compile) -> Result<(), ()> {
@@ -944,37 +818,41 @@ impl Queue {
         }
         if job.key.0[29] != 0 {
             BUILDING_STAND_INS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if !job.preload {
+            self.playing.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        // a stand-in's constants say it is the dynamic program. Draws drawn
-        // with stand-ins while their programs build need them first
         if job.key.0[29] != 0 && !crate::raster::stand_ins() {
             jobs.1.push_back(job);
         } else {
             let at = jobs.0.iter().position(|queued| rank(queued) > rank(&job)).unwrap_or(jobs.0.len());
             jobs.0.insert(at, job);
         }
-        self.ready.notify_one();
+        self.ready.notify_all();
         Ok(())
     }
 
-    /// a job a draw needs now taken next.
     pub(super) fn bump(&self, key: &ProgramKey) {
         let mut guard = self.jobs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let jobs = &mut *guard;
         let found = jobs.0.iter().position(|job| job.key == *key).and_then(|at| jobs.0.remove(at)).or_else(|| jobs.1.iter().position(|job| job.key == *key).and_then(|at| jobs.1.remove(at)));
         if let Some(mut job) = found {
-            // a draw's now, kept through a skip
             job.preload = false;
             jobs.0.push_front(job);
         }
     }
 
-    /// the next job, waiting for one, or none once closed.
+    #[cfg(test)]
     pub(super) fn take(&self) -> Option<Compile> {
+        self.take_as(0)
+    }
+
+    fn take_as(&self, compiler: usize) -> Option<Compile> {
         let mut jobs = self.jobs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            if let Some(job) = jobs.0.pop_front().or_else(|| jobs.1.pop_front()) {
-                return Some(job);
+            if self.may_take(compiler, jobs.2) {
+                if let Some(job) = jobs.0.pop_front().or_else(|| jobs.1.pop_front()) {
+                    return Some(job);
+                }
             }
             if jobs.2 {
                 return None;
@@ -989,8 +867,6 @@ impl Queue {
     }
 }
 
-/// the compiler threads' queue, closed when the compiler goes, which ends
-/// them.
 pub(super) struct Jobs(std::sync::Arc<Queue>);
 
 impl Jobs {
@@ -1009,15 +885,11 @@ impl Drop for Jobs {
     }
 }
 
-/// a thread compiling new programs in a context that shares the GL thread's
-/// objects, so that a draw goes on with a stand-in rather than wait for the
-/// driver's compiler.
 pub(super) struct Compiler {
     pub(super) jobs: Jobs,
     pub(super) thread: thread::JoinHandle<()>,
     pub(super) done: std::sync::mpsc::Receiver<(ProgramKey, Result<glow::Program, String>)>,
     pub(super) pending: rustc_hash::FxHashSet<ProgramKey>,
-    /// those of them a draw moved to the front.
     pub(super) bumped: rustc_hash::FxHashSet<ProgramKey>,
     pub(super) failed: rustc_hash::FxHashMap<ProgramKey, String>,
 }
@@ -1042,32 +914,24 @@ impl Compiler {
                         return;
                     };
                     SHARE_GROUP.set(egl as *const Egl as usize);
-                    // SAFETY: lowers the priority of this thread alone, which is
-                    // what Linux takes 0 for, the game's threads going first
                     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
-                    // a driver that can compile in threads of its own may use as
-                    // many as it likes for this context's programs, short of
-                    // memory one
                     if gl.supported_extensions().contains("GL_KHR_parallel_shader_compile") {
-                        // SAFETY: the context is current, the extension names it
                         unsafe { gl.max_shader_compiler_threads(if low_ram() { 1 } else { u32::MAX }) };
                         log::info!("the driver compiles this thread's shaders in threads of its own");
                     }
                     let _ = ready.send(true);
-                    // one job at a time off the shared queue, the lock let go
-                    // before the build
-                    while let Some(job) = received.take() {
-                        // a skip leaves the start's builds, its loads go on
+                    while let Some(job) = received.take_as(index) {
                         let result = if job.saved && job.load {
                             Err(SAVED.to_owned())
                         } else if job.preload && !job.load && SKIP.load(std::sync::atomic::Ordering::Relaxed) {
                             Err(SKIPPED.to_owned())
                         } else {
                             let result = build_program(&gl, &job.vertex, &job.fragment, job.cached.as_deref());
-                            // SAFETY: the context is current on this thread
                             unsafe { gl.finish() };
+                            if result.is_ok() && !job.load {
+                                count_compile_work(BUILT_IN_BACKGROUND, 1);
+                            }
                             match result {
-                                // a list of thousands kept on the GPU fills a small one's driver
                                 Ok(program) if job.saved && job.cached.as_deref().is_some_and(std::path::Path::exists) => {
                                     delete_program(&gl, program);
                                     Err(SAVED.to_owned())
@@ -1092,8 +956,6 @@ impl Compiler {
             }
         }
         drop(ready);
-        // every thread that started says whether it has a context, the first
-        // that has one is enough to go on
         let mut any = false;
         for _ in 0..threads.len() {
             any |= started.recv().unwrap_or(false);
@@ -1102,8 +964,6 @@ impl Compiler {
         any.then(|| Compiler { jobs, thread, done, pending: Default::default(), bumped: Default::default(), failed: Default::default() })
     }
 
-    /// under Vulkan: threads that translate programs to SPIR-V, which the GL
-    /// thread then only makes modules of
     #[cfg(feature = "vulkan")]
     pub(super) fn translator() -> Option<Compiler> {
         if crate::switch("ZAKURO_SYNC_SHADERS", "shaders compiled when a draw needs them") {
@@ -1116,9 +976,8 @@ impl Compiler {
         for index in 0..compilers() {
             let (received, finished) = (received.clone(), finished.clone());
             let spawned = thread::Builder::new().name(format!("vk-compiler{index}")).spawn(move || {
-                // SAFETY: lowers the priority of this thread alone
                 unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
-                while let Some(job) = received.take() {
+                while let Some(job) = received.take_as(index) {
                     let result = if job.preload && SKIP.load(std::sync::atomic::Ordering::Relaxed) {
                         Err(SKIPPED.to_owned())
                     } else {
@@ -1144,7 +1003,6 @@ impl Compiler {
 mod tests {
     use super::*;
 
-    /// the saved programs used longest ago go first, and only over the limit
     #[test]
     fn trim_lets_go_of_the_oldest() {
         let dir = std::env::temp_dir().join(format!("zakuro-trim-{}", std::process::id()));
@@ -1159,11 +1017,43 @@ mod tests {
         let left = || (0..8u64).filter(|age| dir.join(format!("{age}.bin")).exists()).collect::<Vec<_>>();
         trim(&dir, |_| 800);
         assert_eq!(left().len(), 8);
-        // one loaded counts as used now
         assert_eq!(saved_program(&dir.join("7.bin")).unwrap().len(), 100);
         trim(&dir, |_| 400);
         assert_eq!(left(), [0, 1, 7]);
         assert!(dir.join("programs.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_compiler_works_in_play_until_fewer_are_asked_for() {
+        assert_eq!([4, 8].map(|cores| most_in_play(None, false, cores)), [4, 4]);
+        assert_eq!([4, 8].map(|cores| most_in_play(None, true, cores)), [1, 2]);
+        assert_eq!([false, true].map(|few| most_in_play(Some(3), few, 8)), [3, 3]);
+    }
+
+    #[test]
+    fn extra_compilers_stop_taking_once_a_draw_asks_for_a_program() {
+        let job = |stand_in: u32, preload| {
+            let mut constants = [0; FRAGMENT_CONSTANTS];
+            constants[29] = stand_in;
+            Compile { key: (constants, false, Vec::new(), 0), vertex: String::new(), fragment: String::new(), cached: None, preload, saved: false, load: false }
+        };
+        let mut queue = Queue::new();
+        queue.forced_in_play = Some(2);
+        queue.send(job(0, true)).unwrap();
+        queue.send(job(1, false)).unwrap();
+        assert!(queue.may_take(3, false));
+        assert!(queue.take_as(3).is_some());
+        queue.send(job(0, false)).unwrap();
+        assert!(queue.may_take(1, false));
+        assert!(!queue.may_take(2, false));
+        assert!(queue.take().is_some());
+        std::thread::scope(|scope| {
+            let extra = scope.spawn(|| std::iter::from_fn(|| queue.take_as(3)).count());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!extra.is_finished());
+            queue.close();
+            assert!(extra.join().unwrap() > 0);
+        });
     }
 }

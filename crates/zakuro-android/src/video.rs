@@ -1,30 +1,20 @@
-//! The game as a video file: both screens and the sound, H.264 and AAC in an MP4, made on a thread of its own.
-//! files/videos/<name>.mp4.part becomes <name>.mp4 once it is whole. It holds picture and sound, nothing of the game's memory.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 
-/// Both screens at twice the console's size, the top one above the bottom one.
 pub const WIDTH: usize = 800;
 pub const HEIGHT: usize = 960;
-/// The sound's rate, one every phone's AAC encoder takes.
 pub const RATE: u32 = 48_000;
 const CPU_HZ: u64 = 268_111_856;
-/// The DSP gives a sample every this many cycles, zakuro_core::AUDIO_SAMPLE_RATE.
 const CYCLES_PER_SAMPLE: u64 = 8192;
-/// Pictures waiting for the encoder at most: at 5x each is 17 MB.
 const WAITING: usize = 2;
-/// The sound may be this many of the DSP's samples off the picture, 0.1 s, before silence goes in or some goes out.
 const SLACK: u64 = 3273;
-/// Left free on the phone, and the longest file, under the 4 GB an MP4 of the phone's muxer ends at: about an hour.
 const LEAVE_FREE: u64 = 64 << 20;
 const LONGEST: u64 = 3500 << 20;
 
-/// A screen's RGBA pixels, width and height.
 pub type Picture = (Arc<Vec<u8>>, u32, u32);
 
-/// Both screens as they were at a time in CPU cycles, and the sound since the last one, up to `end`.
 pub struct Frame {
     screens: [Picture; 2],
     at: u64,
@@ -32,15 +22,12 @@ pub struct Frame {
     end: u64,
 }
 
-/// What turns the picture and the sound into a file, the phone's encoders or a test's stand-in. Each call waits its turn.
 pub trait Encoder {
     fn picture(&mut self, picture: &Canvas, us: u64) -> Result<(), String>;
     fn sound(&mut self, sound: &[[i16; 2]], us: u64) -> Result<(), String>;
-    /// Writes what is left; the file plays only after it.
     fn finish(&mut self) -> Result<(), String>;
 }
 
-/// A finished video, and why it ends before it was told to.
 #[derive(Debug, PartialEq)]
 pub struct Video {
     pub path: PathBuf,
@@ -51,9 +38,6 @@ fn microseconds(cycles: u64) -> u64 {
     (u128::from(cycles) * 1_000_000 / u128::from(CPU_HZ)) as u64
 }
 
-// --- the picture ---
-
-/// Both screens as RGBA, WIDTH by HEIGHT, black beside the bottom one.
 pub struct Canvas(Vec<u8>);
 
 impl Canvas {
@@ -76,7 +60,6 @@ impl Canvas {
         }
     }
 
-    /// The canvas as BT.709 limited range YUV 4:2:0 in an encoder's buffer, and how many bytes of it that is.
     pub fn yuv(&self, layout: &Layout, out: &mut [u8]) -> Result<usize, String> {
         if out.len() < layout.least() {
             return Err("the phone's video encoder gave too small a buffer".into());
@@ -88,7 +71,6 @@ impl Canvas {
                 *out = (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16) as u8;
             }
         }
-        // planar has all of U before all of V, each in rows half as long
         let (step, u_row, v_start) = if layout.planar { (1, layout.stride / 2, layout.stride / 2 * (layout.slice / 2)) } else { (2, layout.stride, 1) };
         for (y, rows) in self.0.chunks_exact(WIDTH * 8).enumerate() {
             let (above, below) = rows.split_at(WIDTH * 4);
@@ -103,7 +85,6 @@ impl Canvas {
     }
 }
 
-/// Up to twice the size: each pixel stays a sharp square.
 fn enlarge(pixels: &[u8], wide: usize, high: usize, out: &mut [u8], width: usize, height: usize) {
     for y in 0..height {
         let from = y * high / height;
@@ -124,9 +105,7 @@ fn enlarge(pixels: &[u8], wide: usize, high: usize, out: &mut [u8], width: usize
     }
 }
 
-/// Smaller: each pixel is the average of the area it covers.
 fn shrink(pixels: &[u8], wide: usize, high: usize, out: &mut [u8], width: usize, height: usize) {
-    // the rows first, which the compiler does many pixels at a time, then few rows are left for the columns
     let part = (1u64 << 40).div_ceil((wide * high) as u64);
     let mut sums = vec![0u32; wide * 4];
     for y in 0..height {
@@ -154,7 +133,6 @@ fn shrink(pixels: &[u8], wide: usize, high: usize, out: &mut [u8], width: usize,
     }
 }
 
-/// How the encoder wants its pictures: Y rows `stride` apart and `slice` of them, then the colours.
 #[derive(Debug, PartialEq)]
 pub struct Layout {
     stride: usize,
@@ -163,11 +141,9 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// MediaCodecInfo's COLOR_FormatYUV420SemiPlanar and COLOR_FormatYUV420Planar, in the order they are asked for.
     pub const FORMATS: [i32; 2] = [21, 19];
     const FLEXIBLE: i32 = 0x7F42_0888;
 
-    /// From the format asked for and what the encoder says it takes. A flexible one is the one asked for.
     pub fn new(asked: i32, color: Option<i32>, stride: Option<i32>, slice: Option<i32>) -> Result<Layout, String> {
         let planar = match color.filter(|color| ![0, Self::FLEXIBLE].contains(color)).unwrap_or(asked) {
             21 => false,
@@ -182,28 +158,21 @@ impl Layout {
         Ok(Layout { stride: given(stride, WIDTH)?, slice: given(slice, HEIGHT)?, planar })
     }
 
-    /// Bytes up to the last one written.
     fn least(&self) -> usize {
         let rows = HEIGHT / 2 - 1;
         self.stride * self.slice + if self.planar { self.stride / 2 * (self.slice / 2 + rows) + WIDTH / 2 } else { self.stride * rows + WIDTH }
     }
 }
 
-// --- the sound ---
-
-/// The DSP's 32728 Hz as RATE, a line between two samples as the game's own output draws it, and no further from the
-/// picture than SLACK: silence stands in for sound the game did not make.
 #[derive(Default)]
 struct Sound {
     last: [i16; 2],
-    /// Where the next sample lies after `last`, in 1/(CYCLES_PER_SAMPLE * RATE) of a DSP sample.
     phase: u64,
     taken: u64,
     given: u64,
 }
 
 impl Sound {
-    /// The sound up to a time of the game, and the time it starts at in the file.
     fn feed(&mut self, sound: &[[i16; 2]], end: u64) -> (Vec<[i16; 2]>, u64) {
         const WHOLE: u64 = CYCLES_PER_SAMPLE * RATE as u64;
         let due = end / CYCLES_PER_SAMPLE;
@@ -229,10 +198,6 @@ impl Sound {
     }
 }
 
-// --- the file ---
-
-/// files/videos/<name>.mp4, or "<name> 2.mp4" and so on when there is one. The name comes from the game's, so what a
-/// file cannot be called goes.
 pub fn free_name(files: &Path, name: &str) -> PathBuf {
     let name: String = name.chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { ' ' } else { c }).take(56).collect();
     let name = match name.trim_matches([' ', '.']) {
@@ -250,7 +215,6 @@ fn part(path: &Path) -> PathBuf {
     path.with_extension("mp4.part")
 }
 
-/// The file being written, gone again unless it is kept.
 struct Part(PathBuf);
 
 impl Drop for Part {
@@ -259,9 +223,7 @@ impl Drop for Part {
     }
 }
 
-/// Why a file of this size ends here, with this much free.
 fn enough(written: u64, free: u64) -> Option<&'static str> {
-    // moving it to the phone's Movies takes its size once more
     if free < written + LEAVE_FREE {
         Some("the storage is nearly full")
     } else if written > LONGEST {
@@ -271,22 +233,18 @@ fn enough(written: u64, free: u64) -> Option<&'static str> {
     }
 }
 
-/// The game thread's side of a video being made.
 pub struct Recorder {
     frames: Option<SyncSender<Frame>>,
     thread: Option<std::thread::JoinHandle<Result<Option<Video>, String>>>,
     cancel: Arc<AtomicBool>,
-    /// Waits for the encoder, or else leaves pictures out.
     waits: bool,
     count: u64,
     cycles: u64,
-    /// When the next picture begins, and the sound no picture took yet.
     start: u64,
     sound: Vec<[i16; 2]>,
 }
 
 impl Recorder {
-    /// `free` is the phone's free space in bytes. The encoder is opened on the thread, so what stops it comes from `done`.
     pub fn start<E: Encoder>(
         path: PathBuf,
         waits: bool,
@@ -303,8 +261,6 @@ impl Recorder {
         Ok(Recorder { frames: Some(frames), thread: Some(thread), cancel, waits, count: 0, cycles: 0, start: 0, sound: Vec::new() })
     }
 
-    /// Adds a frame of the game. A game at 120 FPS gives every second picture. `screens` gets its time and gives it with
-    /// the picture, or an earlier one's that is ready only now.
     pub fn add(&mut self, cycles: u64, refresh_rate: u32, sound: &[[i16; 2]], screens: impl FnOnce(u64) -> Option<(u64, [Picture; 2])>) {
         let Some(frames) = &self.frames else { return };
         self.sound.extend_from_slice(sound);
@@ -328,12 +284,10 @@ impl Recorder {
         }
     }
 
-    /// Seconds of the game in it so far.
     pub fn seconds(&self) -> f64 {
         self.cycles as f64 / CPU_HZ as f64
     }
 
-    /// No more is coming: the file is finished on its thread, or dropped.
     pub fn end(&mut self, keep: bool) {
         if !keep {
             self.cancel.store(true, Ordering::Relaxed);
@@ -341,21 +295,17 @@ impl Recorder {
         self.frames = None;
     }
 
-    /// Whether the video is still being added to.
     pub fn runs(&self) -> bool {
         self.frames.is_some()
     }
 
-    /// How it went, once: the video, none when it was cancelled, or why there is none.
     pub fn done(&mut self) -> Option<Result<Option<Video>, String>> {
         self.thread.take_if(|thread| thread.is_finished())?.join().ok().or(Some(Err("it stopped halfway".into())))
     }
 }
 
-/// However the game is left, the file is whole or gone before its thread is.
 impl Drop for Recorder {
     fn drop(&mut self) {
-        // half of a clip is not the clip
         let keep = !(self.waits && self.runs());
         self.end(keep);
         if let Some(thread) = self.thread.take() {
@@ -413,7 +363,6 @@ fn make<E: Encoder>(
 #[cfg(target_os = "android")]
 pub use phone::{free_space, Phone};
 
-/// The phone's own encoders and MP4 writer.
 #[cfg(target_os = "android")]
 mod phone {
     use super::*;
@@ -423,15 +372,12 @@ mod phone {
     use std::ptr::NonNull;
     use std::time::{Duration, Instant};
 
-    /// An encoder that takes or gives nothing for this long has stopped.
     const STUCK: Duration = Duration::from_secs(5);
     const CODEC_CONFIG: u32 = 2;
     const END_OF_STREAM: u32 = 4;
 
-    /// Free bytes for the app where a file lies; as much as there can be when it cannot be told, writing will say.
     pub fn free_space(folder: &Path) -> u64 {
         let Ok(folder) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else { return u64::MAX / 2 };
-        // SAFETY: statvfs is plain numbers, and the call fills it from a path that ends in zero.
         let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
         if unsafe { libc::statvfs(folder.as_ptr(), &mut stats) } != 0 {
             return u64::MAX / 2;
@@ -441,7 +387,6 @@ mod phone {
 
     struct Track {
         codec: MediaCodec,
-        /// Its number in the file, once its format is known.
         index: Option<usize>,
         ended: bool,
     }
@@ -453,25 +398,21 @@ mod phone {
         flags: u32,
     }
 
-    /// AMediaMuxer, which ndk has no wrapper for.
     struct Muxer {
         raw: NonNull<ndk_sys::AMediaMuxer>,
         started: bool,
-        /// What came out before both formats were known.
         held: Vec<Packet>,
     }
 
     impl Muxer {
         fn write(&self, packet: &Packet) -> Result<(), String> {
             let info = ndk_sys::AMediaCodecBufferInfo { offset: 0, size: packet.bytes.len() as i32, presentationTimeUs: packet.us, flags: packet.flags };
-            // SAFETY: started, and the info covers exactly these bytes.
             status(unsafe { ndk_sys::AMediaMuxer_writeSampleData(self.raw.as_ptr(), packet.track, packet.bytes.as_ptr(), &info) }, "the video could not be written")
         }
     }
 
     impl Drop for Muxer {
         fn drop(&mut self) {
-            // SAFETY: made by AMediaMuxer_new and not deleted before.
             unsafe { ndk_sys::AMediaMuxer_delete(self.raw.as_ptr()) };
         }
     }
@@ -484,7 +425,6 @@ mod phone {
         tracks: [Track; 2],
         muxer: Muxer,
         layout: Layout,
-        /// The time after the last sound, for the end of its track.
         sound_us: u64,
         _file: std::fs::File,
     }
@@ -497,14 +437,12 @@ mod phone {
     }
 
     impl Phone {
-        /// Made and used on one thread, the video's.
         pub fn open(file: std::fs::File) -> Result<Phone, String> {
             let picture = |color: i32| {
                 let mut format = MediaFormat::new();
                 format.set_str("mime", "video/avc");
                 for (key, value) in [
                     ("width", WIDTH as i32), ("height", HEIGHT as i32), ("color-format", color), ("bitrate", 8_000_000), ("frame-rate", 60), ("i-frame-interval", 1),
-                    // BT.709, limited range, SDR: what yuv makes
                     ("color-standard", 1), ("color-range", 2), ("color-transfer", 3),
                 ] {
                     format.set_i32(key, value);
@@ -525,14 +463,12 @@ mod phone {
                 format.set_i32(key, value);
             }
             let sound = encoder("audio/mp4a-latm", &format)?;
-            // SAFETY: the file is open and stays open as long as the muxer.
             let raw = unsafe { ndk_sys::AMediaMuxer_new(file.as_raw_fd(), ndk_sys::OutputFormat::AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4) };
             let muxer = Muxer { raw: NonNull::new(raw).ok_or("the phone could not make an MP4 file")?, started: false, held: Vec::new() };
             let tracks = [codec, sound].map(|codec| Track { codec, index: None, ended: false });
             Ok(Phone { tracks, muxer, layout, sound_us: 0, _file: file })
         }
 
-        /// Writes what an encoder has ready, waiting this long for it.
         fn drain(&mut self, which: usize, wait: Duration) -> Result<(), String> {
             while !self.tracks[which].ended {
                 let track = &mut self.tracks[which];
@@ -543,11 +479,9 @@ mod phone {
                         if track.index.is_some() {
                             return Err("the phone's encoder changed its format halfway".into());
                         }
-                        // SAFETY: the muxer copies the format.
                         let index = unsafe { ndk_sys::AMediaMuxer_addTrack(self.muxer.raw.as_ptr(), track.codec.output_format().as_ptr()) };
                         track.index = Some(usize::try_from(index).map_err(|_| format!("the phone could not put this into an MP4 file ({index})"))?);
                         if self.tracks.iter().all(|track| track.index.is_some()) {
-                            // SAFETY: both tracks are added.
                             status(unsafe { ndk_sys::AMediaMuxer_start(self.muxer.raw.as_ptr()) }, "the MP4 file could not be started")?;
                             self.muxer.started = true;
                             for mut packet in std::mem::take(&mut self.muxer.held) {
@@ -558,7 +492,6 @@ mod phone {
                     }
                     DequeuedOutputBufferInfoResult::Buffer(buffer) => {
                         let info = *buffer.info();
-                        // the format holds the encoder's setup already
                         if info.size() > 0 && info.flags() & CODEC_CONFIG == 0 {
                             let (offset, size) = (info.offset() as usize, info.size() as usize);
                             let bytes = buffer.buffer().get(offset..offset + size).ok_or("the phone's encoder gave a broken packet")?.to_vec();
@@ -576,8 +509,6 @@ mod phone {
             Ok(())
         }
 
-        /// Fills an encoder's next free buffer, `fill` says how many bytes it put there. Both encoders are emptied while
-        /// it waits, as a full output stops the input.
         fn give(&mut self, which: usize, us: u64, flags: u32, fill: impl FnOnce(&Layout, &mut [u8]) -> Result<usize, String>) -> Result<(), String> {
             let since = Instant::now();
             loop {
@@ -586,7 +517,6 @@ mod phone {
                 let codec = &self.tracks[which].codec;
                 if let DequeuedInputBufferResult::Buffer(mut buffer) = codec.dequeue_input_buffer(Duration::from_millis(5)).map_err(|error| format!("the phone's encoder failed: {error}"))? {
                     let room = buffer.buffer_mut();
-                    // SAFETY: the codec's memory is there and any bytes are bytes.
                     let room = unsafe { std::slice::from_raw_parts_mut(room.as_mut_ptr().cast::<u8>(), room.len()) };
                     let size = fill(&self.layout, room)?;
                     return codec.queue_input_buffer(buffer, 0, size, us, flags).map_err(|error| format!("the phone's encoder failed: {error}"));
@@ -622,7 +552,6 @@ mod phone {
         }
 
         fn finish(&mut self) -> Result<(), String> {
-            // the picture's own time does not matter, an end holds no picture
             self.give(0, self.sound_us, END_OF_STREAM, |_, _| Ok(0))?;
             self.give(1, self.sound_us, END_OF_STREAM, |_, _| Ok(0))?;
             let since = Instant::now();
@@ -636,7 +565,6 @@ mod phone {
             if !self.muxer.started {
                 return Err("the phone's encoder gave nothing".into());
             }
-            // SAFETY: started, and nothing is written after it.
             status(unsafe { ndk_sys::AMediaMuxer_stop(self.muxer.raw.as_ptr()) }, "the video could not be finished")
         }
     }
@@ -669,7 +597,6 @@ mod tests {
 
     #[test]
     fn known_colours_come_out_as_bt709_in_every_layout() {
-        // the standard's values, limited range
         let colors = [
             ([255, 255, 255], [235, 128, 128]), ([0, 0, 0], [16, 128, 128]), ([128, 128, 128], [126, 128, 128]),
             ([255, 0, 0], [63, 102, 240]), ([0, 255, 0], [173, 42, 26]), ([0, 0, 255], [32, 240, 118]),
@@ -693,7 +620,6 @@ mod tests {
                 for (got, wanted) in [out[958 * layout.stride + 718], out[u], out[v]].into_iter().zip(expected) {
                     assert!(got.abs_diff(wanted) <= 1, "{rgb:?} in {layout:?}: {got}, not {wanted}");
                 }
-                // black beside the bottom screen, and nothing written between the rows
                 assert_eq!(out[958 * layout.stride], 16);
                 assert!(layout.stride == WIDTH || out[958 * layout.stride + WIDTH] == 0xAA);
             }
@@ -713,24 +639,19 @@ mod tests {
     #[test]
     fn small_pictures_stay_sharp_and_large_ones_are_averaged() {
         let checks = |x: u32, y: u32| if (x + y) % 2 == 0 { [255; 3] } else { [0; 3] };
-        // 1x: every pixel a square of two
         let canvas = drawn(picture(400, 240, checks), picture(320, 240, checks));
         assert_eq!([0, 1, 2, 3].map(|x| canvas.at(x, 1)[0]), [255, 255, 0, 0]);
         assert_eq!([79, 80, 81, 82, 719, 720].map(|x| canvas.at(x, 480)[0]), [0, 255, 255, 0, 0, 0]);
-        // 2x as it is
         let canvas = drawn(picture(800, 480, checks), picture(640, 480, checks));
         assert_eq!([0, 1, 2].map(|x| canvas.at(x, 0)[0]), [255, 0, 255]);
-        // 4x halved: a fine pattern is grey, a flat colour stays
         let canvas = drawn(picture(1600, 960, checks), picture(1280, 960, |_, _| [10, 200, 77]));
         assert_eq!((canvas.at(400, 200), canvas.at(400, 700)), ([128; 3], [10, 200, 77]));
-        // 5x and 3x keep a picture's brightness and its ends
         for (wide, high) in [(2000, 1200), (1200, 720), (1000, 600)] {
             let canvas = drawn(picture(wide, high, |x, _| [(x * 255 / (wide - 1)) as u8; 3]), picture(320, 240, |_, _| [0; 3]));
             for x in [0, 200, 400, 799] {
                 assert!(canvas.at(x, 300)[0].abs_diff((x * 255 / 799) as u8) <= 1, "{wide} at {x}");
             }
         }
-        // a screen that is not there leaves what was
         drawn((Arc::new(Vec::new()), 0, 0), picture(320, 240, checks));
     }
 
@@ -757,21 +678,17 @@ mod tests {
     fn missing_sound_is_silence_and_too_much_goes() {
         let second = CPU_HZ;
         let mut sound = Sound::default();
-        // nothing for a second, then as it should be, then far too much
         assert!(sound.feed(&[], second).0.len().abs_diff(48_000) < 4);
         assert!(sound.feed(&vec![[1; 2]; 32728], 2 * second).0.len().abs_diff(48_000) < 4);
         assert!(sound.feed(&vec![[1; 2]; 90_000], 3 * second).0.len().abs_diff(48_000) < 4);
-        // a little off is left alone
         assert_eq!(sound.feed(&[], 3 * second + 1000 * CYCLES_PER_SAMPLE).0.len(), 0);
     }
 
-    /// Notes what it is given, and fails where a test says so.
     #[derive(Default)]
     struct Log {
         pictures: Vec<u64>,
         sound: usize,
         finished: bool,
-        /// The first picture waits here until the sender is gone.
         gate: Option<std::sync::mpsc::Receiver<()>>,
     }
     struct Fake {
@@ -834,7 +751,6 @@ mod tests {
                 std::thread::yield_now();
             }
         }
-        /// The files left, by name.
         fn left(&self) -> Vec<String> {
             std::fs::read_dir(self.files.join("videos")).into_iter().flatten().flatten().map(|entry| entry.file_name().into_string().unwrap()).collect()
         }
@@ -880,7 +796,6 @@ mod tests {
         assert_eq!((scene.done(), scene.left().len()), (Ok(None), 0));
 
         let mut scene = Scene::new("fail", true, 5, || u64::MAX / 2);
-        // the game goes on past the failure
         scene.add(30, 60);
         assert_eq!((scene.done(), scene.left().len()), (Err("No space left on device".into()), 0));
 
@@ -900,25 +815,21 @@ mod tests {
         assert_eq!(scene.done(), Ok(Some(Video { path: scene.path.clone(), why: Some("the storage is nearly full") })));
         assert_eq!(scene.log.lock().unwrap().pictures.len(), 120);
         assert_eq!(enough(LONGEST + 1, u64::MAX), Some("it is as long as a video can be"));
-        // the file has to fit once more
         assert!(enough(LEAVE_FREE, LEAVE_FREE * 2 - 1).is_some() && enough(LEAVE_FREE, LEAVE_FREE * 2).is_none());
     }
 
     #[test]
     fn a_recording_never_waits_and_keeps_all_sound() {
         let mut scene = Scene::new("live", false, 0, || u64::MAX / 2);
-        // the encoder sits on the first picture until go is dropped
         let (go, gate) = std::sync::mpsc::channel();
         scene.log.lock().unwrap().gate = Some(gate);
         let since = std::time::Instant::now();
         scene.add(50, 60);
         assert!(since.elapsed() < std::time::Duration::from_secs(5), "it waited for the encoder");
         drop(go);
-        // one more that waits for room, so that the last one is sure to get in
         scene.recorder.as_mut().unwrap().waits = true;
         scene.add(1, 60);
         scene.recorder.as_mut().unwrap().waits = false;
-        // leaving the game finishes it
         scene.recorder = None;
         assert_eq!(scene.left(), ["A game  2.mp4"]);
         let log = scene.log.lock().unwrap();

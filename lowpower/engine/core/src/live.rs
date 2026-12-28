@@ -1,9 +1,3 @@
-//! changing a game's code while its library runs, for the code mods and
-//! cheats the library wasn't built with: the new code goes in the game's
-//! memory, and the functions it is in are taken out of the library, the
-//! host's own code over every way into them, so that the interpreter runs
-//! them. the rest of the library runs on as it was, at no cost.
-
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 
@@ -16,23 +10,18 @@ use crate::memory::Memory;
 use crate::recompiled::Library;
 use crate::System;
 
-/// what stands in for a function taken out: the host goes on from r15.
 unsafe extern "C" fn taken_out(ctx: *mut Context) {
     unsafe { (*ctx).exit = EXIT_UNWIND };
 }
 
-/// the functions taken out of a library, and what was at their ways in.
 #[derive(Default)]
 pub(crate) struct Taken {
     homes: BTreeSet<u32>,
-    /// their code, which lookups don't give any more.
     pub(crate) codes: HashSet<usize>,
     was: BTreeMap<usize, Vec<u8>>,
 }
 
 impl Taken {
-    /// takes out homes and puts back the ones not among them. nothing of
-    /// the library may be running.
     pub(crate) fn set(&mut self, library: &recomp_abi::Library, homes: BTreeSet<u32>) -> Result<(), String> {
         if homes == self.homes {
             return Ok(());
@@ -48,7 +37,6 @@ impl Taken {
                 WayIn::Inner { out: 0, .. } => return Err("the library has no way out of its translated functions".into()),
                 WayIn::Inner { at, address, out } => (at, jump_inner(out, address)?),
             };
-            // SAFETY: a function of the library's, longer than the jump
             let now = unsafe { std::slice::from_raw_parts(at as *const u8, jump.len()) };
             let old = self.was.get(&at).cloned().unwrap_or_else(|| now.to_vec());
             if now != jump {
@@ -56,14 +44,10 @@ impl Taken {
             }
             was.insert(at, old);
         }
-        // the ones that were out and aren't now
         writes.extend(self.was.iter().filter(|(at, _)| !was.contains_key(at)).map(|(&at, old)| (at, old.clone())));
-        // SAFETY: the bytes are the library's own functions', none running
         let written = unsafe { write_code(&writes) };
         let before = std::mem::replace(self, Taken { homes, codes, was });
         if written.is_err() {
-            // some of it may be in place: what was out or should be is run
-            // by the interpreter, with or without a jump over its code
             self.homes.extend(before.homes);
             self.codes.extend(before.codes);
             self.was.extend(before.was);
@@ -76,13 +60,10 @@ impl Taken {
     }
 }
 
-/// the machine code of a jump to the host's code at to.
 fn jump(to: usize) -> Result<Vec<u8>, String> {
     let mut code = if cfg!(target_arch = "aarch64") {
-        // ldr x16, 8; br x16
         [0x5800_0050u32, 0xD61F_0200].map(u32::to_le_bytes).concat()
     } else if cfg!(target_arch = "x86_64") {
-        // jmp [rip]
         vec![0xFF, 0x25, 0, 0, 0, 0]
     } else {
         return Err("not on this processor".into());
@@ -91,21 +72,15 @@ fn jump(to: usize) -> Result<Vec<u8>, String> {
     Ok(code)
 }
 
-/// the same to the way out of a translated function, with the guest's
-/// address of it in w22.
 fn jump_inner(to: usize, address: u32) -> Result<Vec<u8>, String> {
     if !cfg!(target_arch = "aarch64") {
         return Err("not on this processor".into());
     }
-    // ldr w22, 12; ldr x16, 12; br x16
     let mut code = [0x1800_0076u32, 0x5800_0070, 0xD61F_0200, address].map(u32::to_le_bytes).concat();
     code.extend(to.to_le_bytes());
     Ok(code)
 }
 
-/// writes into code that is mapped to run. each page gets a copy with the
-/// writes in it put in its place, as systems that let no program write to
-/// its code, Android's, allow. failing, some of them may be written.
 #[cfg(unix)]
 unsafe fn write_code(writes: &BTreeMap<usize, Vec<u8>>) -> Result<(), String> {
     use std::io::Error;
@@ -164,8 +139,6 @@ unsafe fn write_code(_writes: &BTreeMap<usize, Vec<u8>>) -> Result<(), String> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 unsafe fn move_page(copy: *mut u8, place: usize, page: usize) -> bool {
-    // the system call itself, the crate has no mremap for Android:
-    // MREMAP_MAYMOVE and MREMAP_FIXED
     unsafe { libc::syscall(libc::SYS_mremap, copy, page, page, 1 | 2, place) != -1 }
 }
 
@@ -174,7 +147,6 @@ unsafe fn move_page(_copy: *mut u8, _place: usize, _page: usize) -> bool {
     false
 }
 
-/// has the processor fetch the code at place anew.
 #[cfg(target_arch = "aarch64")]
 unsafe fn sync_code(place: usize, size: usize) {
     use std::arch::asm;
@@ -196,7 +168,6 @@ unsafe fn sync_code(place: usize, size: usize) {
 #[cfg(not(target_arch = "aarch64"))]
 unsafe fn sync_code(_place: usize, _size: usize) {}
 
-/// where now isn't what it was, as addresses from base on.
 fn differences(was: &[u8], now: &[u8], base: u32) -> Vec<Range<u32>> {
     let mut found: Vec<Range<u32>> = Vec::new();
     for (index, _) in was.iter().zip(now).enumerate().filter(|(_, (was, now))| was != now) {
@@ -210,15 +181,10 @@ fn differences(was: &[u8], now: &[u8], base: u32) -> Vec<Range<u32>> {
 }
 
 impl System {
-    /// whether the game's code can change while it runs: its library says
-    /// what its functions came from, or it has none.
     pub fn code_changes(&self) -> bool {
         self.recompiled.as_ref().is_none_or(|library| library.knows_code())
     }
 
-    /// has the game run the code change makes of its own from here on, its
-    /// data changed too before it starts. how many functions the
-    /// interpreter runs for it. the game has to be between two frames.
     pub fn change_code(&mut self, starting: bool, change: impl FnOnce(&mut [u8])) -> Result<usize, String> {
         let title = self.title.as_ref().ok_or("no game runs")?;
         let mut built = title.code().map_err(|error| error.to_string())?;
@@ -242,7 +208,6 @@ impl System {
             if name == ".data" && !starting {
                 continue;
             }
-            // a mod's own code is after .data, in what its exheader calls .bss
             if name == ".data" && title.laid_out() {
                 place.end = now.len();
             }
@@ -258,7 +223,6 @@ impl System {
         Ok(out)
     }
 
-    /// the game's memory for its cheats, whose writes into its code count.
     pub fn cheat_space(&mut self) -> impl Space + '_ {
         let text = self.title.as_ref().map_or(0..0, |title| title.exheader.text.address..title.exheader.text.address + title.exheader.text.num_pages * PAGE_SIZE);
         CheatSpace { library: self.recompiled.as_deref().filter(|library| library.knows_code()), memory: &mut self.memory, text }

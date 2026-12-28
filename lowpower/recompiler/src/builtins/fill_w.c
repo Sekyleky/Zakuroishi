@@ -4,10 +4,6 @@
    E49D4004 E12FFF1E */
 #include "overrides.h"
 
-/* a fill (span, value): the span's size at +0 and address at +4, its words
-   set to the value, the bytes past the last whole word to the value's first
-   bytes. the size is read again after the words, as the original does, and
-   the registers left as it leaves them, the words it pushes aside */
 #ifdef __clang__
 __attribute__((no_builtin("memset")))
 #else

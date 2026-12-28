@@ -1,14 +1,9 @@
-//! the menu's text, from the atlas tools/bake_font.py makes, and the overlay
-//! it is drawn into.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
 
 const FONT: &[u8] = include_bytes!("../../assets/fonts/menu.font");
-/// the overlay's textures: one white texel for the boxes, the atlas, and a
-/// white disc for round buttons.
 const WHITE: u64 = 1;
 const ATLAS: u64 = 2;
 const DISC: u64 = 3;
@@ -33,9 +28,7 @@ pub struct Face {
 pub struct Font {
     pub faces: Vec<Face>,
     size: [u32; 2],
-    /// the atlas as premultiplied white.
     pixels: Arc<Vec<u8>>,
-    /// the disc as premultiplied white, its edge smoothed.
     disc: Arc<Vec<u8>>,
 }
 
@@ -84,7 +77,6 @@ impl Face {
     }
 }
 
-/// boxes and text over the screens, in panel pixels from the top left.
 pub struct Canvas<'a> {
     font: &'a Font,
     boxes: OverlayMesh,
@@ -100,7 +92,6 @@ fn quad(mesh: &mut OverlayMesh, [left, top, right, bottom]: [f32; 4], [u0, v0, u
     mesh.indices.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
 }
 
-/// a color with its alpha, premultiplied as the overlay takes them.
 pub fn rgba([r, g, b]: [u8; 3], alpha: u8) -> [u8; 4] {
     let scale = |c: u8| (c as u32 * alpha as u32 / 255) as u8;
     [scale(r), scale(g), scale(b), alpha]
@@ -128,15 +119,12 @@ impl<'a> Canvas<'a> {
         quad(&mut self.boxes, area, [0.0, 0.0, 1.0, 1.0], color);
     }
 
-    /// a frame width pixels wide inside the area.
     pub fn outline(&mut self, [left, top, right, bottom]: [f32; 4], width: f32, color: [u8; 4]) {
         for side in [[left, top, right, top + width], [left, bottom - width, right, bottom], [left, top, left + width, bottom], [right - width, top, right, bottom]] {
             self.fill(side, color);
         }
     }
 
-    /// text from x, its top at y, in face size, right aligned at x when
-    /// right is set.
     pub fn text(&mut self, face: usize, text: &str, x: f32, y: f32, color: [u8; 4], right: bool) {
         let face = &self.font.faces[face];
         let [width, height] = self.font.size.map(|size| size as f32);

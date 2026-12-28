@@ -1,6 +1,3 @@
-//! lowering Thumb instructions to C, following zakuro-cpu's decoding the
-//! same way the ARM side does. r15 reads as the address plus 4.
-
 use std::fmt::Write;
 
 use super::{Scope, call, jump};
@@ -23,7 +20,6 @@ fn sign_extend(value: u32, bits: u32) -> u32 {
     (((value << (32 - bits)) as i32) >> (32 - bits)) as u32
 }
 
-/// reading a register, where r15 is the address plus 4.
 fn reg(scope: &Scope, register: u32, a: u32) -> String {
     if register == 15 { scope.at(a + 4) } else { format!("ctx->r[{register}]") }
 }
@@ -34,8 +30,6 @@ fn interpret(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     true
 }
 
-/// writes the C for the instruction at address, second being the halfword
-/// after it, returning whether execution can carry on to the next one.
 pub fn lower(out: &mut String, scope: &Scope, a: u32, op: u32, second: u32) -> bool {
     match op >> 13 {
         0b000 if (op >> 11) & 3 == 0b11 => add_subtract(out, op),
@@ -72,7 +66,6 @@ pub fn lower(out: &mut String, scope: &Scope, a: u32, op: u32, second: u32) -> b
         }
         0b101 if op & (1 << 12) != 0 => miscellaneous(out, scope, a, op),
         0b101 => {
-            // add rd, pc or sp, imm
             let offset = (op & 0xFF) * 4;
             let rd = (op >> 8) & 7;
             if op & (1 << 11) != 0 {
@@ -95,13 +88,11 @@ pub fn lower(out: &mut String, scope: &Scope, a: u32, op: u32, second: u32) -> b
                     call(out, scope, (a + 4) | 1, target & !3, false)
                 }
             }
-            // a half of bl on its own
             _ => interpret(out, scope, a, op),
         },
     }
 }
 
-/// lsl, lsr and asr by an immediate.
 fn shift_immediate(out: &mut String, op: u32) -> bool {
     let amount = (op >> 6) & 0x1F;
     let (value, carry) = match ((op >> 11) & 3, amount) {
@@ -117,7 +108,6 @@ fn shift_immediate(out: &mut String, op: u32) -> bool {
     true
 }
 
-/// add and sub with a register or a 3 bit immediate.
 fn add_subtract(out: &mut String, op: u32) -> bool {
     let field = (op >> 6) & 7;
     let b = if op & (1 << 10) != 0 { format!("{field}u") } else { format!("ctx->r[{field}]") };
@@ -126,7 +116,6 @@ fn add_subtract(out: &mut String, op: u32) -> bool {
     true
 }
 
-/// mov, cmp, add and sub with an 8 bit immediate.
 fn immediate(out: &mut String, op: u32) -> bool {
     let rd = (op >> 8) & 7;
     let imm = op & 0xFF;
@@ -139,7 +128,6 @@ fn immediate(out: &mut String, op: u32) -> bool {
     true
 }
 
-/// the register to register ALU operations.
 fn alu(out: &mut String, op: u32) -> bool {
     let rd = op & 7;
     let rs = (op >> 3) & 7;
@@ -162,7 +150,6 @@ fn alu(out: &mut String, op: u32) -> bool {
             "uint8_t ci = ctx->c; r = a - b - !ci; ctx->r[{rd}] = r; {NZ} ctx->c = (uint64_t)a >= (uint64_t)b + !ci; ctx->v = ((a ^ b) & (a ^ r)) >> 31;"
         ),
         0x8 => format!("r = a & b; {NZ}"),
-        // neg is rsb 0
         0x9 => format!("r = 0 - b; ctx->r[{rd}] = r; {NZ} ctx->c = b == 0; ctx->v = (b & r) >> 31;"),
         0xA => format!("r = a - b; {SUB_FLAGS}"),
         0xB => format!("r = a + b; {ADD_FLAGS}"),
@@ -175,14 +162,12 @@ fn alu(out: &mut String, op: u32) -> bool {
     true
 }
 
-/// add, cmp and mov on the high registers, and bx and blx.
 fn high_register(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     let rd = (op & 7) | ((op >> 4) & 8);
     let rs = (op >> 3) & 0xF;
     let source = reg(scope, rs, a);
     match (op >> 8) & 3 {
         0 if rd == 15 => {
-            // writing pc keeps Thumb
             emit!(out, "    target = ({} + {source}) & ~1u; goto dispatch;", reg(scope, rd, a));
             false
         }
@@ -228,7 +213,6 @@ fn high_register(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     }
 }
 
-/// loads and stores with a register offset.
 fn register_offset(out: &mut String, op: u32) -> bool {
     let rd = op & 7;
     let address = format!("ctx->r[{}] + ctx->r[{}]", (op >> 3) & 7, (op >> 6) & 7);
@@ -246,7 +230,6 @@ fn register_offset(out: &mut String, op: u32) -> bool {
     true
 }
 
-/// ldr, str, ldrb and strb with an immediate offset.
 fn immediate_offset(out: &mut String, op: u32) -> bool {
     let rd = op & 7;
     let byte = op & (1 << 12) != 0;
@@ -290,7 +273,6 @@ fn miscellaneous(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
             emit!(out, "    ctx->r[{rd}] = {value};");
             true
         }
-        // cps, setend and the hints do nothing here
         0b0110 | 0b1111 => true,
         0b0100 | 0b0101 | 0b1100 | 0b1101 => push_pop(out, op),
         _ => interpret(out, scope, a, op),
@@ -326,7 +308,6 @@ fn push_pop(out: &mut String, op: u32) -> bool {
     true
 }
 
-/// ldmia and stmia.
 fn block_transfer(out: &mut String, op: u32) -> bool {
     let rb = (op >> 8) & 7;
     let list = op & 0xFF;
@@ -350,7 +331,6 @@ fn block_transfer(out: &mut String, op: u32) -> bool {
     true
 }
 
-/// conditional branches, with svc and undefined in the last two conditions.
 fn conditional_branch(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     match (op >> 8) & 0xF {
         0xF => {

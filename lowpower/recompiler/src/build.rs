@@ -1,7 +1,3 @@
-//! recompiling a title from end to end, writing the C, compiling it and
-//! installing the library, for the command line and for programs that run
-//! it themselves and follow it through its events.
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -11,46 +7,30 @@ use crate::overrides::{self, Override};
 use crate::rom::Title;
 use crate::{abi, codegen, compile};
 
-/// what happens along the way.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// the C is written.
     Generated { files: usize, bytes: usize, overrides: usize },
-    /// something worth knowing that does not stop it.
     Note(String),
     Compiled { done: usize, total: usize },
-    /// the library is linked.
     Built { library: PathBuf, took: Duration },
     Installed(PathBuf),
 }
 
-/// what a build is to do.
 #[derive(Default)]
 pub struct Options<'a> {
-    /// where to work, the cache when none, and then the library gets
-    /// installed where hosts find it.
     pub dir: Option<&'a Path>,
-    /// C files of functions written by hand, see docs/overrides.md.
     pub overrides: Option<&'a Path>,
-    /// the folder of the games, whose code mods and code cheats on for
-    /// the title go into the code.
     pub mods: Option<&'a abi::folders::Folders>,
-    /// set from elsewhere to stop it.
     pub cancel: Option<&'a AtomicBool>,
-    /// the game's update, decrypted, whose code it builds.
     pub update: Option<&'a Path>,
 }
 
-/// the title's code written as C.
 pub struct Generated {
     pub title: Title,
     pub dir: PathBuf,
-    /// the files to compile, names inside dir.
     pub sources: Vec<String>,
 }
 
-/// writes the title at rom as C in the dir pick chooses, the overrides with
-/// it, and the code with the game's code mods in the folder mods.
 pub fn generate(
     rom: &Path,
     pick: impl FnOnce(&Title) -> PathBuf,
@@ -63,7 +43,6 @@ pub fn generate(
     if let Some(update) = update {
         title.with_update(update).map_err(|error| format!("could not take the update {}, {error}", update.display()))?;
     }
-    // the game the library says it is, before any code mod's changes
     let identity = title.code().map(|code| abi::mods::title_source(title.program_id(), abi::mods::code_hash(&code))).map_err(|error| format!("could not read the code, {error}"))?;
     let patch = match mods {
         Some(folders) => code_mods(&mut title, folders, events)?,
@@ -77,7 +56,6 @@ pub fn generate(
     };
     files.extend(overrides::builtins(&programs, &files)?);
     let replaced: Vec<Override> = files.iter().flat_map(|file| file.overrides.iter().cloned()).collect();
-    // whatever an override replaces has to be generated too, for it to call
     for item in &replaced {
         let name = item.module.as_deref().unwrap_or("executable");
         let Some((_, program)) = programs.iter_mut().find(|(program, _)| program == name) else {
@@ -114,7 +92,6 @@ pub fn generate(
         .map(|(i, ((name, program), analysis))| codegen::Unit { module: (i > 0).then_some(name.as_str()), program, analysis })
         .collect();
     let mut generated = codegen::generate(&units, &replaced);
-    // an engine from before code mods would run the code on the game's own
     if patch.is_some() {
         for (_, source) in generated.iter_mut() {
             *source = source.replace("recomp_abi = RECOMP_ABI;", &format!("recomp_abi = {};", abi::ABI_MODS));
@@ -129,8 +106,6 @@ pub fn generate(
     for (name, contents) in &generated {
         write(&dir.join(name), contents.as_bytes())?;
     }
-    // the code files an earlier build wrote past this one's, and objects of
-    // them, which would only take room
     let fresh: std::collections::BTreeSet<&str> = generated.iter().map(|(name, _)| name.as_str()).collect();
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
@@ -146,8 +121,6 @@ pub fn generate(
         write(&dir.join(&name), file.source.as_bytes())?;
         sources.push(name);
     }
-    // each module with the hash of what it was translated from, for the
-    // engine to place its code only over that one
     write(&dir.join("modules.c"), abi::mods::modules_source(&crate::module_hashes(&title)).as_bytes())?;
     sources.push("modules.c".to_owned());
     write(&dir.join("title.c"), identity.as_bytes())?;
@@ -166,9 +139,6 @@ pub fn generate(
     Ok(Generated { title, dir, sources })
 }
 
-/// puts the game's code mods and code cheats on into the title's code,
-/// giving their stamp and the patch of what they changed, none when there
-/// are none.
 pub fn code_mods(title: &mut Title, folders: &abi::folders::Folders, events: &(dyn Fn(Event) + Sync)) -> Result<Option<(u64, Vec<u8>)>, String> {
     let text = title.exheader.text;
     let text = text.address..text.address + text.num_pages * 0x1000;
@@ -188,7 +158,6 @@ pub fn code_mods(title: &mut Title, folders: &abi::folders::Folders, events: &(d
     if !names.is_empty() {
         events(Event::Note(format!("with the code mods and code cheats on: {}", names.join(", "))));
     }
-    // the mods' modules, by the name each gives itself
     let mut modules = Vec::new();
     for (file, bytes) in &mods.modules {
         match crate::cro::parse(bytes).filter(|module| !module.name.is_empty() && module.name.bytes().all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')) {
@@ -207,8 +176,6 @@ pub fn code_mods(title: &mut Title, folders: &abi::folders::Folders, events: &(d
     Ok(Some((mods.stamp(), patch)))
 }
 
-/// recompiles the title at rom into a library and returns where it ended
-/// up, installed when the options name no dir.
 pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> Result<PathBuf, String> {
     compile::check()?;
     let stopped = || options.cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed));
@@ -239,10 +206,6 @@ pub fn build(rom: &Path, options: &Options, events: &(dyn Fn(Event) + Sync)) -> 
     Ok(installed)
 }
 
-/// takes in where the emulator had to interpret the title's last library,
-/// which only ever ran code. a place inside a function found already
-/// becomes a way into it, and the rest start functions, found by analyzing
-/// the executable again. says how many of each.
 pub fn apply_hints(hints: &[u32], programs: &mut [(String, Program)], analyses: &mut [Analysis]) -> (usize, usize) {
     let Some(index) = programs.iter().position(|(name, _)| name == "executable") else { return (0, 0) };
     let program = &mut programs[index].1;
@@ -270,10 +233,6 @@ pub fn apply_hints(hints: &[u32], programs: &mut [(String, Program)], analyses: 
         analyses[index] = discover::analyze(program);
     }
     let owners = owners(&analyses[index]);
-    // the instruction after a way in is where the interpreter got to when a
-    // block was more than the budget left, no code missing there: engines
-    // before 0.7.0 wrote those down too, and each build took them in and
-    // split its blocks further
     let hinted_at: std::collections::HashSet<u32> = hinted.iter().map(|address| address & !1).collect();
     let stepped = |address: u32, entry: u32, function: &discover::Function| {
         let (at, thumb) = (address & !1, function.mode == Mode::Thumb);
@@ -296,9 +255,6 @@ pub fn apply_hints(hints: &[u32], programs: &mut [(String, Program)], analyses: 
     (labels, outside.len())
 }
 
-/// the addresses Zakuro wrote down next to a title's library, those it ran
-/// in its interpreter for want of code, odd for Thumb.
-/// RECOMP_HINTS names another file of them, as the kit gives the handheld's.
 pub fn hints(program_id: u64) -> Vec<u32> {
     let path = match std::env::var_os("RECOMP_HINTS") {
         Some(path) => PathBuf::from(path),
@@ -315,7 +271,6 @@ pub fn hints(program_id: u64) -> Vec<u32> {
         .collect()
 }
 
-/// where build works on a title whose library it installs.
 pub fn cache_dir(program_id: u64) -> PathBuf {
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
     let base = if cfg!(windows) {
@@ -328,8 +283,6 @@ pub fn cache_dir(program_id: u64) -> PathBuf {
     base.unwrap_or_else(std::env::temp_dir).join("3dsrecomp").join(format!("{program_id:016X}"))
 }
 
-/// copies the library to where hosts look for it, under another name first
-/// so that a host running the old one keeps it.
 pub fn install(library: &Path, program_id: u64) -> Result<PathBuf, String> {
     let dir = abi::library_dir().ok_or("there is no place to install the library")?;
     let target = dir.join(abi::library_name(program_id));
@@ -345,8 +298,6 @@ pub fn install(library: &Path, program_id: u64) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
 
-    /// a bare executable partition whose code is words at 0x00100000, in a
-    /// page of its own.
     fn cxi(words: &[u32]) -> Vec<u8> {
         let mut image = vec![0u8; 0x1C00];
         let put = |image: &mut Vec<u8>, at: usize, value: u32| image[at..at + 4].copy_from_slice(&value.to_le_bytes());
@@ -367,15 +318,12 @@ mod tests {
         image
     }
 
-    /// a hint one instruction past a way in, or past another such hint, is
-    /// where the interpreter stepped for want of budget, not missing code.
     #[test]
     fn hints_past_ways_in_are_not_taken() {
         let dir = std::env::temp_dir().join(format!("recomp-build-hints-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let rom = dir.join("game.cxi");
-        // cmp; addeq; add; mov; mov; bx lr
         std::fs::write(&rom, cxi(&[0xE350_0000, 0x0280_0001, 0xE281_1001, 0xE3A0_2000, 0xE3A0_3000, 0xE12F_FF1E])).unwrap();
         let title = Title::load(&rom).unwrap();
         let mut programs = crate::programs(&title).unwrap();
@@ -386,8 +334,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// the game's code mods on go into the code that is translated, and the
-    /// patch of them into the library's sources.
     #[test]
     fn code_mods_are_translated_and_carried() {
         let dir = std::env::temp_dir().join(format!("recomp-build-mods-{}", std::process::id()));
@@ -396,8 +342,6 @@ mod tests {
         std::fs::create_dir_all(folder.mods("0004000000055D00").join("one")).unwrap();
         std::fs::create_dir_all(folder.cheats_folder()).unwrap();
         let rom = dir.join("game.cxi");
-        // mov r0, #0; bx lr, which the mod makes mov r0, #7 and the cheat
-        // mov r1, #9 after it
         std::fs::write(&rom, cxi(&[0xE3A0_0000, 0xE12F_FF1E])).unwrap();
         std::fs::write(folder.mods("0004000000055D00").join("one").join("code.ips"), b"PATCH\x00\x00\x00\x00\x04\x07\x00\xA0\xE3EOF").unwrap();
         std::fs::write(folder.cheats("0004000000055D00"), "[Code]\n*citra_enabled\n00100004 E3A01009\n00100008 E12FFF1E\n").unwrap();
@@ -412,7 +356,6 @@ mod tests {
         let text = 0x0010_0000..0x0010_1000;
         let stamp = abi::mods::CodeMods::find(&folder, 0x0004_0000_0005_5D00, &text, &[]).unwrap().stamp();
         assert!(mods.contains(&format!("0x{stamp:016X}ull")));
-        // and with none on, none
         std::fs::write(folder.mods("0004000000055D00").join("one").join("off"), b"").unwrap();
         std::fs::remove_file(folder.cheats("0004000000055D00")).unwrap();
         let generated = generate(&rom, |_| dir.join("c"), None, Some(&folder), None, &events).unwrap();

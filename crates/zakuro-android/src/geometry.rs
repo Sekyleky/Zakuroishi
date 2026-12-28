@@ -20,8 +20,6 @@ pub fn display(settings: &Advanced, external: bool, connected: bool) -> Advanced
     result
 }
 
-/// the main window while the on-screen console shows: both screens in its cut-outs, whatever layout,
-/// rotation or stretch is set. 3D that splits the window has no room there and shows flat.
 pub fn console(mut settings: Advanced, places: Option<[[f32; 3]; 2]>) -> Advanced {
     if places.is_some() {
         settings.console = places;
@@ -35,18 +33,12 @@ pub fn console(mut settings: Advanced, places: Option<[[f32; 3]; 2]>) -> Advance
     settings
 }
 
-/// the screens with EnlargeScreen on: the small one big and the big one small,
-/// or in a one-screen layout the other screen. stacked and side by side go to
-/// the big-and-small layout with the bottom screen big. with the on-screen
-/// console it is Swap screens, the cut-outs trading pictures; the player's own
-/// custom layout stays as placed.
 pub fn enlarged(settings: &Advanced, on: bool) -> Advanced {
     let mut result = settings.clone();
     if on {
         if settings.layout == Layout::Custom && settings.console.is_none() {
             return result;
         }
-        // no small screen to swap with: the other one goes big
         if matches!(settings.layout, Layout::Stacked | Layout::SideBySide) {
             result.layout = Layout::LargeTop;
         }
@@ -101,7 +93,6 @@ pub fn effect(settings: &Advanced) -> (zakuro_gpu::PictureEffect, f32) {
     };
     (effect, settings.effect_strength as f32 / 100.0)
 }
-/// the colour around the screens as RGB, 0 to 1.
 pub fn background(settings: &Advanced) -> [f32; 3] {
     settings.background_rgb().map(|c| c as f32 / 255.0)
 }
@@ -123,7 +114,6 @@ pub fn places(settings: &Advanced, width: u32, height: u32, right: bool) -> Vec<
         width,
         height,
         layout(settings),
-        // the Activity's orientation setting turns the window; this turns the screens inside it
         orientation(settings),
         settings.top_width,
         settings.integer_scale,
@@ -145,7 +135,6 @@ pub fn orientation(settings: &Advanced) -> ScreenOrientation {
 pub fn touch(settings: &Advanced, width: u32, height: u32, x: f32, y: f32) -> Option<(u16, u16)> {
     let orientation = orientation(settings);
     let mut drawn = places(settings, width, height, true);
-    // the inset lies over the big screen: what is drawn on top takes the touch
     if settings.layout == Layout::Inset {
         drawn.reverse();
         drawn.retain(|(v, _)| x >= v.x && x < v.x + v.width && y >= v.y && y < v.y + v.height);
@@ -159,7 +148,6 @@ pub fn touch(settings: &Advanced, width: u32, height: u32, x: f32, y: f32) -> Op
                     if orientation == ScreenOrientation::North {
                         return crate::transform::touch(x, y, [v.x, v.y, v.width, v.height]);
                     }
-                    // the window point as a share of the turned screen, turned back to the console's
                     let (u, w) = ((x - v.x) / v.width, (y - v.y) / v.height);
                     if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&w) {
                         return None;
@@ -170,7 +158,6 @@ pub fn touch(settings: &Advanced, width: u32, height: u32, x: f32, y: f32) -> Op
                 .flatten()
         })
 }
-/// a share of the turned screen, window-side, as a share of the console's screen.
 fn turn(orientation: ScreenOrientation, u: f32, w: f32) -> (f32, f32) {
     match orientation {
         ScreenOrientation::North => (u, w),
@@ -179,7 +166,6 @@ fn turn(orientation: ScreenOrientation, u: f32, w: f32) -> (f32, f32) {
         ScreenOrientation::West => (1.0 - w, u),
     }
 }
-/// where a console point of the bottom screen shows in the window, inside its viewport v.
 pub fn point(settings: &Advanced, v: Viewport, [x, y]: [f32; 2]) -> (f32, f32) {
     let (u, w) = (x / 320.0, y / 240.0);
     let (u, w) = match orientation(settings) {
@@ -206,7 +192,6 @@ mod tests {
         assert!(near(at(Shown::Bottom), [100.0, 800.0, 800.0, 600.0]));
         assert_eq!(touch(&shown, 1000, 2000, 500.0, 1100.0), Some((160, 120)));
         assert_eq!(touch(&shown, 1000, 2000, 500.0, 300.0), None);
-        // swapped, the top cut-out holds the bottom screen and its touches
         let swapped = Advanced { swap_screens: true, ..shown };
         assert_eq!(touch(&swapped, 1000, 2000, 500.0, 400.0), Some((160, 120)));
         assert_eq!(touch(&swapped, 1000, 2000, 500.0, 1100.0), None);
@@ -319,38 +304,30 @@ mod tests {
     }
     #[test]
     fn touch_follows_the_gap_and_the_small_screen_size() {
-        // stacked with a 40 px gap fills 400x520 at scale 1: the bottom screen's
-        // centre is 40 lower than without it
         let settings = Advanced {
             screen_gap: 40,
             ..Advanced::default()
         };
         assert_eq!(touch(&settings, 400, 520, 200.5, 400.5), Some((160, 120)));
         assert_eq!(touch(&Advanced::default(), 400, 520, 200.5, 400.5), Some((160, 140)));
-        // large top at 100% shows the bottom screen at console size beside the top
         let settings = Advanced {
             layout: Layout::LargeTop,
             small_screen: 100,
             ..Advanced::default()
         };
         assert_eq!(touch(&settings, 720, 240, 560.5, 120.5), Some((160, 120)));
-        // hybrid at 1920x1080: the bottom screen is 1344,540 512x384 under the
-        // small top copy, which takes no touch
         let settings = Advanced {
             layout: Layout::Hybrid,
             ..Advanced::default()
         };
         assert_eq!(touch(&settings, 1920, 1080, 1600.8, 732.8), Some((160, 120)));
         assert_eq!(touch(&settings, 1920, 1080, 1600.0, 348.0), None);
-        // custom at 1920x1080: the bottom screen 36% wide at 32%,50% is 614.4,540
-        // 691.2x518.4, centre 960,799.2; the top screen above it takes no touch
         let settings = Advanced {
             layout: Layout::Custom,
             ..Advanced::default()
         };
         assert_eq!(touch(&settings, 1920, 1080, 961.0, 800.0), Some((160, 120)));
         assert_eq!(touch(&settings, 1920, 1080, 960.0, 200.0), None);
-        // where it overlaps the top screen, touch still goes to the bottom one
         let settings = Advanced {
             layout: Layout::Custom,
             top_size: 100,
@@ -360,7 +337,6 @@ mod tests {
     }
     #[test]
     fn rotated_screens_stay_inside_and_touch_turns_with_them() {
-        // where the console's top-left corner shows in the turned bottom screen, as shares of it
         for (rotation, corner) in [
             (ScreenRotation::Normal, (0.0, 0.0)),
             (ScreenRotation::Clockwise, (1.0, 0.0)),
@@ -377,7 +353,6 @@ mod tests {
                 assert_eq!(v.height > v.width, orientation(&settings).is_portrait(), "{rotation:?}");
             }
             let v = places.iter().find(|(_, s)| *s == Shown::Bottom).unwrap().0;
-            // half a console pixel in from the corner, along the window's axes
             let (cx, cy) = (corner.0 * v.width, corner.1 * v.height);
             let inward = |at: f32, size: f32| if at == 0.0 { 0.5 } else { -0.5 } * size;
             let (px, py) = if orientation(&settings).is_portrait() { (v.width / 240.0, v.height / 320.0) } else { (v.width / 320.0, v.height / 240.0) };
@@ -390,15 +365,12 @@ mod tests {
             assert_eq!(touch(&settings, 1920, 1080, v.x - 1.0, v.y), None, "{rotation:?}");
         }
     }
-    /// every layout, swap, turn and scaling mode, in landscape and portrait windows: the middle of the drawn bottom
-    /// screen is the console's middle, its corners are the console's turned corners and nothing outside it is touch.
     #[test]
     fn touch_maps_every_layout_swap_turn_and_scaling_through_the_drawn_bottom_screen() {
         let layouts = [Layout::Stacked, Layout::SideBySide, Layout::TopOnly, Layout::BottomOnly, Layout::LargeTop, Layout::Hybrid, Layout::Custom];
         let turns = [ScreenRotation::Normal, ScreenRotation::Clockwise, ScreenRotation::UpsideDown, ScreenRotation::Counterclockwise];
         let mut checked = 0;
         for layout in layouts {
-            // Hybrid and Large top place the small screens by size: the three ends of its range
             for small_screen in if matches!(layout, Layout::Hybrid | Layout::LargeTop) { [25, 50, 100] } else { [50, 50, 50] } {
                 for swap_screens in [false, true] {
                     for screen_rotation in turns {
@@ -415,13 +387,11 @@ mod tests {
                                 let (x, y) = point(&settings, v, [160.0, 120.0]);
                                 let hit = touch_at(x, y).unwrap_or_else(|| panic!("{name}: the middle is not touch"));
                                 assert!((i32::from(hit.0) - 160).abs() <= 1 && (i32::from(hit.1) - 120).abs() <= 1, "{name}: middle {hit:?}");
-                                // window pixels a console pixel spans: the corners 5 window pixels in are about 5 / scale console pixels in
                                 let scale = if orientation(&settings).is_portrait() { v.width / 240.0 } else { v.width / 320.0 };
                                 let reach = (5.0 / scale).ceil() as i32 + 1;
                                 for (cx, cy) in [(0.0f32, 0.0f32), (320.0, 0.0), (0.0, 240.0), (320.0, 240.0)] {
                                     let (corner_x, corner_y) = point(&settings, v, [cx, cy]);
                                     let (middle_x, middle_y) = point(&settings, v, [160.0, 120.0]);
-                                    // 5 window pixels from the corner towards the middle, along each axis
                                     let (x, y) = (corner_x + (middle_x - corner_x).signum() * 5.0, corner_y + (middle_y - corner_y).signum() * 5.0);
                                     let hit = touch_at(x, y).unwrap_or_else(|| panic!("{name}: corner ({cx}, {cy}) is not touch"));
                                     assert!(hit.0 < 320 && hit.1 < 240, "{name}: {hit:?}");
@@ -441,7 +411,6 @@ mod tests {
     }
     #[test]
     fn enlarging_on_the_console_trades_the_cut_outs_as_swap_screens_does() {
-        // cut-outs: the top screen's above, the bottom screen's below
         let cut = Some([[0.25, 0.0, 0.5], [0.3, 0.6, 0.4]]);
         for layout in [Layout::Stacked, Layout::Inset, Layout::Custom] {
             let shown = console(Advanced { layout, ..Advanced::default() }, cut);
@@ -450,18 +419,15 @@ mod tests {
             let (before, after) = (places(&shown, 1000, 1000, false), places(&big, 1000, 1000, false));
             assert_eq!((before[0].1, after[0].1), (Shown::Top, Shown::Bottom));
             assert_eq!((before[1].1, after[1].1), (Shown::Bottom, Shown::Top));
-            // fitted into the other's cut-out with the picture's shape kept
             for (v, shown) in &after {
                 let width = if *shown == Shown::Bottom { 320.0 } else { 400.0 };
                 assert!((v.width / v.height - width / 240.0).abs() < 0.01, "{v:?}");
             }
-            // touches follow the bottom screen
             let middle = |v: &Viewport| (v.x + v.width / 2.0, v.y + v.height / 2.0);
             let (upper, lower) = (middle(&after[0].0), middle(&after[1].0));
             assert_eq!(touch(&big, 1000, 1000, upper.0, upper.1), Some((160, 120)));
             assert_eq!(touch(&big, 1000, 1000, lower.0, lower.1), None);
             assert_eq!(touch(&shown, 1000, 1000, lower.0, lower.1), Some((160, 120)));
-            // and with Swap screens already on, enlarging puts them back
             assert!(!enlarged(&big, true).swap_screens);
         }
     }
@@ -485,8 +451,6 @@ mod tests {
     }
     #[test]
     fn the_inset_lies_in_its_corner_over_the_big_screen_and_takes_the_touch_there() {
-        // 1280x720: the top screen 1200x720 centred at 40, or the bottom one 960x720 at 160;
-        // the inset 25% of the width, 320 wide
         for (corner, right, lower) in [
             (InsetCorner::TopRight, true, false),
             (InsetCorner::TopLeft, false, false),
@@ -506,7 +470,6 @@ mod tests {
                 let inside = touch(&settings, 1280, 720, inset.0.x + 160.5, inset.0.y + height / 2.0);
                 let middle = touch(&settings, 1280, 720, 640.0, 360.0);
                 if swap_screens {
-                    // the top screen's inset covers the bottom one and takes its touches away
                     assert_eq!((inside, middle), (None, Some((160, 120))));
                     let under = (inset.0.x.max(main.0.x) + 1.0, inset.0.y + 1.0);
                     assert!(under.0 < main.0.x + main.0.width);
@@ -520,11 +483,9 @@ mod tests {
     #[test]
     fn the_inset_turns_stretches_and_scales_with_the_rest() {
         let base = Advanced { layout: Layout::Inset, ..Advanced::default() };
-        // stretched, the big screen is the window; the inset keeps its shape
         let drawn = places(&Advanced { stretch: true, swap_screens: true, ..base.clone() }, 1280, 720, false);
         assert_eq!((drawn[0].0.x, drawn[0].0.y, drawn[0].0.width, drawn[0].0.height), (0.0, 0.0, 1280.0, 720.0));
         assert!((drawn[1].0.width / drawn[1].0.height - 400.0 / 240.0).abs() < 0.01);
-        // whole numbers: 1920x1080 shows the top screen at 4 and the 537 px inset at 1
         let drawn = places(&Advanced { integer_scale: true, ..base.clone() }, 1920, 1080, false);
         assert_eq!((drawn[0].0.width, drawn[0].0.height, drawn[1].0.width, drawn[1].0.height), (1600.0, 960.0, 320.0, 240.0));
         for screen_rotation in [ScreenRotation::Normal, ScreenRotation::Clockwise, ScreenRotation::UpsideDown, ScreenRotation::Counterclockwise] {
@@ -543,7 +504,6 @@ mod tests {
                         if *shown == Shown::Bottom {
                             let (x, y) = point(&settings, *v, [200.5, 150.5]);
                             let hit = touch(&settings, 1920, 1080, x, y);
-                            // the big bottom screen may be under the inset there
                             assert!(hit == Some((200, 150)) || (swap_screens && hit.is_none()), "{name}: {hit:?}");
                         }
                     }

@@ -23,8 +23,6 @@
    14C03001 14C0C001 E3120001 14D13001 14C03001 E12FFF1E */
 #include "overrides.h"
 
-/* eight bytes a step, kept a loop rather than made a call to the C
-   library's memcpy, which Android's loader leaves unresolved */
 #ifdef __clang__
 __attribute__((no_builtin("memcpy")))
 #else
@@ -40,12 +38,6 @@ static void copy(uint8_t *dst, const uint8_t *src, uint32_t size) {
         *dst++ = *src++;
 }
 
-/* the runtime's memcpy, (destination, source, size), for regions aligned
-   in any way: Mario Kart 7's hottest function in a race, and in nearly
-   every title. it leaves the destination and the source past what it
-   copied, the rest its callers don't count on.
-   regions that overlap go through the original, whose blocks a native
-   copy doesn't repeat */
 RECOMP_OVERRIDE(ADDRESS) {
     uint32_t dst = ctx->r[0], src = ctx->r[1], size = ctx->r[2];
     if (dst - src < size || src - dst < size) {

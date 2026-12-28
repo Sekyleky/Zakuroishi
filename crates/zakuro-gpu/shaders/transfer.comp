@@ -1,18 +1,11 @@
 #version 450
 
-// a display transfer between two surfaces, the way the CPU does it. both
-// images hold rows bottom first, so a buffer's row y is image row
-// height - 1 - y, and the input can start some rows into its surface. each
-// pixel is quantized to the input format, averaged over its block, then
-// quantized to the output format, since memory would hold the pixels in
-// those formats.
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0, rgba8) uniform readonly image2D source;
 layout(set = 0, binding = 1, rgba8) uniform writeonly image2D target;
 
 layout(push_constant) uniform Transfer {
-    // the pixels written, width and height
     ivec2 size;
     int input_height;
     int output_height;
@@ -20,10 +13,8 @@ layout(push_constant) uniform Transfer {
     int flip;
     int input_format;
     int output_format;
-    // the surface row the input starts at, and the surface's height
     int source_row;
     int source_height;
-    // drawn scaled, the scale when the output's texels are to come out as the console's (see main), else 0
     int footprint;
 } transfer;
 
@@ -31,7 +22,6 @@ uint expand(uint value, uint bits) {
     return (value << (8u - bits)) | (value >> (2u * bits - 8u));
 }
 
-// what a pixel becomes once stored in a format and read back
 uvec4 quantize(uvec4 c, int format) {
     switch (format) {
     case 0:
@@ -47,36 +37,75 @@ uvec4 quantize(uvec4 c, int format) {
     }
 }
 
-// an output texel of the console's, the average of the whole block of input it covers, at that scale
+uvec4 fetch(int x, int y) {
+    if (transfer.flip != 0) {
+        y = transfer.input_height - 1 - y;
+    }
+    int row = transfer.source_height - 1 - (transfer.source_row + y);
+#ifdef HALF_STEP
+    ivec2 last = imageSize(source) - 1;
+    x = min(x, last.x);
+    row = clamp(row, 0, last.y);
+#endif
+    return quantize(uvec4(round(imageLoad(source, ivec2(x, row)) * 255.0)), transfer.input_format);
+}
+
+#ifdef HALF_STEP
+int covered_halves(int pixel, int start, int end) {
+    return min(2 * pixel + 2, end) - max(2 * pixel, start);
+}
+
+vec4 console_texel(ivec2 texel) {
+    ivec2 reach = transfer.scale * transfer.footprint;
+    ivec2 start = texel * reach;
+    ivec2 end = start + reach;
+    uvec4 sum = uvec4(0u);
+    for (int y = start.y / 2; 2 * y < end.y; y++) {
+        for (int x = start.x / 2; 2 * x < end.x; x++) {
+            sum += fetch(x, y) * uint(covered_halves(x, start.x, end.x) * covered_halves(y, start.y, end.y));
+        }
+    }
+    uint count = uint(reach.x * reach.y);
+    return vec4(quantize((sum + count / 2u) / count, transfer.output_format));
+}
+
+ivec2 console_size() {
+    return (2 * transfer.size + 1) / transfer.footprint;
+}
+
+vec2 console_position(ivec2 at) {
+    return vec2(2 * at + 1) / float(transfer.footprint) - 0.5;
+}
+#else
 vec4 console_texel(ivec2 texel) {
     int n = transfer.footprint;
     uvec4 sum = uvec4(0u);
     for (int dy = 0; dy < transfer.scale.y * n; dy++) {
         for (int dx = 0; dx < transfer.scale.x * n; dx++) {
-            int x = texel.x * transfer.scale.x * n + dx;
-            int y = texel.y * transfer.scale.y * n + dy;
-            if (transfer.flip != 0) {
-                y = transfer.input_height - 1 - y;
-            }
-            int row = transfer.source_height - 1 - (transfer.source_row + y);
-            sum += quantize(uvec4(round(imageLoad(source, ivec2(x, row)) * 255.0)), transfer.input_format);
+            sum += fetch(texel.x * transfer.scale.x * n + dx, texel.y * transfer.scale.y * n + dy);
         }
     }
     uint count = uint(transfer.scale.x * transfer.scale.y * n * n);
     return vec4(quantize((sum + count / 2u) / count, transfer.output_format));
 }
 
+ivec2 console_size() {
+    return transfer.size / transfer.footprint;
+}
+
+vec2 console_position(ivec2 at) {
+    return (vec2(at) + 0.5) / float(transfer.footprint) - 0.5;
+}
+#endif
+
 void main() {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy);
     if (at.x >= transfer.size.x || at.y >= transfer.size.y) {
         return;
     }
-    // a texture made smaller to be blurred (a bloom) holds the console's texels, filtered across the scaled ones,
-    // averaging only its own few pixels it'd keep all the detail drawn scaled, and the blur would show copies instead
     if (transfer.footprint > 1) {
-        int n = transfer.footprint;
-        ivec2 texels = transfer.size / n;
-        vec2 p = (vec2(at) + 0.5) / float(n) - 0.5;
+        ivec2 texels = console_size();
+        vec2 p = console_position(at);
         ivec2 low = ivec2(floor(p));
         vec2 f = p - vec2(low);
         ivec2 a = clamp(low, ivec2(0), texels - 1);
@@ -89,14 +118,7 @@ void main() {
     uvec4 sum = uvec4(0u);
     for (int dy = 0; dy < transfer.scale.y; dy++) {
         for (int dx = 0; dx < transfer.scale.x; dx++) {
-            int x = at.x * transfer.scale.x + dx;
-            int y = at.y * transfer.scale.y + dy;
-            if (transfer.flip != 0) {
-                y = transfer.input_height - 1 - y;
-            }
-            int row = transfer.source_height - 1 - (transfer.source_row + y);
-            vec4 texel = imageLoad(source, ivec2(x, row));
-            sum += quantize(uvec4(round(texel * 255.0)), transfer.input_format);
+            sum += fetch(at.x * transfer.scale.x + dx, at.y * transfer.scale.y + dy);
         }
     }
     uint count = uint(transfer.scale.x * transfer.scale.y);

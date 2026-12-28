@@ -1,46 +1,6 @@
 #!/usr/bin/env bash
-# device-test.sh - drive the Zakuroishi app on an Android handheld over adb
-# for performance tests. Never taps the UI (uses keyevent/joystick input only).
-#
-# Env (defaults):
-#   ADB       adb binary                    (adb)
-#   ADB_ARGS  extra adb args                (empty), e.g. "-P 5038 -s SERIAL"
-#   GAME      16-hex title id               (needed by get/set/launch/fight/ab)
-#   OUT       output dir for logs           (./device-test-out)
-#   RUNS      ab: on/off pairs per side     (1)
-#   SCREENSHOT_DISPLAY  display id for `shots` (4630946441858561667, the Thor's main screen)
-#
-# Commands:
-#   list                      list games known to the app
-#   get                       print current settings JSON
-#   set KEY=VALUE [...]       change settings (true/false/numbers unquoted, else quoted)
-#   launch                    force-stop, clear logcat, launch game, wait <=120 s for "benchmark"
-#   title                     press A, wait, press A again (run after launch to reach the field)
-#   walk-to-battle            walk left/right (<=30 times) until "code for Battle" is logged
-#   fight NAME                launch + title + walk-to-battle, save $OUT/NAME.log, summarize it
-#   summary FILE              summarize a saved log
-#   ab NAME KEY=VALUE [...]   fight NAME-on1 (current settings) and NAME-off1 (KEY=VALUE applied),
-#                             repeated RUNS times (on1, off1, on2, off2, ...), restore the old
-#                             values, print the summaries and a per-run table with mean/median
-#   repeat NAME N             fight NAME-1 .. NAME-N with current settings, then the per-run table
-#   wake                     wake the screen (never unlocks)
-#   latency NAME [SAMPLES=5]  sample the game layer's SurfaceFlinger --latency SAMPLES times ~2 s apart,
-#                             print median/p90 of (present - frame ready) in ms and present gaps >20 ms,
-#                             raw samples in $OUT/NAME.lat1 ..
-#   shots NAME N              N back-to-back screencaps of the SCREENSHOT_DISPLAY display -> $OUT/NAME-1.png ..
-#
-# Examples:
-#   export GAME=0123456789abcdef
-#   ./device-test.sh list
-#   ./device-test.sh get
-#   ./device-test.sh set fpsCap=60 hd=true
-#   ADB_ARGS="-P 5038 -s SERIAL" ./device-test.sh fight baseline
-#   ./device-test.sh summary ./device-test-out/baseline.log
-#   ./device-test.sh ab nohd hd=false
-#   RUNS=3 ./device-test.sh ab nohd hd=false
-#   ./device-test.sh repeat baseline 5
 
-export MSYS_NO_PATHCONV=1   # stop Git Bash from mangling /-prefixed args
+export MSYS_NO_PATHCONV=1
 set -u
 
 ADB=${ADB:-adb}
@@ -54,17 +14,15 @@ RESTORE=()
 
 die() { echo "error: $*" >&2; exit 1; }
 usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; }
-adb_cmd() { "$ADB" $ADB_ARGS "$@"; }   # ADB_ARGS is intentionally word-split
+adb_cmd() { "$ADB" $ADB_ARGS "$@"; }
 need_game() { [[ $GAME =~ ^[0-9A-Fa-f]{16}$ ]] || die "set GAME to a 16-hex title id (got '$GAME')"; }
 
-# settings_call list | get | set JSON -> prints result data; returns 1 if result != 0
 settings_call() {
   local remote="am broadcast -n $PKG/.DebugSettings" out code data q sq="'\\''"
   if [[ $1 == list ]]; then
     remote+=" --ez list true"
   else
     remote+=" --es game $GAME"
-    # single quotes: the device shell re-parses; a ' inside the JSON is closed, escaped and reopened
     if [[ $1 == set ]]; then
       q=${2//\'/$sq}
       remote+=" --es set '$q'"
@@ -81,7 +39,6 @@ settings_call() {
   printf '%s\n' "$data"
 }
 
-# json_from KEY=VALUE... -> {"KEY":VALUE,...}
 json_from() {
   local kv k v j="" sep="" num_re='^-?[0-9]+(\.[0-9]+)?$'
   for kv in "$@"; do
@@ -97,18 +54,16 @@ json_from() {
   printf '{%s}\n' "$j"
 }
 
-# json_get JSON KEY -> raw value (string quotes stripped); empty if absent
 json_get() {
   printf '%s' "$1" | grep -o "\"$2\":[^,}]*" | head -1 | sed -E 's/^"[^"]*"://; s/^"(.*)"$/\1/'
 }
 
-# kv KEY LINE -> value of KEY=... in LINE, or ?
 kv() {
   local v
   v=$(grep -o "$1=[^ ,;]*" <<<"$2" | head -1 | cut -d= -f2-)
   echo "${v:-?}"
 }
-kvna() { local v; v=$(kv "$@"); echo "${v/\?/NA}"; }   # like kv, NA when missing (old logs)
+kvna() { local v; v=$(kv "$@"); echo "${v/\?/NA}"; }
 
 need_unlocked() {
   if adb_cmd shell dumpsys window | grep -q 'isKeyguardShowing=true'; then
@@ -117,7 +72,7 @@ need_unlocked() {
   fi
 }
 
-set_values() {   # set_values KEY=VALUE... (prints returned data)
+set_values() {
   local json
   json=$(json_from "$@") || return 1
   settings_call set "$json"
@@ -172,7 +127,7 @@ do_walk() {
   return 1
 }
 
-run_fight() {   # run_fight NAME: launch, title, walk, save $OUT/NAME.log
+run_fight() {
   local name=${1:-}
   [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || die "usage: fight NAME (letters, digits, . _ -)"
   need_game
@@ -220,8 +175,6 @@ cmd_summary() {
   metrics_of "$f"
 }
 
-# metrics_of FILE -> field entry and battle metrics as KEY=VALUE lines
-# (times are HH:MM:SS.mmm from the logcat line start; date rollover is ignored)
 metrics_of() {
   tr -d '\r' < "$1" | awk '
     function tsec(s,   a) { split(s, a, ":"); return a[1] * 3600 + a[2] * 60 + a[3] }
@@ -258,13 +211,12 @@ metrics_of() {
     }'
 }
 
-metric() {   # metric TEXT KEY -> value of KEY= in metrics TEXT, or NA
+metric() {
   local v
   v=$(sed -n "s/^$2=//p" <<<"$1" | head -1)
   echo "${v:-NA}"
 }
 
-# run_report SIDE:NAME... -> per-run table from $OUT/NAME.log, then mean/median per side
 run_report() {
   local spec side name m rows=""
   for spec in "$@"; do
@@ -305,7 +257,7 @@ run_report() {
   ' <<<"$rows"
 }
 
-restore_now() {   # EXIT trap for ab: put back the values captured before the test
+restore_now() {
   (( ${#RESTORE[@]} )) || return 0
   echo "restoring: ${RESTORE[*]}"
   settings_call set "$(json_from "${RESTORE[@]}")" >/dev/null \
@@ -332,7 +284,7 @@ cmd_ab() {
       echo "warning: '$k' not in current settings, not restoring it" >&2
     fi
   done
-  ON=("${RESTORE[@]}")   # the on-side values, put back before each later on run
+  ON=("${RESTORE[@]}")
   for i in $(seq 1 "$runs"); do
     if (( i > 1 && ${#ON[@]} )); then set_values "${ON[@]}" >/dev/null || exit 1; fi
     run_fight "$name-on$i"
@@ -361,9 +313,6 @@ cmd_repeat() {
   run_report "${specs[@]}"
 }
 
-# latency_stats FILE... -> "median_ms=.. p90_ms=.. gaps_over_20ms=.. n=.."
-# FILE = `dumpsys SurfaceFlinger --latency` output: refresh period, then rows of
-# desiredPresent actualPresent frameReady (ns). Rows with actual 0 or INT64_MAX are unfinished.
 latency_stats() {
   awk '
     FNR == 1 { prev = 0; next }
@@ -385,7 +334,7 @@ cmd_latency() {
   local name=${1:-} n=${2:-5} layer i files=()
   [[ $name =~ ^[A-Za-z0-9._-]+$ && $n =~ ^[1-9][0-9]*$ ]] || die "usage: latency NAME [SAMPLES]"
   need_unlocked
-  layer=$(adb_cmd shell dumpsys SurfaceFlinger --list | tr -d '\r' | grep "^$PKG/" | head -1) # the buffer layer: no hash prefix, no Panel:
+  layer=$(adb_cmd shell dumpsys SurfaceFlinger --list | tr -d '\r' | grep "^$PKG/" | head -1)
   [[ -n $layer ]] || layer=$(adb_cmd shell dumpsys SurfaceFlinger --list | tr -d '\r' | grep "$PKG" | head -1)
   [[ -n $layer ]] || die "no SurfaceFlinger layer for $PKG (is the game running?)"
   mkdir -p "$OUT" || die "cannot create $OUT"

@@ -28,10 +28,7 @@ const VK_STENCIL_OPS: [vk::StencilOp; 8] = [
 
 const TRIANGLES: [u8; 16] = [0xFF; 16];
 
-/// draws recorded before the next pass starts in a new submit: Mario Kart 7
-/// draws some 160 a frame in two or three passes
 const SUBMIT_DRAWS: u32 = 64;
-/// the most draws held back for the open pass to end.
 const HELD_MOST: usize = 64;
 
 fn vk_error(what: &'static str) -> impl Fn(vk::Result) -> String {
@@ -112,7 +109,6 @@ struct Program {
     stages: [u64; 2],
     inputs: usize,
     pipelines: rustc_hash::FxHashMap<(Baked, vk::RenderPass, [u8; 16]), vk::Pipeline>,
-    /// a hash of its line in the manifest, for the pipelines it makes to be kept
     name: Option<u64>,
 }
 
@@ -151,7 +147,6 @@ struct Recorder {
     pass: Option<NonZeroU32>,
     pipeline: vk::Pipeline,
     cache: Cache,
-    /// draws and dispatches recorded since the last submit
     recorded: u32,
 }
 
@@ -169,7 +164,6 @@ struct Cache {
     buffers: [Option<(vk::Buffer, u64, u64)>; 3],
     vertices: [Option<(vk::Buffer, u64, u64)>; 16],
     index: Option<(vk::Buffer, bool)>,
-    /// the vertex program's and the draw's constants pushed last, by hash
     pushed: [Option<u64>; 2],
 }
 
@@ -208,8 +202,6 @@ impl Recorder {
         self.submit_with(device, None, None)
     }
 
-    /// the commands so far, after GL signals `wait` where there is one, and
-    /// signalling `signal` for GL when done.
     fn submit_with(&mut self, device: &Device, wait: Option<vk::Semaphore>, signal: Option<vk::Semaphore>) -> Result<(), String> {
         self.end_pass(device);
         unsafe {
@@ -271,10 +263,6 @@ struct VkRing {
 }
 
 impl VkRing {
-    /// whether what went in at `at` on lap `laps` can be used again: only in
-    /// the quarter being filled, whose serial is set as it is left. one used
-    /// again further back held its quarter to the open commands, and the ring
-    /// doubled each time it came round to it, 8 MiB to 512 in a minute
     fn holds(&self, laps: u64, at: usize) -> bool {
         let quarter = self.buffer.size as usize / 4;
         laps == self.laps && at / quarter == self.offset.saturating_sub(1) / quarter
@@ -291,8 +279,6 @@ impl VkRing {
         if bytes.is_empty() {
             return Err(format!("{} bytes for a ring of {size}", bytes.len()));
         }
-        // more than a quarter: a ring that holds it, the old one kept for
-        // the commands that read it
         if bytes.len() + align > quarter {
             let bigger = device.buffer(((bytes.len() + align) * 4).next_power_of_two() as u64, self.usage)?;
             recorder.doomed.push_back((recorder.serial, Doomed::Buffer(std::mem::replace(&mut self.buffer, bigger))));
@@ -332,18 +318,12 @@ pub(super) struct VkExec {
     targets: Slab<Target>,
     samplers: Slab<vk::Sampler>,
     programs: Slab<Program>,
-    /// a stage's module and the programs using it, by its source
     modules: HashMap<u64, (vk::ShaderModule, u32)>,
     passes: HashMap<(Option<vk::Format>, Option<vk::Format>), vk::RenderPass>,
-    /// the same passes starting with the colour or depth cleared
     clearing: HashMap<(vk::RenderPass, [bool; 2]), vk::RenderPass>,
-    /// draws into other targets than the open pass's, waiting for it to end,
-    /// with the textures they draw into and those they sample by target
     held: Vec<DrawJob>,
     held_targets: Vec<(NonZeroU32, NonZeroU32)>,
     held_sources: Vec<(NonZeroU32, NonZeroU32)>,
-    /// the pipelines kept for the next start, this run's and earlier ones',
-    /// and the file they go in
     kept: rustc_hash::FxHashSet<u64>,
     kept_at: Option<std::path::PathBuf>,
     vertices: VkRing,
@@ -361,34 +341,21 @@ pub(super) struct VkExec {
     current_at: [Option<(u64, usize)>; 16],
     nearest: vk::Sampler,
     readback: Option<Buffer>,
-    /// buffers of screens read back, for the next
     spare: Vec<Buffer>,
     staging: VkRing,
     computes: Slab<Compute>,
     compute_layout: Option<Layout>,
-    /// what copies are drawn with: the vertex shader, and a pass that does
-    /// not load what the target held where they go
     painter: Option<(vk::ShaderModule, vk::RenderPass)>,
-    /// display transfers' shaders by scale, flip and formats
     transfers: HashMap<[i32; 5], glow::Program>,
-    /// float depth packed into bytes on the GPU, and where, by size
     depth_reader: Option<(glow::Program, HashMap<(u32, u32), glow::Texture>)>,
-    /// the top and bottom screens' images GL shows, and the semaphores
-    /// saying a copy is in and GL is done with it
     shared: [Option<(Image, vk::Semaphore, vk::Semaphore)>; 2],
-    /// on Android, the hardware buffers the shared images are in
     #[cfg(target_os = "android")]
     buffers: [Option<vulkan::HardwareBuffer>; 2],
-    /// formats and whether the device blits them
     blits: Vec<(vk::Format, bool)>,
-    /// SCALE_COLOR_COMPUTE_SOURCE and SCALE_DEPTH_COMPUTE_SOURCE, and the
-    /// buffer they write for a copy into an image that can't be blitted into
     scalers: Option<[glow::Program; 2]>,
     scratch: Option<Buffer>,
 }
 
-/// what GL needs to take in a screen's shared image: its memory's size and
-/// file descriptor, its size in pixels, the semaphores' descriptors.
 pub(super) struct Exported {
     pub(super) memory: (u64, i32),
     pub(super) extent: (u32, u32),
@@ -399,9 +366,7 @@ pub(super) struct Exported {
 struct Compute {
     module: vk::ShaderModule,
     pipeline: vk::Pipeline,
-    /// each push constant's name, offset and ints
     constants: Vec<(String, usize, usize)>,
-    /// the same drawn
     paint: Option<Paint>,
 }
 
@@ -417,7 +382,6 @@ void main() {
 }
 ";
 
-/// TRANSFER_SOURCE for a picture whose pixels go over as they are.
 const FLAT_TRANSFER_SOURCE: &str = r#"#version 310 es
 precision highp float;
 precision highp int;
@@ -447,7 +411,6 @@ void main() {
 }
 "#;
 
-/// COPY_COLOR_SOURCE as a compute shader, for a drawn texture's copy.
 pub(super) const COPY_COMPUTE_SOURCE: &str = r#"#version 310 es
 precision highp float;
 precision highp int;
@@ -472,7 +435,6 @@ void main() {
 }
 "#;
 
-/// COPY_DEPTH_SOURCE and COPY_STENCIL_SOURCE as one compute shader.
 pub(super) const COPY_DEPTH_COMPUTE_SOURCE: &str = r#"#version 310 es
 precision highp float;
 precision highp int;
@@ -497,8 +459,6 @@ void main() {
 }
 "#;
 
-/// a rectangle of a colour image scaled, the nearest texel, into words as a
-/// copy into an image takes them.
 pub(super) const SCALE_COLOR_COMPUTE_SOURCE: &str = r#"#version 310 es
 precision highp float;
 precision highp int;
@@ -521,8 +481,6 @@ void main() {
 }
 "#;
 
-/// SCALE_COLOR_COMPUTE_SOURCE for depth: the depths, then the stencil a
-/// byte a texel, four texels a go.
 pub(super) const SCALE_DEPTH_COMPUTE_SOURCE: &str = r#"#version 310 es
 precision highp float;
 precision highp int;
@@ -581,7 +539,6 @@ void main() {
 }
 "#;
 
-/// a GL compute shader as Vulkan's: its loose int and ivec2 uniforms push constants.
 fn vulkan_compute(gl: &str) -> (String, Vec<(String, usize, usize)>) {
     let (mut out, mut block, mut constants, mut offset) = (String::new(), String::new(), Vec::new(), 0);
     for line in vulkan_glsl(gl).lines() {
@@ -605,10 +562,7 @@ fn vulkan_compute(gl: &str) -> (String, Vec<(String, usize, usize)>) {
     (out, constants)
 }
 
-/// a compute shader that writes each pixel of its target once as a fragment
-/// shader, none where it writes anything else.
 fn painted(gl: &str) -> Option<String> {
-    // a call's start, its arguments' and its end past the bracket
     let call = |text: &str, name: &str| {
         let start = text.find(name)?;
         let (mut depth, mut at, mut commas) = (1, start + name.len(), Vec::new());
@@ -636,7 +590,6 @@ fn painted(gl: &str) -> Option<String> {
     let (start, commas, end) = call(&out, "imageStore(")?;
     let (place, value) = (out[commas[0]..*commas.get(1)?].to_owned(), out[commas[1] + 1..end - 1].to_owned());
     out.replace_range(start..end, &format!("painted ={value}"));
-    // the target's rows upside down, its first at the bottom
     let at = if place.contains(" - ") { "ivec2(int(gl_FragCoord.x), paint_first - int(gl_FragCoord.y))" } else { "ivec2(gl_FragCoord.xy)" };
     out = out.replace("ivec2(gl_GlobalInvocationID.xy)", at);
     while let Some((start, commas, end)) = call(&out, "imageLoad(") {
@@ -646,11 +599,9 @@ fn painted(gl: &str) -> Option<String> {
     Some(out)
 }
 
-/// a compute shader's push constants, its ints by name.
 fn push_constants(constants: &[(String, usize, usize)], values: &[(&str, &[i32])]) -> Result<Vec<u8>, String> {
     let mut words = [0i32; 32];
     for &(name, value) in values {
-        // a transfer's filled in are gone from its constants
         let Some((_, offset, ints)) = constants.iter().find(|(known, ..)| known == name) else { continue };
         let ints = value.len().min(*ints);
         words[offset / 4..offset / 4 + ints].copy_from_slice(&value[..ints]);
@@ -664,7 +615,6 @@ fn attribute_format(key: u8) -> vk::Format {
     let scaled = vulkan::SCALED.load(std::sync::atomic::Ordering::Relaxed);
     match key >> 4 {
         kind @ 0..=2 if scaled => vulkan::SCALED_FORMATS[kind as usize][count],
-        // threes as fours, a format every driver has: the shader leaves the fourth out
         0 | 1 => [F::R8_UNORM, F::R8G8_UNORM, F::R8G8B8A8_UNORM, F::R8G8B8A8_UNORM][count],
         2 => [F::R16_UNORM, F::R16G16_UNORM, F::R16G16B16A16_UNORM, F::R16G16B16A16_UNORM][count],
         _ => [F::R32_SFLOAT, F::R32G32_SFLOAT, F::R32G32B32_SFLOAT, F::R32G32B32A32_SFLOAT][count],
@@ -702,7 +652,6 @@ fn gl_format(device: &Device, internal: u32) -> Result<vk::Format, String> {
     })
 }
 
-/// GL's swizzle as a view's, red and blue swapped for a format stored the other way round.
 fn gl_swizzle(swizzle: Option<[u32; 4]>, swapped: bool) -> vk::ComponentMapping {
     let one = |source| match source {
         glow::RED if swapped => vk::ComponentSwizzle::B,
@@ -729,13 +678,10 @@ thread_local! {
     static VK: std::cell::RefCell<Option<VkExec>> = const { std::cell::RefCell::new(None) };
 }
 
-/// whether the draws go through Vulkan, fixed at start.
 pub(super) fn vulkan() -> bool {
     VULKAN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// the executor, on the GL thread, which runs every GPU op.
-/// what the translation to SPIR-V is made of: saved modules from another go
 const TRANSLATOR: u64 = {
     const fn mix(mut hash: u64, bytes: &[u8]) -> u64 {
         let mut at = 0;
@@ -748,7 +694,6 @@ const TRANSLATOR: u64 = {
     mix(mix(mix(0xcbf2_9ce4_8422_2325, env!("CARGO_PKG_VERSION").as_bytes()), include_bytes!("sources.rs")), include_bytes!("../vulkan.rs"))
 };
 
-/// the saved modules' folder, those of other translations let go of once
 fn spirv_dir() -> Option<&'static std::path::Path> {
     static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
@@ -767,7 +712,6 @@ fn spirv_dir() -> Option<&'static std::path::Path> {
     .as_deref()
 }
 
-/// a module saved whole, its words then their hash
 fn saved_spirv(path: &std::path::Path) -> Option<Vec<u32>> {
     let bytes = std::fs::read(path).ok()?;
     if bytes.len() < 28 || bytes.len() % 4 != 0 {
@@ -777,7 +721,6 @@ fn saved_spirv(path: &std::path::Path) -> Option<Vec<u32>> {
     (fnv_bytes(words) == u64::from_le_bytes(hash.try_into().ok()?)).then(|| words.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])).collect())
 }
 
-/// on a translator thread: a program's stages saved, for `module` to read
 pub(super) fn translate(vertex: &str, fragment: &str) -> Result<(), String> {
     let Some(dir) = spirv_dir() else { return Ok(()) };
     for (name, stage, source) in [("vertex", naga::ShaderStage::Vertex, vertex), ("fragment", naga::ShaderStage::Fragment, fragment)] {
@@ -814,7 +757,6 @@ fn keep_pipeline(path: &std::path::Path, line: &str) {
     }
 }
 
-/// the threads that make pipelines before the game, two cores left over
 pub(super) fn warmers() -> usize {
     std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(2).clamp(1, 6))
 }
@@ -823,7 +765,6 @@ fn fnv_bytes(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
-/// everything but draws, after the draws held back.
 pub(super) fn vk<R>(f: impl FnOnce(&mut VkExec) -> R) -> R {
     VK.with(|vk| {
         let mut vk = vk.borrow_mut();
@@ -835,14 +776,12 @@ pub(super) fn vk<R>(f: impl FnOnce(&mut VkExec) -> R) -> R {
     })
 }
 
-/// a screen on its way back from the GPU, or into a display buffer.
 pub(super) struct Read {
     staging: Option<Buffer>,
     extent: (u32, u32),
     serial: u64,
 }
 
-/// whether the GPU is past a read, the draws held back staying so.
 pub(super) fn read_done(read: &Read) -> bool {
     VK.with(|vk| {
         let mut vk = vk.borrow_mut();
@@ -857,17 +796,14 @@ pub(super) fn read_done(read: &Read) -> bool {
     })
 }
 
-/// a finished read's pixels, seen where the GPU left them.
 pub(super) fn read_back<R>(read: Read, seen: impl FnOnce(&[u8], (u32, u32)) -> R) -> R {
     let size = (read.extent.0 * read.extent.1 * 4) as usize;
     let staging = read.staging.expect("a screen read back");
     VK.with(|vk| vk.borrow().as_ref().expect("the Vulkan executor, on the GL thread").device.seen(&staging));
-    // SAFETY: the buffer is mapped, made for this size and the GPU past it
     let result = seen(unsafe { std::slice::from_raw_parts(staging.mapped, size) }, read.extent);
     VK.with(|vk| {
         let mut vk = vk.borrow_mut();
         let vk = vk.as_mut().expect("the Vulkan executor, on the GL thread");
-        // three pictures' two screens, past that they are another size's
         if vk.spare.len() >= 6 {
             vk.device.destroy_buffer(&vk.spare.remove(0));
         }
@@ -967,8 +903,6 @@ impl VkExec {
         })
     }
 
-    /// the longest side the device takes for an image, a framebuffer and
-    /// the viewport.
     pub(super) fn largest(&self) -> u32 {
         self.device.largest
     }
@@ -1008,7 +942,6 @@ impl VkExec {
                 (true, false) => vk::ImageUsageFlags::COLOR_ATTACHMENT,
             };
         let mut image = match self.device.image_with(format, extent, usage, levels, cube, components, false) {
-            // short of memory: again once the GPU let go of what it finished with
             Err(_) if vulkan::SHORT.load(std::sync::atomic::Ordering::Relaxed) => {
                 self.finish()?;
                 let image = self.device.image_with(format, extent, usage, levels, cube, components, false)?;
@@ -1025,8 +958,6 @@ impl VkExec {
         Ok(())
     }
 
-    /// a colour texture drawn as a shadow map is remade mutable the first
-    /// time, for its r32ui view, and its framebuffers with it
     fn atomic(&mut self, texture: NonZeroU32) -> Result<(), String> {
         self.flush_clears(|pending| pending == texture);
         let old = self.images.get(texture).ok_or("no such shadow texture")?;
@@ -1048,7 +979,6 @@ impl VkExec {
         self.device.barrier(command);
         unsafe { self.device.device.cmd_copy_image(command, old.image, vk::ImageLayout::GENERAL, image.image, vk::ImageLayout::GENERAL, &regions) };
         self.device.copied(command);
-        // its framebuffers made before the swap, so a failure leaves none on the old image
         let mut framebuffers = Vec::new();
         for (at, target) in self.targets.items.iter().enumerate().filter_map(|(at, target)| Some((at, target.as_ref()?))).filter(|(_, target)| target.color == Some(texture)) {
             let mut views = vec![image.view];
@@ -1075,8 +1005,6 @@ impl VkExec {
         Ok(())
     }
 
-    /// a texture as GL's tex_storage_2d makes one: internal format, levels,
-    /// a cube's six faces, GL's swizzle.
     pub(super) fn storage(&mut self, id: glow::Texture, internal: u32, extent: (u32, u32), levels: u32, cube: bool, swizzle: Option<[u32; 4]>) -> Result<(), String> {
         let format = gl_format(&self.device, internal)?;
         let wanted = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR | vk::FormatFeatureFlags::TRANSFER_DST;
@@ -1115,14 +1043,12 @@ impl VkExec {
         Ok(())
     }
 
-    /// rows into a level and face of a colour texture, as GL's tex_sub_image_2d.
     pub(super) fn upload_to(&mut self, texture: glow::Texture, level: u32, layer: u32, (x, y, width, height): (u32, u32, u32, u32), bytes: &[u8]) -> Result<(), String> {
         let subresource = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level).base_array_layer(layer).layer_count(1);
         let region = vk::BufferImageCopy::default().image_subresource(subresource).image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 }).image_extent(vk::Extent3D { width, height, depth: 1 });
         self.copy_in(texture, bytes, &mut [region])
     }
 
-    /// each (level, layer, width, height, offset) of bytes into the texture.
     pub(super) fn upload_levels(&mut self, texture: glow::Texture, bytes: &[u8], parts: &[(u32, u32, u32, u32, usize)]) -> Result<(), String> {
         let mut regions: Vec<_> = parts
             .iter()
@@ -1139,8 +1065,6 @@ impl VkExec {
         self.upload_to(texture, 0, 0, (0, 0, width, height), rows)
     }
 
-    /// rows of a depth texture, as GL's DEPTH_STENCIL / UNSIGNED_INT_24_8
-    /// words, depth << 8 | stencil.
     pub(super) fn upload_depth(&mut self, texture: glow::Texture, top: u32, (width, count): (u32, u32), words: &[u8]) -> Result<(), String> {
         let float = self.images.get(texture.0).ok_or("no such texture")?.format == vk::Format::D32_SFLOAT_S8_UINT;
         let texels = (width * count) as usize;
@@ -1173,8 +1097,6 @@ impl VkExec {
         Ok(pass)
     }
 
-    /// a target with nothing attached takes its size from `bare`, for a
-    /// shadow map drawn as an image
     pub(super) fn make_target(&mut self, id: glow::Framebuffer, color: Option<glow::Texture>, depth: Option<glow::Texture>, bare: Option<(u32, u32)>) -> Result<(), String> {
         let mut views = Vec::new();
         let mut formats = [None, None];
@@ -1204,7 +1126,6 @@ impl VkExec {
         Ok(id)
     }
 
-    /// a sampler as GL's sampler parameters have it.
     pub(super) fn make_sampler(&mut self, id: glow::Sampler, minify: u32, magnify: u32, (min_lod, max_lod): (f32, f32), (wrap_s, wrap_t): (u32, u32)) -> Result<(), String> {
         let filter = |linear| if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
         let (min, mip) = match minify {
@@ -1220,7 +1141,6 @@ impl VkExec {
             glow::MIRRORED_REPEAT => vk::SamplerAddressMode::MIRRORED_REPEAT,
             _ => vk::SamplerAddressMode::CLAMP_TO_EDGE,
         };
-        // GL's lod is held at 0 without mipmaps, so it always magnifies
         let (min_lod, max_lod) = if mip.is_some() { (min_lod, max_lod) } else { (0.0, 0.0) };
         let info = vk::SamplerCreateInfo::default()
             .mag_filter(filter(magnify == glow::LINEAR))
@@ -1238,7 +1158,6 @@ impl VkExec {
         Ok(())
     }
 
-    /// pending clears applied now, outside a render pass, for those textures only.
     fn flush_clears(&mut self, only: impl Fn(NonZeroU32) -> bool) {
         if !self.clears.iter().any(|(texture, ..)| only(*texture)) {
             return;
@@ -1266,7 +1185,6 @@ impl VkExec {
         self.device.copied(command);
     }
 
-    /// GL's flush_clears: all pending, or those of one texture.
     pub(super) fn apply_clears(&mut self, only: Option<glow::Texture>) {
         self.flush_clears(|texture| only.is_none_or(|only| only.0 == texture));
     }
@@ -1313,9 +1231,6 @@ impl VkExec {
         Ok(Paint { fragment, pipeline: self.device.paint_pipeline(layout, pass, vertex, fragment)?, constants })
     }
 
-    /// the display transfer shader with what does not change within one
-    /// filled in: working out formats and scales pixel by pixel took Mali
-    /// four times as long as the copy.
     fn made_for(&mut self, program: glow::Program, values: &[(&str, &[i32])]) -> Result<glow::Program, String> {
         let value = |name: &str| values.iter().find(|(known, _)| *known == name).map(|(_, value)| *value);
         if value("input_format").is_some() {
@@ -1350,8 +1265,6 @@ impl VkExec {
         Ok(program)
     }
 
-    /// a compute shader run over groups, reading images[0] and writing area,
-    /// x, y, width and height, of images[1].
     pub(super) fn dispatch(&mut self, program: glow::Program, images: [glow::Texture; 2], values: &[(&str, &[i32])], groups: (u32, u32), area: [i32; 4]) -> Result<(), String> {
         self.recorder.recorded += 1;
         for texture in images {
@@ -1371,7 +1284,6 @@ impl VkExec {
         let info = |view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
         let infos = [info(source.view), info(target.view), info(source.sampled), info(source.stencil), [vk::DescriptorImageInfo::default().sampler(self.nearest)]];
         let types = [vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLER];
-        // a depth image is read through a sampler, depth and stencil apart
         let used: &[usize] = if source.sampled != source.view { &[1, 2, 3, 4] } else { &[0, 1] };
         let writes: Vec<_> = used.iter().map(|&binding| vk::WriteDescriptorSet::default().dst_binding(binding as u32).descriptor_type(types[binding]).image_info(&infos[binding])).collect();
         unsafe {
@@ -1386,7 +1298,6 @@ impl VkExec {
         Ok(())
     }
 
-    /// dispatch's copy drawn.
     fn draw_copy(device: &Device, recorder: &mut Recorder, all: &mut Slab<Image>, (paint, pass, layout, nearest): (&Paint, vk::RenderPass, vk::PipelineLayout, vk::Sampler), images: [glow::Texture; 2], values: &[(&str, &[i32])], [x, y, width, height]: [i32; 4]) -> Result<(), String> {
         let push = device.push.as_ref().ok_or("no push descriptors")?;
         let mut bytes = push_constants(&paint.constants, values)?;
@@ -1422,12 +1333,6 @@ impl VkExec {
         Ok(())
     }
 
-    /// rectangles of an image scaled into another of its format, the nearest
-    /// texel, each from x0, y0, x1, y1 into x0, y0, x1, y1 as GL's blits:
-    /// blitted when scaled up a whole number of times, or through a compute
-    /// shader and a copy, as when down a blit's texel centres land on texel
-    /// edges and drivers round them either way, or the format can't be
-    /// blitted, as depth can't on RADV.
     pub(super) fn blit(&mut self, source: glow::Texture, target: glow::Texture, rects: &[[i32; 8]]) -> Result<(), String> {
         self.flush_clears(|pending| pending == source.0 || pending == target.0);
         self.recorder.end_pass(&self.device);
@@ -1467,8 +1372,6 @@ impl VkExec {
         Ok(())
     }
 
-    /// a rectangle the right way round scaled into the scratch buffer as
-    /// the target's copy takes it, and copied in.
     fn scale_through_buffer(&mut self, source: glow::Texture, target: glow::Texture, [x0, y0, x1, y1, to_x0, to_y0, to_x1, to_y1]: [i32; 8]) -> Result<(), String> {
         let format = self.images.get(source.0).ok_or("no such texture")?.format;
         let depth = vulkan::aspect(format).contains(vk::ImageAspectFlags::DEPTH);
@@ -1539,7 +1442,6 @@ impl VkExec {
         Ok(())
     }
 
-    /// rectangles of an image copied into another of its format, each from x, y, to x, y, width, height.
     pub(super) fn copy_rects(&mut self, source: glow::Texture, target: glow::Texture, rects: &[[i32; 6]]) -> Result<(), String> {
         self.flush_clears(|pending| pending == source.0 || pending == target.0);
         self.recorder.end_pass(&self.device);
@@ -1565,8 +1467,6 @@ impl VkExec {
         Ok(())
     }
 
-    /// rectangles of a colour image copied upside down into another, each
-    /// from x, y, to x, y, width, height.
     pub(super) fn flip_rects(&mut self, source: glow::Texture, target: glow::Texture, rects: &[[i32; 6]]) -> Result<(), String> {
         self.flush_clears(|pending| pending == source.0 || pending == target.0);
         self.recorder.end_pass(&self.device);
@@ -1628,7 +1528,6 @@ impl VkExec {
         Ok(glow::NativeProgram(self.programs.insert(Program { vertex, fragment, stages, inputs, pipelines: Default::default(), name: None })))
     }
 
-    /// a stage's module, shared by the programs with its source
     fn module(&mut self, key: u64, stage: naga::ShaderStage, source: &str) -> Result<vk::ShaderModule, String> {
         if let Some((module, users)) = self.modules.get_mut(&key) {
             *users += 1;
@@ -1665,7 +1564,6 @@ impl VkExec {
         self.clears.push((texture.0, kind, pixel.to_vec()));
     }
 
-    /// what was recorded sent to the GPU, nothing waiting on it.
     pub(super) fn send(&mut self) -> Result<(), String> {
         if self.recorder.recorded == 0 {
             return Ok(());
@@ -1678,7 +1576,6 @@ impl VkExec {
         self.recorder.wait(&self.device, serial)
     }
 
-    /// a screen's read back recorded, nothing waiting on it.
     pub(super) fn read_later(&mut self, texture: glow::Texture) -> Result<Read, String> {
         self.flush_clears(|pending| pending == texture.0);
         self.recorder.end_pass(&self.device);
@@ -1694,7 +1591,6 @@ impl VkExec {
         Ok(Read { staging: Some(staging), extent, serial: self.recorder.serial })
     }
 
-    /// an image in a display buffer GL has too.
     #[cfg(not(target_os = "android"))]
     pub(super) fn plane(&mut self, extent: (u32, u32), file: std::os::fd::OwnedFd, pitch: u32) -> Result<glow::Texture, String> {
         let image = self.device.plane_image(extent, file, pitch)?;
@@ -1705,8 +1601,6 @@ impl VkExec {
         self.device.caps.planes
     }
 
-    /// a screen drawn into a display buffer's image of its size, what that
-    /// held before let go of.
     pub(super) fn draw_plane(&mut self, texture: glow::Texture, plane: glow::Texture) -> Result<Read, String> {
         self.flush_clears(|pending| pending == texture.0);
         self.recorder.end_pass(&self.device);
@@ -1753,7 +1647,6 @@ impl VkExec {
         Ok(self.read_aspects(texture, &[(vk::ImageAspectFlags::COLOR, bytes_per_pixel)])?.remove(0))
     }
 
-    /// a colour texture's pixels and size.
     pub(super) fn extent(&self, texture: glow::Texture) -> Result<(u32, u32), String> {
         Ok(self.images.get(texture.0).ok_or("no such texture")?.extent)
     }
@@ -1762,14 +1655,11 @@ impl VkExec {
         self.device.caps.share.then_some(self.device.uuids)
     }
 
-    /// a new image for the slot's screen to share with GL, once GL let go of
-    /// the old one.
     pub(super) fn share_image(&mut self, slot: usize, extent: (u32, u32)) -> Result<Exported, String> {
         self.unshare(slot)?;
         let (image, size, memory) = self.device.shared_image(extent)?;
         let semaphores = self.device.shared_semaphore().and_then(|ready| {
             self.device.shared_semaphore().map(|done| (ready, done)).inspect_err(|_| {
-                // SAFETY: made above, its descriptor ours and GL never saw it
                 unsafe {
                     self.device.device.destroy_semaphore(ready.0, None);
                     libc::close(ready.1);
@@ -1779,7 +1669,6 @@ impl VkExec {
         let ((ready, ready_fd), (done, done_fd)) = match semaphores {
             Ok(made) => made,
             Err(error) => {
-                // SAFETY: the descriptor is ours and GL never saw it
                 unsafe { libc::close(memory) };
                 self.device.destroy_image(image);
                 return Err(error);
@@ -1789,11 +1678,9 @@ impl VkExec {
         Ok(Exported { memory: (size, memory), extent, ready: ready_fd, done: done_fd })
     }
 
-    /// the slot's shared image let go of, once GL has.
     pub(super) fn unshare(&mut self, slot: usize) -> Result<(), String> {
         if let Some((image, ready, done)) = self.shared[slot].take() {
             self.finish()?;
-            // SAFETY: the GPU finished with them above, GL before asking
             unsafe {
                 self.device.device.destroy_semaphore(ready, None);
                 self.device.device.destroy_semaphore(done, None);
@@ -1807,15 +1694,11 @@ impl VkExec {
         Ok(())
     }
 
-    /// the screen copied into the slot's shared image and on to GL, after GL
-    /// is done with the last copy when it said so.
     pub(super) fn share(&mut self, texture: glow::Texture, slot: usize, gl_done: bool) -> Result<(), String> {
         let (ready, done) = self.copy_shared(texture, slot, false)?;
         self.recorder.submit_with(&self.device, gl_done.then_some(done), Some(ready))
     }
 
-    /// the copy into the slot's shared image recorded, the image handed to
-    /// another driver's queue after where `foreign`; its semaphores.
     fn copy_shared(&mut self, texture: glow::Texture, slot: usize, foreign: bool) -> Result<(vk::Semaphore, vk::Semaphore), String> {
         self.flush_clears(|pending| pending == texture.0);
         self.recorder.end_pass(&self.device);
@@ -1823,7 +1706,6 @@ impl VkExec {
         let command = self.recorder.command;
         self.device.transition(command, source, vk::ImageLayout::GENERAL);
         if foreign {
-            // what GL left in it is drawn over
             target.layout = vk::ImageLayout::UNDEFINED;
         }
         self.device.transition(command, target, vk::ImageLayout::GENERAL);
@@ -1855,15 +1737,12 @@ impl VkExec {
         self.device.caps.buffers
     }
 
-    /// a new hardware buffer for the slot's screen to share with GL, once GL
-    /// let go of the old one.
     #[cfg(target_os = "android")]
     pub(super) fn share_buffer(&mut self, slot: usize, extent: (u32, u32)) -> Result<*mut vk::AHardwareBuffer, String> {
         self.unshare(slot)?;
         let (image, buffer) = self.device.buffer_image(extent)?;
         let semaphores = self.device.sync_semaphore().and_then(|ready| {
             self.device.sync_semaphore().map(|done| (ready, done)).inspect_err(|_| {
-                // SAFETY: made above, unused
                 unsafe { self.device.device.destroy_semaphore(ready, None) };
             })
         });
@@ -1880,16 +1759,12 @@ impl VkExec {
         Ok(pointer)
     }
 
-    /// the screen copied into the slot's hardware buffer, after GL's sync
-    /// file for its last use of it where there is one; the copy's sync file
-    /// for GL to wait for, -1 for one already done.
     #[cfg(target_os = "android")]
     pub(super) fn share_through_buffer(&mut self, texture: glow::Texture, slot: usize, gl_done: Option<i32>) -> Result<i32, String> {
         let (ready, done) = match self.copy_shared(texture, slot, true) {
             Ok(semaphores) => semaphores,
             Err(error) => {
                 if let Some(fd) = gl_done.filter(|&fd| fd >= 0) {
-                    // SAFETY: GL's, given to Vulkan, which never took it
                     unsafe { libc::close(fd) };
                 }
                 return Err(error);
@@ -1898,7 +1773,6 @@ impl VkExec {
         if let Some(fd) = gl_done {
             if let Err(error) = self.device.wait_for_sync_file(done, fd) {
                 if fd >= 0 {
-                    // SAFETY: as above, a failed import leaves it ours
                     unsafe { libc::close(fd) };
                 }
                 return Err(error);
@@ -1913,11 +1787,9 @@ impl VkExec {
         Ok((self.read(texture, 4)?, extent))
     }
 
-    /// a depth texture as GL's read_depth gives it: d24 | stencil << 24, little-endian words.
     pub(super) fn read_depth(&mut self, texture: glow::Texture) -> Result<Vec<u8>, String> {
         let image = self.images.get(texture.0).ok_or("no such texture")?;
         let (float, extent) = (image.format == vk::Format::D32_SFLOAT_S8_UINT, image.extent);
-        // floats rounded to 24 bits a pixel at a time are slow on the CPU
         if float {
             let (program, packed) = match &mut self.depth_reader {
                 Some((program, packed)) => (*program, packed.get(&extent).copied()),
@@ -1968,10 +1840,6 @@ impl VkExec {
         Ok(pipeline)
     }
 
-    /// a draw, held back while a pass into another target is open that it has
-    /// nothing to do with: games draw into one eye's picture and the other's
-    /// in turns, and each pass is loaded and stored whole by GPUs that draw
-    /// in tiles. anything that depends on the order has those held drawn first.
     fn draw(&mut self, job: DrawJob) -> Result<(), String> {
         let target = job.framebuffer.0;
         let attachments = |exec: &VkExec, target| exec.targets.get(target).map_or([None; 2], |target| [target.color, target.depth]);
@@ -2011,7 +1879,6 @@ impl VkExec {
         Ok(())
     }
 
-    /// the draws held back, one target's after another's.
     fn release(&mut self) -> Result<(), String> {
         if self.held.is_empty() {
             return Ok(());
@@ -2035,26 +1902,19 @@ impl VkExec {
         done
     }
 
-    /// names a program by its line in the manifest, for the pipelines it
-    /// makes to be kept for the next start
     pub(super) fn name_program(&mut self, program: glow::Program, name: u64) {
         if let Some(program) = self.programs.get_mut(program.0) {
             program.name = Some(name);
         }
     }
 
-    /// the pipelines an earlier run kept, not to be kept again
     pub(super) fn kept_before<'a>(&mut self, lines: impl Iterator<Item = &'a str>) {
         self.kept.extend(lines.map(|line| fnv_bytes(line.as_bytes())));
     }
 
-    /// pipelines made and let go of at once with their programs, on a few
-    /// threads, for the driver to keep the programs' shaders: the game's own
-    /// pipelines with them come quick. says how many were made.
     pub(super) fn warm(&mut self, programs: &[glow::Program]) -> Result<usize, String> {
         let pass = self.pass(Some(vk::Format::R8G8B8A8_UNORM), Some(self.device.depth_format()))?;
         let stages: Vec<_> = programs.iter().filter_map(|program| self.programs.get(program.0)).map(|program| (program.vertex, program.fragment, program.inputs)).collect();
-        // a cache of their own, the shaders in the driver's memory gone with it
         let cache = unsafe { self.device.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }.map_err(|error| format!("could not make a pipeline cache, {error}"))?;
         let (device, layout) = (&self.device, &self.layout);
         let (next, made) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
@@ -2079,7 +1939,6 @@ impl VkExec {
         Ok(made.into_inner())
     }
 
-    /// a pipeline an earlier run kept, made before the game draws
     pub(super) fn make_kept(&mut self, program: glow::Program, line: &str) -> Result<(), String> {
         let fields: Vec<&str> = line.split('\t').next().unwrap_or_default().split(' ').collect();
         let &[blend, mask, depth_only, color, depth, key] = fields.as_slice() else { return Err("a kept pipeline's line has the wrong fields".into()) };
@@ -2241,7 +2100,6 @@ impl VkExec {
                 (Some(shading_at), Some((index_at, wide, *count as u32, *range)))
             }
         };
-        // a ring grown partway has this draw's arrays in two buffers: again, all in the new one
         if self.inputs.buffer.buffer != inputs_buffer {
             return self.submit(job);
         }
@@ -2257,8 +2115,6 @@ impl VkExec {
         if self.clears.iter().any(|(texture, ..)| sampled().any(|bound| bound == *texture)) {
             self.flush_clears(|texture| sampled().any(|bound| bound == texture));
         }
-        // a long run of draws goes to the GPU between passes, as GL's drivers
-        // send theirs, to be drawn while the rest are recorded
         if self.recorder.pass.is_none() && self.recorder.recorded >= SUBMIT_DRAWS {
             self.recorder.submit(&self.device)?;
         }
@@ -2269,7 +2125,6 @@ impl VkExec {
         let command = self.recorder.command;
         let whole = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } };
         if self.recorder.pass.is_none() {
-            // what is cleared first need not be loaded
             let mut values = [vk::ClearValue::default(); 2];
             let mut cleared = [false; 2];
             let clears = &mut self.clears;
@@ -2549,7 +2404,6 @@ impl Drop for VkExec {
             device.device.destroy_descriptor_set_layout(self.layout.set, None);
         }
         for (image, ready, done) in self.shared.iter_mut().filter_map(Option::take) {
-            // SAFETY: the device is idle above
             unsafe {
                 self.device.device.destroy_semaphore(ready, None);
                 self.device.device.destroy_semaphore(done, None);
@@ -2680,7 +2534,7 @@ mod tests {
     fn scaled_blits_take_the_nearest_texel() {
         let mut exec = match VkExec::new() {
             Ok(exec) => exec,
-            Err(error) => return eprintln!("no Vulkan here, skipped: {error}"),
+            Err(error) => return crate::skipped(format_args!("no Vulkan here: {error}")),
         };
         let colors: Vec<[u8; 4]> = (0..48u8).map(|i| [i, i.wrapping_mul(5), 255 - i, 255]).collect();
         let (depths, stencils): (Vec<u32>, Vec<u32>) = (0..48u32).map(|i| (i * 0x2_0401, i * 3 + 1)).unzip();
@@ -2708,7 +2562,7 @@ mod tests {
     #[test]
     fn kept_pipelines_are_the_ones_draws_take() {
         let start = |kept_at: &std::path::Path| {
-            let mut exec = VkExec::new().inspect_err(|error| eprintln!("no Vulkan here, skipped: {error}")).ok()?;
+            let mut exec = VkExec::new().inspect_err(|error| crate::skipped(format_args!("no Vulkan here: {error}"))).ok()?;
             exec.kept_at = Some(kept_at.to_owned());
             let color = exec.texture(vk::Format::R8G8B8A8_UNORM, (256, 256)).unwrap();
             let depth = exec.texture(exec.device.depth_format(), (256, 256)).unwrap();
@@ -2735,7 +2589,6 @@ mod tests {
         let lines: Vec<&str> = text.lines().skip(1).collect();
         assert_eq!(lines.len(), 2, "one blended, one not:\n{text}");
         assert!(lines.iter().all(|line| line.ends_with("\t000000000000000a")), "{text}");
-        // the next start makes them before the draws, which make none and keep none again
         let (mut exec, framebuffer, blank, program) = start(&path).unwrap();
         exec.kept_before(lines.iter().copied());
         for line in &lines {
@@ -2754,7 +2607,7 @@ mod tests {
     fn draws_replayed_through_vulkan_match_gles() {
         let mut exec = match VkExec::new() {
             Ok(exec) => exec,
-            Err(error) => return eprintln!("no Vulkan here, skipped: {error}"),
+            Err(error) => return crate::skipped(format_args!("no Vulkan here: {error}")),
         };
         let (modulate, textured) = fragments();
         let clear_color = Kind::Color(ColorFormat::Rgba8);
@@ -2871,7 +2724,7 @@ mod bench {
         let draws = 3000;
         let mut exec = match VkExec::new() {
             Ok(exec) => exec,
-            Err(error) => return eprintln!("no Vulkan here, skipped: {error}"),
+            Err(error) => return crate::skipped(format_args!("no Vulkan here: {error}")),
         };
         let (modulate, textured) = fragments();
         let size = 256u32;

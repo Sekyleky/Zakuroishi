@@ -1,22 +1,15 @@
-//! VFPv2 floating point.
-
 use zakuro_common::bits::{bit, bits};
 
 use crate::{Bus, Cpu, Exit};
 
-/// bits 31:28 of FPSCR, the comparison result flags.
 const FPSCR_FLAG_MASK: u32 = 0xF000_0000;
-/// flush-to-zero.
 const FPSCR_FZ: u32 = 1 << 24;
-/// default NaN mode.
 const FPSCR_DN: u32 = 1 << 25;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Vfp {
-    /// s0..s31 as raw bits. dN occupies s(2N) (low word) and s(2N+1).
     pub regs: [u32; 32],
     pub fpscr: u32,
-    /// FPEXC. Bit 30 is EN, the kernel sets it before a thread uses VFP.
     pub fpexc: u32,
 }
 
@@ -60,7 +53,6 @@ impl Vfp {
         self.regs[(index * 2 + 1) & 31] = (bits >> 32) as u32;
     }
 
-    /// applies flush-to-zero if the guest enabled it.
     #[inline(always)]
     fn flush(&self, value: f32) -> f32 {
         if self.fpscr & FPSCR_FZ != 0 && value != 0.0 && value.is_subnormal() {
@@ -92,10 +84,6 @@ impl Vfp {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Register number decoding
-// ---------------------------------------------------------------------------
-
 #[inline(always)]
 fn sreg(vd: u32, extra: bool) -> usize {
     ((vd << 1) | extra as u32) as usize
@@ -105,10 +93,6 @@ fn sreg(vd: u32, extra: bool) -> usize {
 fn dreg(vd: u32, extra: bool) -> usize {
     (((extra as u32) << 4) | vd) as usize
 }
-
-// ---------------------------------------------------------------------------
-// Data processing (CDP space, coprocessors 10 and 11)
-// ---------------------------------------------------------------------------
 
 pub fn data_processing(cpu: &mut Cpu, op: u32) -> Option<Exit> {
     let coproc = bits(op, 8, 11);
@@ -133,10 +117,7 @@ pub fn data_processing(cpu: &mut Cpu, op: u32) -> Option<Exit> {
         (sreg(vd, d_bit), sreg(vn, n_bit), sreg(vm, m_bit))
     };
 
-    // bit 22 inside this field is the D register-number bit, not part of the
-    // opcode, so it has to be masked out before comparing.
     let opc1 = bits(op, 20, 23) & 0b1011;
-    // opc3's low bit selects between the pairs (VADD/VSUB, VMUL/VNMUL, ...).
     let negate = bit(op, 6);
 
     if opc1 == 0b1011 && !negate && !n_bit && !m_bit {
@@ -159,7 +140,6 @@ pub fn data_processing(cpu: &mut Cpu, op: u32) -> Option<Exit> {
         (0b0011, false) => Arithmetic::Add,
         (0b0011, true) => Arithmetic::Subtract,
         (0b1000, false) => Arithmetic::Divide,
-        // the extension group, unary operations, comparisons and conversions.
         (0b1011, true) => return extension(cpu, op, double, rd, rm),
         _ => {
             return Some(Exit::Undefined {
@@ -170,8 +150,6 @@ pub fn data_processing(cpu: &mut Cpu, op: u32) -> Option<Exit> {
     };
 
     for (d, n, m) in Vector::new(cpu.vfp.fpscr, double, rd).registers(rd, rn, rm) {
-        // single-precision operations are computed in f32 rather than promoted
-        // to f64, so the result is rounded exactly once as hardware does.
         if double {
             let (a, b, acc) = (cpu.vfp.get_f64(n), cpu.vfp.get_f64(m), cpu.vfp.get_f64(d));
             let result = operation.apply(a, b, acc);
@@ -202,8 +180,6 @@ fn expand_immediate(imm: u32, double: bool) -> u64 {
     }
 }
 
-/// debugging aid, RUST_LOG=zakuro_cpu::vfp::nan=trace reports operations
-/// that turn ordinary numbers into NaN.
 #[cold]
 fn trace_nan(cpu: &Cpu, op: u32, operation: Arithmetic, operands: [f64; 3]) {
     log::trace!(
@@ -215,7 +191,6 @@ fn trace_nan(cpu: &Cpu, op: u32, operation: Arithmetic, operands: [f64; 3]) {
     );
 }
 
-/// the two-operand data-processing instructions.
 #[derive(Debug, Clone, Copy)]
 enum Arithmetic {
     MultiplyAccumulate,
@@ -230,7 +205,6 @@ enum Arithmetic {
 }
 
 impl Arithmetic {
-    /// a and b are the operands, acc the destination's old value.
     fn apply<T>(self, a: T, b: T, acc: T) -> T
     where
         T: std::ops::Add<Output = T>
@@ -254,8 +228,6 @@ impl Arithmetic {
     }
 }
 
-/// VFPv2's short vectors.
-// of course the SDK does its matrix math in vector mode. of course it does
 struct Vector {
     iterations: usize,
     stride: usize,
@@ -278,7 +250,6 @@ impl Vector {
         base | ((register + iteration * self.stride) & (self.bank - 1))
     }
 
-    /// the (d, n, m) registers of each iteration.
     fn registers(&self, d: usize, n: usize, m: usize) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
         let scalar_m = m < self.bank;
         (0..self.iterations).map(move |i| {
@@ -293,8 +264,6 @@ fn extension(cpu: &mut Cpu, op: u32, double: bool, rd: usize, rm: usize) -> Opti
     let top = bit(op, 7);
 
     match (opc2, top) {
-        // VMOV (register), VABS, VNEG and VSQRT take part in short vectors
-        // like the arithmetic does.
         (0b0000, _) | (0b0001, _) => {
             let registers: Vec<(usize, usize)> = Vector::new(cpu.vfp.fpscr, double, rd)
                 .registers(rd, rd, rm)
@@ -304,14 +273,10 @@ fn extension(cpu: &mut Cpu, op: u32, double: bool, rd: usize, rm: usize) -> Opti
                 monadic(cpu, double, opc2 == 0b0001, top, d, m);
             }
         }
-        // VCMP / VCMPE against a register
         (0b0100, _) => compare(cpu, double, rd, Some(rm)),
-        // VCMP / VCMPE against zero
         (0b0101, _) => compare(cpu, double, rd, None),
-        // VCVT between single and double
         (0b0111, true) => {
             if double {
-                // source is double, destination single.
                 let v = cpu.vfp.get_f64(rm) as f32;
                 let sd = sreg(bits(op, 12, 15), bit(op, 22));
                 cpu.vfp.set_f32(sd, v);
@@ -322,11 +287,9 @@ fn extension(cpu: &mut Cpu, op: u32, double: bool, rd: usize, rm: usize) -> Opti
                 cpu.vfp.set_f64(dd, v);
             }
         }
-        // VCVT from integer
         (0b1000, _) => {
             let sm = sreg(op & 0xF, bit(op, 5));
             let raw = cpu.vfp.regs[sm];
-            // bit 7 selects signed (1) or unsigned (0).
             let value = if top { raw as i32 as f64 } else { raw as f64 };
             if double {
                 cpu.vfp.set_f64(rd, value);
@@ -334,7 +297,6 @@ fn extension(cpu: &mut Cpu, op: u32, double: bool, rd: usize, rm: usize) -> Opti
                 cpu.vfp.set_f32(rd, value as f32);
             }
         }
-        // VCVT to integer.
         (0b1100, _) | (0b1101, _) => {
             let source = if double {
                 cpu.vfp.get_f64(rm)
@@ -365,13 +327,8 @@ fn extension(cpu: &mut Cpu, op: u32, double: bool, rd: usize, rm: usize) -> Opti
     None
 }
 
-/// VMOV (!second, !top), VABS (!second, top), VNEG (second,
-/// !top) and VSQRT (second, top) on one register.
 fn monadic(cpu: &mut Cpu, double: bool, second: bool, top: bool, rd: usize, rm: usize) {
     if double {
-        // the moves and sign operations copy bits and flush nothing. titles
-        // pass two singles in a double register, whose bits as a double can
-        // be subnormal, and flushing them would zero the singles
         let raw = |cpu: &Cpu, index: usize| {
             (cpu.vfp.regs[(index * 2) & 31] as u64) | (cpu.vfp.regs[(index * 2 + 1) & 31] as u64) << 32
         };
@@ -388,7 +345,6 @@ fn monadic(cpu: &mut Cpu, double: bool, second: bool, top: bool, rd: usize, rm: 
         cpu.vfp.regs[(rd * 2) & 31] = bits as u32;
         cpu.vfp.regs[(rd * 2 + 1) & 31] = (bits >> 32) as u32;
     } else {
-        // the sign operations work on the raw bits so NaN payloads survive.
         let raw = cpu.vfp.regs[rm];
         match (second, top) {
             (false, false) => cpu.vfp.regs[rd] = raw,
@@ -424,16 +380,14 @@ fn compare(cpu: &mut Cpu, double: bool, rd: usize, rm: Option<usize>) {
         )
     };
 
-    // VFP comparison results map onto the same NZCV encoding the ARM
-    // condition codes use, which is why VMRS APSR_nzcv works.
     let flags = if a.is_nan() || b.is_nan() {
-        0b0011 // unordered, C and V set
+        0b0011
     } else if a == b {
-        0b0110 // z and C
+        0b0110
     } else if a < b {
-        0b1000 // n
+        0b1000
     } else {
-        0b0010 // c
+        0b0010
     };
 
     cpu.vfp.fpscr = (cpu.vfp.fpscr & !FPSCR_FLAG_MASK) | (flags << 28);
@@ -442,7 +396,6 @@ fn compare(cpu: &mut Cpu, double: bool, rd: usize, rm: Option<usize>) {
 fn round_to_mode(value: f64, mode: u32) -> f64 {
     match mode {
         0b00 => {
-            // round to nearest, ties to even.
             let rounded = value.round();
             if (value - value.trunc()).abs() == 0.5 && rounded % 2.0 != 0.0 {
                 rounded - value.signum()
@@ -480,29 +433,23 @@ fn saturate_to_u32(value: f64) -> u32 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Register transfers (MCR / MRC on coprocessors 10 and 11)
-// ---------------------------------------------------------------------------
-
 pub fn coprocessor_register(cpu: &mut Cpu, op: u32) -> Option<Exit> {
     let load = bit(op, 20);
     let rt = bits(op, 12, 15) as usize;
     let opc1 = bits(op, 21, 23);
 
-    // VMSR / VMRS, opc1 == 7, with CRn selecting the system register.
     if opc1 == 7 {
         let reg = bits(op, 16, 19);
         if load {
             let value = match reg {
-                0 => 0x4100_0000, // FPSID, VFPv2, ARM implementer
+                0 => 0x4100_0000,
                 1 => cpu.vfp.fpscr,
-                6 => 0,           // MVFR1
-                7 => 0,           // MVFR0
+                6 => 0,
+                7 => 0,
                 8 => cpu.vfp.fpexc,
                 _ => 0,
             };
             if rt == 15 {
-                // VMRS APSR_nzcv, FPSCR moves the comparison flags across.
                 cpu.cpsr.n = bit(value, 31);
                 cpu.cpsr.z = bit(value, 30);
                 cpu.cpsr.c = bit(value, 29);
@@ -521,7 +468,6 @@ pub fn coprocessor_register(cpu: &mut Cpu, op: u32) -> Option<Exit> {
         return None;
     }
 
-    // VMOV between a core register and a single-precision register.
     if opc1 == 0 {
         let sn = sreg(bits(op, 16, 19), bit(op, 7));
         if load {
@@ -540,10 +486,6 @@ pub fn coprocessor_register(cpu: &mut Cpu, op: u32) -> Option<Exit> {
     None
 }
 
-// ---------------------------------------------------------------------------
-// Load/store (LDC / STC space)
-// ---------------------------------------------------------------------------
-
 pub fn coprocessor_load_store<B: Bus>(cpu: &mut Cpu, bus: &mut B, op: u32) -> Option<Exit> {
     let coproc = bits(op, 8, 11);
     if coproc != 10 && coproc != 11 {
@@ -551,7 +493,6 @@ pub fn coprocessor_load_store<B: Bus>(cpu: &mut Cpu, bus: &mut B, op: u32) -> Op
         return None;
     }
 
-    // bits 27:21 == 0b1100010 is the 64-bit core<->VFP transfer space.
     if bits(op, 21, 27) == 0b110_0010 {
         return move_pair(cpu, op, coproc == 11);
     }
@@ -572,7 +513,6 @@ pub fn coprocessor_load_store<B: Bus>(cpu: &mut Cpu, bus: &mut B, op: u32) -> Op
         sreg(vd, d_bit)
     };
 
-    // a single VLDR/VSTR has P=1, W=0, the multiple forms have P xor W.
     let count = if pre_index && !writeback {
         1
     } else if double {
@@ -627,7 +567,6 @@ pub fn coprocessor_load_store<B: Bus>(cpu: &mut Cpu, bus: &mut B, op: u32) -> Op
     None
 }
 
-/// VMOV between two core registers and either a double or two singles.
 fn move_pair(cpu: &mut Cpu, op: u32, double: bool) -> Option<Exit> {
     let load = bit(op, 20);
     let rt = bits(op, 12, 15) as usize;
@@ -657,8 +596,6 @@ fn move_pair(cpu: &mut Cpu, op: u32, double: bool) -> Option<Exit> {
     None
 }
 
-/// kept so the default-NaN bit is not silently dropped when we add strict
-/// NaN propagation.
 pub const _FPSCR_DN: u32 = FPSCR_DN;
 
 #[cfg(test)]

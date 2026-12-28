@@ -1,7 +1,3 @@
-//! ROM container parsing, NCSD cartridge images, CIA archives, NCCH
-//! partitions, ExeFS, RomFS and the BLZ compression the CTR SDK applies to
-//! .code.
-
 pub mod cia;
 pub mod exefs;
 pub mod extras;
@@ -75,7 +71,6 @@ pub enum FsError {
     PathNotFound(String),
 }
 
-/// a memory-mapped ROM file. Games are up to 4 GiB, so nothing is read eagerly.
 pub struct RomImage {
     path: PathBuf,
     map: Mmap,
@@ -85,7 +80,6 @@ impl RomImage {
     pub fn open(path: impl AsRef<Path>) -> Result<RomImage, FsError> {
         let path = path.as_ref().to_path_buf();
         let file = std::fs::File::open(&path)?;
-        // SAFETY: the ROM is a regular file we only ever read.
         let map = unsafe { Mmap::map(&file)? };
         Ok(RomImage { path, map })
     }
@@ -107,21 +101,15 @@ impl RomImage {
     }
 }
 
-/// a loaded title, the executable NCCH of a cartridge, with its headers parsed
-/// and its filesystems located.
 pub struct Title {
     image: RomImage,
-    /// offset of the CXI inside the image.
     ncch_offset: u64,
     pub ncch: NcchHeader,
     pub exheader: ExHeader,
     pub exefs: ExeFs,
     exefs_offset: u64,
     pub romfs: Option<RomFs>,
-    /// how long code is with the room a mod's exheader gives it, 0 without.
     room: usize,
-    /// the game's update beside it, `<name>.update.3ds`, whose exheader and
-    /// ExeFS stand in for the game's, its RomFS a second one the code opens.
     update: Option<Box<Title>>,
 }
 
@@ -182,8 +170,6 @@ impl Title {
         let exefs_offset = ncch_offset + ncch.exefs_offset;
         let exefs = ExeFs::parse(&data[exefs_offset as usize..])?;
 
-        // a game reads its data from the RomFS, without one that reads it
-        // stops on its first file
         let romfs = if ncch.has_romfs() {
             let fs = RomFs::parse(data, ncch_offset + ncch.romfs_offset)
                 .map_err(|error| FsError::UnreadableRomFs(error.to_string()))?;
@@ -205,8 +191,6 @@ impl Title {
         })
     }
 
-    /// where the update's RomFS is in its image and how long, while there is
-    /// an update with one.
     pub fn update_romfs(&self) -> Option<(u64, u64)> {
         let update = self.update.as_ref()?;
         Some((update.romfs.as_ref()?.base, update.ncch.romfs_size.saturating_sub(0x1000)))
@@ -224,7 +208,6 @@ impl Title {
         self.ncch_offset
     }
 
-    /// raw bytes of an ExeFS entry.
     pub fn exefs_file(&self, name: &str) -> Option<&[u8]> {
         if let Some(update) = &self.update {
             return update.exefs_file(name);
@@ -235,8 +218,6 @@ impl Title {
         self.image.data().get(start..end)
     }
 
-    /// the executable image, decompressed if the exheader says it is BLZ'd.
-    /// laid out as a mod's, it goes on in zeros to the end of .bss.
     pub fn code(&self) -> Result<Vec<u8>, FsError> {
         let raw = self.exefs_file(".code").ok_or(FsError::NoCode)?;
         let mut code = if self.exheader.compress_code { lz77::decompress(raw)? } else { raw.to_vec() };
@@ -246,8 +227,6 @@ impl Title {
         Ok(code)
     }
 
-    /// lays the code out as a mod's exheader.bin says, which makes .data or
-    /// .bss longer for the mod's own code. the rest of it isn't taken.
     pub fn lay_out(&mut self, exheader: &[u8]) -> Result<(), String> {
         let mod_s = ExHeader::parse(exheader).map_err(|error| error.to_string())?;
         if mod_s.program_id != self.ncch.program_id && mod_s.program_id != self.exheader.program_id {
@@ -270,12 +249,10 @@ impl Title {
         Ok(())
     }
 
-    /// whether a mod's exheader lays the code out.
     pub fn laid_out(&self) -> bool {
         self.room > 0
     }
 
-    /// reads len bytes at offset from a RomFS file.
     pub fn read_romfs(&self, file: &romfs::FileEntry, offset: u64, len: usize) -> Option<&[u8]> {
         let fs = self.romfs.as_ref()?;
         if offset >= file.data_size {
@@ -291,7 +268,6 @@ impl Title {
         self.ncch.program_id
     }
 
-    /// human-readable one-liner for the log banner.
     pub fn describe(&self) -> String {
         format!(
             "{} [{}] title={:016X} v{}",

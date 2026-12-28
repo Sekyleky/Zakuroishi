@@ -7,7 +7,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.zip.CRC32;
 
-/** Read-only source inspection. No destination or staging directory exists here. */
 final class ImportPlan {
     static final class Entry {
         final String id, name;
@@ -42,13 +41,11 @@ final class ImportPlan {
         this.titleId = titleId; this.rom = rom; this.code = code;
         this.files = Collections.unmodifiableList(new ArrayList<>(files)); this.bytes = bytes;
     }
-    /** The native code the plan would install: code/title.so and the low-performance library. */
     List<Item> nativeCode() {
         List<Item> found = new ArrayList<>();
         for (Item item : files) if (item.destination.startsWith("code/")) found.add(item);
         return found;
     }
-    /** The same import without them, for a user who did not approve the folder's code. */
     ImportPlan withoutNativeCode() {
         List<Item> kept = new ArrayList<>(files); long size = bytes;
         for (Item item : nativeCode()) { kept.remove(item); size -= item.source.size; }
@@ -144,7 +141,6 @@ final class ImportPlan {
                 code = sized;
             }
         }
-        // No library at all is a ROM-only import (interpreter); a library that is present must be valid.
         if (code == null && low == null && !scan.libraries.isEmpty()) throw new IOException(incompatible != null ? incompatible : "No valid ARM64 title.so found. A desktop build cannot be used on Android.");
         List<Item> files = new ArrayList<>();
         files.add(new Item(rom, "game/game.3ds"));
@@ -190,7 +186,6 @@ final class ImportPlan {
         if (!hasPng) throw new IOException("No PNG images found. Select the extracted texture pack folder.");
         return new ImportPlan(titleId, null, null, files, total);
     }
-    /** A Luma3DS/Citra mod folder: its romfs and romfs_ext trees and code patches, laid over the game at launch. */
     static ImportPlan romfsMod(Source source, String rootId, String titleId) throws IOException {
         return romfsMod(source, rootId, "", titleId);
     }
@@ -199,11 +194,6 @@ final class ImportPlan {
         return entry.directory ? lower.equals("romfs") || lower.equals("romfs_ext") || lower.equals("exefs")
                 : lower.equals("code.ips") || lower.equals("code.bps") || lower.equals("code.bin") || lower.equals("exheader.bin");
     }
-    /**
-     * The folder that holds the mod when the user picked it or a folder above it: the picked folder itself when it holds
-     * romfs/exefs/code files, else the shallowest folder below it that does (luma/titles/ID, load/mods/ID, a wrapper from a ZIP).
-     * A folder named for another game's title id is skipped; several candidates are refused rather than guessed.
-     */
     private static String modRoot(Source source, String rootId, String titleId) throws IOException {
         List<String[]> level = new ArrayList<>(); level.add(new String[]{rootId, ""});
         boolean other = false, zip = false; int visited = 0;
@@ -238,7 +228,6 @@ final class ImportPlan {
         throw new IOException(zip ? "No romfs folder or code patch found. Extract the ZIP first, then select the extracted folder."
                 : "No romfs folder or code patch found. Select the mod's folder that contains them.");
     }
-    /** rootName is the picked folder's name: a folder that is itself romfs or romfs_ext is taken as that tree. */
     static ImportPlan romfsMod(Source source, String rootId, String rootName, String titleId) throws IOException {
         Scan scan = new Scan(false); String lowerRoot = rootName == null ? "" : rootName.toLowerCase(Locale.ROOT);
         boolean tree = lowerRoot.equals("romfs") || lowerRoot.equals("romfs_ext");
@@ -370,7 +359,6 @@ final class ImportPlan {
             if (crc.getValue() != expected) throw new IOException("Invalid PNG chunk checksum: " + name);
             at += size + 12;
             if (type == 0x49454e44) {
-                // bytes after IEND are left alone, as decoders ignore them; some packs' tools append them
                 if (!data || size != 0) throw new IOException("Incomplete PNG image: " + name);
                 return header;
             }

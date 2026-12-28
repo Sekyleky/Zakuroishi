@@ -1,37 +1,23 @@
-//! titles' shader lists, learned from what a run of the game built: each
-//! line a setup and its vertex program, named by the key of the title's
-//! shader binary it's in, or by where its words are in the title's files.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::u32_at;
 use crate::rom::Title;
-use crate::shaders::{self, Shbin};
+use crate::shaders::{self, Limits, Shbin};
 
-/// a title's list: setups a run of the game used, each with its vertex
-/// shader by the binary's key and where the shader starts in it, and the
-/// on/off uniforms it was built with when it was built with them.
 pub const TITLE_HEADER: &str = "pocket-native title shaders 1";
 
-/// what goes through a title's files, each with where it came from.
 pub type Files<'a> = dyn Fn(&mut dyn FnMut(&[u8], &str)) + 'a;
 
-/// the lines of lists whose vertex programs the title has into lines, the
-/// first list being the title's own: its lines first, then the other
-/// titles', a line a model gives too taking the list's place.
-pub(super) fn add(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path], lines: &mut HashMap<String, usize>) -> std::io::Result<()> {
+pub(super) fn add(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path], limits: &Limits, lines: &mut HashMap<String, usize>) -> std::io::Result<()> {
     let files: HashMap<String, usize> = found.iter().enumerate().map(|(n, shbin)| (format!("{:016x}", shbin.key()), n)).collect();
-    let raw = raw_programs(title, found.len(), dir, lists)?;
+    let raw = raw_programs(title, found.len(), dir, lists, limits)?;
     let mut listed = HashSet::new();
     let mut ours: Option<HashSet<String>> = None;
     for (k, path) in lists.iter().enumerate() {
         let Some(text) = std::fs::read_to_string(path).ok().filter(|text| text.lines().next() == Some(TITLE_HEADER)) else { continue };
-        // a line with no vertex program is the title's own alone
         let own = k == 0;
         let shared: Vec<(String, &str)> = text.lines().skip(1).filter_map(|line| line.split_once(' ')).filter_map(|(vertex, setup)| Some((numbered(vertex, own, &files, &raw)?, setup))).collect();
-        // another game's list on binaries many games share, its materials
-        // not this one's, goes after what this game's models draw
         let alike = own || shares_materials(ours.get_or_insert_with(|| lines.keys().filter_map(|line| line.split_once(' ')).map(|(_, setup)| material(setup)).collect()), shared.iter().map(|(_, setup)| *setup));
         let mut known = 0;
         for (at, setup) in shared {
@@ -48,26 +34,17 @@ pub(super) fn add(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path], l
     Ok(())
 }
 
-/// a setup's texture combiner stages, their sources and how they combine:
-/// what a material is, whatever else the draw set.
 pub(super) fn material(setup: &str) -> String {
     let mut stages: Vec<(u32, &str)> = setup.split(' ').filter_map(|field| Some((u32::from_str_radix(field.split_once('=')?.0, 16).ok()?, field))).filter(|&(reg, _)| (0xC0..=0xFF).contains(&reg) && reg & 5 == 0).collect();
     stages.sort_unstable();
     stages.iter().map(|&(_, field)| field).collect::<Vec<_>>().join(" ")
 }
 
-/// whether at least a quarter of another list's materials are among ours,
-/// as a game and its other releases share them. with none of ours known
-/// there is nothing to tell by.
 pub(super) fn shares_materials<'a>(ours: &HashSet<String>, theirs: impl Iterator<Item = &'a str>) -> bool {
     let theirs: HashSet<String> = theirs.map(material).collect();
     ours.is_empty() || theirs.iter().filter(|material| ours.contains(*material)).count() * 4 >= theirs.len()
 }
 
-/// a list line's vertex program by the number of its file, as the vertex
-/// list has them: a binary's by its key, then its entry, one with no DVLB
-/// by where its words are, then its entry and output map. the on/off
-/// uniforms it was built with, last, go along.
 pub(super) fn numbered(vertex: &str, own: bool, files: &HashMap<String, usize>, raw: &HashMap<String, usize>) -> Option<String> {
     match vertex.split_once(':') {
         None if vertex == "0" && own => Some("0".to_owned()),
@@ -77,10 +54,7 @@ pub(super) fn numbered(vertex: &str, own: bool, files: &HashMap<String, usize>, 
     }
 }
 
-/// the lists' programs the title holds with no DVLB, each read from where
-/// its line says and checked against its key, written into dir after
-/// found's as the vertex list writes those: by line key, its file number.
-fn raw_programs(title: &Title, found: usize, dir: &Path, lists: &[&Path]) -> std::io::Result<HashMap<String, usize>> {
+fn raw_programs(title: &Title, found: usize, dir: &Path, lists: &[&Path], limits: &Limits) -> std::io::Result<HashMap<String, usize>> {
     let mut wanted: BTreeMap<String, (String, usize, usize, usize, usize, u64)> = BTreeMap::new();
     for path in lists {
         let Ok(text) = std::fs::read_to_string(path) else { continue };
@@ -99,7 +73,7 @@ fn raw_programs(title: &Title, found: usize, dir: &Path, lists: &[&Path]) -> std
     }
     let sources: HashSet<String> = wanted.values().map(|(source, ..)| source.clone()).collect();
     let mut programs: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-    shaders::files(title, &mut |data, source| {
+    shaders::files(title, limits, &mut |data, source| {
         if !sources.contains(source) {
             return;
         }
@@ -119,18 +93,12 @@ fn raw_programs(title: &Title, found: usize, dir: &Path, lists: &[&Path]) -> std
     });
     for (key, memory) in programs {
         let n = found + out.len();
-        std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join(format!("{n}.pica")), memory.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>())?;
         out.insert(key, n);
     }
     Ok(out)
 }
 
-/// a run's shaders.txt, with the vertex programs it kept beside it, as a
-/// title's list: each line's vertex program found among the title's shader
-/// binaries and named by its key, else among the words of its files, named by
-/// where they are and a key of them, with the output map the run saw. the
-/// lines and how many had a program neither is.
 pub fn learn(files: &Files, found: &[Shbin], recorded: &Path) -> std::io::Result<(BTreeSet<String>, usize)> {
     let text = std::fs::read_to_string(recorded)?;
     let mut vertex_dir = recorded.as_os_str().to_owned();
@@ -147,7 +115,6 @@ pub fn learn(files: &Files, found: &[Shbin], recorded: &Path) -> std::io::Result
             lines.insert(line.to_owned());
             continue;
         }
-        // the on/off uniforms it was built with, last, kept last
         let (vertex, switches) = match vertex.rsplit_once(":s") {
             Some((vertex, switches)) => match u16::from_str_radix(switches, 16) {
                 Ok(switches) => (vertex, format!(":s{switches:x}")),
@@ -157,13 +124,10 @@ pub fn learn(files: &Files, found: &[Shbin], recorded: &Path) -> std::io::Result
         };
         let mut parts = vertex.split(':');
         let (Some(fingerprint), Some(entry)) = (parts.next(), parts.next()) else { continue };
-        // the key of the binary the title uploaded, after the output map's 24
         if let Some(key) = parts.nth(24).and_then(|key| u64::from_str_radix(key, 16).ok()).filter(|key| uploaded.contains(key)) {
             lines.insert(format!("{key:016x}:{entry}{switches} {setup}"));
             continue;
         }
-        // the program memory the run saw: the binary at its start, and what
-        // an earlier, longer one left after it
         let key = *keys.entry(fingerprint.to_owned()).or_insert_with(|| {
             let number = u64::from_str_radix(fingerprint, 16).ok()?;
             let bytes = std::fs::read(vertex_dir.join(format!("{number:016x}.pica"))).ok()?;
@@ -181,8 +145,6 @@ pub fn learn(files: &Files, found: &[Shbin], recorded: &Path) -> std::io::Result
             None => unknown += 1,
         }
     }
-    // programs the title uploads from its code or files with no DVLB around
-    // them: where their words are, found once for all of them
     let mut located: HashMap<String, String> = HashMap::new();
     if !raw.is_empty() {
         files(&mut |data, source| {
@@ -212,7 +174,6 @@ pub fn learn(files: &Files, found: &[Shbin], recorded: &Path) -> std::io::Result
     Ok((lines, unknown))
 }
 
-/// a key of a program's words and its descriptors, as Shbin::key makes.
 pub(crate) fn raw_key(code: &[u32], descriptors: &[u32]) -> u64 {
     code.iter().chain(descriptors).flat_map(|word| word.to_le_bytes()).fold(0xCBF2_9CE4_8422_2325, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x100_0000_01B3))
 }

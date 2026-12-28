@@ -1,11 +1,8 @@
-//! err:f, the fatal error reporter.
-
 use zakuro_cpu::Bus;
 
 use crate::kernel::ipc::{CommandBuffer, Header};
 use crate::System;
 
-/// ERRF_ErrType.
 fn error_type_name(value: u8) -> &'static str {
     match value {
         0 => "generic",
@@ -20,7 +17,6 @@ fn error_type_name(value: u8) -> &'static str {
 
 pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bool {
     match header.command_id() {
-        // throw(ERRF_FatalErrInfo)
         0x0001 => {
             let word = |system: &mut System, index: u32| buffer.get(&mut system.memory, index);
 
@@ -43,7 +39,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             log::error!("  rev     {revision_high}.{revision_low}");
 
             match kind {
-                // A CPU exception carries register state.
                 3 => {
                     let exception_type = word(system, 5) & 0xFF;
                     log::error!(
@@ -54,7 +49,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                         log::error!("  r{i} = 0x{:08X}", word(system, 7 + i));
                     }
                 }
-                // everything else may carry a message.
                 _ => {
                     let address = buffer.address() + 5 * 4;
                     let mut bytes = [0u8; 0x60];
@@ -77,7 +71,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, 0x0001, &[]);
             true
         }
-        // SetUserString
         0x0002 => {
             buffer.reply(&mut system.memory, 0x0002, &[]);
             true

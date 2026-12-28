@@ -6,7 +6,7 @@ Entries that name an older version describe the build tested at the time.
 
 ## Known risks and limits
 
-As of 0.11.2. Zakuroishi comes [without warranty](../README.md#no-warranty), and you use it at your own risk.
+As of 0.12.0. Zakuroishi comes [without warranty](../README.md#no-warranty), and you use it at your own risk.
 Each line says what can happen and what you can do about it.
 
 ### Saves
@@ -28,6 +28,8 @@ Each line says what can happen and what you can do about it.
 - **Save states and Quick Resume are not backups.** An update can refuse save states from an older version and clears
   Quick Resume spots. Save inside the game before you update.
 - **Low-performance mode** saves over a used state slot, and loads a state, without asking. Check the slot first.
+- **Low-performance mode:** when a game reads its depth buffer back, some depth values may be off by the smallest
+  step (1 in 16.7 million) on some graphics chips. Not checked on phones.
 - **Importing settings or cheats** replaces the current ones without a backup. Export your settings first.
 - **Removing the camera picture** does not ask first. Keep the original image.
 
@@ -82,6 +84,10 @@ Each line says what can happen and what you can do about it.
 
 - **60 Hz screens:** on some, one picture is shown twice every few seconds. This comes from the system's timing. If
   your screen has a 120 Hz mode, use it.
+- **Follow the screen** (off by default) does not remove these repeats for a 60 FPS game at 60 Hz on a device whose two
+  screens run on different clocks.
+- **Preparing shaders before play** (off by default, experimental) was not tried on a device. If a game starts badly
+  with it, turn it off.
 - **Stock Qualcomm driver:** it can write to memory it already freed, which may crash a game or garble its picture. The
   setting "Stock driver: safer resource binding" is a precaution against that. Its default is Auto, which uses it on that driver.
 - **Skip the unseen right eye** (off by default) can drop pictures or make them flicker. Turn it off if you see that.

@@ -31,7 +31,6 @@ uniform vec2 OutputSize;
 uniform sampler2D Texture;
 COMPAT_VARYING vec2 at;
 uniform float LINES;
-// a dark line under each row, bright rows bleeding over it
 void main() {
     vec3 color = COMPAT_TEXTURE(Texture, at).rgb;
     float wave = 0.5 - 0.5 * cos(6.2831853 * at.y * InputSize.y);

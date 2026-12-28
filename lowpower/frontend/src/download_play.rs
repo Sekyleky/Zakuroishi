@@ -1,5 +1,3 @@
-//! No Download Play in this build, see zakuro_core::wireless.
-
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver};

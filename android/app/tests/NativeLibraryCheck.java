@@ -5,7 +5,6 @@ import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.util.Arrays;
 
-/** Host-only ABI inspection checks: synthetic metadata is read, never loaded. */
 public final class NativeLibraryCheck {
     private interface Attempt { void run() throws Exception; }
     private static void check(boolean ok, String label) { if (!ok) throw new AssertionError(label); }
@@ -22,7 +21,6 @@ public final class NativeLibraryCheck {
         public int read(ByteBuffer target) {
             if (position >= size()) return -1;
             int count = (int) Math.min(target.remaining(), size() - position);
-            // The rest of this sparse 4 GiB object represents code, not metadata.
             check(position + count <= 1152, "Parser read the library body");
             read += count; check(read <= 4096, "Unbounded metadata reads");
             target.put(data, (int) position, count); position += count; return count;
@@ -69,7 +67,6 @@ public final class NativeLibraryCheck {
         check(newer.abi == 5 && newer.fastMemory, "ABI 5/fast memory not reported");
         check(newer.describe().contains("fast memory"), "Missing fast-memory description");
         rejects(newer::requireCompatible, "ABI 5 fast memory");
-        // low-performance mode's code has its own slot and its own ABI range; the normal engine's keeps title.so
         newer.requireUsable(); good.requireUsable(); inspect(NativeFixture.elf(9, true)).requireUsable();
         check(newer.file().equals("code/title-low.so") && good.file().equals("code/title.so"), "Game code in the other engine's slot");
         rejects(inspect(NativeFixture.elf(4, true))::requireUsable, "low-performance ABI 4");
@@ -122,7 +119,6 @@ public final class NativeLibraryCheck {
         malformed("ABI address before section", b -> b.putLong(NativeFixture.SYMBOLS + 24 + 8, NativeFixture.ADDRESS - 1));
         malformed("ABI section outside file", b -> b.putLong(NativeFixture.SECTIONS + 192 + 24, Long.MAX_VALUE));
         malformed("local ABI symbol", b -> b.put(NativeFixture.SYMBOLS + 24 + 4, (byte) 1));
-        // B2: counts the file cannot hold. The sparse source is 4 GiB, so 0x10000000 entries of 16 bytes fit exactly.
         for (int count : new int[]{0, 1000, 0x10000000}) {
             byte[] fits = NativeFixture.elf(4, false); NativeFixture.buffer(fits).putInt(NativeFixture.ENTRY_COUNT, count);
             inspect(fits).requireCompatible();
@@ -134,7 +130,6 @@ public final class NativeLibraryCheck {
         inspect(modulesFit);
         for (int count : new int[]{0x08000001, 0xFFFFFFFF})
             malformed("module count " + Integer.toUnsignedString(count), b -> b.putInt(NativeFixture.MODULE_COUNT, count));
-        // B3/K4: generation is read when exported, 0 when not, and an older one is only flagged.
         check(inspect(NativeFixture.elf(4, false)).generation == 0 && inspect(NativeFixture.elf(4, false)).outdated(), "No generation must read as outdated");
         check(inspect(NativeFixture.elf(5, false, 4)).generation == 4 && inspect(NativeFixture.elf(5, false, 4)).outdated(), "Generation 4 not outdated");
         check(!inspect(NativeFixture.elf(5, false, NativeLibrary.GENERATION)).outdated(), "Current generation flagged outdated");

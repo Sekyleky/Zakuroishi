@@ -1,7 +1,3 @@
-//! lowering VFPv2 to C, following zakuro-cpu's VFP, which computes singles
-//! as f32 and doubles as f64, rounding once, and flushes results to zero
-//! when fpscr asks.
-
 use std::fmt::Write;
 
 use super::Scope;
@@ -26,7 +22,6 @@ fn dreg(vd: u32, extra: bool) -> u32 {
     ((extra as u32) << 4) | vd
 }
 
-/// a register of either size as C, doubles taking the two singles at 2N.
 fn get(double: bool, register: u32) -> String {
     if double { format!("vfp_d(ctx, {})", register & 15) } else { format!("vfp_s(ctx, {register})") }
 }
@@ -35,10 +30,6 @@ fn set(double: bool, register: u32, value: &str) -> String {
     if double { format!("vfp_set_d(ctx, {}, {value});", register & 15) } else { format!("vfp_set_s(ctx, {register}, {value});") }
 }
 
-/// writes body, or when fpscr has the instruction working on a short
-/// vector, which only a destination past the first bank can, the loop
-/// over it. operation numbers the arithmetic the way vfp_apply does, and
-/// registers are d, n and m.
 fn scalar(out: &mut String, double: bool, operation: u32, registers: (u32, u32, u32), body: &str) -> bool {
     let (d, n, m) = registers;
     let bank = if double { 4 } else { 8 };
@@ -54,8 +45,6 @@ fn scalar(out: &mut String, double: bool, operation: u32, registers: (u32, u32, 
     true
 }
 
-/// the cdp space of coprocessors 10 and 11, the arithmetic, the unary
-/// operations, comparisons and conversions.
 pub fn data_processing(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     let coprocessor = (op >> 8) & 0xF;
     if coprocessor != 10 && coprocessor != 11 {
@@ -83,8 +72,6 @@ pub fn data_processing(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool
         (0b1011, true) => return extension(out, scope, a, op, double, rd, rm),
         _ => return interpret(out, scope, a, op),
     };
-    // a vector runs its operand m as a scalar when m is in the first bank,
-    // which only matters to the interpreter
     let kind = if double { "double" } else { "float" };
     let body = format!(
         "{kind} a = {}, b = {}, acc = {}; {}",
@@ -99,8 +86,6 @@ pub fn data_processing(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool
 fn extension(out: &mut String, scope: &Scope, a: u32, op: u32, double: bool, rd: u32, rm: u32) -> bool {
     let top = op & (1 << 7) != 0;
     match ((op >> 16) & 0xF, top) {
-        // vmov, vabs, vneg and vsqrt, moves and signs change bits untouched,
-        // a double's too, which can be two singles reading as a subnormal
         (0b0000 | 0b0001, _) => {
             let second = (op >> 16) & 1 != 0;
             let body = if double {
@@ -126,7 +111,6 @@ fn extension(out: &mut String, scope: &Scope, a: u32, op: u32, double: bool, rd:
             };
             scalar(out, double, 9 + ((second as u32) << 1 | top as u32), (rd, rd, rm), &body)
         }
-        // vcmp against a register or zero, singles compared as doubles
         (0b0100, _) => {
             emit!(out, "    vfp_compare(ctx, {}, {});", get(double, rd), get(double, rm));
             true
@@ -135,7 +119,6 @@ fn extension(out: &mut String, scope: &Scope, a: u32, op: u32, double: bool, rd:
             emit!(out, "    vfp_compare(ctx, {}, 0.0);", get(double, rd));
             true
         }
-        // vcvt between single and double
         (0b0111, true) => {
             let (vd, vm) = ((op >> 12) & 0xF, op & 0xF);
             let (d_bit, m_bit) = (op & (1 << 22) != 0, op & (1 << 5) != 0);
@@ -146,7 +129,6 @@ fn extension(out: &mut String, scope: &Scope, a: u32, op: u32, double: bool, rd:
             }
             true
         }
-        // vcvt from an integer, bit 7 set for signed
         (0b1000, _) => {
             let source = sreg(op & 0xF, op & (1 << 5) != 0);
             let integer = if top { format!("(double)(int32_t)ctx->vfp[{source}]") } else { format!("(double)ctx->vfp[{source}]") };
@@ -154,8 +136,6 @@ fn extension(out: &mut String, scope: &Scope, a: u32, op: u32, double: bool, rd:
             emit!(out, "    {}", set(double, rd, &value));
             true
         }
-        // vcvt to an integer rounding toward zero, the other rounding modes
-        // are rare enough for the interpreter
         (0b1100 | 0b1101, true) => {
             let source = if double { get(true, rm) } else { format!("(double){}", get(false, rm)) };
             let convert = if (op >> 16) & 1 != 0 { "vfp_to_s32" } else { "vfp_to_u32" };
@@ -167,14 +147,11 @@ fn extension(out: &mut String, scope: &Scope, a: u32, op: u32, double: bool, rd:
     }
 }
 
-/// the mrc and mcr space of coprocessors 10 and 11, moves between core and
-/// VFP registers and to and from fpscr.
 pub fn register_transfer(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     let coprocessor = (op >> 8) & 0xF;
     let load = op & (1 << 20) != 0;
     let rt = (op >> 12) & 0xF;
     match (coprocessor, (op >> 21) & 7) {
-        // vmrs and vmsr on fpscr
         (10 | 11, 7) if (op >> 16) & 0xF == 1 => {
             if !load {
                 emit!(out, "    vfp_set_fpscr(ctx, {});", if rt == 15 { scope.at(a + 8) } else { format!("ctx->r[{rt}]") });
@@ -185,7 +162,6 @@ pub fn register_transfer(out: &mut String, scope: &Scope, a: u32, op: u32) -> bo
             }
             true
         }
-        // vmov between a core register and a single
         (10 | 11, 0) if rt != 15 => {
             let sn = sreg((op >> 16) & 0xF, op & (1 << 7) != 0);
             if load {
@@ -199,8 +175,6 @@ pub fn register_transfer(out: &mut String, scope: &Scope, a: u32, op: u32) -> bo
     }
 }
 
-/// the ldc and stc space of coprocessors 10 and 11, vldr, vstr, vldm and
-/// vstm, and the moves between two core registers and a double.
 pub fn load_store(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     let coprocessor = (op >> 8) & 0xF;
     if coprocessor != 10 && coprocessor != 11 {
@@ -260,7 +234,6 @@ pub fn load_store(out: &mut String, scope: &Scope, a: u32, op: u32) -> bool {
     true
 }
 
-/// vmov between two core registers and a double or two singles.
 fn move_pair(out: &mut String, scope: &Scope, a: u32, op: u32, double: bool) -> bool {
     let load = op & (1 << 20) != 0;
     let rt = (op >> 12) & 0xF;

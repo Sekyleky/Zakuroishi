@@ -1,5 +1,3 @@
-//! APT:U, the applet manager.
-
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, ObjectId, SharedMemory};
 use crate::kernel::sync::ResetType;
@@ -10,27 +8,18 @@ const fn applet_error(level: Level, summary: Summary, description: u32) -> u32 {
     ResultCode::new(level, summary, Module::Applet, description).0
 }
 
-/// a parameter the title has yet to receive is in the way.
 const PARAMETER_PRESENT: u32 = applet_error(Level::Status, Summary::InvalidState, 2);
-/// there is no applet in the slot asked about.
 const NO_APPLET: u32 = applet_error(Level::Status, Summary::InvalidState, 4);
 const APPLET_NOT_FOUND: u32 = applet_error(Level::Status, Summary::NotFound, 1018);
-/// the system applet asked for cannot be launched.
 const APPLET_NOT_SUPPORTED: u32 = applet_error(Level::Permanent, Summary::NotSupported, 1018);
 
-/// signals a parameter can carry. Wakeup is the one that starts a title.
 pub const SIGNAL_NONE: u32 = 0;
 pub const SIGNAL_WAKEUP: u32 = 1;
-/// a title asking a library applet to get ready, and the applet's answer.
 pub const SIGNAL_REQUEST: u32 = 2;
 pub const SIGNAL_RESPONSE: u32 = 3;
-/// what a library applet leaves its caller when it closes.
 pub const SIGNAL_WAKEUP_BY_EXIT: u32 = 10;
 
-/// the running title's own applet id.
 pub(crate) const APPLICATION: u32 = 0x300;
-/// the id a title asks IsRegistered about for whatever library applet it
-/// may have running.
 const ANY_LIBRARY_APPLET: u32 = 0x400;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -40,7 +29,6 @@ pub struct Parameter {
     pub signal: u32,
     #[serde(serialize_with = "crate::state::arrays::bytes")]
     pub buffer: Vec<u8>,
-    /// an object handed over along with it, the receiver gets a handle.
     pub object: Option<ObjectId>,
 }
 
@@ -52,33 +40,21 @@ pub struct AptState {
     pub parameter: Option<Parameter>,
     pub cpu_time_limit: u32,
     pub initialized: bool,
-    /// address and handle of the shared font block, once mapped.
     pub shared_font: Option<(u32, u32)>,
-    /// the library applet a title is starting. there is no applet to run,
-    /// so APT answers for it the way it would answer.
     pub library_applet: Option<u32>,
-    /// the block a library applet hands its caller for the screen capture,
-    /// and its size, kept for the next applet.
     pub capture_block: Option<(ObjectId, u32)>,
-    /// how the title laid out its last screen capture, as it sent it.
     #[serde(serialize_with = "crate::state::arrays::bytes")]
     pub capture_info: Vec<u8>,
-    /// the software keyboard, while a title waits on it.
     pub keyboard: Option<super::keyboard::Pending>,
 }
 
-/// the value the status word at the start of the shared font block takes once
-/// the system has finished loading it.
 const FONT_STATUS_LOADED: u32 = 2;
 
-/// where a dumped shared font is looked for, relative to the working
-/// directory and then to the user's data directory.
 const SHARED_FONT_PATHS: &[&str] = &[
     "sysdata/shared_font.bin",
     "shared_font.bin",
 ];
 
-/// maps the system's shared font, if the user has dumped it.
 fn shared_font(system: &mut System) -> Option<(u32, u32)> {
     if let Some(cached) = system.services.apt.shared_font {
         return Some(cached);
@@ -93,8 +69,6 @@ fn shared_font(system: &mut System) -> Option<(u32, u32)> {
 
     let data = match dump {
         Some(mut data) if data.len() > 0x84 && matches!(&data[0x80..0x84], b"CFNU" | b"CFNT") => {
-            // a dump taken from a console may have been captured before the
-            // system finished loading it, make sure it reads as loaded.
             data[0..4].copy_from_slice(&FONT_STATUS_LOADED.to_le_bytes());
             data
         }
@@ -103,9 +77,6 @@ fn shared_font(system: &mut System) -> Option<(u32, u32)> {
             return None;
         }
         None => {
-            // a title does not just use the font, it parses it, an empty block
-            // fails that parse and the title never gets going. it is built
-            // again for its address once there is one.
             log::info!("no shared font file found; using the generated stand-in");
             Vec::new()
         }
@@ -118,8 +89,6 @@ fn shared_font(system: &mut System) -> Option<(u32, u32)> {
         .memory
         .phys
         .allocate(crate::memory::MemoryRegion::Base, size)?;
-    // the font sits where the linear mapping puts its memory, among the
-    // system's, a title's own linear heap can reach far and never there
     let address = system.kernel.linear_base + (block.addr - zakuro_common::memory_map::FCRAM_PADDR);
     let data = if generated { crate::services::shared_font::build(address) } else { data };
 
@@ -140,7 +109,6 @@ fn shared_font(system: &mut System) -> Option<(u32, u32)> {
         .handles
         .create(&mut system.kernel.objects, object, "SharedFont");
 
-    // map it where the guest can see it, then copy the font in.
     system.memory.map(
         address,
         block.addr,
@@ -161,7 +129,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         log::info!("qa apt command {command:04X}");
     }
     match command {
-        // GetLockHandle(flags) -> result, applet attributes, power state, lock
         0x0001 => {
             let attributes = buffer.get(&mut system.memory, 1);
             let lock = match system.services.apt.lock {
@@ -185,14 +152,12 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.set(&mut system.memory, 0, Header::new(0x0001, 3, 2).0);
             buffer.set(&mut system.memory, 1, 0);
             buffer.set(&mut system.memory, 2, attributes);
-            buffer.set(&mut system.memory, 3, 0); // power button not pressed
+            buffer.set(&mut system.memory, 3, 0);
             buffer.set(&mut system.memory, 4, Descriptor::handles(1));
             buffer.set(&mut system.memory, 5, lock);
             true
         }
 
-        // initialize(app id, attributes) -> result + notification and
-        // parameter events.
         0x0002 => {
             let (_, notification) = system
                 .kernel
@@ -204,8 +169,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             system.services.apt.parameter_event = Some(parameter);
             system.services.apt.initialized = true;
 
-            // the application is started by being handed a Wakeup parameter,
-            // so queue it now and signal the event that says one is waiting.
             system.services.apt.parameter = Some(Parameter {
                 sender: 0,
                 destination: buffer.get(&mut system.memory, 1),
@@ -223,19 +186,14 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             true
         }
 
-        // enable / Finalize / GetAppletManInfo / IsRegistered and friends.
         0x0003 | 0x0004 => {
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // GetAppletManInfo -> active applet position, requested id, menu id,
-        // active id.
         0x0005 => {
             buffer.reply(&mut system.memory, 0x0005, &[0, 0, 0x101, 0x300]);
             true
         }
-        // GetAppletInfo -> title id (u64), media type, registered, loaded,
-        // attributes.
         0x0006 => {
             if !is_there(&system.services.apt, buffer.get(&mut system.memory, 1)) {
                 buffer.reply_error(&mut system.memory, command, APPLET_NOT_FOUND);
@@ -249,7 +207,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             );
             true
         }
-        // IsRegistered(app id)
         0x0009 => {
             let applet = buffer.get(&mut system.memory, 1);
             let registered = is_there(&system.services.apt, applet);
@@ -259,12 +216,10 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, 0x0009, &[registered as u32]);
             true
         }
-        // InquireNotification -> no pending notification.
         0x000B => {
             buffer.reply(&mut system.memory, 0x000B, &[0]);
             true
         }
-        // SendParameter(sender, destination, signal, size, handle, buffer)
         0x000C => {
             let destination = buffer.get(&mut system.memory, 2);
             let signal = buffer.get(&mut system.memory, 3);
@@ -275,8 +230,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 log::info!("qa apt 000C {sender:03X} -> {destination:03X} signal={signal:X} size={size:X}");
             }
             if system.services.apt.library_applet == Some(destination) && signal == SIGNAL_REQUEST {
-                // the applet answers with a block to capture the screens into,
-                // as big as the capture info that came with the request says.
                 let capture_size = data.get(..4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
                 let block = capture_block(system, capture_size);
                 send_parameter(
@@ -293,7 +246,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, 0x000C, &[]);
             true
         }
-        // ReceiveParameter / GlanceParameter
         0x000D | 0x000E => {
             let glance = command == 0x000E;
             let parameter = if glance {
@@ -310,7 +262,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                         buffer.static_buffer(&mut system.memory, tls, 0)
                     };
                     let size = (parameter.buffer.len() as u32).min(capacity);
-                    // the receiver gets its own handle to whatever came along.
                     let handle = parameter.object.map_or(0, |object| {
                         system.kernel.handles.create(&mut system.kernel.objects, object, "APT:parameter object")
                     });
@@ -328,20 +279,16 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                     }
                 }
                 None => {
-                    // 0xC8A0CFFC, "no parameter is waiting".
                     buffer.reply_error(&mut system.memory, command, 0xC8A0_CFFC);
                 }
             }
             true
         }
-        // CancelParameter -> succeeded
         0x000F => {
             system.services.apt.parameter = None;
             buffer.reply(&mut system.memory, 0x000F, &[1]);
             true
         }
-        // PreloadLibraryApplet / PrepareToStartLibraryApplet(applet id), the
-        // applet counts as there from now on.
         0x0016 | 0x0018 => {
             let applet = buffer.get(&mut system.memory, 1);
             if super::qa_trace("apt args", command) {
@@ -351,11 +298,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // StartLibraryApplet(applet id, size, handle, buffer). the keyboard
-        // stays open until the frontend answers for it, the Mii selector
-        // picks the console's Mii and any other applet closes as soon as it
-        // starts and hands back a blank result the size of what it was
-        // given, which is what Citra's applets do.
         0x001E => {
             let applet = buffer.get(&mut system.memory, 1);
             let size = buffer.get(&mut system.memory, 2);
@@ -395,20 +337,14 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // PrepareToStartApplication / StartApplication and the rest of the
-        // launching machinery, nothing to do while only one title runs.
         0x0015 | 0x0017 | 0x0019 | 0x001B => {
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // StartSystemApplet. there are none to launch, and a title told one
-        // started waits for good for it to hand control back
         0x001F => {
             buffer.reply_error(&mut system.memory, command, APPLET_NOT_SUPPORTED);
             true
         }
-        // CancelLibraryApplet(app exiting), the applet closes at once and
-        // says so the way one that finished does
         0x003B => {
             let apt = &mut system.services.apt;
             if apt.parameter.is_some() {
@@ -420,8 +356,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 buffer.reply_error(&mut system.memory, command, NO_APPLET);
                 return true;
             };
-            // the applet's result struct goes back with it, blank for one
-            // that never started
             let size = match applet {
                 super::keyboard::APPLET_ID => 0x400,
                 _ if super::mii_selector::APPLET_IDS.contains(&applet) => 0x84,
@@ -440,21 +374,16 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // ReplySleepQuery(app id, reply) / ReplySleepNotificationComplete(app
-        // id). nothing here ever puts the console to sleep, so there is no
-        // query to settle and the answer is just acknowledged.
         0x003E | 0x003F => {
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // SendCaptureBufferInfo(size, buffer)
         0x0040 => {
             let size = buffer.get(&mut system.memory, 1);
             system.services.apt.capture_info = read_static(system, buffer, 2, size);
             buffer.reply(&mut system.memory, 0x0040, &[]);
             true
         }
-        // ReceiveCaptureBufferInfo(size) -> the size given back and the info.
         0x0041 => {
             let (ptr, capacity) = {
                 let tls = system.kernel.current().map_or(0, |t| t.tls);
@@ -472,12 +401,10 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.set(&mut system.memory, 4, ptr);
             true
         }
-        // NotifyToWait
         0x0043 => {
             buffer.reply(&mut system.memory, 0x0043, &[]);
             true
         }
-        // GetSharedFont -> the address the font was mapped at, plus its block.
         0x0044 => {
             match shared_font(system) {
                 Some((address, handle)) => {
@@ -488,15 +415,11 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                     buffer.set(&mut system.memory, 4, handle);
                 }
                 None => {
-                    // this is what hardware-less emulation has to say, there is
-                    // no system font to hand over.
                     buffer.reply_error(&mut system.memory, 0x0044, 0xFFFF_FFFF);
                 }
             }
             true
         }
-        // GetWirelessRebootInfo(size), the host's address and passphrase a
-        // Download Play child connects with, into its static buffer
         0x0045 => {
             let info = system.config.wireless_reboot.unwrap_or([0; 16]);
             let size = (buffer.get(&mut system.memory, 1) as usize).min(info.len());
@@ -510,18 +433,14 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.set(&mut system.memory, 3, destination);
             true
         }
-        // ReceiveDeliverArg / SetWirelessRebootInfo and the rest of the
-        // hand-off machinery.
         0x0035 | 0x0046 | 0x0047 => {
             buffer.reply(&mut system.memory, command, &[0, 0]);
             true
         }
-        // AppletUtility -> result plus one output word.
         0x004B => {
             buffer.reply(&mut system.memory, 0x004B, &[0]);
             true
         }
-        // SetAppCpuTimeLimit / GetAppCpuTimeLimit
         0x004F => {
             system.services.apt.cpu_time_limit = buffer.get(&mut system.memory, 2);
             buffer.reply(&mut system.memory, 0x004F, &[]);
@@ -532,7 +451,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, 0x0050, &[limit]);
             true
         }
-        // SetScreenCapPostPermission / GetScreenCapPostPermission
         0x0055 => {
             buffer.reply(&mut system.memory, 0x0055, &[]);
             true
@@ -541,19 +459,16 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, 0x0056, &[1]);
             true
         }
-        // GetProgramId(process id), of the only process there is
         0x0058 => {
             let id = system.kernel.program_id;
             buffer.reply(&mut system.memory, command, &[id as u32, (id >> 32) as u32]);
             true
         }
-        // CheckNew3DSApp and CheckNew3DS
         0x0101 | 0x0102 => {
             let new3ds = system.config.new3ds as u32;
             buffer.reply(&mut system.memory, command, &[new3ds]);
             true
         }
-        // the platform the title runs on, 1 a 3DS, 2 a New 3DS
         0x0103 => {
             let platform = if system.config.new3ds { 2 } else { 1 };
             buffer.reply(&mut system.memory, command, &[platform]);
@@ -563,16 +478,9 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     }
 }
 
-/// whether an applet is running. system applets a title names count as
-/// there, so a title believes what it asked about exists. a library applet
-/// is there only while the title prepares or runs it: a title told any one
-/// is there cancels it and waits for it to close, Yo-kai Watch 2 as it
-/// starts, and one told its Mii selector is there never prepares it and
-/// waits for good for an answer to its request, Rhythm Paradise Megamix
 fn is_there(apt: &AptState, applet: u32) -> bool {
     match applet {
         ANY_LIBRARY_APPLET => apt.library_applet.is_some() || apt.keyboard.is_some(),
-        // the library applets' own ids, 0x2xx and 0x4xx
         _ if matches!(applet & 0xF00, 0x200 | 0x400) && applet & 0xFF != 0 => {
             apt.library_applet == Some(applet) || (applet == super::keyboard::APPLET_ID && apt.keyboard.is_some())
         }
@@ -580,7 +488,6 @@ fn is_there(apt: &AptState, applet: u32) -> bool {
     }
 }
 
-/// queues a parameter for the title and signals the event it waits on.
 pub(crate) fn send_parameter(system: &mut System, parameter: Parameter) {
     qa_parameter("send", &parameter);
     system.services.apt.parameter = Some(parameter);
@@ -590,7 +497,6 @@ pub(crate) fn send_parameter(system: &mut System, parameter: Parameter) {
     }
 }
 
-/// QA builds record only APT routing metadata, never parameter contents.
 fn qa_parameter(direction: &str, parameter: &Parameter) {
     if super::qa_trace(direction, 0) {
         log::info!("qa apt {direction}: {:08X} -> {:08X}, signal {:08X}, size {}",
@@ -598,8 +504,6 @@ fn qa_parameter(direction: &str, parameter: &Parameter) {
     }
 }
 
-/// the bytes a request carries in the static buffer whose descriptor sits at
-/// word index, at most size of them.
 fn read_static(system: &mut System, buffer: &CommandBuffer, index: u32, size: u32) -> Vec<u8> {
     let descriptor = buffer.get(&mut system.memory, index);
     let pointer = buffer.get(&mut system.memory, index + 1);
@@ -611,8 +515,6 @@ fn read_static(system: &mut System, buffer: &CommandBuffer, index: u32, size: u3
     data
 }
 
-/// a block of at least size bytes for a library applet to hand over for the
-/// screen capture, made once and reused while it is big enough.
 fn capture_block(system: &mut System, size: u32) -> Option<ObjectId> {
     if let Some((object, capacity)) = system.services.apt.capture_block {
         if capacity >= size {
@@ -628,8 +530,6 @@ fn capture_block(system: &mut System, size: u32) -> Option<ObjectId> {
         paddr: block.addr,
         mapped_at: None,
     }));
-    // APT holds on to it, a title closing every handle it was given must not
-    // take it away from the next applet.
     system.kernel.objects.add_ref(object);
     system.services.apt.capture_block = Some((object, size));
     Some(object)
@@ -652,8 +552,6 @@ mod tests {
         buffer.get(&mut system.memory, 1)
     }
 
-    /// no system applet can be launched here, a title told one started
-    /// waits for good for it to hand control back.
     #[test]
     fn a_system_applet_does_not_start() {
         let (mut system, buffer) = system_with_thread();
@@ -661,8 +559,6 @@ mod tests {
         assert_eq!(call(&mut system, &buffer, 0x001F, &[0x114, 0]), not_there.0);
     }
 
-    /// a title cancelling the library applet it prepared waits for it to
-    /// close, and it is gone afterwards.
     #[test]
     fn a_cancelled_library_applet_closes() {
         let (mut system, buffer) = system_with_thread();
@@ -683,7 +579,6 @@ mod tests {
         assert_eq!(result.len(), 0x84, "a whole result comes back");
     }
 
-    /// there is nothing to tell about an applet that is not there.
     #[test]
     fn applet_info_is_only_for_applets_that_are_there() {
         let (mut system, buffer) = system_with_thread();

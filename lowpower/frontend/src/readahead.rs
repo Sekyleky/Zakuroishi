@@ -1,23 +1,15 @@
-//! reading the ROM blocks earlier runs read ahead of the title, at idle
-//! priority, so that it finds them in memory rather than waiting on the card.
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-/// how many ROM blocks are read ahead, 128 MiB, what memory holds beside
-/// the title on a 1 GiB handheld.
 const READ_AHEAD_BLOCKS: usize = 2048;
 
-/// reads the blocks of the ROM image, first read first, at idle priority,
-/// leaving them in the system's cache.
 fn read_ahead(path: &str, blocks: Vec<u32>) {
     let Ok(file) = std::fs::File::open(path) else { return };
     std::thread::spawn(move || {
         use std::os::unix::fs::FileExt;
-        // SAFETY: plain calls that lower this thread's own priorities
         unsafe {
             libc::nice(19);
             libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
@@ -33,18 +25,14 @@ fn read_ahead(path: &str, blocks: Vec<u32>) {
     });
 }
 
-/// the blocks earlier runs read, kept in the data directory.
 pub struct ReadAhead {
     path: PathBuf,
     earlier: Vec<u32>,
-    /// what the file on the card holds.
     saved: Arc<Mutex<Vec<u8>>>,
     writing: Option<JoinHandle<()>>,
 }
 
 impl ReadAhead {
-    /// starts reading ahead what earlier runs of this ROM read, when read is
-    /// set, and keeps noting what this run reads either way.
     pub fn start(rom: &str, data: &Path, read: bool) -> ReadAhead {
         let path = data.join("rom-blocks");
         let saved = std::fs::read(&path).unwrap_or_default();
@@ -57,11 +45,7 @@ impl ReadAhead {
         ReadAhead { path, earlier, saved: Arc::new(Mutex::new(saved)), writing: None }
     }
 
-    /// saves the blocks this run read first, then the earlier ones it did not.
-    /// only when that changed, and on a thread of its own: the sync it ends
-    /// with would hold the game up.
     pub fn save(&mut self) {
-        // one still going out is caught up with the next time
         if self.writing.as_ref().is_some_and(|writing| !writing.is_finished()) {
             return;
         }
@@ -81,7 +65,6 @@ impl ReadAhead {
         }));
     }
 
-    /// saves once more and waits for it, for the end of the run.
     pub fn finish(mut self) {
         self.wait();
         self.save();
@@ -106,7 +89,6 @@ mod tests {
         let path = data.join("rom-blocks");
         std::fs::write(&path, 7u32.to_le_bytes()).unwrap();
         let mut list = ReadAhead::start("/nonexistent", &data, false);
-        // the card's copy is what would be written, so nothing is
         std::fs::remove_file(&path).unwrap();
         list.save();
         list.wait();

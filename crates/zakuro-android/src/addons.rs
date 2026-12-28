@@ -1,19 +1,14 @@
-//! A game's updates, DLC and Download Play child, imported into its addons folder, paired the
-//! way the desktop pairs files beside a game (zakuro/src/library.rs addons_beside).
 use std::path::{Path, PathBuf};
 use zakuro_fs::TitleKind;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Addons {
-    /// the newest update for the game.
     pub update: Option<PathBuf>,
     pub dlc: Vec<PathBuf>,
     pub dlp_child: Option<PathBuf>,
-    /// files that are not used, and why, for one message at game start.
     pub problems: Vec<String>,
 }
 
-/// the .cia files in dir that belong to the game program_id.
 pub fn find(dir: &Path, program_id: u64) -> Addons {
     let mut found = Addons::default();
     let Ok(entries) = std::fs::read_dir(dir) else { return found };

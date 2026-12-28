@@ -1,20 +1,3 @@
-//! clips: a saved state and every input since, played back as the same
-//! frames. a file is a line anything can read, "ZKCLIP 1 " and the length
-//! in 1/60 s as ten digits, zeros until the recording ends, then what the
-//! emulation depends on, the save data and the state, each with its length
-//! and its hash, then a record for each thing that came from outside and
-//! the hashes a playback checks itself against. records go out as they
-//! happen, so a file cut off plays up to the last whole one.
-//!
-//! what comes from outside is the input, the blowing and what was typed on
-//! the software keyboard. the console's clock is the state's and goes by the
-//! emulated ticks. whatever cannot be repeated, a room, the host's
-//! microphone, a camera, an amiibo or a change of refresh rate, is not
-//! recorded: a recording does not start with one and ends before one.
-//!
-//! a clip plays on a copy of the save data it brought along, in a folder of
-//! its own that goes away with it, and the console from before comes back.
-
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -34,25 +17,17 @@ use crate::services::hid::{InputState, MotionSample};
 use crate::services::{self, nfc::NfcState};
 use crate::{FrameOutcome, System};
 
-/// what a file starts with, the digits of its length and a new line after.
 const START: &str = "ZKCLIP 1 ";
 const LINE: usize = START.len() + 11;
-/// the frames between two hashes a playback compares, about 5 s.
 const CHECK_EVERY: u32 = 300;
-/// the longest clip, an hour of a game at 120 frames a second.
 const MOST_FRAMES: u32 = 120 * 60 * 60;
-/// the most a file, the settings and the save data in it take.
 const MOST_FILE: u64 = 512 << 20;
-/// the game's own view of its 3D, which rewind starts from.
 pub(crate) const OWN_VIEW: View = (1.0, 1.0);
 const MOST_HEAD: usize = 4 << 20;
 const MOST_SAVES: usize = 64 << 20;
-/// the most of a title's own data a hash covers.
 const MOST_HASHED: u32 = 4 << 20;
-/// how loud a breath on the microphone is.
 pub const BREATH: f32 = 0.8;
 
-/// the settings a playback borrows from the recording.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Settings {
     region: u8,
@@ -87,64 +62,43 @@ impl Settings {
     }
 }
 
-/// what the emulation depends on besides the state and the inputs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Head {
-    /// the version of the state's format.
     version: String,
     program_id: u64,
-    /// the game's build, its update's and its DLC's.
     build: Vec<u64>,
-    /// the frontend's name for the game mods in use.
     mods: String,
     new3ds: bool,
     native: bool,
     refresh_rate: u32,
     settings: Settings,
-    /// the cheats that were on, by name and lines, and whether each is an
-    /// enhancement.
     cheats: Vec<(String, Vec<String>, bool)>,
-    /// the folder of the save data the state's open files are in.
     user_dir: String,
     noise: u32,
 }
 
-/// something from outside at a frame, or a mark of the recording's.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Record {
-    /// apart from the input, whose saved form leaves the sensors out.
     Input(InputState, Option<MotionSample>),
     Blow(bool),
     Keyboard(String, u32),
-    /// the console's hash once as many frames ran.
     Check(u64),
-    /// the same where the last moments had a point to go back to, at which
-    /// the loops watched started over.
     Point(u64),
-    /// the recording ended here, as it should.
     End,
-    /// the view of the 3D from here on. every clip notes one at its first
-    /// frame, one without any plays with what is set.
     View(f32, f32),
 }
 
-/// the files and folders of the save data, folders without bytes, a folder
-/// before what is in it.
 pub(crate) type Saves = Vec<(String, Option<Vec<u8>>)>;
 
-/// a clip read from a file.
 pub struct Clip {
     head: Head,
     saves: Saves,
     state: Vec<u8>,
     records: Vec<(u32, Record)>,
     frames: u32,
-    /// it ends where its recording did, rather than being cut off.
     pub complete: bool,
 }
 
-/// the hash of a part of a clip and of the console's memory, which is only
-/// to tell apart what differs by accident.
 fn hash(bytes: &[u8], seed: u64) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut hash = seed ^ (bytes.len() as u64).wrapping_mul(K);
@@ -158,17 +112,12 @@ fn hash(bytes: &[u8], seed: u64) -> u64 {
     hash ^ hash >> 32
 }
 
-/// what a clip checks itself against, the registers of every thread, the
-/// page each has its stack in and the title's own data. what the host's GPU
-/// drew and the sound decoder wrote is on the linear heap, which is left
-/// out: the first gets to memory whenever something asks for it.
 fn console_hash(system: &System) -> u64 {
     let mut sum = 0;
     hashed(system, |part| sum = hash(part, sum));
     sum
 }
 
-/// what console_hash covers, part after part, the registers and then pages.
 fn hashed(system: &System, mut part: impl FnMut(&[u8])) {
     part(&postcard::to_allocvec(&(&system.cpu, &system.kernel.threads)).unwrap_or_default());
     let mut page = |addr: u32| {
@@ -190,23 +139,19 @@ fn hashed(system: &System, mut part: impl FnMut(&[u8])) {
     }
 }
 
-/// a copy of what console_hash covers, for another thread to hash.
 #[derive(Default)]
 pub(crate) struct Hashed {
     bytes: Vec<u8>,
-    /// how long the registers at the start are.
     registers: usize,
 }
 
 impl Hashed {
-    /// what console_hash would give of the console the copy is of.
     pub(crate) fn hash(&self) -> u64 {
         let (registers, pages) = self.bytes.split_at(self.registers);
         pages.chunks(0x1000).fold(hash(registers, 0), |sum, page| hash(page, sum))
     }
 }
 
-/// the save data in a folder.
 pub(crate) fn read_saves(folder: &Path) -> Result<Saves, String> {
     let mut saves = Saves::new();
     let mut size = 0;
@@ -214,7 +159,6 @@ pub(crate) fn read_saves(folder: &Path) -> Result<Saves, String> {
     while let Some(inside) = folders.pop() {
         let Ok(entries) = std::fs::read_dir(folder.join(&inside)) else {
             if inside.is_empty() {
-                // a game that never saved
                 break;
             }
             return Err("the save data could not be read".into());
@@ -240,12 +184,8 @@ pub(crate) fn read_saves(folder: &Path) -> Result<Saves, String> {
     Ok(saves)
 }
 
-/// the most save data a kept spot is taken with, the game being left while it
-/// is hashed.
 const MOST_KEPT_SAVES: u64 = 512 << 20;
 
-/// a hash of the save data in a folder, names and bytes and no times. a file at
-/// a time. more than most bytes of it are turned down before any is read.
 fn hash_saves(folder: &Path, most: u64) -> Result<String, String> {
     let failed = |error: std::io::Error| format!("the save data could not be read, {error}");
     let mut entries = Vec::new();
@@ -253,7 +193,6 @@ fn hash_saves(folder: &Path, most: u64) -> Result<String, String> {
     let mut folders = vec![String::new()];
     while let Some(inside) = folders.pop() {
         let listed = match std::fs::read_dir(folder.join(&inside)) {
-            // a game that never saved
             Err(error) if inside.is_empty() && error.kind() == std::io::ErrorKind::NotFound => break,
             listed => listed.map_err(failed)?,
         };
@@ -301,7 +240,6 @@ fn hex(sha: Sha1) -> String {
     sha.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// puts save data into a new folder, one left there gone first.
 fn write_saves(folder: &Path, saves: &Saves) -> Result<(), String> {
     let failed = |error: std::io::Error| format!("its save data could not be put aside, {error}");
     match std::fs::remove_dir_all(folder) {
@@ -310,7 +248,6 @@ fn write_saves(folder: &Path, saves: &Saves) -> Result<(), String> {
     }
     std::fs::create_dir_all(folder).map_err(failed)?;
     for (name, bytes) in saves {
-        // plain names only, nothing that steps out of the folder
         let plain = name.split('/').all(|part| !matches!(part, "" | "." | "..") && !part.contains(['\\', ':', '\0']));
         if !plain {
             return Err("it has a file outside the save data".into());
@@ -325,7 +262,6 @@ fn write_saves(folder: &Path, saves: &Saves) -> Result<(), String> {
     Ok(())
 }
 
-/// a part of a file, its length and its hash before it.
 fn put_block(out: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
     out.write_all(&(bytes.len() as u64).to_le_bytes())?;
     out.write_all(&hash(bytes, 0).to_le_bytes())?;
@@ -340,7 +276,6 @@ fn put_record(out: &mut impl Write, frame: u32, record: &Record) -> std::io::Res
     out.write_all(&[hash(&bytes, 0) as u8])
 }
 
-/// takes bytes off the front, none when there are not as many.
 fn take<'a>(from: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
     let (taken, rest) = from.split_at_checked(length)?;
     *from = rest;
@@ -363,7 +298,6 @@ fn take_record(from: &mut &[u8]) -> Option<(u32, Record)> {
     postcard::from_bytes(bytes).ok()
 }
 
-/// what postcard wrote, in LZ4, of most bytes at most.
 fn unpack<T: for<'a> Deserialize<'a>>(packed: &[u8], most: usize) -> Option<T> {
     if u32::from_le_bytes(*packed.first_chunk()?) as usize > most {
         return None;
@@ -376,7 +310,6 @@ fn pack(value: &impl Serialize) -> Result<Vec<u8>, String> {
     Ok(lz4_flex::compress_prepend_size(&bytes))
 }
 
-/// an input a frontend could have given.
 fn sane(input: &InputState, motion: &Option<MotionSample>) -> bool {
     let motion = motion.unwrap_or_default();
     [input.circle_x, input.circle_y, input.c_stick_x, input.c_stick_y]
@@ -389,7 +322,6 @@ fn sane(input: &InputState, motion: &Option<MotionSample>) -> bool {
 }
 
 impl Clip {
-    /// as recorded before clips noted their view.
     #[cfg(test)]
     pub(crate) fn forget_views(&mut self) {
         self.records.retain(|(_, record)| !matches!(record, Record::View(..)));
@@ -439,13 +371,11 @@ impl Clip {
         Ok(Clip { head, saves, state, records, frames, complete })
     }
 
-    /// how long it is, in 1/60 s.
     pub fn length(&self) -> u32 {
         sixtieths(self.frames, self.head.refresh_rate)
     }
 }
 
-/// the last moments, all but their memory, see crate::rewind.
 pub(crate) struct Moment {
     pub head: Head,
     pub saves: Saves,
@@ -455,8 +385,6 @@ pub(crate) struct Moment {
 }
 
 impl Moment {
-    /// writes the clip under another name first, so that one cut off is not
-    /// taken for a clip.
     pub fn write(self, path: &Path, memories: [Vec<u8>; 4]) -> Result<(), String> {
         let state = crate::state::state_file(self.head.program_id, &self.console, [&memories[0], &memories[1], &memories[2], &memories[3]]);
         drop(memories);
@@ -478,7 +406,6 @@ fn sixtieths(frames: u32, refresh_rate: u32) -> u32 {
     (frames as u64 * 60 / refresh_rate as u64) as u32
 }
 
-/// a clip's file as it is written.
 struct Writer {
     out: BufWriter<File>,
     path: PathBuf,
@@ -506,13 +433,11 @@ impl Writer {
         Ok(Writer { out, path: path.to_owned(), refresh_rate: head.refresh_rate, done: false })
     }
 
-    /// written through at once, the run may end in a crash.
     fn record(&mut self, frame: u32, record: &Record) -> std::io::Result<()> {
         put_record(&mut self.out, frame, record)?;
         self.out.flush()
     }
 
-    /// ends the file at a frame. one with no frames goes away.
     fn finish(&mut self, frame: u32) -> Result<(), String> {
         if std::mem::replace(&mut self.done, true) {
             return Ok(());
@@ -531,7 +456,6 @@ impl Writer {
     }
 }
 
-/// what the game's microphone hears in a clip, silence and the breath.
 struct Breath {
     noise: Noise,
     blowing: Arc<AtomicBool>,
@@ -548,7 +472,6 @@ impl Microphone for Breath {
     }
 }
 
-/// the host's things, which a clip runs without.
 #[derive(Default)]
 struct Host {
     camera: Option<Box<dyn Camera>>,
@@ -567,12 +490,10 @@ pub(crate) struct Recorder {
     view: Option<View>,
     blowing: Arc<AtomicBool>,
     host: Host,
-    /// why it recorded nothing more.
     ended: Option<String>,
 }
 
 impl Drop for Recorder {
-    /// a game that ends, however it does, has its clip whole.
     fn drop(&mut self) {
         if let Err(error) = self.writer.finish(self.frame) {
             log::warn!("clip: {error}");
@@ -587,9 +508,7 @@ pub(crate) struct Player {
     input: InputState,
     blowing: Arc<AtomicBool>,
     ended: Option<String>,
-    /// the console from before, and what a state leaves out of it.
     before: Vec<u8>,
-    /// whether the player's game was saving then.
     saving: bool,
     host: Host,
     nfc: NfcState,
@@ -598,7 +517,6 @@ pub(crate) struct Player {
     cheats: Vec<Cheat>,
     refresh_rate: u32,
     user_dir: PathBuf,
-    /// the copy of the save data the clip plays on.
     folder: PathBuf,
 }
 
@@ -617,8 +535,6 @@ impl System {
         matches!(self.clip.as_deref(), Some(Session::Playing(_)))
     }
 
-    /// where the player is: the console, and while a clip plays, the one from
-    /// before it, which is what the player comes back to.
     pub fn resume_state(&mut self) -> Result<Vec<u8>, String> {
         match self.clip.as_deref() {
             Some(Session::Playing(player)) => Ok(player.before.clone()),
@@ -626,8 +542,6 @@ impl System {
         }
     }
 
-    /// what a kept spot is tied to besides the save data, what play_clip
-    /// compares of a clip.
     pub fn resume_identity(&self, mods: &str) -> String {
         let is = (crate::state::VERSION, self.kernel.program_id, self.clip_build(), mods, self.config.new3ds, self.recompiled.is_some(), self.guest_refresh_rate);
         let mut sha = Sha1::new();
@@ -635,7 +549,6 @@ impl System {
         hex(sha)
     }
 
-    /// a hash of the player's save data, which a playing clip has put aside.
     pub fn save_hash(&self) -> Result<String, String> {
         let folder = match self.clip.as_deref() {
             Some(Session::Playing(player)) => &player.user_dir,
@@ -644,8 +557,6 @@ impl System {
         hash_saves(folder, MOST_KEPT_SAVES)
     }
 
-    /// whether the console resume_state gives was saving: the player's, not a
-    /// playing clip's.
     pub fn resume_saving(&mut self) -> bool {
         match self.clip.as_deref() {
             Some(Session::Playing(player)) => player.saving,
@@ -653,8 +564,6 @@ impl System {
         }
     }
 
-    /// why the clip being recorded or played went as far as it goes, once it
-    /// did. stop_clip is due then.
     pub fn clip_ended(&self) -> Option<&str> {
         match self.clip.as_deref()? {
             Session::Recording(recorder) => recorder.ended.as_deref(),
@@ -662,7 +571,6 @@ impl System {
         }
     }
 
-    /// what the title is, besides its id.
     fn clip_build(&self) -> Vec<u64> {
         let (images, layers) = crate::state::images(self);
         let product = services::fs::product_info(self).unwrap_or_default();
@@ -685,20 +593,16 @@ impl System {
         }
     }
 
-    /// the folder a clip has its copy of the save data in while it plays.
     fn clip_saves(&self) -> PathBuf {
         self.services.fs.user_dir.with_file_name("clip-saves")
     }
 
-    /// drops the copy a playback left when its run was killed, for a game
-    /// that just started.
     pub fn forget_clip_saves(&self) {
         if !self.plays_clip() {
             let _ = std::fs::remove_dir_all(self.clip_saves());
         }
     }
 
-    /// what keeps the next frame from being repeated.
     fn not_repeatable(&self, host: &Host) -> Option<&'static str> {
         if self.room.is_some() {
             Some("local wireless with a room cannot be recorded")
@@ -713,8 +617,6 @@ impl System {
         }
     }
 
-    /// whether the next frame ends what the last moments can have: a breath
-    /// on the frontend's microphone too, whose noise is its own.
     pub(crate) fn moment_ends(&self) -> bool {
         let microphone = self.microphone.as_ref().filter(|_| self.services.mic.is_sampling());
         microphone.is_some_and(|microphone| microphone.hears_room() || microphone.blowing())
@@ -722,7 +624,6 @@ impl System {
             || self.services.nfc.has_amiibo()
     }
 
-    /// copies what console_hash covers over what the copy held.
     pub(crate) fn copy_hashed(&self, into: &mut Hashed) {
         into.bytes.clear();
         into.registers = 0;
@@ -734,8 +635,6 @@ impl System {
         });
     }
 
-    /// starts recording a clip into a file. mods is the frontend's name for
-    /// the game mods in use.
     pub fn record_clip(&mut self, path: &Path, mods: &str) -> Result<(), String> {
         if self.clip.is_some() {
             return Err("a clip is being recorded or played".into());
@@ -758,8 +657,6 @@ impl System {
         let blowing = Arc::new(AtomicBool::new(false));
         self.microphone = Some(Box::new(Breath { noise, blowing: blowing.clone() }));
         let mut recorder = Recorder { writer, frame: 0, last: None, view: None, blowing, host, ended: None };
-        // the game goes on from the state as a playback will, without what a
-        // state leaves out, the sound decoder's overlap and the loops watched
         let result = self.read_state(&state, None);
         if result.is_ok() {
             recorder.write(&Record::Check(console_hash(self)));
@@ -772,7 +669,6 @@ impl System {
         Ok(())
     }
 
-    /// plays a clip in place of the game, until stop_clip.
     pub fn play_clip(&mut self, clip: Clip, mods: &str) -> Result<(), String> {
         let Clip { head, saves, state, records, frames, .. } = clip;
         if self.clip.is_some() {
@@ -837,7 +733,6 @@ impl System {
             folder: folder.clone(),
         };
         head.settings.put(self);
-        // what is set, until the clip notes its own
         self.gpu.set_view(None);
         self.cheats = head
             .cheats
@@ -860,9 +755,6 @@ impl System {
         Ok(())
     }
 
-    /// ends the recording, giving its file, or the playback, after which the
-    /// console is as it was before. an error of a playback's leaves no
-    /// console to go on with.
     pub fn stop_clip(&mut self) -> Result<Option<PathBuf>, String> {
         let Some(clip) = self.clip.take() else { return Ok(None) };
         self.gpu.set_view(None);
@@ -877,10 +769,9 @@ impl System {
                 std::mem::replace(&mut player.settings, Settings::of(self)).put(self);
                 self.cheats = std::mem::take(&mut player.cheats);
                 self.guest_refresh_rate = player.refresh_rate;
-                // before the state, whose files are in it
                 self.services.fs.user_dir = std::mem::take(&mut player.user_dir);
                 if let Err(error) = self.read_state(&player.before, None) {
-                    // half of the clip's console must not run on the real saves
+                    // must never run on the real saves
                     self.broke = true;
                     return Err(error);
                 }
@@ -899,8 +790,6 @@ impl System {
         services::mic::sampling(self);
     }
 
-    /// advance_frame while a clip is recorded or played, which gives a
-    /// playback its own input.
     pub(crate) fn advance_clip(&mut self, input: InputState) -> (FrameOutcome, u64) {
         let Some(mut clip) = self.clip.take() else { return (FrameOutcome::Completed, 0) };
         let input = match &mut *clip {
@@ -918,8 +807,6 @@ impl System {
         (outcome, self.cpu.cycles.saturating_sub(start))
     }
 
-    /// whether the player's answer to the software keyboard goes to the
-    /// game, noted down for the clip being recorded.
     pub(crate) fn clip_takes_answer(&mut self, text: &str, button: usize) -> bool {
         match self.clip.as_deref_mut() {
             Some(Session::Playing(_)) => return false,
@@ -977,7 +864,6 @@ impl Recorder {
 }
 
 impl Player {
-    /// compares the hashes the recording had here.
     fn check(&mut self, system: &mut System) {
         let frame = self.frame;
         while let Some((_, record)) = self.records.next_if(|(at, record)| *at == frame && matches!(record, Record::Check(_) | Record::Point(_))) {
@@ -1031,37 +917,32 @@ pub(crate) mod tests {
 
     const WORK: u32 = 0x0010_0800;
 
-    /// a game that mixes the buttons held into a number, saves it and sleeps
-    /// 5 ms, over and over. r4 is where HID puts the buttons, r5 the command
-    /// buffer, r6 the number and r7 the save file.
     const GAME: [u32; 23] = [
-        0xE594_101C, // ldr r1, [r4, #0x1C]
-        0xE596_2000, // ldr r2, [r6]
-        0xE082_2001, // add r2, r2, r1
-        0xE022_23E2, // eor r2, r2, r2, ror #7
-        0xE282_2001, // add r2, r2, #1
-        0xE586_2000, // str r2, [r6]
-        0xE596_0010, // ldr r0, [r6, #0x10], the header
-        0xE585_0000, // str r0, [r5]
-        0xE3A0_0000, // mov r0, #0
-        0xE585_0004, // str r0, [r5, #4], the offset
-        0xE585_0008, // str r0, [r5, #8]
-        0xE3A0_1004, // mov r1, #4
-        0xE585_100C, // str r1, [r5, #0xC], the size
-        0xE585_0010, // str r0, [r5, #0x10], the flags
-        0xE596_1014, // ldr r1, [r6, #0x14], the buffer's descriptor
-        0xE585_1014, // str r1, [r5, #0x14]
-        0xE585_6018, // str r6, [r5, #0x18]
-        0xE1A0_0007, // mov r0, r7
-        0xEF00_0032, // svc 0x32, the request
-        0xE1A0_0008, // mov r0, r8
-        0xE3A0_1000, // mov r1, #0
-        0xEF00_000A, // svc 0x0A, sleeping for r8 nanoseconds
-        0xEAFF_FFE8, // b 0x00100000
+        0xE594_101C,
+        0xE596_2000,
+        0xE082_2001,
+        0xE022_23E2,
+        0xE282_2001,
+        0xE586_2000,
+        0xE596_0010,
+        0xE585_0000,
+        0xE3A0_0000,
+        0xE585_0004,
+        0xE585_0008,
+        0xE3A0_1004,
+        0xE585_100C,
+        0xE585_0010,
+        0xE596_1014,
+        0xE585_1014,
+        0xE585_6018,
+        0xE1A0_0007,
+        0xEF00_0032,
+        0xE1A0_0008,
+        0xE3A0_1000,
+        0xEF00_000A,
+        0xEAFF_FFE8,
     ];
 
-    /// the game above running with its save open, and the folder all of its
-    /// data is in.
     pub(crate) fn game(name: &str) -> (System, PathBuf) {
         let data = std::env::temp_dir().join(format!("zakuro-clip-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
@@ -1087,7 +968,6 @@ pub(crate) mod tests {
         (system, data)
     }
 
-    /// an input that changes every few frames, sensors and all.
     pub(crate) fn input(frame: u32) -> InputState {
         let turn = (frame / 3).wrapping_mul(0x9E37_79B9);
         InputState {
@@ -1099,7 +979,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// all of the guest's memory and registers.
     pub(crate) fn everything(system: &System) -> u64 {
         let phys = &system.memory.phys;
         let registers = postcard::to_allocvec(&(&system.cpu, &system.kernel, system.frames)).unwrap();
@@ -1114,7 +993,6 @@ pub(crate) mod tests {
         hashes
     }
 
-    /// runs frames, giving everything's hash each hundred.
     fn run(system: &mut System, frames: u32, input: impl Fn(u32) -> InputState) -> Vec<u64> {
         let mut hashes = Vec::new();
         for frame in 0..frames {
@@ -1126,8 +1004,6 @@ pub(crate) mod tests {
         hashes
     }
 
-    /// a clip plays back the same frames, twice, whatever the player presses
-    /// meanwhile, and the game goes on where it was.
     #[test]
     fn a_clip_plays_the_same_frames_again() {
         let (mut system, data) = game("again");
@@ -1155,8 +1031,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// a kept spot is tied to the save data's names and bytes, the player's
-    /// own while a clip plays, and to what the game runs as.
     #[test]
     fn a_save_hash_follows_the_bytes_and_nothing_else() {
         let (mut system, data) = game("hash");
@@ -1205,8 +1079,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// a clip started while the game saves leaves the player's console saving,
-    /// whatever the clip's writes do after.
     #[test]
     fn a_clip_remembers_that_the_game_was_saving() {
         let (mut system, data) = game("midsave");
@@ -1220,7 +1092,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// save data past the limit is turned down by its size alone.
     #[test]
     fn too_much_save_data_is_not_hashed() {
         let data = std::env::temp_dir().join(format!("zakuro-clip-much-{}", std::process::id()));
@@ -1232,8 +1103,6 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
-    /// whatever the game writes, makes and deletes while a clip plays, the
-    /// save data keeps every byte, and the game saves there again after.
     #[test]
     fn a_playback_leaves_the_save_data_alone() {
         use crate::kernel::ipc::{CommandBuffer, Header};
@@ -1256,7 +1125,6 @@ pub(crate) mod tests {
         run(&mut system, 30, input);
         assert_ne!(sorted(&folder), copy, "the game saved, on the copy");
         assert_eq!(sorted(&user), real);
-        // deletes its extra data and formats its save
         let buffer = CommandBuffer::new(system.kernel.threads[0].tls);
         system.kernel.current_thread = Some(0);
         for words in [[Header::new(0x0835, 2, 0).0, 1, 0x1234], [Header::new(0x080F, 6, 0).0, 1, 1]] {
@@ -1268,14 +1136,12 @@ pub(crate) mod tests {
         }
         assert!(sorted(&folder).iter().all(|(name, _)| !name.starts_with("extdata/") && !name.ends_with("main")));
         assert_eq!(sorted(&user), real);
-        // where the player is stays what it was before the clip
         assert!(system.save_state().is_err());
         let kept = system.resume_state().unwrap();
         system.stop_clip().unwrap();
         assert!(kept == system.resume_state().unwrap());
         assert_eq!(sorted(&user), real);
         assert!(!folder.exists());
-        // one a killed run left goes at the next start, a playing clip's stays
         std::fs::create_dir_all(folder.join("sdmc")).unwrap();
         system.forget_clip_saves();
         assert!(!folder.exists());
@@ -1289,7 +1155,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// a playback that is not the recording says so.
     #[test]
     fn a_playback_out_of_step_ends() {
         let (mut system, data) = game("step");
@@ -1306,15 +1171,12 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// a file cut off anywhere plays up to its last whole record, and one
-    /// damaged anywhere is turned down or ends there, without a panic.
     #[test]
     fn a_clip_cut_off_plays_and_a_damaged_one_does_not() {
         let (mut system, data) = game("cut");
         let path = data.join("a.clip");
         system.record_clip(&path, "mods").unwrap();
         run(&mut system, 40, input);
-        // as a crash leaves it, the length not known
         let cut = std::fs::read(&path).unwrap();
         assert!(cut.starts_with(b"ZKCLIP 1 0000000000\n"));
         let clip = Clip::parse(&cut).unwrap();
@@ -1338,7 +1200,6 @@ pub(crate) mod tests {
                 assert!(at >= START.len() + 11 && clip.length() <= 40);
             }
         }
-        // sizes far past the file and the memory there is
         let mut huge = cut.clone();
         huge[LINE..LINE + 8].fill(0xFF);
         assert!(Clip::parse(&huge).is_err());
@@ -1348,9 +1209,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// a clip of another game, build or setting is turned down with a
-    /// reason, and so is one whose files are not in the save data, the game
-    /// as it was either way.
     #[test]
     fn a_clip_that_does_not_fit_is_turned_down() {
         let (mut system, data) = game("fit");
@@ -1378,9 +1236,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// what cannot be repeated keeps a recording from starting or ends it,
-    /// the breath and the keyboard are in it, and a game that goes away
-    /// leaves its clip whole.
     #[test]
     fn a_recording_ends_at_what_cannot_be_repeated() {
         struct Mic(Arc<AtomicBool>, bool);
@@ -1405,7 +1260,6 @@ pub(crate) mod tests {
         system.set_guest_refresh_rate(120);
         run(&mut system, 10, input);
         assert!(system.clip_ended().unwrap().contains("frame rate"));
-        // dropped, not stopped
         drop(system);
         let clip = Clip::open(&path).unwrap();
         assert!(clip.complete && clip.length() == 20);

@@ -1,10 +1,7 @@
-//! physical memory and the FCRAM page allocator.
-
 use serde::{Deserialize, Serialize};
 
 use zakuro_common::memory_map::*;
 
-/// which of the kernel's three FCRAM regions an allocation comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemoryRegion {
     Application,
@@ -12,18 +9,15 @@ pub enum MemoryRegion {
     Base,
 }
 
-/// a contiguous run of physical pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicalBlock {
     pub addr: u32,
     pub size: u32,
 }
 
-/// one of the console's memories, in the shared file when there is one.
 pub struct Store {
     ptr: *mut u8,
     len: usize,
-    /// where it starts in the file, none for memory of its own.
     offset: Option<u64>,
 }
 
@@ -31,21 +25,17 @@ impl std::ops::Deref for Store {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        // SAFETY: ptr and len came from one allocation or mapping that lives
-        // as long as the PhysicalMemory owning this
+        // SAFETY: ptr and len came from one allocation or mapping that lives as long as the PhysicalMemory owning this
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 }
 
 impl std::ops::DerefMut for Store {
     fn deref_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as above, and &mut self is the only way in
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }
 
-/// the memories in one shared memory file, so a page can be mapped at more
-/// than one place, the way the console's memory map has it, for fastmem.
 struct Shared {
     fd: i32,
     base: *mut u8,
@@ -55,7 +45,6 @@ struct Shared {
 impl Shared {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn new(len: usize) -> Option<Shared> {
-        // SAFETY: plain system calls, every result checked
         unsafe {
             let fd = libc::memfd_create(c"zakuro-physical".as_ptr(), libc::MFD_CLOEXEC);
             if fd < 0 {
@@ -83,7 +72,6 @@ impl Shared {
 impl Drop for Shared {
     fn drop(&mut self) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        // SAFETY: the mapping and descriptor Shared::new made
         unsafe {
             libc::munmap(self.base as *mut libc::c_void, self.len);
             libc::close(self.fd);
@@ -91,33 +79,22 @@ impl Drop for Shared {
     }
 }
 
-/// backing store for every physical memory the CPU can reach.
 pub struct PhysicalMemory {
     pub fcram: Store,
     pub vram: Store,
     pub dsp_ram: Store,
-    /// AXI WRAM.
     pub axi_wram: Store,
     shared: Option<Shared>,
-    /// the memories that are not in the shared file.
     _own: Vec<Box<[u8]>>,
 
-    /// one bit per FCRAM page, set when allocated.
     allocated: Vec<bool>,
-    /// region boundaries as page indices into allocated.
     regions: [(u32, u32); 3],
 }
 
 impl PhysicalMemory {
-    /// app_bytes comes from the exheader's system mode, the rest of FCRAM is
-    /// split between the SYSTEM and BASE regions the way the retail kernel
-    /// does it.
     pub fn new(new3ds: bool, app_bytes: u32) -> PhysicalMemory {
         let total = fcram_size(new3ds);
         let app = app_bytes.min(total);
-        // retail Old3DS gives SYSTEM 32 MiB and BASE whatever is left, the
-        // New3DS extra 128 MiB all goes to the application region when the
-        // title asks for it.
         let system = (total - app).min(32 * 1024 * 1024);
         let base = total - app - system;
 
@@ -132,7 +109,6 @@ impl PhysicalMemory {
         let mut offset = 0;
         let [fcram, vram, dsp_ram, axi_wram] = sizes.map(|len| {
             let store = match &shared {
-                // SAFETY: the sizes add up to the file's length
                 Some(shared) => Store { ptr: unsafe { shared.base.add(offset) }, len, offset: Some(offset as u64) },
                 None => {
                     let mut memory = vec![0u8; len].into_boxed_slice();
@@ -161,13 +137,11 @@ impl PhysicalMemory {
         }
     }
 
-    /// the kernel's read-only configuration page, at the start of AXI WRAM.
     pub fn config_mem_mut(&mut self) -> &mut [u8] {
         let offset = (CONFIG_MEM_VADDR - AXI_WRAM_PADDR) as usize;
         &mut self.axi_wram[offset..offset + CONFIG_MEM_SIZE as usize]
     }
 
-    /// the page the kernel keeps updating with time, battery and wifi state.
     pub fn shared_page_mut(&mut self) -> &mut [u8] {
         let offset = (SHARED_PAGE_VADDR - AXI_WRAM_PADDR) as usize;
         &mut self.axi_wram[offset..offset + SHARED_PAGE_SIZE as usize]
@@ -198,7 +172,6 @@ impl PhysicalMemory {
         self.region_size(region) - self.region_used(region)
     }
 
-    /// allocates size bytes of physically contiguous FCRAM.
     pub fn allocate(&mut self, region: MemoryRegion, size: u32) -> Option<PhysicalBlock> {
         let needed = (align_up(size, PAGE_SIZE) / PAGE_SIZE) as usize;
         if needed == 0 {
@@ -241,7 +214,6 @@ impl PhysicalMemory {
         }
     }
 
-    /// host slice backing a physical address range, if it is real memory.
     pub fn host_slice_mut(&mut self, paddr: u32, size: u32) -> Option<&mut [u8]> {
         let (base, store): (u32, &mut Store) = match paddr {
             p if (VRAM_PADDR..VRAM_PADDR + VRAM_SIZE).contains(&p) => (VRAM_PADDR, &mut self.vram),
@@ -258,8 +230,6 @@ impl PhysicalMemory {
         let end = offset.checked_add(size as usize)?;
         store.get_mut(offset..end)
     }
-    /// the shared file and where in it size bytes from paddr are, when the
-    /// memories are in one and the range is inside one of them.
     pub fn backing(&self, paddr: u32, size: u32) -> Option<(i32, u64)> {
         let shared = self.shared.as_ref()?;
         let (base, store) = match paddr {
@@ -274,17 +244,11 @@ impl PhysicalMemory {
         (offset + size as u64 <= store.len as u64).then_some((shared.fd, start + offset))
     }
 
-    /// zeroes size bytes from paddr, false when it isn't real memory. the
-    /// whole pages of the shared file go back to the host, reading as zeros
-    /// and costing no memory until written again, where writing zeros made
-    /// every page a game reserves resident.
     pub fn zero(&mut self, paddr: u32, size: u32) -> bool {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some((fd, offset)) = self.backing(paddr, size) {
             const PAGE: u64 = 0x1000;
             let (start, end) = (offset.next_multiple_of(PAGE), (offset + size as u64) / PAGE * PAGE);
-            // SAFETY: a range of the file the memories are in, which every
-            // view of them then reads as zeros
             if end > start && unsafe { libc::fallocate(fd, libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, start as libc::off_t, (end - start) as libc::off_t) } == 0 {
                 let (head, tail) = ((start - offset) as u32, (offset + size as u64 - end) as u32);
                 return self.fill(paddr, head) && self.fill(paddr + size - tail, tail);
@@ -297,20 +261,17 @@ impl PhysicalMemory {
         self.host_slice_mut(paddr, size).map(|slice| slice.fill(0)).is_some()
     }
 
-    /// the physical address a host pointer into one of the memories is at.
     pub fn paddr_of(&self, ptr: *const u8) -> Option<u32> {
         [(FCRAM_PADDR, &self.fcram), (VRAM_PADDR, &self.vram), (DSP_RAM_PADDR, &self.dsp_ram), (AXI_WRAM_PADDR, &self.axi_wram)]
             .into_iter()
             .find_map(|(paddr, store)| (ptr as usize).checked_sub(store.ptr as usize).filter(|&offset| offset < store.len).map(|offset| paddr + offset as u32))
     }
 
-    /// the memories in the order a saved state keeps them, where each starts.
+    // save-state format: this order must not change
     pub fn stores(&mut self) -> [(u32, &mut Store); 4] {
         [(FCRAM_PADDR, &mut self.fcram), (VRAM_PADDR, &mut self.vram), (DSP_RAM_PADDR, &mut self.dsp_ram), (AXI_WRAM_PADDR, &mut self.axi_wram)]
     }
 
-    /// the allocated FCRAM pages as runs, the first and how many, and the
-    /// regions, for a saved state.
     pub(crate) fn allocations(&self) -> (Vec<(u32, u32)>, [(u32, u32); 3]) {
         let mut runs: Vec<(u32, u32)> = Vec::new();
         for (page, _) in self.allocated.iter().enumerate().filter(|(_, &allocated)| allocated) {
@@ -322,7 +283,6 @@ impl PhysicalMemory {
         (runs, self.regions)
     }
 
-    /// what allocations gave, false when the regions are not these.
     pub(crate) fn set_allocations(&mut self, runs: &[(u32, u32)], regions: [(u32, u32); 3]) -> bool {
         if regions != self.regions || runs.iter().any(|&(first, count)| first as usize + count as usize > self.allocated.len()) {
             return false;
@@ -353,8 +313,6 @@ mod tests {
         assert!(phys.zero(base + 0x0800, 0x3000));
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some((fd, offset)) = phys.backing(base, 0x5000) {
-            // the two whole pages inside are a hole in the file again, until
-            // something touches them
             let data = unsafe { libc::lseek(fd, (offset + 0x1000) as libc::off_t, libc::SEEK_DATA) };
             assert_eq!(data as u64, offset + 0x3000);
         }
@@ -377,7 +335,6 @@ mod tests {
         phys.free(a);
         assert_eq!(phys.region_used(MemoryRegion::Application), 0x1000);
 
-        // the freed hole is reused.
         let c = phys.allocate(MemoryRegion::Application, 0x2000).unwrap();
         assert_eq!(c.addr, FCRAM_PADDR);
     }

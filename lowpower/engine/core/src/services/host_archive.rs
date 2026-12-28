@@ -1,5 +1,3 @@
-//! writable archives, kept as directories on the host.
-
 use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeSet;
@@ -9,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use zakuro_common::result::{errors, ResultCode};
 
-/// how an archive was formatted, which is what GetFormatInfo reports.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FormatInfo {
     pub total_size: u32,
@@ -39,7 +36,6 @@ impl FormatInfo {
     }
 }
 
-/// one entry of a directory listing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryEntry {
     pub name: String,
@@ -47,8 +43,6 @@ pub struct DirectoryEntry {
     pub size: u64,
 }
 
-/// a writable archive, a host directory standing in for one of the
-/// console's save filesystems.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostArchive {
     root: PathBuf,
@@ -60,13 +54,10 @@ impl HostArchive {
         HostArchive { root: root.into(), missing_file: errors::FS_FILE_NOT_FOUND }
     }
 
-    /// the running title's own save data.
     pub fn save_data(base: &Path, program_id: u64) -> HostArchive {
         HostArchive::at(base.join("savedata").join(format!("{program_id:016X}")))
     }
 
-    /// extra data, which titles keep outside their save, caches, downloaded
-    /// content, data shared between versions of a game.
     pub fn ext_data(base: &Path, id: u64, shared: bool) -> HostArchive {
         let dir = if shared { "extdata/shared" } else { "extdata" };
         HostArchive::at(base.join(dir).join(format!("{id:016X}")))
@@ -77,9 +68,6 @@ impl HostArchive {
     }
 
     pub fn sdmc(base: &Path) -> HostArchive {
-        // libctru maps this SD-card result to ENOENT. The archive-specific
-        // missing-file result used by retail save archives is not in its
-        // errno table, making a first homebrew save look unavailable.
         HostArchive { root: base.join("sdmc"), missing_file: errors::FS_NOT_FOUND }
     }
 
@@ -87,8 +75,6 @@ impl HostArchive {
         self.root.is_dir()
     }
 
-    /// creates the archive empty, discarding anything already in it, both
-    /// how a title makes its save the first time and how it wipes one.
     pub fn format(&self, info: FormatInfo) -> Result<(), ResultCode> {
         wrote();
         if self.root.exists() {
@@ -100,7 +86,6 @@ impl HostArchive {
         Ok(())
     }
 
-    /// removes the archive entirely, so it reads as never created.
     pub fn delete(&self) -> Result<(), ResultCode> {
         if !self.exists() {
             return Err(errors::FS_NOT_FOUND_INVALID_STATE);
@@ -110,7 +95,6 @@ impl HostArchive {
         Ok(())
     }
 
-    /// what the archive was formatted with, or None if it never was.
     pub fn format_info(&self) -> Option<FormatInfo> {
         if !self.exists() {
             return None;
@@ -125,8 +109,6 @@ impl HostArchive {
         PathBuf::from(name)
     }
 
-    /// maps a path inside the archive to a host path, refusing anything
-    /// that would step outside it.
     pub fn resolve(&self, path: &str) -> Result<PathBuf, ResultCode> {
         let mut host = self.root.clone();
         for part in path.split(['/', '\\']) {
@@ -143,8 +125,6 @@ impl HostArchive {
         host.parent().is_some_and(Path::is_dir)
     }
 
-    /// the host file behind path, created empty first if create is set
-    /// and it does not exist yet.
     pub fn open_file(&self, path: &str, create: bool) -> Result<PathBuf, ResultCode> {
         let host = self.resolve(path)?;
         if host.is_file() {
@@ -174,8 +154,6 @@ impl HostArchive {
             return Err(errors::FS_PATH_NOT_FOUND);
         }
         std::fs::File::create(&host).and_then(|file| file.set_len(size)).map_err(|error| {
-            // none rather than one of the wrong size, which the title would
-            // take for its save
             let _ = std::fs::remove_file(&host);
             io_error(error)
         })?;
@@ -247,7 +225,6 @@ impl HostArchive {
         Ok(())
     }
 
-    /// lists a directory, sorted by name so the order is stable.
     pub fn list(&self, path: &str) -> Result<Vec<DirectoryEntry>, ResultCode> {
         let host = self.resolve(path)?;
         if host.is_file() {
@@ -273,8 +250,6 @@ impl HostArchive {
     }
 }
 
-/// reads up to buffer.len() bytes at offset, returning how many were
-/// there to read.
 pub fn read_at(path: &Path, offset: u64, buffer: &mut [u8]) -> usize {
     let Ok(mut file) = std::fs::File::open(path) else {
         return 0;
@@ -292,8 +267,6 @@ pub fn read_at(path: &Path, offset: u64, buffer: &mut [u8]) -> usize {
     total
 }
 
-/// when the title last changed its saves, until that reached the card, for
-/// the frontend to say so: the handheld should keep its power until then.
 static WROTE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static SETTLING: AtomicBool = AtomicBool::new(false);
 static FULL: AtomicBool = AtomicBool::new(false);
@@ -306,45 +279,40 @@ fn wrote() {
     *last_write() = Some(std::time::Instant::now());
 }
 
-/// whether what the title changed in its saves has yet to reach the card.
-/// asked every frame: a moment after the last change the card is told to
-/// take it all, renamed and deleted files too, on a thread of its own.
 pub fn saving(saves: &Path) -> bool {
     let Some(at) = *last_write() else { return false };
     if at.elapsed() >= std::time::Duration::from_millis(1500) && !SETTLING.swap(true, Ordering::AcqRel) {
         let saves = saves.to_owned();
         let spawned = std::thread::Builder::new().name("saves".into()).spawn(move || {
-            settle(&saves);
+            settle_at(&saves, at, &WROTE);
             SETTLING.store(false, Ordering::Release);
         });
         if spawned.is_err() {
-            *last_write() = None;
             SETTLING.store(false, Ordering::Release);
         }
     }
     true
 }
 
-/// everything written to the storage saves are on reaches it before this
-/// returns, if the title changed any.
 pub fn settle(saves: &Path) {
     let Some(at) = *last_write() else { return };
+    settle_at(saves, at, &WROTE);
+}
+
+fn settle_at(saves: &Path, at: std::time::Instant, mark: &std::sync::Mutex<Option<std::time::Instant>>) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Ok(folder) = std::fs::File::open(saves) {
-        // SAFETY: the descriptor of the folder just opened
         unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&folder)) };
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = saves;
-    last_write().take_if(|last| *last == at);
+    mark.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take_if(|last| *last == at);
 }
 
-/// whether a save found no room since this was last asked.
 pub fn storage_full() -> bool {
     FULL.swap(false, Ordering::Relaxed)
 }
 
-/// writes data at offset, growing the file if needed.
 pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> Result<(), ResultCode> {
     wrote();
     unsynced().insert(path.to_owned());
@@ -361,14 +329,12 @@ pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> Result<(), ResultCode>
         })
 }
 
-/// the files changed since they last reached the card.
 static UNSYNCED: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
 
 fn unsynced() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
     UNSYNCED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// a changed file, or those under a changed directory, keep that under their new name.
 fn renamed(from: &Path, to: &Path) {
     let mut files = unsynced();
     let moved: Vec<PathBuf> = files.iter().filter(|file| file.starts_with(from)).cloned().collect();
@@ -380,9 +346,6 @@ fn renamed(from: &Path, to: &Path) {
     }
 }
 
-/// makes what was written to a file reach the card. a file nothing changed
-/// since the last time is left alone, a sync can take a tenth of a second
-/// on the title's thread. whether it was synced.
 pub fn flush(path: &Path) -> bool {
     if !unsynced().remove(path) {
         return false;
@@ -410,7 +373,6 @@ pub fn set_size(path: &Path, size: u64) -> Result<(), ResultCode> {
 }
 
 fn io_error(error: std::io::Error) -> ResultCode {
-    // a game can retry a refused file every frame
     static LOGGED: AtomicU32 = AtomicU32::new(0);
     match LOGGED.fetch_add(1, Ordering::Relaxed) {
         0..100 => log::error!("fs: host filesystem error: {error}"),
@@ -465,7 +427,6 @@ mod tests {
         assert_eq!(archive.open_file("/missing/file", false), Err(errors::FS_PATH_NOT_FOUND));
         let created = archive.open_file("/emerald3ds.sav", true).unwrap();
         assert_eq!(archive.open_file("/emerald3ds.sav", false), Ok(created));
-        // The result expected by existing retail save-archive callers stays.
         let retail = HostArchive::at(base.join("sdmc"));
         assert_eq!(retail.open_file("/absent", false), Err(errors::FS_FILE_NOT_FOUND));
         let _ = std::fs::remove_dir_all(base);
@@ -499,6 +460,23 @@ mod tests {
         let made = archive.open_file("/new/made", true).unwrap();
         assert!(flush(&made), "one made by opening is synced");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_delayed_save_worker_keeps_a_newer_write() {
+        let at = std::time::Instant::now();
+        let newer = at + std::time::Duration::from_secs(1);
+        let mark = std::sync::Mutex::new(Some(at));
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                settle_at(Path::new(""), at, &mark);
+            });
+            *mark.lock().unwrap() = Some(newer);
+            start.wait();
+        });
+        assert_eq!(mark.into_inner().unwrap(), Some(newer));
     }
 
     #[test]
@@ -547,7 +525,6 @@ mod tests {
         assert_eq!(archive.resolve("/../etc/passwd"), Err(errors::FS_INVALID_PATH));
     }
 
-    /// a full card: the title hears of it, and so does the frontend, once
     #[test]
     #[cfg(target_os = "linux")]
     fn a_full_card_fails_the_write() {

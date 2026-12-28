@@ -6,8 +6,6 @@
    E2050001 E0450000 E59F2020 E08C0100 E8A00006 E8BD0070 E12FFF1E */
 #include "overrides.h"
 
-/* the sdk's fixed 82 word gpu command block at r0, its values from the
-   literal pool after it, leaving the registers as it does */
 RECOMP_OVERRIDE(ADDRESS) {
     uint32_t out = ctx->r[0], l[6], w[82];
     for (int i = 0; i < 6; i++)

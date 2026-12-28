@@ -1,6 +1,3 @@
-//! nwm::UDS with the console's wireless switched off, see wireless: every
-//! request goes on to the answer services::offline gives.
-
 use serde::{Deserialize, Serialize};
 
 use crate::kernel::ipc::{CommandBuffer, Header};

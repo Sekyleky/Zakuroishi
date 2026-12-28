@@ -1,6 +1,3 @@
-//! fs:USER, the filesystem service, plus the file and directory sessions it
-//! hands out.
-
 use serde::{Deserialize, Serialize};
 
 use std::collections::{HashMap, HashSet};
@@ -15,37 +12,28 @@ use crate::kernel::object::{ClientSession, KObject};
 use crate::services::Target;
 use crate::System;
 
-/// archive ids, as FS_ArchiveID defines them.
 pub const ARCHIVE_SELF_NCCH: u32 = 0x0000_0003;
 pub const ARCHIVE_SAVEDATA: u32 = 0x0000_0004;
 pub const ARCHIVE_EXTDATA: u32 = 0x0000_0006;
 pub const ARCHIVE_SHARED_EXTDATA: u32 = 0x0000_0007;
 pub const ARCHIVE_SYSTEM_SAVEDATA: u32 = 0x0000_0008;
 pub const ARCHIVE_SDMC: u32 = 0x0000_0009;
-/// "Title access", reaches an NCCH by program ID rather than the implicit self
-/// that ARCHIVE_SELF_NCCH gives.
 pub const ARCHIVE_NCCH: u32 = 0x2345_678A;
-/// another title's save data, by media type and program id, or by media type
-/// and unique id.
 pub const ARCHIVE_OTHER_SAVEDATA: u32 = 0x5678_90B2;
 pub const ARCHIVE_OTHER_SAVEDATA_PERMITTED: u32 = 0x5678_90B4;
 
-/// media the NCCH archive's path can select.
 const MEDIA_NAND: u8 = 0;
 const MEDIA_GAMECARD: u8 = 2;
 
-/// high title IDs of the two NAND archives a game reads shared data from.
 const SHARED_DATA_ARCHIVE: u32 = 0x0004_009B;
 const SYSTEM_DATA_ARCHIVE: u32 = 0x0004_00DB;
 
-/// low title IDs of the individual shared data files.
 const SYSTEM_FILE_MII_DATA: u32 = 0x0001_0202;
 const SYSTEM_FILE_BAD_WORD_LIST: u32 = 0x0001_0302;
 const SYSTEM_FILE_REGION_MANIFEST: u32 = 0x0001_0402;
 const SYSTEM_FILE_TLS_ROOT_CERTIFICATES: u32 = 0x0001_0602;
 const SYSTEM_FILE_SHARED_FONT: u32 = 0x0001_4002;
 
-/// which title an NCCH-archive path points at.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct NcchArchivePath {
     pub low_program_id: u32,
@@ -54,8 +42,6 @@ pub struct NcchArchivePath {
 }
 
 impl NcchArchivePath {
-    /// decodes the 16-byte binary path, the program ID as two words, then
-    /// the media type as a single byte at offset 8.
     fn decode(system: &mut System, path_size: u32, path_ptr: u32) -> Option<NcchArchivePath> {
         use zakuro_cpu::Bus;
         if path_size < 12 {
@@ -68,7 +54,6 @@ impl NcchArchivePath {
         })
     }
 
-    /// a human-readable name for the shared data file this points at, for logs.
     fn system_file_name(&self) -> Option<&'static str> {
         match (self.high_program_id, self.low_program_id) {
             (SHARED_DATA_ARCHIVE, SYSTEM_FILE_MII_DATA) => Some("Mii data"),
@@ -83,39 +68,27 @@ impl NcchArchivePath {
     }
 }
 
-/// path encodings.
 pub const PATH_INVALID: u32 = 0;
 pub const PATH_EMPTY: u32 = 1;
 pub const PATH_BINARY: u32 = 2;
 pub const PATH_ASCII: u32 = 3;
 pub const PATH_UTF16: u32 = 4;
 
-/// which part of its own NCCH a title is asking for.
 const SELF_NCCH_ROMFS: u32 = 0;
 const SELF_NCCH_CODE: u32 = 1;
 const SELF_NCCH_EXEFS: u32 = 2;
-/// the RomFS of the title's update, which is its own RomFS while no update
-/// is installed.
 const SELF_NCCH_UPDATE_ROMFS: u32 = 5;
 
-/// OpenFile flags.
 const OPEN_CREATE: u32 = 1 << 2;
 
-/// size of one entry a directory read returns.
 const DIRECTORY_ENTRY_SIZE: u32 = 0x228;
 
-/// an open file, and where its bytes come from.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FileBacking {
-    /// a window into the loaded ROM image.
     RomImage { offset: u64, size: u64 },
-    /// a window into the game's update beside it.
     UpdateImage { offset: u64, size: u64 },
-    /// a file in one of the writable archives, kept on the host.
     Host(PathBuf),
-    /// read-only bytes generated in memory.
     Memory(Vec<u8>),
-    /// the game's RomFS with the mods over it.
     Mods { size: u64 },
 }
 
@@ -139,15 +112,10 @@ pub struct OpenFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenArchive {
     pub id: u32,
-    /// for [ARCHIVE_NCCH], which title the archive was opened on, a file
-    /// opened through it means nothing without knowing that.
     pub ncch_path: Option<NcchArchivePath>,
-    /// for the writable archives, the host directory behind it.
     pub host: Option<HostArchive>,
 }
 
-/// an open directory, its listing, taken when it was opened, and how much
-/// of it has been read.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenDirectory {
     entries: Vec<DirectoryEntry>,
@@ -156,7 +124,6 @@ pub struct OpenDirectory {
 
 #[derive(Serialize, Deserialize)]
 pub struct FsState {
-    /// where the writable archives live on the host.
     #[serde(skip)]
     pub user_dir: PathBuf,
     pub archives: HashMap<u64, OpenArchive>,
@@ -166,10 +133,7 @@ pub struct FsState {
     pub directories: HashMap<u32, OpenDirectory>,
     pub next_directory: u32,
     pub priority: u32,
-    /// the tick each medium, the game's and the SD card, is busy until. a
-    /// medium reads one request after another.
     pub busy_until: [u64; 2],
-    /// the game's RomFS with the mods over it, when there are mods.
     #[serde(skip)]
     pub mods: Option<std::sync::Arc<zakuro_fs::overlay::Overlay>>,
 }
@@ -220,8 +184,6 @@ pub fn handle(
     header: Header,
     target: &Target,
 ) -> bool {
-    // file and directory sessions carry the object id in the session's
-    // subhandle.
     if let Target::Service { name, subhandle } = target {
         match name.as_str() {
             "FSFile" => return file_command(system, buffer, header, *subhandle),
@@ -232,7 +194,6 @@ pub fn handle(
     user_command(system, buffer, header)
 }
 
-/// replies with nothing but result's code, success or not.
 fn reply_result(system: &mut System, buffer: &CommandBuffer, command: u16, result: Result<(), ResultCode>) {
     match result {
         Ok(()) => buffer.reply(&mut system.memory, command, &[]),
@@ -240,15 +201,12 @@ fn reply_result(system: &mut System, buffer: &CommandBuffer, command: u16, resul
     }
 }
 
-/// reads an IPC path argument as raw bytes.
 fn path_bytes(system: &mut System, size: u32, pointer: u32) -> Vec<u8> {
     let mut bytes = vec![0u8; size.min(0x400) as usize];
     system.memory.read_bytes(pointer, &mut bytes);
     bytes
 }
 
-/// the host directory behind a writable archive, whether or not it has
-/// been created yet. None for archives that are not writable.
 fn host_archive_for(system: &System, archive_id: u32, path: &[u8]) -> Option<HostArchive> {
     let base = &system.services.fs.user_dir;
     let word = |i: usize| {
@@ -257,7 +215,6 @@ fn host_archive_for(system: &System, archive_id: u32, path: &[u8]) -> Option<Hos
     };
     match archive_id {
         ARCHIVE_SAVEDATA => Some(HostArchive::save_data(base, system.kernel.program_id)),
-        // path, media type, then the 64-bit extra data id.
         ARCHIVE_EXTDATA | ARCHIVE_SHARED_EXTDATA => {
             let id = word(4) as u64 | ((word(8) as u64) << 32);
             Some(HostArchive::ext_data(base, id, archive_id == ARCHIVE_SHARED_EXTDATA))
@@ -275,13 +232,9 @@ fn host_archive_for(system: &System, archive_id: u32, path: &[u8]) -> Option<Hos
     }
 }
 
-/// opens a writable archive, failing the way a console does when it was
-/// never created, each kind has its own code, and titles tell "create it"
-/// apart from "it is broken" by exactly which one comes back.
 fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<HostArchive, ResultCode> {
     let archive = host_archive_for(system, archive_id, path).ok_or(errors::FS_NOT_FOUND)?;
     if archive_id == ARCHIVE_SDMC {
-        // the SD card is simply there.
         let _ = std::fs::create_dir_all(archive.resolve("").unwrap_or_default());
         return Ok(archive);
     }
@@ -301,14 +254,8 @@ fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<Ho
     })
 }
 
-/// the shared extra data holding the play coins and the Mii database, which
-/// every console has and titles open without ever creating it.
 const PLAY_COINS: u32 = 0xF000_000B;
 
-/// the Mii database with the console's Mii, when there is none: Mario Kart 7
-/// stops at "There are currently no Mii characters" without one. one with no
-/// Mii in any of its hundred places is the title's own, from versions that
-/// had none to give it.
 fn make_mii_database(archive: &HostArchive, name: &str) -> Result<(), ResultCode> {
     let file = archive.resolve("CFL_DB.dat")?;
     let empty = match std::fs::read(&file) {
@@ -321,13 +268,9 @@ fn make_mii_database(archive: &HostArchive, name: &str) -> Result<(), ResultCode
     std::fs::write(file, super::mii_selector::database(name)).map_err(|_| errors::FS_NOT_FORMATTED)
 }
 
-/// the play coins a console that never walked anywhere has.
 pub const FIRST_PLAY_COINS: u16 = 42;
 const PLAY_COINS_MAGIC: u32 = 0x4F00;
 
-/// makes the play coins' extra data the way a console that never walked
-/// anywhere has it, a magic, the coins, no steps and the date they were
-/// last counted.
 fn make_play_coins(archive: &HostArchive, count: u16) -> Result<(), ResultCode> {
     archive.format(FormatInfo::default())?;
     let mut coins = Vec::with_capacity(20);
@@ -340,20 +283,16 @@ fn make_play_coins(archive: &HostArchive, count: u16) -> Result<(), ResultCode> 
     std::fs::write(file, coins).map_err(|_| errors::FS_NOT_FORMATTED)
 }
 
-/// gamecoin.dat in the shared extra data under a data directory.
 fn play_coins_file(data_dir: &Path) -> PathBuf {
     HostArchive::ext_data(&data_dir.join("user"), PLAY_COINS as u64, true).resolve("gamecoin.dat").unwrap_or_default()
 }
 
-/// the play coins under a data directory, none before a title made them.
 pub fn play_coins(data_dir: &Path) -> Option<u16> {
     let file = std::fs::read(play_coins_file(data_dir)).ok()?;
     let head = file.get(..6)?;
     (head[..4] == PLAY_COINS_MAGIC.to_le_bytes()).then(|| u16::from_le_bytes([head[4], head[5]]))
 }
 
-/// changes the play coins a title made under a data directory, the steps
-/// and date as they were.
 pub fn set_play_coins(data_dir: &Path, count: u16) {
     let path = play_coins_file(data_dir);
     let Ok(mut file) = std::fs::read(&path) else { return };
@@ -366,11 +305,9 @@ pub fn set_play_coins(data_dir: &Path, count: u16) {
     }
 }
 
-/// the writable archive an archive handle refers to.
 fn archive_of(system: &System, handle: u64) -> Result<HostArchive, ResultCode> {
     match system.services.fs.archives.get(&handle) {
         Some(OpenArchive { host: Some(host), .. }) => Ok(host.clone()),
-        // read-only archives have nowhere to put anything.
         Some(_) => Err(errors::FS_UNEXPECTED_FILE_OR_DIRECTORY),
         None => Err(errors::FS_ARCHIVE_NOT_MOUNTED),
     }
@@ -379,14 +316,11 @@ fn archive_of(system: &System, handle: u64) -> Result<HostArchive, ResultCode> {
 fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> bool {
     let command = header.command_id();
     match command {
-        // initialize / InitializeWithSdkVersion
         0x0801 | 0x0861 => {
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
 
-        // OpenFile(transaction, archive handle, path type, path size, flags,
-        //          attributes, <path>)
         0x0802 => {
             let archive = read_u64(system, buffer, 2);
             let path_type = buffer.get(&mut system.memory, 4);
@@ -409,9 +343,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // OpenFileDirectly(transaction, archive id, archive path type,
-        //   archive path size, file path type, file path size, flags,
-        //   attributes, <archive path>, <file path>)
         0x0803 => {
             let archive_id = buffer.get(&mut system.memory, 2);
             let archive_path_size = buffer.get(&mut system.memory, 4);
@@ -439,8 +370,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // DeleteFile / DeleteDirectory / DeleteDirectoryRecursively
-        //   (transaction, archive handle, path type, path size, <path>)
         0x0804 | 0x0806 | 0x0807 => {
             let archive = read_u64(system, buffer, 2);
             let path_type = buffer.get(&mut system.memory, 4);
@@ -456,9 +385,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // RenameFile / RenameDirectory(transaction, source archive, source
-        //   path type, source path size, destination archive, destination
-        //   path type, destination path size, <source>, <destination>)
         0x0805 | 0x080A => {
             let source_archive = read_u64(system, buffer, 2);
             let source_type = buffer.get(&mut system.memory, 4);
@@ -469,7 +395,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let dest_ptr = buffer.get(&mut system.memory, 13);
             let source = decode_path(system, source_type, source_size, source_ptr);
             let dest = decode_path(system, dest_type, dest_size, dest_ptr);
-            // renames only ever happen within one archive.
             let result = archive_of(system, source_archive).and_then(|host| {
                 if command == 0x0805 {
                     host.rename_file(&source, &dest)
@@ -482,8 +407,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // CreateFile(transaction, archive handle, path type, path size,
-        //   attributes, size u64, <path>)
         0x0808 => {
             let archive = read_u64(system, buffer, 2);
             let path_type = buffer.get(&mut system.memory, 4);
@@ -497,8 +420,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // CreateDirectory(transaction, archive handle, path type, path
-        //   size, attributes, <path>)
         0x0809 => {
             let archive = read_u64(system, buffer, 2);
             let path_type = buffer.get(&mut system.memory, 4);
@@ -511,7 +432,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // OpenDirectory(archive handle, path type, path size, <path>)
         0x080B => {
             let archive = read_u64(system, buffer, 1);
             let path_type = buffer.get(&mut system.memory, 3);
@@ -536,7 +456,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // OpenArchive(archive id, path type, path size, <path>)
         0x080C => {
             let archive_id = buffer.get(&mut system.memory, 1);
             let path_size = buffer.get(&mut system.memory, 3);
@@ -573,9 +492,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // ControlArchive(archive handle, action, input size, output size,
-        //   <input>, <output>). The one action titles use commits save
-        //   data, which host files do on every write anyway.
         0x080D => {
             let descriptors: Vec<u32> = (6..10).map(|i| buffer.get(&mut system.memory, i)).collect();
             buffer.set(&mut system.memory, 0, Header::new(command, 1, 4).0);
@@ -586,7 +502,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // CloseArchive
         0x080E => {
             let archive = read_u64(system, buffer, 1);
             system.services.fs.archives.remove(&archive);
@@ -594,8 +509,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // FormatThisUserSaveData(block size, directories, files, directory
-        //   buckets, file buckets, duplicate data)
         0x080F => {
             let info = FormatInfo {
                 total_size: buffer.get(&mut system.memory, 1).wrapping_mul(512),
@@ -609,9 +522,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // FormatSaveData(archive id, path type, path size, block size,
-        //   directories, files, directory buckets, file buckets, duplicate
-        //   data, <path>)
         0x084C => {
             let archive_id = buffer.get(&mut system.memory, 1);
             let path_size = buffer.get(&mut system.memory, 3);
@@ -632,47 +542,37 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // GetFreeBytes(archive handle) -> u64. Plenty.
         0x0812 => {
             let free: u64 = 512 * 1024 * 1024;
             buffer.reply(&mut system.memory, command, &[free as u32, (free >> 32) as u32]);
             true
         }
 
-        // GetCardType, a CTR card.
         0x0813 => {
             buffer.reply(&mut system.memory, command, &[0]);
             true
         }
 
-        // GetSdmcArchiveResource / GetNandArchiveResource /
-        // GetArchiveResource(media type), sector size, cluster size, total
-        // and free clusters.
         0x0814 | 0x0815 | 0x0849 => {
             buffer.reply(&mut system.memory, command, &[0x200, 0x4000, 0x8_0000, 0x8_0000]);
             true
         }
 
-        // IsSdmcDetected / IsSdmcWritable / CardSlotIsInserted
         0x0817 | 0x0818 | 0x0821 => {
             buffer.reply(&mut system.memory, command, &[1]);
             true
         }
 
-        // CheckAuthorityToAccessExtSaveData, yes.
         0x083D => {
             buffer.reply(&mut system.memory, command, &[1]);
             true
         }
 
-        // AbnegateAccessRight / SetArchivePriority / SetFsCompatibilityInfo
         0x0840 | 0x085A | 0x085D => {
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
 
-        // GetFormatInfo(archive id, path type, path size, <path>) -> total
-        // size, directories, files, duplicate data
         0x0845 => {
             let archive_id = buffer.get(&mut system.memory, 1);
             let path_size = buffer.get(&mut system.memory, 3);
@@ -692,10 +592,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // CreateExtSaveData(media type, id low, id high, unknown,
-        //   directories, files, size limit u64, icon size, <icon>), and
-        //   the older one MH3U calls, (media type, id low, id high, icon
-        //   size, directories, files, <icon>)
         0x0830 | 0x0851 => {
             let path: Vec<u8> = (1..4)
                 .flat_map(|i| buffer.get(&mut system.memory, i).to_le_bytes())
@@ -710,8 +606,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             let icon_descriptor = buffer.get(&mut system.memory, icon);
             let icon_ptr = buffer.get(&mut system.memory, icon + 1);
             let result = match host_archive_for(system, ARCHIVE_EXTDATA, &path) {
-                // creating extra data that is already there leaves its
-                // contents alone.
                 Some(archive) if archive.exists() => Ok(()),
                 Some(archive) => archive.format(info),
                 None => Err(errors::FS_INVALID_PATH),
@@ -724,8 +618,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // DeleteExtSaveData(media type, id low, id high, unknown), and the
-        //   older one, (media type, id low)
         0x0835 | 0x0852 => {
             let mut path: Vec<u8> = (1..if command == 0x0835 { 3 } else { 4 })
                 .flat_map(|i| buffer.get(&mut system.memory, i).to_le_bytes())
@@ -738,7 +630,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // SetPriority / GetPriority
         0x0862 => {
             system.services.fs.priority = buffer.get(&mut system.memory, 1);
             buffer.reply(&mut system.memory, command, &[]);
@@ -750,9 +641,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
             true
         }
 
-        // SetThisSaveDataSecureValue / GetThisSaveDataSecureValue: nothing
-        // is kept, and the answer is no value with the title a game card,
-        // which a title takes as the check not applying to its save
         0x086E => {
             buffer.reply(&mut system.memory, command, &[]);
             true
@@ -766,7 +654,6 @@ fn user_command(system: &mut System, buffer: &CommandBuffer, header: Header) -> 
     }
 }
 
-/// opens a file inside a writable archive.
 fn open_host_file(
     system: &mut System,
     host: &HostArchive,
@@ -800,7 +687,6 @@ fn reply_with_file(
     }
 }
 
-/// commands sent to a file session.
 fn file_command(
     system: &mut System,
     buffer: &CommandBuffer,
@@ -820,7 +706,6 @@ fn file_command(
     }
     let backing = system.services.fs.files.get(&file_id).map(|f| f.backing.clone());
     match command {
-        // read(offset u64, size, <mapped buffer>)
         0x0802 => {
             let offset = read_u64(system, buffer, 1);
             let size = buffer.get(&mut system.memory, 3);
@@ -833,8 +718,6 @@ fn file_command(
             buffer.set(&mut system.memory, 2, read);
             buffer.set(&mut system.memory, 3, (size << 4) | 0xC);
             buffer.set(&mut system.memory, 4, dest);
-            // the thread waits as long as the console would take, after the
-            // reads the medium is still busy with
             let medium = match &backing {
                 Some(FileBacking::Host(_)) => 1,
                 _ => 0,
@@ -846,7 +729,6 @@ fn file_command(
             system.kernel.sleep_current(wait, tick);
             true
         }
-        // write(offset u64, size, flags, <mapped buffer>)
         0x0803 => {
             let offset = read_u64(system, buffer, 1);
             let size = buffer.get(&mut system.memory, 3);
@@ -861,8 +743,6 @@ fn file_command(
                         Err(code) => (code.0, 0),
                     }
                 }
-                // anything else is read-only, the ROM image and the
-                // generated system archives have nowhere to put writes.
                 _ => (0, 0),
             };
 
@@ -873,7 +753,6 @@ fn file_command(
             buffer.set(&mut system.memory, 4, source);
             true
         }
-        // GetSize -> u64
         0x0804 => {
             let size = backing.map_or(0, |b| b.size());
             buffer.reply(
@@ -883,7 +762,6 @@ fn file_command(
             );
             true
         }
-        // SetSize(size u64)
         0x0805 => {
             let size = read_u64(system, buffer, 1);
             let result = match backing {
@@ -893,13 +771,10 @@ fn file_command(
             reply_result(system, buffer, command, result);
             true
         }
-        // GetAttributes, an ordinary file.
         0x0806 => {
             buffer.reply(&mut system.memory, command, &[0]);
             true
         }
-        // close and Flush, what the title wrote goes to the card, a
-        // handheld's power can go any moment after a save
         0x0808 | 0x0809 => {
             if let Some(FileBacking::Host(path)) = &backing {
                 host_archive::flush(path);
@@ -910,17 +785,14 @@ fn file_command(
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // SetAttributes / SetPriority
         0x0807 | 0x080A => {
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // GetPriority
         0x080B => {
             buffer.reply(&mut system.memory, command, &[0]);
             true
         }
-        // OpenLinkFile, hand back another session onto the same file.
         0x080C => {
             let handle = make_session(system, "FSFile", file_id);
             buffer.reply_with_handle(&mut system.memory, command, handle);
@@ -930,7 +802,6 @@ fn file_command(
     }
 }
 
-/// commands sent to a directory session.
 fn directory_command(
     system: &mut System,
     buffer: &CommandBuffer,
@@ -939,7 +810,6 @@ fn directory_command(
 ) -> bool {
     let command = header.command_id();
     match command {
-        // read(count, <mapped buffer>) -> entries read
         0x0801 => {
             let count = buffer.get(&mut system.memory, 1);
             let descriptor = buffer.get(&mut system.memory, 2);
@@ -966,7 +836,6 @@ fn directory_command(
             buffer.set(&mut system.memory, 4, dest);
             true
         }
-        // close
         0x0802 => {
             system.services.fs.directories.remove(&directory_id);
             buffer.reply(&mut system.memory, command, &[]);
@@ -976,8 +845,6 @@ fn directory_command(
     }
 }
 
-/// lays out one directory entry the way FSDir:Read returns them, the
-/// UTF-16 name, an 8.3 short name and extension, flags, and the size.
 fn encode_directory_entry(entry: &DirectoryEntry) -> [u8; DIRECTORY_ENTRY_SIZE as usize] {
     let mut raw = [0u8; DIRECTORY_ENTRY_SIZE as usize];
     for (i, unit) in entry.name.encode_utf16().take(0x105).enumerate() {
@@ -1006,7 +873,6 @@ fn read_u64(system: &mut System, buffer: &CommandBuffer, index: u32) -> u64 {
     low | (high << 32)
 }
 
-/// creates the session object a file or directory is reached through.
 fn make_session(system: &mut System, service: &str, id: u32) -> u32 {
     let object = system
         .kernel
@@ -1021,8 +887,6 @@ fn make_session(system: &mut System, service: &str, id: u32) -> u32 {
         .create(&mut system.kernel.objects, object, service)
 }
 
-/// opens a file in one of the read-only archives, the title's own NCCH
-/// and the system's shared data.
 fn open_file(
     system: &mut System,
     archive_id: u32,
@@ -1041,10 +905,6 @@ fn open_file(
                 return None;
             }
 
-            // the media type in the *archive* path decides what this is, a game
-            // reaching into its own cartridge, or, far more often, a read of
-            // one of the system's shared data archives on NAND, which has
-            // nothing to do with this title's content.
             let archive_path = archive_path.unwrap_or_default();
             match archive_path.media_type {
                 MEDIA_NAND => open_system_archive(system, archive_path),
@@ -1075,7 +935,6 @@ fn open_self_ncch(
     path_size: u32,
     path_ptr: u32,
 ) -> Option<u32> {
-    // a binary path selects which part of the NCCH, an empty path means RomFS.
     let kind = if path_type == PATH_BINARY && path_size >= 4 {
         use zakuro_cpu::Bus;
         system.memory.read32(path_ptr)
@@ -1086,7 +945,6 @@ fn open_self_ncch(
     open_ncch_kind(system, kind)
 }
 
-/// opens one of the system's shared data archives on NAND.
 fn open_system_archive(system: &mut System, path: NcchArchivePath) -> Option<u32> {
     let Some(name) = path.system_file_name() else {
         log::warn!(
@@ -1105,7 +963,6 @@ fn open_system_archive(system: &mut System, path: NcchArchivePath) -> Option<u32
     }))
 }
 
-/// stand-in contents for a shared data archive.
 fn system_archive_data(path: NcchArchivePath, data_dir: Option<&std::path::Path>) -> Vec<u8> {
     use crate::services::system_archives;
     match (path.high_program_id, path.low_program_id) {
@@ -1161,28 +1018,16 @@ fn open_ncch_kind(system: &mut System, kind: u32) -> Option<u32> {
     }
 }
 
-/// how long a read of length bytes takes on the console, in nanoseconds,
-/// the numbers Citra measured reading a game card on an Old 3DS. titles
-/// that load on a worker thread count on their other threads getting
-/// ahead meanwhile, Animal Crossing runs out of memory when a load is
-/// done before it asks.
-/// microseconds spent copying from the ROM image and bytes copied, most of
-/// the time waiting for pages the system has not read yet.
 static ROM_READS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// the size of the blocks of the ROM image ROM_BLOCKS counts in.
 pub const ROM_BLOCK: usize = 64 << 10;
 
-/// the blocks of the ROM image the title read, in the order it first read
-/// them, for a frontend to have the system read them ahead next time.
 static ROM_BLOCKS: std::sync::Mutex<(Option<HashSet<u32>>, Vec<u32>)> = std::sync::Mutex::new((None, Vec::new()));
 
-/// the blocks of the ROM image read so far, first read first.
 pub fn rom_blocks() -> Vec<u32> {
     ROM_BLOCKS.lock().unwrap().1.clone()
 }
 
-/// the ROM reads since the last call, microseconds and bytes.
 pub fn rom_reads() -> (u64, u64) {
     (ROM_READS[0].swap(0, std::sync::atomic::Ordering::Relaxed), ROM_READS[1].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
@@ -1191,7 +1036,6 @@ fn read_delay(length: u32) -> u64 {
     (u64::from(length) * 94 + 582_778).max(663_124)
 }
 
-/// keeps the order the game first reads each block of the ROM in.
 fn note_rom_blocks(start: usize, count: usize) {
     let mut blocks = ROM_BLOCKS.lock().unwrap();
     let (seen, order) = &mut *blocks;
@@ -1230,8 +1074,6 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
                 log::warn!("fs: read past the end of the ROM image");
                 return 0;
             };
-            // copying through a temporary keeps the borrow of title from
-            // overlapping the mutable borrow of memory.
             if !update {
                 note_rom_blocks(start, count);
             }
@@ -1305,8 +1147,6 @@ mod tests {
     use crate::services::tests::system_with_thread;
     use crate::services::{handle_request, Target};
 
-    /// Smash asks for its save's secure value and sets one: no value comes
-    /// back, as a game card's, with nothing left unimplemented.
     #[test]
     fn secure_values_say_none_as_a_game_card() {
         let (mut system, buffer) = system_with_thread();
@@ -1327,8 +1167,6 @@ mod tests {
         assert!(system.services.unimplemented.is_empty());
     }
 
-    /// MH3U makes its extra data on the SD card with the older calls,
-    /// deleting it first, and asks for an SD card when they fail.
     #[test]
     fn older_extra_data_calls_make_and_delete_it() {
         let (mut system, buffer) = system_with_thread();
@@ -1354,8 +1192,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Fantasy Life reads another title's save by its unique id: not
-    /// formatted while that title never saved, there once it did.
     #[test]
     fn another_titles_save_opens_by_unique_id() {
         use zakuro_cpu::Bus;
@@ -1379,8 +1215,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// the play coins are made with the count given, and changing them
-    /// keeps the rest of the file.
     #[test]
     fn a_mii_database_with_no_mii_gets_one_and_any_other_stays() {
         let dir = std::env::temp_dir().join(format!("zakuro-mii-database-{}", std::process::id()));
@@ -1393,7 +1227,6 @@ mod tests {
         std::fs::write(&file, &db).unwrap();
         make_mii_database(&archive, "Player").unwrap();
         assert!(std::fs::read(&file).unwrap() == made);
-        // the user's own, a Mii in a later place
         db[8 + 0x5C * 3] = 3;
         std::fs::write(&file, &db).unwrap();
         make_mii_database(&archive, "Player").unwrap();

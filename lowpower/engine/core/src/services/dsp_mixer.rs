@@ -1,6 +1,3 @@
-//! the audio DSP's final mixer, which brings the voices' intermediate mixes
-//! together into what the speakers play.
-
 use serde::{Deserialize, Serialize};
 
 use zakuro_cpu::Bus;
@@ -8,18 +5,14 @@ use zakuro_cpu::Bus;
 use super::dsp_voices::{mix, Frame, QuadFrame, VoiceMix, FRAME_SAMPLES, REGION_STRIDE};
 use crate::memory::Memory;
 
-/// bits of the configuration's dirty word.
 mod dirty {
-    /// one bit per aux bus from here up.
     pub const AUX_BUS_ENABLE: u32 = 1 << 8;
     pub const MASTER_VOLUME: u32 = 1 << 16;
-    /// one bit per aux bus from here up.
     pub const AUX_RETURN_VOLUME: u32 = 1 << 24;
     pub const OUTPUT_FORMAT: u32 = 1 << 26;
     pub const LIMITER: u32 = 1 << 27;
 }
 
-/// offsets into the configuration.
 mod config {
     pub const DIRTY: u32 = 0x00;
     pub const MASTER_VOLUME: u32 = 0x04;
@@ -29,11 +22,8 @@ mod config {
     pub const AUX_BUS_ENABLE: u32 = 0x28;
 }
 
-/// bytes of one intermediate mix a title can process, 4 channels of 32-bit
-/// samples.
 const AUX_MIX_SIZE: u32 = 4 * FRAME_SAMPLES as u32 * 4;
 
-/// addresses of the structures the mixer uses, in region 0.
 #[derive(Debug, Clone, Copy)]
 pub struct Layout {
     pub configuration: u32,
@@ -49,10 +39,7 @@ enum Output {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mixer {
-    /// how loud each intermediate mix comes out, the first being the master
-    /// volume and the others the aux returns.
     volume: [f32; 3],
-    /// whether mixes 1 and 2 go through the title first, for its effects.
     aux: [bool; 2],
     output: Output,
     limiter: bool,
@@ -65,25 +52,18 @@ impl Default for Mixer {
 }
 
 impl Mixer {
-    /// reads the configuration the title wrote last, in region read.
     pub fn read_config(&mut self, memory: &mut Memory, layout: Layout, read: u32) {
         self.parse_config(memory, layout.configuration + read * REGION_STRIDE);
     }
 
-    /// whether the title processes mix 1 or 2 itself, which then passes
-    /// through its memory every frame.
     pub fn uses_aux(&self) -> bool {
         self.aux.contains(&true)
     }
 
-    /// the volumes and output, for a final mix made away from the mixer.
     pub fn levels(&self) -> Levels {
         Levels { volume: self.volume, output: self.output, limiter: self.limiter }
     }
 
-    /// mixes 1 and 2 go out to the title when it processes them, made from
-    /// the voices into region write, and what it made of the last ones comes
-    /// back from region read: None for a mix it leaves alone.
     pub fn exchange(&self, memory: &mut Memory, layout: Layout, read: u32, voices: &[VoiceMix]) -> [Option<QuadFrame>; 2] {
         if !self.uses_aux() {
             return [None, None];
@@ -94,7 +74,6 @@ impl Mixer {
         std::array::from_fn(|aux| {
             let offset = aux as u32 * AUX_MIX_SIZE;
             self.aux[aux].then(|| {
-                // a block each way, rather than a page lookup a sample
                 let mut bytes = [0u8; AUX_MIX_SIZE as usize];
                 memory.read_bytes(from + offset, &mut bytes);
                 let processed = std::array::from_fn(|sample| {
@@ -137,7 +116,6 @@ impl Mixer {
             }
         }
         if flags & dirty::OUTPUT_FORMAT != 0 {
-            // surround comes out as stereo
             self.output = if memory.read16(base + config::OUTPUT_FORMAT) == 0 { Output::Mono } else { Output::Stereo };
         }
         if flags & dirty::LIMITER != 0 {
@@ -153,13 +131,10 @@ impl Mixer {
     }
 }
 
-/// where a sample of a channel sits in a mix the title processes, channel
-/// by channel.
 fn sample_at(channel: usize, sample: usize) -> u32 {
     ((channel * FRAME_SAMPLES + sample) * 4) as u32
 }
 
-/// the mixer's volumes, output format and limiter.
 #[derive(Debug, Clone, Copy)]
 pub struct Levels {
     volume: [f32; 3],
@@ -167,9 +142,6 @@ pub struct Levels {
     limiter: bool,
 }
 
-/// the DSP's soft clipping, on while the title has it on: a sample past
-/// three quarters of full scale bends towards full scale instead of being cut
-/// off there, each on its own, so nothing quieter changes.
 fn soft_clip(sample: f32) -> f32 {
     const KNEE: f32 = 24576.0;
     const ROOM: f32 = 32767.0 - KNEE;
@@ -177,8 +149,6 @@ fn soft_clip(sample: f32) -> f32 {
     if over <= 0.0 { sample } else { (KNEE + ROOM * (over / ROOM).tanh()).copysign(sample) }
 }
 
-/// what the speakers play of the voices' mixes, with what the title made
-/// of those it processes in their place.
 pub fn final_from(voices: &[VoiceMix], processed: [Option<QuadFrame>; 2], levels: Levels) -> Frame {
     let mut mixes = mix(voices, [true, processed[0].is_none(), processed[1].is_none()]);
     for (mix, processed) in mixes[1..].iter_mut().zip(processed) {
@@ -189,7 +159,6 @@ pub fn final_from(voices: &[VoiceMix], processed: [Option<QuadFrame>; 2], levels
     final_mix(&mixes, levels)
 }
 
-/// what the speakers play of the three intermediate mixes.
 fn final_mix(mixes: &[QuadFrame; 3], levels: Levels) -> Frame {
     let mut sums = [[0.0f32; 2]; FRAME_SAMPLES];
     for (volume, mix) in levels.volume.iter().zip(mixes) {
@@ -198,7 +167,6 @@ fn final_mix(mixes: &[QuadFrame; 3], levels: Levels) -> Frame {
     sums.map(|pair| pair.map(|sample| (if levels.limiter { soft_clip(sample) } else { sample } as i32).clamp(-32768, 32767) as i16))
 }
 
-/// puts what was played where the title can read it, in region write.
 pub fn write_final(memory: &mut Memory, layout: Layout, write: u32, frame: &Frame) {
     let mut bytes = [0u8; FRAME_SAMPLES * 4];
     for (to, pair) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(frame) {
@@ -208,7 +176,6 @@ pub fn write_final(memory: &mut Memory, layout: Layout, write: u32, frame: &Fram
     memory.write_bytes(layout.final_samples + write * REGION_STRIDE, &bytes);
 }
 
-/// adds a four channel mix to the stereo sums at a volume.
 fn downmix(sums: &mut [[f32; 2]; FRAME_SAMPLES], mix: &QuadFrame, volume: f32, output: Output) {
     for (out, sample) in sums.iter_mut().zip(mix) {
         let [a, b, c, d] = sample.map(|s| s as f32 * volume);
@@ -250,7 +217,6 @@ mod tests {
         assert_eq!(final_mix(&mixes, levels)[..3].iter().map(|pair| pair[0]).collect::<Vec<_>>(), [32767, 30000, 20000]);
         levels.limiter = true;
         let soft = final_mix(&mixes, levels);
-        // under full scale, louder still louder, the quiet one as it was
         assert!(soft[0][0] < 32767 && soft[0][0] > soft[1][0] && soft[1][0] > 24576 && soft[1][0] < 30000, "{:?}", &soft[..3]);
         assert_eq!((soft[2][0], soft[0][1]), (20000, -soft[0][0]));
     }

@@ -1,8 +1,3 @@
-//! the filters over the screens: the ones built in, and the player's own in
-//! a filters folder beside games or in the configuration folder, RetroArch's
-//! presets and shaders and Dolphin's, Citra's and Azahar's, in folders as
-//! their packs come.
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -10,8 +5,6 @@ use zakuro_gpu::preset::{Preset, EXTENSIONS};
 
 const BUILT_IN: [(&str, &str); 2] = [("LCD grid", include_str!("filters/LCD grid.glsl")), ("Scanlines", include_str!("filters/Scanlines.glsl"))];
 
-/// a row of the menu's page: a filter by its path in the folder, empty for
-/// none, or a folder.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
     Filter(String),
@@ -19,7 +12,6 @@ pub enum Row {
 }
 
 impl Row {
-    /// a file's or a folder's own name.
     pub fn name(&self) -> String {
         match self {
             Row::Filter(path) => title(path),
@@ -31,12 +23,8 @@ impl Row {
 #[derive(Default)]
 pub struct Shelf {
     roots: Vec<PathBuf>,
-    /// the folder the page shows, its path in the filters folder.
     at: String,
-    /// its folders and then its filters.
     pub rows: Vec<Row>,
-    /// the filter over the screens, and the pictures one of the player's
-    /// own has yet to last for.
     on: String,
     trying: u32,
 }
@@ -47,12 +35,10 @@ pub fn lock() -> MutexGuard<'static, Shelf> {
     SHELF.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// the ones built in, none first.
 pub fn built_in() -> impl Iterator<Item = &'static str> {
     std::iter::once("").chain(BUILT_IN.map(|(name, _)| name))
 }
 
-/// a filter's name as the menu shows it.
 pub fn title(filter: &str) -> String {
     let name = filter.rsplit('/').next().unwrap_or_default();
     match name.rsplit_once('.') {
@@ -66,8 +52,6 @@ fn is_filter(path: &Path) -> bool {
     path.extension().and_then(|end| end.to_str()).is_some_and(|end| EXTENSIONS.contains(&end.to_ascii_lowercase().as_str()))
 }
 
-/// what is in a folder that isn't hidden, by name, as whether each is a
-/// folder too.
 fn inside(folder: &Path) -> Vec<(String, bool)> {
     let mut found: Vec<(String, bool)> = std::fs::read_dir(folder)
         .into_iter()
@@ -81,14 +65,12 @@ fn inside(folder: &Path) -> Vec<(String, bool)> {
 }
 
 impl Shelf {
-    /// the page on a folder, empty for the first.
     pub fn open(&mut self, at: String) {
         let (mut folders, mut filters) = (Vec::new(), Vec::new());
         for root in &self.roots {
             let here = root.join(&at);
             for (name, folder) in inside(&here) {
                 let path = if at.is_empty() { name.clone() } else { format!("{at}/{name}") };
-                // a folder with nothing to pick, as a pack's pictures, is left out
                 if folder && inside(&here.join(&name)).iter().any(|(name, folder)| *folder || is_filter(Path::new(name))) {
                     folders.push(Row::Folder(path));
                 } else if !folder && is_filter(Path::new(&name)) {
@@ -105,7 +87,6 @@ impl Shelf {
         &self.at
     }
 
-    /// the folder the one shown is in, none from the first.
     pub fn above(&self) -> Option<String> {
         (!self.at.is_empty()).then(|| self.at.rsplit_once('/').map_or_else(String::new, |(above, _)| above.to_owned()))
     }
@@ -115,9 +96,6 @@ fn marker() -> PathBuf {
     crate::settings::config_dir().join("filter.starting")
 }
 
-/// the folders own filters are in, the filters folder among the folders
-/// and the config's, and the filter the last start ended under before it
-/// was up for long.
 pub fn load(folders: &zakuro_core::folders::Folders) -> Option<String> {
     let mut shelf = lock();
     shelf.roots = vec![std::path::absolute(folders.filters()).unwrap_or_else(|_| folders.filters()), crate::settings::config_dir().join("filters")];
@@ -127,8 +105,6 @@ pub fn load(folders: &zakuro_core::folders::Folders) -> Option<String> {
     Some(left)
 }
 
-/// the filter over the screens from now on. One of the player's own is
-/// noted first, for a start after one that takes the game or the GPU down.
 pub fn apply(filter: &str) {
     if lock().on == filter {
         return;
@@ -167,7 +143,6 @@ pub fn apply(filter: &str) {
     ended();
 }
 
-/// the game ending as it should, the filter not what ended it.
 pub fn ended() {
     let trying = std::mem::take(&mut lock().trying);
     if trying > 0 {
@@ -175,7 +150,6 @@ pub fn ended() {
     }
 }
 
-/// a picture shown, after enough of which the filter is one that works.
 pub fn lasted() {
     let mut shelf = lock();
     match shelf.trying {

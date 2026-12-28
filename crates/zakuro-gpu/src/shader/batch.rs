@@ -1,32 +1,18 @@
-//! the vertex and geometry shaders run over several vertices or primitives
-//! at once, one lane each, so
-//! that every instruction works through all of them together with vector
-//! instructions. a lane computes exactly what the interpreter computes for
-//! its vertex, operation for operation, and the rare operations run lane by
-//! lane through the interpreter's own arithmetic. where the vertices branch
-//! apart, the ones going the other way carry on in a copy of the batch.
-
 use wide::f32x8;
 
 use super::isa::OpCode;
 use super::{Block, Op, Operand, Program, ShaderUnit, Vec4};
 use super::{FLOAT_UNIFORMS, INPUT_REGISTERS, OUTPUT_REGISTERS, PROGRAM_SIZE, TEMP_REGISTERS};
 
-/// how many vertices a batch shades together.
 pub const LANES: usize = 8;
 
-/// one component of a register, for every lane.
 type Lanes = f32x8;
-/// a register for every lane, a row of lanes per component.
 type Wide = [Lanes; 4];
 
 const ZERO: Wide = [f32x8::ZERO; 4];
 
-/// super::TEMP_START in every lane.
 const TEMP_START: Wide = [f32x8::ZERO, f32x8::ZERO, f32x8::ZERO, f32x8::ONE];
 
-/// the float uniforms in every lane, put there once for all of a draw's
-/// batches instead of at every read.
 pub(super) struct Uniforms([Wide; FLOAT_UNIFORMS]);
 
 impl Uniforms {
@@ -34,7 +20,6 @@ impl Uniforms {
         Uniforms(unit.float_uniforms.map(|uniform| uniform.map(f32x8::splat)))
     }
 
-    /// a uniform, none past the last one.
     #[inline(always)]
     fn at(&self, index: i32) -> &Wide {
         match usize::try_from(index).ok().and_then(|index| self.0.get(index)) {
@@ -44,29 +29,22 @@ impl Uniforms {
     }
 }
 
-/// a batch of vertices' registers.
 #[derive(Clone)]
 struct Batch {
     input: [Wide; INPUT_REGISTERS],
     output: [Wide; OUTPUT_REGISTERS],
     temp: [Wide; TEMP_REGISTERS],
-    /// a0 and a1 for every lane, the loop counter is the same for all.
     address: [[i32; LANES]; 2],
     loop_counter: i32,
     condition: [[bool; LANES]; 2],
 }
 
-/// every lane, one bit each.
 const ALL: u8 = u8::MAX;
 
-/// the output registers of lanes that went their own way at a branch.
 pub(super) type Fork = (u8, [Wide; OUTPUT_REGISTERS]);
 
-/// one emitted triangle, as each vertex's output registers.
 pub(super) type Triangle = [[Vec4; OUTPUT_REGISTERS]; 3];
 
-/// what the lanes of a geometry shader emit, each its own vertices and
-/// triangles, the way the interpreter's emitter keeps them for one.
 pub(super) struct Emitters {
     slot: [usize; LANES],
     completes: [bool; LANES],
@@ -85,7 +63,6 @@ impl Emitters {
     }
 }
 
-/// shades up to LANES vertices, writing their output registers.
 pub(super) fn run(
     unit: &ShaderUnit,
     uniforms: &Uniforms,
@@ -100,9 +77,6 @@ pub(super) fn run(
     blocks.clear();
     forks.clear();
     let finished = execute(unit, uniforms, program, &mut batch, blocks, forks, unit.entry_point, 0, ALL, None);
-    // each lane's outputs from the copy it finished in. the registers
-    // nothing writes stay zero, as they come
-    // the final batch already owns its outputs; only divergent paths need copies.
     for (lanes, registers) in forks.iter().map(|(lanes, registers)| (*lanes, registers)).chain(std::iter::once((finished, &batch.output))) {
         for register in (0..OUTPUT_REGISTERS).filter(|register| program.outputs & (1 << register) != 0) {
             for component in 0..4 {
@@ -117,9 +91,6 @@ pub(super) fn run(
     }
 }
 
-/// runs the geometry shader over up to LANES primitives' inputs, each
-/// lane's triangles going in its emitter. lanes past the last primitive
-/// repeat it and what they emit is theirs to drop.
 pub(super) fn run_geometry(
     unit: &ShaderUnit,
     uniforms: &Uniforms,
@@ -136,7 +107,6 @@ pub(super) fn run_geometry(
     execute(unit, uniforms, program, &mut batch, blocks, forks, unit.entry_point, 0, ALL, Some(emitters));
 }
 
-/// a batch with the inputs in its lanes and everything else zero.
 fn start(program: &Program, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Batch {
     let mut batch = Batch {
         input: [ZERO; INPUT_REGISTERS],
@@ -146,8 +116,6 @@ fn start(program: &Program, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Batch {
         loop_counter: 0,
         condition: [[false; LANES]; 2],
     };
-    // lanes past the last vertex repeat it, so that they branch its way.
-    // only the registers the program reads matter
     let last = inputs.len() - 1;
     for register in (0..INPUT_REGISTERS).filter(|register| program.inputs & (1 << register) != 0) {
         for (component, row) in batch.input[register].iter_mut().enumerate() {
@@ -158,8 +126,6 @@ fn start(program: &Program, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Batch {
     batch
 }
 
-/// each active lane's output registers into its emitter's slot, a
-/// triangle out when the slot completes one.
 fn emit(batch: &Batch, program: &Program, active: u8, emitters: &mut Emitters) {
     for register in (0..OUTPUT_REGISTERS).filter(|register| program.outputs & (1 << register) != 0) {
         for component in 0..4 {
@@ -178,10 +144,6 @@ fn emit(batch: &Batch, program: &Program, active: u8, emitters: &mut Emitters) {
     }
 }
 
-/// runs the program over the batch from pc on, for the lanes in active,
-/// which all go the same way. at a branch they part at, the ones going the
-/// other way carry on in a copy of the batch, whose outputs go in forks.
-/// the lanes still here at the end come back.
 #[allow(clippy::too_many_arguments)]
 fn execute(
     unit: &ShaderUnit,
@@ -195,7 +157,6 @@ fn execute(
     mut active: u8,
     mut emitters: Option<&mut Emitters>,
 ) -> u8 {
-    // where uniforms go to be read like registers
     let mut scratch = [ZERO; 3];
 
     loop {
@@ -212,8 +173,6 @@ fn execute(
                 pc = top.start;
             }
         }
-        // a program that never ends is a decoding bug, the interpreter caps
-        // it and so does this
         if pc as usize >= PROGRAM_SIZE || budget >= 0x10000 {
             break;
         }
@@ -223,7 +182,6 @@ fn execute(
         match op.opcode {
             OpCode::End => break,
             OpCode::Nop => pc += 1,
-            // what a vertex shader runs has nothing to emit to
             OpCode::SetEmit => {
                 if let Some(emitters) = emitters.as_deref_mut() {
                     let (slot, completes) = (op.instruction.emit_vertex().min(2), op.instruction.emit_primitive());
@@ -276,7 +234,6 @@ fn execute(
                 let taken = condition(unit, batch, op) & active;
                 let others = active & !taken;
                 if taken != 0 && others != 0 {
-                    // the lanes that do not take it carry on in a copy
                     let mut copy = batch.clone();
                     let mut copy_blocks = blocks.clone();
                     let next = branch(op, pc, false, &mut copy_blocks);
@@ -296,8 +253,6 @@ fn execute(
     active
 }
 
-/// where a flow instruction goes, taken or not, entering or leaving the
-/// blocks that takes.
 fn branch(op: &Op, pc: u32, taken: bool, blocks: &mut Vec<Block>) -> u32 {
     let (destination, count) = op.instruction.flow_target();
     let mut enter = |start: u32, count: u32, return_address: u32| {
@@ -309,7 +264,6 @@ fn branch(op: &Op, pc: u32, taken: bool, blocks: &mut Vec<Block>) -> u32 {
         OpCode::JmpC | OpCode::JmpU if taken => destination,
         OpCode::IfC | OpCode::IfU if taken => enter(pc + 1, destination - (pc + 1).min(destination), destination + count),
         OpCode::IfC | OpCode::IfU => enter(destination, count, destination + count),
-        // leave the innermost loop, and any if or call inside it
         OpCode::Break | OpCode::BreakC if taken => {
             let mut next = pc + 1;
             while let Some(block) = blocks.pop() {
@@ -324,8 +278,6 @@ fn branch(op: &Op, pc: u32, taken: bool, blocks: &mut Vec<Block>) -> u32 {
     }
 }
 
-/// the shader's multiply, zero rather than NaN for zero times infinity.
-/// a NaN is rare, so the lanes are only looked at when there is one.
 #[inline(always)]
 fn multiply(a: Lanes, b: Lanes) -> Lanes {
     let product = a * b;
@@ -337,14 +289,11 @@ fn multiply(a: Lanes, b: Lanes) -> Lanes {
     fixed.select(f32x8::ZERO, product)
 }
 
-/// every lane of a row through f, the interpreter's arithmetic one value
-/// at a time, for the operations too rare to be worth doing wide.
 #[inline(always)]
 fn each(row: Lanes, f: impl Fn(f32) -> f32) -> Lanes {
     f32x8::from(row.to_array().map(f))
 }
 
-/// a float uniform, none past the last one.
 #[inline(always)]
 fn uniform(unit: &ShaderUnit, index: i32) -> Vec4 {
     if (0..FLOAT_UNIFORMS as i32).contains(&index) {
@@ -354,8 +303,6 @@ fn uniform(unit: &ShaderUnit, index: i32) -> Vec4 {
     }
 }
 
-/// a source as an instruction reads it, its rows in swizzled order, read
-/// where they are, and whether they are negated.
 struct Source<'a> {
     rows: [&'a Lanes; 4],
     negate: bool,
@@ -369,9 +316,6 @@ impl Source<'_> {
     }
 }
 
-/// a source's value in every lane, swizzled and negated as its descriptor
-/// says. a uniform is the same in every lane unless an address register
-/// offsets it, which puts it together in scratch.
 #[inline(always)]
 fn operand<'a>(unit: &ShaderUnit, uniforms: &'a Uniforms, batch: &'a Batch, operand: &Operand, scratch: &'a mut Wide) -> Source<'a> {
     let register = operand.register;
@@ -403,7 +347,6 @@ fn write(batch: &mut Batch, op: &Op, value: &Wide) {
         0x10..=0x1F => &mut batch.temp[(register - 0x10) as usize],
         _ => return,
     };
-    // the mask's most significant bit selects x
     for (component, row) in slot.iter_mut().enumerate() {
         if op.mask & (0b1000 >> component) != 0 {
             *row = value[component];
@@ -411,22 +354,17 @@ fn write(batch: &mut Batch, op: &Op, value: &Wide) {
     }
 }
 
-/// what a sum of floats starts from, so that dot products add up exactly
-/// the way the interpreter's do.
 #[inline(always)]
 fn sum_start() -> f32 {
     std::iter::empty::<f32>().sum()
 }
 
-/// a dot product over the first count components, in every lane.
 #[inline(always)]
 fn dot(a: &Source, b: &Source, count: usize) -> Lanes {
     let mut sum = f32x8::splat(sum_start());
     for component in 0..count {
         sum += a.row(component) * b.row(component);
     }
-    // a lane without NaN had none in its products, where the shader's
-    // multiply changes nothing, so the sum is looked at once
     if !sum.is_nan().any() {
         return sum;
     }
@@ -437,7 +375,6 @@ fn dot(a: &Source, b: &Source, count: usize) -> Lanes {
     sum
 }
 
-/// true or false in every lane, as one and zero.
 #[inline(always)]
 fn select(mask: Lanes) -> Lanes {
     mask.select(f32x8::ONE, f32x8::ZERO)
@@ -452,7 +389,6 @@ fn arithmetic(unit: &ShaderUnit, uniforms: &Uniforms, batch: &mut Batch, op: &Op
     let result: Wide = match op.opcode {
         OpCode::Add => pairs(|x, y| x + y),
         OpCode::Mul => pairs(multiply),
-        // x when it is greater, else y, which is how NaN behaves on hardware
         OpCode::Max => pairs(|x, y| x.simd_gt(y).select(x, y)),
         OpCode::Min => pairs(|x, y| x.simd_lt(y).select(x, y)),
         OpCode::Dp3 => [dot(&a, &b, 3); 4],
@@ -501,14 +437,12 @@ fn arithmetic(unit: &ShaderUnit, uniforms: &Uniforms, batch: &mut Batch, op: &Op
     write(batch, op, &result);
 }
 
-/// the lanes a flow instruction goes its way in, one bit each.
 fn condition(unit: &ShaderUnit, batch: &Batch, op: &Op) -> u8 {
     let instruction = op.instruction;
     let all = |taken: bool| if taken { ALL } else { 0 };
     match op.opcode {
         OpCode::Call | OpCode::Break => ALL,
         OpCode::CallU | OpCode::IfU => all(unit.bool_uniforms & (1 << instruction.bool_index()) != 0),
-        // jmpu can test for either value, the low bit of its count inverts it
         OpCode::JmpU => {
             let set = unit.bool_uniforms & (1 << instruction.bool_index()) != 0;
             all(set == (instruction.flow_target().1 & 1 == 0))

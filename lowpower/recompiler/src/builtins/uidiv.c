@@ -2,10 +2,6 @@
    3A?????? EA?????? */
 #include "overrides.h"
 
-/* rvct's unsigned divide, the quotient in r0 and the remainder in r1, the
-   rest its callers don't count on. its loop lies apart from it, so the words
-   leave out where it branches. by zero it goes through the original, which
-   calls __aeabi_idiv0. it takes as many instructions as the original */
 RECOMP_OVERRIDE(ADDRESS) {
     uint32_t n = ctx->r[0], d = ctx->r[1], cost;
     if (UNLIKELY(!d)) {

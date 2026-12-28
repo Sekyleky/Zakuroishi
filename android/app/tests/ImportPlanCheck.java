@@ -6,7 +6,6 @@ import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.util.*;
 
-/** Host checks against the real preflight planner without the Android framework. */
 public final class ImportPlanCheck {
     private static final String TITLE = "00040000001B0000";
     private static final long FOUR_GIB = 4L * 1024 * 1024 * 1024;
@@ -58,7 +57,6 @@ public final class ImportPlanCheck {
         boolean readable = true;
         Blob(byte[] prefix, long length) { this.prefix = prefix; this.length = length; }
     }
-    /** Sparse readable channel: a four-GB ROM occupies only a small executable prefix. */
     private static final class SparseChannel implements SeekableByteChannel {
         final Blob blob;
         long position;
@@ -181,24 +179,20 @@ public final class ImportPlanCheck {
         check(plan.code == null && plan.rom != null && TITLE.equals(plan.titleId), "ROM-only plan has wrong ROM/code");
         for (ImportPlan.Item item : plan.files) check(!item.destination.equals("code/title.so"), "ROM-only plan copies a library");
         check(item(plan, "rom").destination.equals("game/game.3ds") && tree.blobs.get("code").opens == 0, "ROM-only plan wrong ROM or opened a library");
-        // Only a ROM in the folder: nothing else is needed.
         check(GameImport.buildSpace(1024) == (2L << 30) && GameImport.buildSpace(FOUR_GIB) == FOUR_GIB, "Build space floor");
         Tree bare = new Tree(); bare.file("root", "rom", "game.3ds", romHeader(FOUR_GIB), FOUR_GIB);
         ImportPlan bareRom = ImportPlan.inspect(bare, "root");
         check(bareRom.code == null && bareRom.files.size() == 1 && bareRom.bytes == FOUR_GIB, "Bare ROM plan is wrong");
-        // Without the interpreter a ROM-only plan is refused before copying; the app (nightly() is always true) takes it. A plan with code passes in both.
         rejects(() -> GameImport.shouldBuild(bareRom, false, false), "ROM-only plan in the stable build");
         check(!GameImport.shouldBuild(bareRom, true, false), "Nightly interpreter import triggered a build");
         check(GameImport.shouldBuild(bareRom, false, true) && GameImport.shouldBuild(bareRom, true, true), "Missing ROM compilation");
         ImportPlan full = ImportPlan.inspect(valid(), "root");
         check(!GameImport.shouldBuild(full, false, true), "Existing game code was rebuilt");
-        // A bad library beside the ROM is still refused, not skipped.
         for (byte[] bytes : new byte[][]{elf(62), NativeFixture.elf(4, true), new byte[64]}) {
             Tree bad = new Tree(); bad.file("root", "rom", "game.3ds", romHeader(FOUR_GIB), FOUR_GIB);
             bad.file("root", "code", "title.so", bytes);
             rejects(() -> ImportPlan.inspect(bad, "root"), "bad library beside ROM");
         }
-        // Low-performance mode's code goes to its own slot, beside the normal code or alone; two of them are refused.
         Tree both = new Tree(); both.file("root", "rom", "game.3ds", romHeader(FOUR_GIB), FOUR_GIB);
         both.directory("root", "a", "a"); both.file("a", "low", "title.so", NativeFixture.elf(8, true));
         ImportPlan lowOnly = ImportPlan.inspect(both, "root");
@@ -209,7 +203,6 @@ public final class ImportPlanCheck {
         check(item(pair, "low").destination.equals("code/title-low.so") && item(pair, "code").destination.equals("code/title.so"), "The two engines' code is not kept apart");
         both.directory("root", "b", "b"); both.file("b", "low2", "title.so", NativeFixture.elf(5, true));
         rejects(() -> ImportPlan.inspect(both, "root"), "two low-performance libraries");
-        // No ROM is still an error.
         Tree none = new Tree(); none.file("root", "code", "title.so", NativeFixture.elf(4, false));
         rejects(() -> ImportPlan.inspect(none, "root"), "library without ROM");
     }
@@ -217,7 +210,7 @@ public final class ImportPlanCheck {
         Tree tree = valid(); tree.file("root", "other-rom", "other.cci", romHeader(512));
         structuralReject(tree, "duplicate ROMs");
         tree = valid(); tree.folders.get("arm").clear();
-        final Tree desktopOnly = tree; // a library that is present but unusable never falls back to ROM-only
+        final Tree desktopOnly = tree;
         rejects(() -> ImportPlan.inspect(desktopOnly, "root"), "desktop-only library");
         tree = valid(); tree.directory("root", "more-textures", "textures");
         structuralReject(tree, "multiple textures folders");
@@ -353,7 +346,7 @@ public final class ImportPlanCheck {
         bytes = new byte[45]; System.arraycopy(PNG, 0, bytes, 0, 33);
         System.arraycopy(PNG, PNG.length - 12, bytes, 33, 12);
         rejectedPng(bytes, "IEND without IDAT");
-        { // bytes after IEND are accepted: some pack tools append them and decoders ignore them
+        {
             byte[] tail = Arrays.copyOf(PNG, PNG.length + 4096); Tree tree = valid();
             tree.blobs.get("texture").prefix = tail; tree.blobs.get("texture").length = tail.length;
             reportedSize(tree, "texture-sub", "texture", tail.length);
@@ -446,12 +439,10 @@ public final class ImportPlanCheck {
         check(item(ImportPlan.romfsMod(exefs, "root", TITLE), "code").destination.equals(base + "code.ips"), "Wrong destination for exefs patch");
         Tree none = new Tree(); none.file("root", "f", "f", new byte[]{1});
         rejects(() -> ImportPlan.romfsMod(none, "root", TITLE), "mod without romfs");
-        // exefs banner, icon and logo are ignored, not refused
         Tree extras = new Tree(); extras.directory("root", "exefs", "ExeFS");
         extras.file("exefs", "b", "banner.bin", new byte[]{1}); extras.file("exefs", "i", "icon.bin", new byte[]{1});
         extras.file("exefs", "l", ".logo", new byte[]{1}); extras.file("exefs", "c", "Code.IPS", new byte[]{1});
         check(ImportPlan.romfsMod(extras, "root", TITLE).files.size() == 1, "exefs extras should be ignored");
-        // wrapper folders above the title id folder, any case, and other games' folders skipped
         for (String path : new String[]{"luma/titles/00040000001b0000", "load/mods/" + TITLE, "Mod/atmosphere/contents/" + TITLE, "Mod"}) {
             Tree wrap = new Tree(); String at = "root", name = "";
             for (String part : path.split("/")) { name += "/" + part; wrap.directory(at, name, part); at = name; }
@@ -471,13 +462,11 @@ public final class ImportPlanCheck {
         Tree zip = new Tree(); zip.file("root", "z", "mod.zip", new byte[]{1});
         try { ImportPlan.romfsMod(zip, "root", TITLE); throw new AssertionError("zip accepted"); }
         catch (IOException e) { check(e.getMessage().contains("Extract the ZIP"), "zip hint missing"); }
-        // the picked folder is itself romfs
         check(GameImport.buildSpace(1024) == (2L << 30) && GameImport.buildSpace(FOUR_GIB) == FOUR_GIB, "Build space floor");
         Tree bare = new Tree(); bare.directory("root", "d", "data"); bare.file("d", "f", "a.bin", new byte[]{1});
         check(ImportPlan.romfsMod(bare, "root", "RomFS", TITLE).files.get(0).destination.equals("data/mods/" + TITLE + "/romfs/data/a.bin"), "bare romfs folder");
         Tree twice = new Tree(); twice.file("root", "c1", "code.ips", new byte[]{1}); twice.directory("root", "x", "exefs"); twice.file("x", "c2", "code.ips", new byte[]{1});
         rejects(() -> ImportPlan.romfsMod(twice, "root", TITLE), "code.ips twice");
-        // two code mods are refused, one code mod beside a romfs mod is fine
         File parent = java.nio.file.Files.createTempDirectory("clash").toFile(); new File(parent, "code.bin").createNewFile();
         check(GameImport.codeClash(ImportPlan.romfsMod(extras, "root", TITLE), parent) != null, "code clash not refused");
         check(GameImport.codeClash(ImportPlan.romfsMod(mod, "root", TITLE), parent) == null, "romfs-only mod refused");
@@ -548,7 +537,6 @@ public final class ImportPlanCheck {
         byte[] original = source.prefix.clone();
         try (SeekableByteChannel channel = tree.open("texture")) { texture.checkHeader(channel); }
 
-        // Same-size, independently valid IHDR changes after inspection must be detected.
         ByteBuffer.wrap(source.prefix).putInt(16, 2); pngCrc(source.prefix);
         check(source.length == texture.source.size, "Mutation changed file size");
         rejects(() -> {
@@ -586,7 +574,6 @@ public final class ImportPlanCheck {
             check(!GameImport.sameLibrary(installed, built), "Changed final byte ignored");
         } finally { GameImport.remove(root.toFile()); }
     }
-    /** A folder's title.so is left out unless the user approves it: the plan without it copies no code. */
     private static void unapprovedCode() throws Exception {
         ImportPlan full = ImportPlan.inspect(valid(), "root"), bare = full.withoutNativeCode();
         check(full.nativeCode().size() == 1 && !GameImport.needsBuild(full), "Folder code not found");

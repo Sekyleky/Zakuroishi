@@ -1,18 +1,8 @@
-//! frame interpolation: for a game drawing fewer pictures a second than go
-//! up, each present between the top screen's last two shows them blended as
-//! far as its time falls between them, the newer one going up whole a present
-//! before the next comes. motion is found for blocks of 16 pixels by matching
-//! quarter size copies of both pictures from the halfway point each way, and
-//! a block no motion explains, or a pixel its block's motion does not, is a
-//! blend of the two.
-
 use glow::HasContext;
 
 use super::{link, PACK_VERTEX_SOURCE};
 use crate::Timing;
 
-/// the two pictures' brightness at a quarter of their size, the earlier in
-/// red, the newer in green.
 const LUMA_SOURCE: &str = r#"#version 310 es
 precision highp float;
 precision highp int;
@@ -34,9 +24,6 @@ void main() {
 }
 "#;
 
-/// a block's motion halfway, the step each way that matches the earlier
-/// picture behind the newer one ahead best, in full size pixels from -16 to
-/// 16 kept as 0 to 1, none where nothing matches well.
 const SEARCH_SOURCE: &str = r#"#version 310 es
 precision highp float;
 precision highp int;
@@ -74,8 +61,6 @@ void main() {
 }
 "#;
 
-/// the picture that far from the earlier to the newer over the panel's area
-/// for the top screen.
 const BLEND_SOURCE: &str = r#"#version 310 es
 precision highp float;
 precision highp int;
@@ -105,55 +90,39 @@ struct Target {
     framebuffer: glow::Framebuffer,
 }
 
-/// what a present of the top screen shows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Step {
-    /// the picture itself, kept into that slot when it is new.
     Plain { keep: Option<usize> },
-    /// the two kept, that far from the earlier to the newer, the new one
-    /// kept as the newer first.
     Blend { at: f32, keep: bool },
 }
 
 #[derive(Default)]
 pub(super) struct Between {
     size: (i32, i32),
-    /// the earlier and the newer picture, upright at their own size.
     pictures: [Option<Target>; 2],
     luma: Option<Target>,
     motion: Option<Target>,
     programs: Option<[glow::Program; 3]>,
-    /// the picture shown last, by its surface and version, and the game's
-    /// frame it came at.
     shown: Option<(glow::Texture, u64)>,
     came: f64,
-    /// the frames from the picture before to it, when it is blended to.
     span: Option<f64>,
-    /// the slot holding the picture shown last.
     kept: Option<usize>,
-    /// the motion between the two kept is found.
     found: bool,
 }
 
 impl Between {
-    /// forgets the pictures, while interpolation is off.
     pub(super) fn reset(&mut self) {
         (self.shown, self.span, self.kept, self.found) = (None, None, None, false);
     }
 
-    /// what to show for the top screen's picture, by its surface and
-    /// version, at a present's time.
     pub(super) fn step(&mut self, key: (glow::Texture, u64), Timing { at, step }: Timing) -> Step {
         if self.shown != Some(key) {
             let came = (at + 1e-6).floor();
             let span = came - self.came;
             (self.shown, self.came, self.found) = (Some(key), came, false);
-            // the picture before is the earlier one now
             if self.kept == Some(1) {
                 self.pictures.swap(0, 1);
             }
-            // a game drawing a picture a present has nothing to blend, and
-            // one held long ends in a cut rather than a slow fade
             if self.kept.is_none() || span <= step + 1e-6 || span > Timing::LONGEST {
                 (self.span, self.kept) = (None, Some(0));
                 return Step::Plain { keep: Some(0) };
@@ -170,10 +139,6 @@ impl Between {
         }
     }
 
-    /// how far from the earlier picture to the newer a present that long
-    /// after the newer came shows, none once it is the newer: a present
-    /// ahead when the presents fall evenly between the two, else the time
-    /// between them behind, where both are there for every present.
     fn along(since: f64, step: f64, span: f64) -> Option<f32> {
         let presents = span / step;
         let ahead = if (presents - presents.round()).abs() < 0.01 { step } else { 0.0 };
@@ -181,7 +146,6 @@ impl Between {
         (along < 1.0 - 1e-6).then_some(along.max(0.0) as f32)
     }
 
-    /// the targets and programs for pictures of this size.
     unsafe fn prepare(&mut self, gl: &glow::Context, (width, height): (i32, i32)) -> Result<(), String> {
         if self.programs.is_none() {
             self.programs = Some([
@@ -216,9 +180,6 @@ impl Between {
         Ok(())
     }
 
-    /// keeps the picture upright at its own size in a slot, 0 the earlier,
-    /// 1 the newer, drawn with the panel's program as the panel would show
-    /// it. the caller binds the panel's framebuffer and program again.
     pub(super) unsafe fn keep(&mut self, gl: &glow::Context, present: glow::Program, texture: glow::Texture, screen: [i32; 4], slot: usize) -> Result<(), String> {
         let size = (screen[0], screen[1]);
         self.prepare(gl, size)?;
@@ -236,10 +197,6 @@ impl Between {
         Ok(())
     }
 
-    /// draws the picture that far between the two kept into an area of the
-    /// panel's framebuffer, from its bottom left as GL counts, only the part
-    /// of it in clip when given, filtered when linear is given, the motion
-    /// found once for the two. the caller binds the panel's program again.
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw(&mut self, gl: &glow::Context, panel: Option<glow::Framebuffer>, area: [i32; 4], clip: Option<[i32; 4]>, linear: Option<glow::Sampler>, at: f32) -> Result<(), String> {
         let ([luma_program, search, blend], Some(luma), Some(motion), [Some(earlier), Some(newer)]) = (self.programs.ok_or("no programs")?, self.luma, self.motion, self.pictures) else {
@@ -273,7 +230,6 @@ impl Between {
         }
 
         gl.bind_framebuffer(glow::FRAMEBUFFER, panel);
-        // a height below 0 is for the top row first
         gl.viewport(area[0], area[1], area[2], area[3].abs());
         gl.use_program(Some(blend));
         bind(0, earlier.texture);
@@ -321,7 +277,6 @@ mod tests {
             .collect()
     }
 
-    /// the picture each pixel of which is another's that far to its left.
     fn shifted(picture: &[u8], by: i32) -> Vec<u8> {
         let mut out = picture.to_vec();
         for y in 0..HEIGHT {
@@ -334,7 +289,6 @@ mod tests {
         out
     }
 
-    /// the halfway picture between two, drawn on the GL thread.
     fn halfway(earlier: Vec<u8>, newer: Vec<u8>) -> Option<Vec<u8>> {
         halfway_sized(earlier, newer, (WIDTH, HEIGHT))
     }
@@ -371,14 +325,10 @@ mod tests {
         }))
     }
 
-    /// pixels of the middle that differ, two blocks from the edges, where
-    /// the shifted picture repeats its first column.
     fn differing(a: &[u8], b: &[u8]) -> usize {
         (8..HEIGHT - 8).flat_map(|y| (32..WIDTH - 32).map(move |x| ((y * WIDTH + x) * 4) as usize)).filter(|&at| (0..3).any(|c| a[at + c].abs_diff(b[at + c]) > 2)).count()
     }
 
-    /// how far along each present shows a game drawing a picture every so
-    /// many frames, with so many presents a frame: none for a whole one.
     fn along(apart: f64, presents: f64, count: u32) -> Vec<Option<f32>> {
         let mut between = Between::default();
         let texture = glow::NativeTexture(std::num::NonZeroU32::new(1).unwrap());
@@ -396,16 +346,12 @@ mod tests {
 
     #[test]
     fn presents_between_two_pictures_go_evenly_along() {
-        // 30 a second on a 60 Hz panel, as before: halfway, then the newer
         assert_eq!(along(2.0, 1.0, 6), [None, None, Some(0.5), None, Some(0.5), None]);
         assert_eq!(along(3.0, 1.0, 9), [None, None, None, Some(0.333), Some(0.667), None, Some(0.333), Some(0.667), None]);
         assert_eq!(along(1.0, 1.0, 4), [None; 4]);
-        // 60 and 30 a second at 120
         assert_eq!(along(1.0, 2.0, 6), [None, None, Some(0.5), None, Some(0.5), None]);
         assert_eq!(along(2.0, 2.0, 12)[4..], [Some(0.25), Some(0.5), Some(0.75), None, Some(0.25), Some(0.5), Some(0.75), None]);
-        // 60 a second at 90: a frame behind, every present between two
         assert_eq!(along(1.0, 1.5, 9)[2..], [Some(0.333), Some(0.0), Some(0.667), Some(0.333), Some(0.0), Some(0.667), Some(0.333)]);
-        // 30 at 90
         assert_eq!(along(2.0, 1.5, 9)[3..], [Some(0.333), Some(0.667), None, Some(0.333), Some(0.667), None]);
     }
 
@@ -439,9 +385,6 @@ mod tests {
     }
 }
 
-/// how far from the real picture the halfway one comes, against holding the
-/// earlier one and blending the two, for three pictures in a row of a game
-/// drawing 60 a second: ZAKURO_BETWEEN_FRAMES=earlier.ppm,middle.ppm,newer.ppm
 #[cfg(test)]
 mod measure {
     use super::tests::halfway_sized;
@@ -451,7 +394,6 @@ mod measure {
         let header: Vec<&[u8]> = bytes.splitn(5, |&b| b == b'\n' || b == b' ').collect();
         let (width, height): (i32, i32) = (std::str::from_utf8(header[1]).unwrap().parse().unwrap(), std::str::from_utf8(header[2]).unwrap().parse().unwrap());
         let rgb = &bytes[bytes.len() - (width * height * 3) as usize..];
-        // bottom row first, as GL keeps it, and cropped to whole blocks
         let (w, h) = (width / 16 * 16, height / 16 * 16);
         let mut out = Vec::with_capacity((w * h * 4) as usize);
         for y in (0..h).rev() {
@@ -473,7 +415,6 @@ mod measure {
         let error = |a: &[u8]| a.iter().zip(&middle).enumerate().filter(|(i, _)| i % 4 != 3).map(|(_, (&x, &y))| x.abs_diff(y) as f64).sum::<f64>() / (w * h * 3) as f64;
         let blend: Vec<u8> = earlier.iter().zip(&newer).map(|(&a, &b)| (a as u32 + b as u32).div_ceil(2) as u8).collect();
         println!("hold {:.2} blend {:.2} halfway {:.2}", error(&earlier), error(&blend), error(&between));
-        // ZAKURO_BETWEEN_OUT=file keeps the halfway picture
         if let Ok(out) = std::env::var("ZAKURO_BETWEEN_OUT") {
             let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
             for row in between.chunks((w * 4) as usize).rev() {

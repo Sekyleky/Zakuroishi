@@ -1,5 +1,3 @@
-//! gsp::Gpu, the GPU service.
-
 use serde::{Deserialize, Serialize};
 
 use zakuro_common::memory_map::{FCRAM_PADDR, FCRAM_SIZE_NEW3DS, PAGE_SIZE};
@@ -9,41 +7,29 @@ use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, SharedMemory};
 use crate::System;
 
-/// size of the GSP shared memory block.
 pub const SHARED_MEMORY_SIZE: u32 = 0x1000;
-/// start of the GX command ring within it.
 const COMMAND_BUFFER_BASE: u32 = 0x800;
 const COMMAND_BUFFER_STRIDE: u32 = 0x200;
 const INTERRUPT_QUEUE_STRIDE: u32 = 0x40;
 
-/// start of the FrameBufferInfo table, one 0x40-byte record per screen per
-/// client, [client][screen].
 const FRAMEBUFFER_INFO_BASE: u32 = 0x200;
 const FRAMEBUFFER_INFO_CLIENT_STRIDE: u32 = 0x80;
 const FRAMEBUFFER_INFO_SCREEN_STRIDE: u32 = 0x40;
-/// offset of framebuf_info[0] within a screen's record, framebuf_info[1]
-/// follows immediately at + 0x1C.
 const FRAMEBUFFER_ENTRY_BASE: u32 = 0x04;
 const FRAMEBUFFER_ENTRY_STRIDE: u32 = 0x1C;
 
-/// interrupts GSP relays to the client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum InterruptId {
     Psc0 = 0,
     Psc1 = 1,
-    /// top screen vertical blank.
     Pdc0 = 2,
-    /// bottom screen vertical blank.
     Pdc1 = 3,
-    /// display transfer / texture copy finished.
     Ppf = 4,
-    /// command list finished.
     P3d = 5,
     Dma = 6,
 }
 
-/// one entry from the GX command ring.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct GxCommand {
     pub id: u8,
@@ -52,22 +38,15 @@ pub struct GxCommand {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct GspState {
-    /// the block, the service's to keep: each registration gets a handle
-    /// of its own, a title closing one and registering again a new one
     pub shared_memory: Option<crate::kernel::object::ObjectId>,
     pub shared_memory_address: u32,
-    /// event the client waits on for relayed interrupts.
     pub interrupt_event: Option<u32>,
     pub interrupt_event_object: Option<crate::kernel::object::ObjectId>,
-    /// which slot in the shared memory this client owns.
     pub thread_index: u32,
-    /// true once a client has taken GPU rights.
     pub has_right: bool,
-    /// commands pulled off the ring that the GPU has not run yet.
     pub pending: Vec<GxCommand>,
 }
 
-/// command ids, straight from 3dbrew's GSP::GPU table.
 mod command {
     pub const WRITE_HW_REGS: u16 = 0x0001;
     pub const WRITE_HW_REGS_WITH_MASK: u16 = 0x0002;
@@ -105,7 +84,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     use command::*;
     let id = header.command_id();
     match id {
-        // WriteHWRegs(offset, size, <static buffer>)
         WRITE_HW_REGS => {
             let offset = buffer.get(&mut system.memory, 1);
             let size = buffer.get(&mut system.memory, 2);
@@ -114,7 +92,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, id, &[]);
             true
         }
-        // WriteHWRegsWithMask(offset, size, <buffer>, <mask buffer>)
         WRITE_HW_REGS_WITH_MASK => {
             let offset = buffer.get(&mut system.memory, 1);
             let size = buffer.get(&mut system.memory, 2);
@@ -124,8 +101,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, id, &[]);
             true
         }
-        // WriteHWRegRepeat(offset, size, <buffer>), writes the same register
-        // repeatedly, which is how command data is fed to the GPU.
         WRITE_HW_REG_REPEAT => {
             let offset = buffer.get(&mut system.memory, 1);
             let size = buffer.get(&mut system.memory, 2);
@@ -137,7 +112,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, id, &[]);
             true
         }
-        // ReadHWRegs(offset, size)
         READ_HW_REGS => {
             let offset = buffer.get(&mut system.memory, 1);
             let size = buffer.get(&mut system.memory, 2);
@@ -149,7 +123,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, id, &[]);
             true
         }
-        // SetBufferSwap(screen, FrameBufferInfo)
         SET_BUFFER_SWAP => {
             let screen = buffer.get(&mut system.memory, 1);
             let active = buffer.get(&mut system.memory, 2);
@@ -165,8 +138,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, id, &[]);
             true
         }
-        // SetCommandList(address, size, ...), the immediate form of the GX
-        // command with the same name.
         SET_COMMAND_LIST => {
             let address = buffer.get(&mut system.memory, 1) & !7;
             let size = buffer.get(&mut system.memory, 2) & !3;
@@ -174,7 +145,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, id, &[]);
             true
         }
-        // RequestDma(source, destination, size)
         REQUEST_DMA => {
             let source = buffer.get(&mut system.memory, 1);
             let dest = buffer.get(&mut system.memory, 2);
@@ -183,10 +153,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, id, &[]);
             true
         }
-        // the cache maintenance commands. memory is coherent for us, but a
-        // flush says the title's CPU wrote there, which the GPU may have
-        // read before, and an invalidate that it is about to read what the GPU
-        // drew there
         FLUSH_DATA_CACHE | INVALIDATE_DATA_CACHE | STORE_DATA_CACHE => {
             let (address, size) = (buffer.get(&mut system.memory, 1), buffer.get(&mut system.memory, 2));
             match id {
@@ -196,7 +162,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, id, &[]);
             true
         }
-        // RegisterInterruptEvents
         REGISTER_INTERRUPT_EVENTS => {
             buffer.reply(&mut system.memory, id, &[]);
             true
@@ -206,13 +171,11 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, id, &[]);
             true
         }
-        // TriggerCmdReqQueue, run whatever the client queued in shared memory.
         TRIGGER_CMD_REQ_QUEUE => {
             process_command_queue(system);
             buffer.reply(&mut system.memory, id, &[]);
             true
         }
-        // SetDisplayTransfer(input, output, input dim, output dim, flags)
         SET_DISPLAY_TRANSFER => {
             let input = buffer.get(&mut system.memory, 1);
             let output = buffer.get(&mut system.memory, 2);
@@ -223,7 +186,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, id, &[]);
             true
         }
-        // SetTextureCopy(input, output, size, input gap, output gap, flags)
         SET_TEXTURE_COPY => {
             let input = buffer.get(&mut system.memory, 1);
             let output = buffer.get(&mut system.memory, 2);
@@ -234,10 +196,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, id, &[]);
             true
         }
-        // SetMemoryFill(start0, value0, end0, start1, value1, end1, control0,
-        // control1)
         SET_MEMORY_FILL => {
-            // PSC0 alone with both buffers, as the GX command
             let both = buffer.get(&mut system.memory, 1) != 0 && buffer.get(&mut system.memory, 4) != 0;
             for bank in 0..2u32 {
                 let start = buffer.get(&mut system.memory, 1 + bank * 3);
@@ -253,7 +212,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, id, &[]);
             true
         }
-        // configuration knobs with no effect on us.
         SET_AXI_CONFIG_QOS_MODE
         | SET_PERF_LOG_MODE
         | SET_LED_FORCE_OFF
@@ -268,12 +226,9 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, id, &[0]);
             true
         }
-        // RegisterInterruptRelayQueue(flags, event handle)
-        //   -> result, thread index, shared memory handle
         REGISTER_INTERRUPT_RELAY_QUEUE => {
             let event = buffer.get(&mut system.memory, 3);
             system.services.gsp.interrupt_event = Some(event);
-            // kept while registered, whatever the title does with its handle
             let object = system.kernel.resolve(event);
             if let Some(object) = object {
                 system.kernel.objects.add_ref(object);
@@ -286,8 +241,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             let handle = system.kernel.handles.create(&mut system.kernel.objects, block, "GSP shared memory");
             let index = system.services.gsp.thread_index;
             log::debug!("gsp: registered interrupt relay queue, slot {index}");
-            // 0x2A07 alongside success tells the caller the GPU was already
-            // initialized, so it skips its own first-time setup.
             buffer.set(&mut system.memory, 0, Header::new(id, 2, 2).0);
             buffer.set(&mut system.memory, 1, 0x2A07);
             buffer.set(&mut system.memory, 2, index);
@@ -326,8 +279,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     }
 }
 
-/// applies any buffer swap a game has queued in the FrameBufferInfo table for
-/// either screen, the way real GSP does once per vertical blank.
 pub fn apply_framebuffer_updates(system: &mut System) {
     let base = system.services.gsp.shared_memory_address;
     if base == 0 {
@@ -351,23 +302,18 @@ pub fn apply_framebuffer_updates(system: &mut System) {
         let format = system.memory.read32(entry + 0x10);
         system.set_framebuffer(screen, index, left, right, stride, format);
 
-        // real GSP clears the flag once it has picked the update up, so a
-        // title that polls it to know its previous frame was consumed keeps
-        // moving instead of assuming GSP is stuck.
         system.memory.write32(record, index);
     }
 }
 
-/// decodes the fill width from a memory-fill control word.
 fn fill_width(control: u32) -> u32 {
     match control & 0x300 {
-        0x000 => 2, // 16 bits per pixel
-        0x100 => 3, // 24 bits
-        _ => 4,     // 32 bits
+        0x000 => 2,
+        0x100 => 3,
+        _ => 4,
     }
 }
 
-/// the shared memory block, made on first use.
 fn ensure_shared_memory(system: &mut System) -> crate::kernel::object::ObjectId {
     if let Some(block) = system.services.gsp.shared_memory {
         return block;
@@ -394,14 +340,11 @@ fn ensure_shared_memory(system: &mut System) -> crate::kernel::object::ObjectId 
     object
 }
 
-/// address of this client's interrupt queue inside the shared block.
 fn interrupt_queue_address(system: &System) -> Option<u32> {
     let base = system.services.gsp.shared_memory_address;
     (base != 0).then(|| base + system.services.gsp.thread_index * INTERRUPT_QUEUE_STRIDE)
 }
 
-/// the interrupt a fill raises: PSC0 for the first buffer, PSC1 for the
-/// second, and with both, PSC0 once the second is done.
 fn fill_interrupt(both: bool, bank: u32) -> Option<InterruptId> {
     match (both, bank) {
         (true, 0) => None,
@@ -410,16 +353,12 @@ fn fill_interrupt(both: bool, bank: u32) -> Option<InterruptId> {
     }
 }
 
-/// a queue header word the game shares, changed from what was read to new
-/// only if it is still that, as the game's own ldrex/strex on it: other cores'
-/// code may run meanwhile. a byte of it at a time, as before, without a view.
 fn swap_header(system: &mut System, at: u32, read: u32, new: u32) -> bool {
     let base = system.memory.fastmem();
     if base.is_null() {
         system.memory.write32(at, new);
         return true;
     }
-    // SAFETY: the guest's word at an aligned address in the host's view of it
     let word = unsafe { std::sync::atomic::AtomicU32::from_ptr(base.add(at as usize) as *mut u32) };
     let swapped = word.compare_exchange(read, new, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
     if let Err(now) = swapped {
@@ -428,8 +367,6 @@ fn swap_header(system: &mut System, at: u32, read: u32, new: u32) -> bool {
     swapped.is_ok()
 }
 
-/// a header the game changed between the service reading and writing it,
-/// another core's code running meanwhile: logged, the first and every 1000th.
 fn raced(read: u32, now: u32) {
     let what = "queue header";
     static RACES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -441,7 +378,6 @@ fn raced(read: u32, now: u32) {
     }
 }
 
-/// posts an interrupt to the client and signals its event.
 pub fn signal_interrupt(system: &mut System, interrupt: InterruptId) {
     let Some(queue) = interrupt_queue_address(system) else {
         return;
@@ -451,7 +387,6 @@ pub fn signal_interrupt(system: &mut System, interrupt: InterruptId) {
         let header = system.memory.read32(queue);
         let (index, count) = (header & 0xFF, (header >> 8) & 0xFF);
         if count >= 0x34 {
-            // the queue is full, hardware sets the error byte and drops it.
             system.memory.write8(queue + 2, 1);
             return;
         }
@@ -468,7 +403,6 @@ pub fn signal_interrupt(system: &mut System, interrupt: InterruptId) {
 }
 
 fn write_hw_regs(system: &mut System, offset: u32, size: u32, source: u32, mask: Option<u32>) {
-    // GSP only lets a client touch the GPU register window.
     if offset >= 0x420000 || size > 0x80 {
         log::warn!("gsp WriteHWRegs out of range: offset 0x{offset:X} size 0x{size:X}");
         return;
@@ -487,7 +421,6 @@ fn write_hw_regs(system: &mut System, offset: u32, size: u32, source: u32, mask:
     }
 }
 
-/// pulls every queued GX command off the ring and runs it.
 fn process_command_queue(system: &mut System) {
     let base = system.services.gsp.shared_memory_address;
     if base == 0 {
@@ -516,10 +449,7 @@ fn process_command_queue(system: &mut System) {
             data,
         };
 
-        // consume it before running, so a command that re-enters GSP sees a
-        // consistent ring.
         let next_index = (index + 1) % 15;
-        // its other bytes the game's, kept
         if !swap_header(system, ring, control, control & !0xFFFF | next_index | ((count - 1) << 8)) {
             continue;
         }
@@ -535,23 +465,16 @@ fn execute_command(system: &mut System, command: GxCommand) {
         &command.data[..5]
     );
     match command.id {
-        // RequestDma(source, destination, size)
         0x00 => {
             let (src, dst, size) = (command.data[0], command.data[1], command.data[2]);
             system.dma(src, dst, size);
         }
-        // ProcessCommandList(address, size, ...)
         0x01 => {
             let address = command.data[0] & !7;
             let size = command.data[1] & !3;
             system.submit_command_list(address, size);
         }
-        // MemoryFill(start0, value0, end0, start1, value1, end1, control)
         0x02 => {
-            // with both buffers GSP raises PSC0 alone, once the second is
-            // done: the SDK's games count each interrupt as a request done,
-            // and Super Mario 3D Land, counting a fill twice, sent nothing
-            // more
             let both = command.data[0] != 0 && command.data[3] != 0;
             for bank in 0..2 {
                 let start = command.data[bank * 3];
@@ -564,7 +487,6 @@ fn execute_command(system: &mut System, command: GxCommand) {
                 system.memory_fill(start, end, value, width, fill_interrupt(both, bank as u32));
             }
         }
-        // DisplayTransfer(input, output, input dim, output dim, flags)
         0x03 => {
             system.display_transfer(
                 command.data[0],
@@ -574,7 +496,6 @@ fn execute_command(system: &mut System, command: GxCommand) {
                 command.data[4],
             );
         }
-        // TextureCopy(input, output, size, input gap, output gap, flags)
         0x04 => {
             system.texture_copy(
                 command.data[0],
@@ -584,7 +505,6 @@ fn execute_command(system: &mut System, command: GxCommand) {
                 command.data[4],
             );
         }
-        // CacheFlush, up to three ranges the title's CPU wrote
         0x05 => {
             for range in command.data[..6].chunks(2) {
                 zakuro_gpu::journal::note(range[0], range[1]);
@@ -594,8 +514,6 @@ fn execute_command(system: &mut System, command: GxCommand) {
     }
 }
 
-/// converts a physical address in a GX command to the linear-heap virtual
-/// address it corresponds to, which is where our memory actually is.
 pub fn physical_to_virtual(system: &System, paddr: u32) -> u32 {
     if (FCRAM_PADDR..FCRAM_PADDR + FCRAM_SIZE_NEW3DS).contains(&paddr) {
         system.kernel.linear_base + (paddr - FCRAM_PADDR)
@@ -606,7 +524,6 @@ pub fn physical_to_virtual(system: &System, paddr: u32) -> u32 {
     }
 }
 
-/// rounds a size up to whole pages, used when mapping the shared block.
 pub const fn page_align(size: u32) -> u32 {
     (size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }
@@ -617,8 +534,6 @@ mod tests {
     use crate::memory::{MemoryState, Permission};
     use crate::{Config, System};
 
-    /// a title that closes its handle to the block and registers again, as
-    /// Dragon Quest VII does, gets a handle it can map, not the closed one.
     #[test]
     fn registering_again_after_closing_the_block_hands_out_a_live_handle() {
         let (mut system, buffer) = crate::services::tests::system_with_thread();
@@ -635,8 +550,6 @@ mod tests {
         assert_eq!(system.kernel.resolve(second), system.services.gsp.shared_memory);
     }
 
-    /// a New 3DS keeps the linear heap at 0x30000000, past physical FCRAM,
-    /// so a GX command naming it there is left as it is, not moved again.
     #[test]
     fn a_new_3ds_linear_heap_address_is_already_virtual() {
         let mut system = System::new(Config { new3ds: true, ..Config::default() });
@@ -645,8 +558,6 @@ mod tests {
         assert_eq!(physical_to_virtual(&system, 0x315B_8810), 0x315B_8810);
     }
 
-    /// an interrupt after the title unmapped the block, as Dragon Quest VII
-    /// does, spun forever
     #[test]
     fn interrupt_after_unmap() {
         let (mut system, vaddr) = system_with_mapped_gsp_shm();
@@ -659,9 +570,6 @@ mod tests {
         assert_eq!(system.services.gsp.shared_memory_address, 0);
     }
 
-    /// maps the GSP shared memory block and points shared_memory_address
-    /// at it, the way svcMapMemoryBlock does for a real title, so a test
-    /// can write into the FrameBufferInfo table the way a game would.
     fn system_with_mapped_gsp_shm() -> (System, u32) {
         let mut system = System::new(Config::default());
         let object = ensure_shared_memory(&mut system);
@@ -681,22 +589,15 @@ mod tests {
         (system, vaddr)
     }
 
-    /// this is the exact layout recovered by scanning a running Pokémon Alpha
-    /// Sapphire's GSP shared memory for the physical addresses a real
-    /// display transfer had just written into, a title toggles is_dirty
-    /// and index in the FrameBufferInfo header instead of calling
-    /// SetBufferSwap every frame, and a vblank that does not pick this up
-    /// leaves the screen showing whatever address was configured at launch
-    /// forever, no matter how correctly the rest of the GPU pipeline renders.
     #[test]
     fn picks_up_a_swap_queued_directly_in_shared_memory() {
         let (mut system, vaddr) = system_with_mapped_gsp_shm();
-        let record = vaddr + FRAMEBUFFER_INFO_BASE; // screen 0, client 0
-        system.memory.write32(record, 0x0000_0101); // index 1, is_dirty 1
-        let entry = record + FRAMEBUFFER_ENTRY_BASE + FRAMEBUFFER_ENTRY_STRIDE; // buf[1]
-        system.memory.write32(entry + 0x04, 0x1F30_0000); // address_left
-        system.memory.write32(entry + 0x0C, 720); // stride
-        system.memory.write32(entry + 0x10, 0x341); // format
+        let record = vaddr + FRAMEBUFFER_INFO_BASE;
+        system.memory.write32(record, 0x0000_0101);
+        let entry = record + FRAMEBUFFER_ENTRY_BASE + FRAMEBUFFER_ENTRY_STRIDE;
+        system.memory.write32(entry + 0x04, 0x1F30_0000);
+        system.memory.write32(entry + 0x0C, 720);
+        system.memory.write32(entry + 0x10, 0x341);
 
         apply_framebuffer_updates(&mut system);
 
@@ -709,7 +610,6 @@ mod tests {
         );
     }
 
-    /// the interrupts a GX memory fill leaves in the title's queue.
     fn fill_interrupts(starts: [u32; 2]) -> Vec<u8> {
         let (mut system, vaddr) = system_with_mapped_gsp_shm();
         let [a, b] = starts;
@@ -719,8 +619,6 @@ mod tests {
         (0..count).map(|n| system.memory.read8(vaddr + 0xC + (index + n) % 0x34)).collect()
     }
 
-    /// GSP raises PSC0 alone for a fill of both buffers, once both are done:
-    /// the SDK's games count every interrupt as a request finished.
     #[test]
     fn a_fill_of_both_buffers_raises_one_interrupt() {
         assert_eq!(fill_interrupts([0x1F00_0000, 0x1F30_0000]), [InterruptId::Psc0 as u8]);
@@ -728,9 +626,6 @@ mod tests {
         assert_eq!(fill_interrupts([0, 0x1F30_0000]), [InterruptId::Psc1 as u8]);
     }
 
-    /// a record with is_dirty clear (the steady state right after a swap
-    /// was applied) must not be re-applied every frame, that would fight a
-    /// title that legitimately wants to hold the same buffer for two frames.
     #[test]
     fn leaves_a_clean_record_alone() {
         let (mut system, vaddr) = system_with_mapped_gsp_shm();

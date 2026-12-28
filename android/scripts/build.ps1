@@ -1,5 +1,3 @@
-# -Keystore signs with that PKCS12 file instead of the throwaway key in the zakuro-android-test-key volume;
-# its password comes from ZAKURO_KEYSTORE_PASSWORD and its alias from ZAKURO_KEY_ALIAS (empty = its only key).
 param([string]$OutputDirectory = '', [string]$Image = '', [string]$Keystore = '')
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false

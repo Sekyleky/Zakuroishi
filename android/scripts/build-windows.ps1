@@ -6,8 +6,6 @@ param(
     [string]$OutputDirectory = '',
     [string]$BuildTools = '36.0.0',
     [string]$Platform = 'android-37.0',
-    # Overrides the manifest's versionName, e.g. 0.6.0-nightly.20261116 or .20261116.2 (the date and build of its nightly-YYYYMMDD[.N]
-    # tag, which the updater compares).
     [string]$VersionName = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -52,7 +50,6 @@ try {
     Set-Location $repo
     $env:JAVA_HOME = $JavaHome
     $env:PATH = "$JavaHome/bin;$ndkBin;$env:PATH"
-    # GNU dlltool does not quote its temporary prefix when the target path has spaces.
     $env:CARGO_TARGET_DIR = Join-Path ([IO.Path]::GetTempPath()) 'zakuro-android-target'
     if ($env:CARGO_TARGET_DIR -match '\s') { throw 'Windows GNU build requires a TEMP path without spaces' }
     $targetDir = $env:CARGO_TARGET_DIR
@@ -66,12 +63,10 @@ try {
     }
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$ndkBin/aarch64-linux-android30-clang.cmd"
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = '-C link-arg=-Wl,-z,max-page-size=16384'
-    # Shorter source paths in panic messages. Flags split on spaces, so a user folder with one stays as is.
     if ($env:USERPROFILE -notmatch '\s') { $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS += " --remap-path-prefix=$env:USERPROFILE=~" }
     $env:CC_aarch64_linux_android = $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
     $env:AR_aarch64_linux_android = "$ndkBin/llvm-ar.exe"
     $driverBuild = Join-Path $env:CARGO_TARGET_DIR 'adrenotools'
-    # MinGW Makefiles uses an 8.3 compiler name, losing clang++'s C++ driver selection.
     Invoke-Tool $CMake @('-S',"$repo/android/third_party/libadrenotools",'-B',$driverBuild,'-G','MinGW Makefiles',
         "-DCMAKE_MAKE_PROGRAM=$Ndk/prebuilt/windows-x86_64/bin/make.exe",
         "-DCMAKE_TOOLCHAIN_FILE=$Ndk/build/cmake/android.toolchain.cmake",
@@ -98,7 +93,6 @@ try {
         '-p','zakuro-android','--lib','--features','zakuro-gpu/vulkan')
     Invoke-Tool "$ndkBin/llvm-strip.exe" @('-o',"$work/lib/arm64-v8a/libzakuro_android.so",
         "$env:CARGO_TARGET_DIR/aarch64-linux-android/release/libzakuro_android.so")
-    # Low-performance mode: Pocket Native's engine, a workspace of its own (its crates share names with ours).
     $env:CARGO_TARGET_DIR = Join-Path $targetDir 'lowpower'
     Invoke-Tool 'cargo' @('+1.95.0','build','--release','--locked','--target','aarch64-linux-android',
         '--manifest-path',"$repo/lowpower/Cargo.toml",'-p','pocket-native-android')
@@ -106,7 +100,6 @@ try {
         "$env:CARGO_TARGET_DIR/aarch64-linux-android/release/libzakuro_lowpower.so")
     $env:CARGO_TARGET_DIR = $targetDir
     $manifest = Join-Path $repo 'android/app/src/main/AndroidManifest.xml'
-    # The updater's and the online artwork's permissions (ACCESS_NETWORK_STATE: is this network unmetered?).
     $network = @('INTERNET','ACCESS_NETWORK_STATE','REQUEST_INSTALL_PACKAGES','UPDATE_PACKAGES_WITHOUT_USER_ACTION')
     $permissions = ($network | ForEach-Object { "<uses-permission android:name=`"android.permission.$_`" />" }) -join ''
     $text = (Get-Content -Raw -LiteralPath $manifest) -replace '(<uses-sdk [^>]*/>)', "`$1$permissions"
@@ -117,13 +110,10 @@ try {
     $versionArgs = if ($VersionName) { @('--version-name',$VersionName,'--replace-version') } else { @() }
     Invoke-Tool "$tools/aapt2.exe" (@('link','-o',"$work/unsigned.apk",'--manifest',$manifest,'-I',$androidJar) + $versionArgs + @("$work/resources.zip"))
     Invoke-Tool "$JavaHome/bin/javac.exe" (@('-nowarn','--release','11','-classpath',$androidJar,'-d',"$work/classes") + $sources)
-    # One jar instead of every class path: d8.bat goes through cmd.exe, whose command line is limited to 8191 characters.
     Invoke-Tool "$JavaHome/bin/jar.exe" @('cf',"$work/classes.jar",'-C',"$work/classes",'.')
-    # R8 (inside d8.jar) renames and strips the Java code; shrink.ps1 holds the keep rules and fails the build when a name native code
-    # looks up is gone. The .map beside the log turns a crash trace back into real names: keep it, never publish it.
+    # keep the .map to read crash traces, never publish it; shrink.ps1 fails when a name native code looks up is gone
     Invoke-Tool (Get-Process -Id $PID).Path @('-NoProfile','-File',"$PSScriptRoot/shrink.ps1",'-Manifest',$manifest,'-ClassesJar',"$work/classes.jar",'-AndroidJar',$androidJar,
         '-BuildTools',$tools,'-JavaHome',$JavaHome,'-Output',"$work/dex",'-Map',($apk -replace '\.apk$','.map'))
-    # Windows aapt2 emits backslashes in nested asset names; jar writes portable ZIP paths.
     New-Item -ItemType Directory -Force "$work/assets/licenses" | Out-Null
     Invoke-Tool 'py.exe' @('-3',"$PSScriptRoot/provision-mods.py",'--output',"$work/assets/mods")
     $llvm = & "$PSScriptRoot/provision-llvm.ps1" (Join-Path $out 'toolchain-cache')
@@ -136,13 +126,12 @@ try {
     Copy-Item -LiteralPath "$repo/lowpower/CREDITS.md" -Destination "$work/assets/licenses/POCKETNATIVE-CREDITS.txt"
     Copy-Item -LiteralPath "$repo/lowpower/assets/fonts/OFL.txt" -Destination "$work/assets/licenses/MPLUSROUNDED.txt"
     Copy-Item -Recurse -LiteralPath "$repo/lowpower/titles" -Destination "$work/assets/titles"
-    Get-ChildItem "$work/assets/titles" -Recurse -Directory -Filter overrides | Remove-Item -Recurse # C for the PC builder only
+    Get-ChildItem "$work/assets/titles" -Recurse -Directory -Filter overrides | Remove-Item -Recurse
     Invoke-Tool "$JavaHome/bin/jar.exe" @('--update','--file',"$work/unsigned.apk",'--no-manifest',
         '-C',$work,'lib','-C',$work,'assets')
     Invoke-Tool "$JavaHome/bin/jar.exe" @('--update','--file',"$work/unsigned.apk",'--no-manifest',
         '--no-compress','-C',"$work/dex",'classes.dex','-C',"$work/stored",'assets')
     Invoke-Tool "$tools/zipalign.exe" @('-P','16','-f','4',"$work/unsigned.apk","$work/aligned.apk")
-    # The Windows fallback has its own local test identity; no Docker key is exported.
     $private = Join-Path $out 'private-signing'
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
     if (!(Test-Path $private)) {
@@ -168,8 +157,6 @@ try {
     }
     $release = Join-Path $private 'release.p12'
     if (Test-Path -LiteralPath $release) {
-        # The lineage proves this key descends from test.p12, so an installed app updates in place.
-        # The password file is encrypted for this Windows user (DPAPI) and the value only travels through the environment.
         $env:ZAKURO_KEYSTORE_PASSWORD = [Net.NetworkCredential]::new('', (Get-Content -LiteralPath (Join-Path $private 'release.password.dpapi') | ConvertTo-SecureString)).Password
         try {
             Invoke-Tool "$tools/apksigner.bat" @('sign','--ks',$release,'--ks-pass','env:ZAKURO_KEYSTORE_PASSWORD','--ks-key-alias','zakuroishi-release',

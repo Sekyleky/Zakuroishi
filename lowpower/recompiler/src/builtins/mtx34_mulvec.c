@@ -5,7 +5,6 @@
 typedef float vector __attribute__((vector_size(16)));
 typedef uint32_t lanes __attribute__((vector_size(16)));
 
-/* results as the guest's vmul or vmla leaves them, as vfp_set_s */
 static inline vector result(uint32_t fpscr, vector value) {
 #if !RECOMP_HARDWARE_FLOAT
     lanes v = (lanes)value;
@@ -24,11 +23,6 @@ static inline vector result(uint32_t fpscr, vector value) {
     return value;
 }
 
-/* the sdk's 3x4 matrix times a point (out, a, v): each element three vmla
-   in the original's order, rounded and flushed as each is, a row a lane.
-   it reads a and v before it writes, so out may be either, and leaves
-   s0-s11 a with the results in s3, s7 and s11, s12-s14 v. in short vector
-   mode its vmla work on more, as the original does */
 RECOMP_OVERRIDE(ADDRESS) {
     uint32_t out = ctx->r[0], a = ctx->r[1], v = ctx->r[2], fpscr = *ctx->fpscr;
     if (UNLIKELY(fpscr & FPSCR_LEN)) {

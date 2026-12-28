@@ -1,8 +1,3 @@
-//! the picture a game's cameras see, chosen in Game files → Camera picture…,
-//! as the desktop's Choose camera picture. The launcher decodes and shrinks
-//! it (GameImport.cameraBytes) to "ZKCAM1", width and height as little-endian
-//! u32, then red, green and blue for each pixel.
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,8 +5,6 @@ use zakuro_core::camera::{Fit, Picture, Still};
 
 const MAGIC: &[u8; 6] = b"ZKCAM1";
 const HEADER: usize = 14;
-/// what the launcher writes is at most 640 across; this is the line a damaged
-/// or foreign file stops at, before it is read whole.
 const LARGEST: u32 = 1280;
 
 pub fn load(path: &Path) -> Result<Still, String> {
@@ -43,8 +36,7 @@ fn read(bytes: &[u8]) -> Result<Still, String> {
 mod tests {
     use super::*;
 
-    /// the bytes GameImportCheck expects GameImport.cameraBytes to write for
-    /// two pixels, 0x112233 and 0x445566: both sides agree on the format.
+    // must match GameImport.cameraBytes and GameImportCheck
     const TWO_PIXELS: &[u8] = b"ZKCAM1\x02\x00\x00\x00\x01\x00\x00\x00\x11\x22\x33\x44\x55\x66";
 
     #[test]

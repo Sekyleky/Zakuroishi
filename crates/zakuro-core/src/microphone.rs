@@ -1,33 +1,19 @@
-//! what the console's microphone hears, which the frontend gives: the
-//! host's microphone, a sound from a file, noise, or nothing.
-
 use std::sync::Arc;
 
-/// where the microphone's sound comes from.
 pub trait Microphone: Send {
-    /// a title started or stopped sampling, a host's microphone may be open
-    /// only meanwhile.
     fn sampling(&mut self, on: bool);
-    /// what was heard since the last call, out.len() samples at rate a
-    /// second, from -1 to 1, silence where nothing was.
     fn read(&mut self, rate: f64, out: &mut [f32]);
-    /// whether it hears the room, which a clip cannot repeat.
     fn hears_room(&self) -> bool {
         true
     }
-    /// whether the player blows into it, by a button.
     fn blowing(&self) -> bool {
         false
     }
 }
 
-/// a sound played over and over while a title samples, from its start each
-/// time sampling starts.
 pub struct Recording {
     samples: Arc<[f32]>,
-    /// its samples a second.
     rate: f64,
-    /// where in it the next sample is read, in its samples.
     position: f64,
 }
 
@@ -36,7 +22,6 @@ impl Recording {
         Recording { samples: samples.into(), rate, position: 0.0 }
     }
 
-    /// the sound of a WAV of 16-bit samples, its channels together.
     pub fn from_wav(bytes: &[u8]) -> Option<Recording> {
         let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
         let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
@@ -50,7 +35,6 @@ impl Recording {
             let body = at + 8;
             match bytes.get(at..at + 4)? {
                 b"fmt " => {
-                    // PCM, 16 bits
                     if u16_at(body)? != 1 || u16_at(body + 14)? != 16 {
                         return None;
                     }
@@ -60,7 +44,6 @@ impl Recording {
                 b"data" => data = Some(bytes.get(body..(body + length).min(bytes.len()))?),
                 _ => {}
             }
-            // chunks are padded to an even length
             at = body + length + (length & 1);
         }
         let data = data?;
@@ -102,9 +85,7 @@ impl Microphone for Recording {
     }
 }
 
-/// white noise, which is how blowing into a microphone sounds to a game.
 pub struct Noise {
-    /// how loud, from 0 to 1.
     pub level: f32,
     pub(crate) seed: u32,
 }
@@ -114,9 +95,7 @@ impl Noise {
         Noise { level, seed: 1 }
     }
 
-    /// the next of its samples.
     pub fn sample(&mut self) -> f32 {
-        // a linear congruential generator, the same noise every run
         self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         ((self.seed >> 8) as f32 / (1 << 23) as f32 - 1.0) * self.level
     }
@@ -136,8 +115,6 @@ impl Microphone for Noise {
 mod tests {
     use super::*;
 
-    /// a WAV of two channels comes out as one, at its rate, and a recording
-    /// read at twice its rate falls between its samples.
     #[test]
     fn a_wav_reads_back_at_any_rate() {
         let mut wav = Vec::new();
@@ -165,7 +142,6 @@ mod tests {
         assert_eq!(out, [0.5, 0.125, -0.25, 0.125]);
     }
 
-    /// noise stays within its level and is not silence.
     #[test]
     fn noise_is_as_loud_as_asked() {
         let mut noise = Noise::new(0.5);

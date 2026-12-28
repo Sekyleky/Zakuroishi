@@ -1,10 +1,6 @@
-//! geometry interpolation: once a top picture is done its GPU work runs again, each draw's changed float uniforms
-//! halfway to the same draw's in the picture before, and the panel shows that picture between the two.
-
 use crate::shader::{Vec4, FLOAT_UNIFORMS};
 use std::collections::HashMap;
 
-/// the GPU work of a picture, to run again
 pub(crate) enum Op {
     List(u32, u32, Vec<u32>),
     Fill(u32, u32, u32, u32),
@@ -16,20 +12,17 @@ pub(crate) enum Op {
 pub(crate) struct Mid {
     pub ops: Vec<Op>,
     pub start: Option<Box<Book>>,
-    /// each draw's key and float uniforms, of the picture before and of this one
     pub last: Vec<(u64, [Vec4; FLOAT_UNIFORMS])>,
     pub now: Vec<(u64, [Vec4; FLOAT_UNIFORMS])>,
     earlier: HashMap<u64, Vec<usize>>,
     pub replaying: bool,
     blending: bool,
     pub words: Option<Vec<u32>>,
-    /// presents since one asked for interpolation, and since the last top picture
     pub idle: u32,
     pub presents: u32,
 }
 
 impl Mid {
-    /// before a draw: its uniforms kept, or while blending, them halfway to the same draw's before
     pub fn uniforms(&mut self, key: u64, uniforms: &[Vec4; FLOAT_UNIFORMS]) -> Option<Box<[Vec4; FLOAT_UNIFORMS]>> {
         if !self.replaying {
             self.now.push((key, *uniforms));
@@ -54,7 +47,6 @@ impl Mid {
         Some(blended)
     }
 
-    /// whether this picture's draws are enough the last one's to draw one halfway, and ready to if so
     pub fn worth(&mut self) -> bool {
         let mut earlier: HashMap<u64, Vec<usize>> = HashMap::new();
         for (at, (key, _)) in self.last.iter().enumerate().rev() {
@@ -63,7 +55,6 @@ impl Mid {
         let mut left = earlier.clone();
         let matched = self.now.iter().filter(|(key, _)| left.get_mut(key).and_then(Vec::pop).is_some()).count();
         self.earlier = earlier;
-        // a title drawing a picture each present has none between to show
         let slow = std::mem::take(&mut self.presents) >= 2;
         slow && self.start.is_some() && !self.now.is_empty() && matched * 2 >= self.now.len()
     }
@@ -72,7 +63,6 @@ impl Mid {
         (self.replaying, self.blending) = (true, on);
     }
 
-    /// this picture is the one before the next
     pub fn next(&mut self) {
         std::mem::swap(&mut self.last, &mut self.now);
         self.now.clear();
@@ -81,7 +71,6 @@ impl Mid {
     }
 }
 
-/// the GPU's state the work of a picture changes, kept to put back after it runs again
 pub(crate) struct Book {
     internal: Box<[u32]>,
     vertex_shader: crate::shader::ShaderUnit,

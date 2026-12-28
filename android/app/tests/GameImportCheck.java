@@ -3,7 +3,6 @@ package io.github.zakuro.android;
 import java.io.*;
 import java.nio.file.Files;
 
-/** Host-side boundary checks; run with the platform android.jar on the classpath. */
 public final class GameImportCheck {
     interface Attempt { void run() throws Exception; }
     static void rejects(Attempt attempt) throws Exception {
@@ -83,10 +82,9 @@ public final class GameImportCheck {
         }
         java.util.Collections.sort(names); return String.join("|", names);
     }
-    /** C3: every failing step rolls everything back; a failing rollback is reported as uncertain. */
     static void checkSwap(File dir) throws Exception {
         String[] parts = {"romfs", "romfs_ext", "code.ips"};
-        for (int fail = 1; fail <= 5; fail++) { // five moves: romfs 2, romfs_ext 2, code.ips 1
+        for (int fail = 1; fail <= 5; fail++) {
             File work = new File(dir, "swap" + fail), staged = new File(work, "staged"), parent = new File(work, "mods");
             write(new File(staged, "romfs/new.bin"), "new romfs"); write(new File(staged, "romfs_ext/new.bin"), "new ext");
             write(new File(parent, "romfs/old.bin"), "old romfs"); write(new File(parent, "romfs_ext/old.bin"), "old ext"); write(new File(parent, "code.ips"), "old ips");
@@ -104,11 +102,9 @@ public final class GameImportCheck {
         GameImport.swapParts(staged, parent, parts, true, GameImport.MOVE, new boolean[1]);
         require(new File(parent, "romfs/new.bin").isFile() && !new File(parent, "romfs/old.bin").exists() && !new File(parent, "code.ips").exists());
         require(java.util.Arrays.stream(parent.list()).noneMatch(n -> n.contains(".previous-")));
-        // keeping the old parts (textures) leaves them as .previous-*
         File keep = new File(dir, "swap-keep"); write(new File(keep, "staged/textures/a.png"), "n"); write(new File(keep, "mods/textures/b.png"), "o");
         GameImport.swapParts(new File(keep, "staged"), new File(keep, "mods"), new String[]{"textures"}, false, GameImport.MOVE, new boolean[1]);
         require(java.util.Arrays.stream(new File(keep, "mods").list()).anyMatch(n -> n.startsWith("textures.previous-")));
-        // a rollback that fails as well keeps the staging folder: uncertain
         File bad = new File(dir, "swap-bad"); write(new File(bad, "staged/romfs/n"), "n"); write(new File(bad, "mods/romfs/o"), "o"); write(new File(bad, "staged/romfs_ext/n"), "n");
         int[] n = {0}; boolean[] uncertain = {false};
         try {
@@ -117,15 +113,13 @@ public final class GameImportCheck {
             throw new AssertionError();
         } catch (IOException expected) { require(uncertain[0]); }
     }
-    /** Adding a mod merges its romfs over the current one (case-insensitive, newer wins) and keeps old code; failures roll back. */
     static void checkAddMods(File dir) throws Exception {
-        // Mods…: the parts listed in order, one part dropped while the others stay, a name outside the mod parts refused
         File version = new File(dir, "mod-parts"), mods = GameImport.modsDir(version, "00040000001B5100");
         write(new File(mods, "romfs/a.bin"), "a"); write(new File(mods, "code.ips"), "ips"); write(new File(mods, "textures/t.png"), "t");
         require(GameImport.modParts(version, "00040000001B5100").equals(java.util.Arrays.asList("romfs", "code.ips")));
         GameImport.dropModParts(mods, "code.ips");
         require(GameImport.modParts(version, "00040000001B5100").equals(java.util.Arrays.asList("romfs")) && new File(mods, "textures/t.png").isFile());
-        require(mods.list().length == 2); // no .previous- copy left: romfs and textures
+        require(mods.list().length == 2);
         rejects(() -> GameImport.dropModParts(mods, "textures")); rejects(() -> GameImport.dropModParts(mods, "../x"));
         require(GameImport.modPartLabel("code.bps").equals("Code patch (code.bps)") && GameImport.modPartLabel("romfs").startsWith("Game data"));
         File work = new File(dir, "add"), stage = new File(work, "stage"), staged = new File(stage, "mods"), parent = new File(work, "mods");
@@ -134,21 +128,19 @@ public final class GameImportCheck {
         write(new File(staged, "romfs/data/BOTH.bin"), "new"); write(new File(staged, "romfs/data/new.bin"), "new");
         String before = snapshot(parent);
         String[] parts = GameImport.mergeStaged(stage, staged, parent, GameImport.MOD_PARTS);
-        require(java.util.Arrays.equals(parts, new String[]{"romfs"})); // no romfs_ext or code in the new mod: those stay
-        require(snapshot(parent).equals(before)); // nothing live touched before the swap
+        require(java.util.Arrays.equals(parts, new String[]{"romfs"}));
+        require(snapshot(parent).equals(before));
         GameImport.swapParts(staged, parent, parts, true, GameImport.MOVE, new boolean[1]);
         File data = new File(parent, "romfs/Data");
         require(data.isDirectory() && new File(data, "old.bin").isFile() && new File(data, "new.bin").isFile());
-        require(java.util.Arrays.asList(data.list()).contains("BOTH.bin") && !java.util.Arrays.asList(data.list()).contains("both.bin")); // listing, not exists(): Windows ignores case
+        require(java.util.Arrays.asList(data.list()).contains("BOTH.bin") && !java.util.Arrays.asList(data.list()).contains("both.bin"));
         require(new File(parent, "code.ips").isFile() && new File(parent, "romfs_ext/x.ips").isFile());
-        // removing keeps everything that is not a mod part
         write(new File(parent, "textures/a.png"), "png");
         GameImport.swapParts(new File(parent, ".none"), parent, GameImport.MOD_PARTS, true, GameImport.MOVE, new boolean[1]);
         File v = new File(work, "v"); require(!GameImport.hasMods(v, "ID")); write(new File(v, "data/mods/ID/exheader.bin"), "x"); require(GameImport.hasMods(v, "ID"));
         require(new File(parent, "textures/a.png").isFile() && !new File(parent, "romfs").exists() && !new File(parent, "code.ips").exists());
         require(java.util.Arrays.stream(parent.list()).noneMatch(n -> n.contains(".previous-")));
     }
-    /** C1: what the storage screen may offer and delete. */
     static void checkStorage(File dir) throws Exception {
         File files = new File(dir, "storage-files"), imports = new File(files, "imports"), saves = new File(files, "savedata/00040000001B5100");
         String active = "11111111-1111-1111-1111-111111111111", old = "22222222-2222-2222-2222-222222222222", holds = "33333333-3333-3333-3333-333333333333",
@@ -174,7 +166,7 @@ public final class GameImportCheck {
             Files.createSymbolicLink(new File(imports, active + "/data/user").toPath(), new File(saves, "user").toPath());
             Files.createSymbolicLink(new File(imports, link).toPath(), new File(files, "savedata").toPath());
         } catch (UnsupportedOperationException | IOException | SecurityException e) { links = false; System.out.println("(symlinks unavailable here; symlink cases skipped)"); }
-        write(new File(files, "addons/00040000001B5100/update.cia"), "cia"); new File(files, "addons/0004000000AAAA00").mkdirs(); // an empty one is not listed
+        write(new File(files, "addons/00040000001B5100/update.cia"), "cia"); new File(files, "addons/0004000000AAAA00").mkdirs();
         String savesBefore = snapshot(new File(files, "savedata"));
         java.util.Set<String> listed = new java.util.TreeSet<>();
         for (StorageDialog.Item item : StorageDialog.scan(files)) listed.add(files.getCanonicalFile().toPath().relativize(item.file.toPath()).toString().replace('\\', '/'));
@@ -185,7 +177,6 @@ public final class GameImportCheck {
         require(listed.equals(expected));
         for (String path : listed) require(!path.startsWith("savedata") && !path.contains("/data/user") && !path.contains("user.") && !path.contains("/states"));
         for (StorageDialog.Item item : StorageDialog.scan(files)) if (item.file.getName().equals(old)) require(item.warning != null && item.warning.contains("quick save states") && item.bytes > 0);
-        // refused: the active import, its live files, saves, the symlinked tree, a folder that may hold saves, a name that is not listed
         for (File refused : new File[]{new File(imports, active), new File(imports, active + "/code/title.so"), new File(imports, active + mods + "textures"),
                 new File(files, "savedata"), saves, new File(saves, "user"), new File(saves, "code/title.so.previous-" + u1), new File(imports, holds), new File(imports, link), new File(imports, "not-a-uuid")}) {
             try { StorageDialog.delete(files, refused, () -> null); throw new AssertionError("Deleted " + refused); } catch (IOException expectedRefusal) { }
@@ -199,11 +190,102 @@ public final class GameImportCheck {
         require(snapshot(new File(files, "savedata")).equals(savesBefore));
         require(new File(imports, active + "/code/title.so").isFile() && new File(imports, active + "/data/states/00040000001B5100/0.state").isFile());
         if (links) require(Files.isSymbolicLink(new File(imports, active + "/data/user").toPath()) && new File(saves, "user/save.bin").isFile());
-        // a pointer that cannot be read means nothing is offered
         write(new File(imports, "00040000001B5100.active"), "garbage");
         try { StorageDialog.candidates(files); throw new AssertionError("Listed with a bad pointer"); } catch (IOException expectedRefusal) { }
     }
-    /** J8: the exported form is accepted back unchanged; anything unknown or out of range refuses the whole file. */
+    static void checkSupersede(File dir) throws Exception {
+        String id = "00040000001B5100", old = "22222222-2222-2222-2222-222222222222", fresh = "11111111-1111-1111-1111-111111111111",
+                uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        int[] n = {0};
+        java.util.concurrent.Callable<File> pair = () -> {
+            File files = new File(dir, "sup" + n[0]++), imports = new File(files, "imports");
+            write(new File(files, "savedata/" + id + "/user/save.bin"), "SAVE"); write(new File(files, "savedata/" + id + "/before-start-1.zip"), "zip");
+            SaveArchive.lock(files, id).close();
+            write(new File(files, "outside/game.3ds"), "mine"); write(new File(files, "outside/title.so"), "mine");
+            write(new File(imports, id + ".active"), fresh);
+            for (String version : new String[]{old, fresh}) {
+                write(new File(imports, version + "/game/game.3ds"), "rom"); write(new File(imports, version + "/code/title.so"), "so");
+                write(new File(imports, version + "/display-name.txt"), "Game");
+            }
+            return files;
+        };
+        File files = pair.call(), was = new File(files, "imports/" + old), now = new File(files, "imports/" + fresh);
+        write(new File(was, "code/title.so.previous-" + uuid), "older"); write(new File(was, "code/mods.so"), "m"); write(new File(was, "code/mods.txt"), "m");
+        write(new File(was, "data/cheats/" + id + ".txt"), "[c]"); write(new File(now, "data/cheats/" + id + ".txt"), "[c]");
+        String kept = snapshot(new File(files, "savedata")) + snapshot(now) + snapshot(new File(files, "outside"));
+        GameImport.dropSuperseded(files, id, was, now);
+        require(!was.exists() && kept.equals(snapshot(new File(files, "savedata")) + snapshot(now) + snapshot(new File(files, "outside"))));
+        for (String extra : new String[]{"data/states/" + id + "/0.state", "data/states/" + id + "/resume.state", "data/mods/" + id + "/textures/a.png",
+                "data/sdmc/extdata.bin", "data/cheats/" + id + ".txt", "code/notes.txt", "code/title.so.previous-nope", "odd name ..so", "game/game.3ds.bak"}) {
+            files = pair.call(); was = new File(files, "imports/" + old); now = new File(files, "imports/" + fresh);
+            write(new File(was, extra), "keep me");
+            GameImport.dropSuperseded(files, id, was, now);
+            require(new File(was, extra).isFile() && !new File(was, "game/game.3ds").exists() && !new File(was, "code/title.so").exists());
+        }
+        files = pair.call(); was = new File(files, "imports/" + old); now = new File(files, "imports/" + fresh);
+        write(new File(was, "code/title-low.so"), "low");
+        GameImport.dropSuperseded(files, id, was, now);
+        require(new File(was, "code/title.so").isFile() && new File(was, "code/title-low.so").isFile() && !new File(was, "game/game.3ds").exists());
+        for (int c = 0; c < 6; c++) {
+            files = pair.call(); was = new File(files, "imports/" + old); now = new File(files, "imports/" + fresh);
+            SaveArchive.Guard open = null;
+            if (c == 0) write(new File(was, "data/user/real.sav"), "REAL");
+            if (c == 1) require(new File(now, "game/game.3ds").delete());
+            if (c == 2) write(new File(files, "imports/0004000000AAAA00.active.bak"), old);
+            if (c == 3) { was = new File(files, "outside"); write(new File(was, "game/game.3ds"), "mine"); }
+            if (c == 4) { File odd = new File(files, "imports/not-an-import"); write(new File(odd, "game/game.3ds"), "x"); was = odd; }
+            if (c == 5) open = SaveArchive.lock(files, id);
+            String before = snapshot(new File(files, "imports")) + snapshot(new File(files, "outside"));
+            try { GameImport.dropSuperseded(files, id, was, now); require(c != 5); } catch (IOException inUse) { require(c == 5); }
+            finally { if (open != null) open.close(); }
+            require(before.equals(snapshot(new File(files, "imports")) + snapshot(new File(files, "outside"))));
+        }
+        boolean links = true;
+        for (String at : new String[]{"game/game.3ds", "game", "code", "code/title.so", "data/states", "data/other", ""}) {
+            files = pair.call(); was = new File(files, "imports/" + old); now = new File(files, "imports/" + fresh);
+            File outside = new File(files, "outside"), link = at.isEmpty() ? was : new File(was, at);
+            File target = at.equals("game/game.3ds") ? new File(outside, "game.3ds") : at.equals("code/title.so") ? new File(outside, "title.so") : outside;
+            if (at.startsWith("data")) target = new File(files, "savedata");
+            if (link.exists()) GameImport.remove(link);
+            link.getParentFile().mkdirs();
+            try { Files.createSymbolicLink(link.toPath(), target.toPath()); }
+            catch (UnsupportedOperationException | IOException | SecurityException e) { links = false; break; }
+            String before = snapshot(outside) + snapshot(new File(files, "savedata"));
+            GameImport.dropSuperseded(files, id, was, now);
+            require(before.equals(snapshot(outside) + snapshot(new File(files, "savedata"))));
+            require(at.isEmpty() || at.startsWith("data") ? true : Files.exists(link.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        }
+        if (!links) System.out.println("(symlinks unavailable here; symlink cases skipped)");
+        File code = new File(dir, "rebuild/code");
+        for (String name : new String[]{"title.so", "title.so.previous-" + uuid, "title-low.so.previous-" + uuid, "title.so.previous-nope", "title.so.bak", "xtitle.so.previous-" + uuid})
+            write(new File(code, name), "x");
+        new File(code, "title.so.previous-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").mkdirs();
+        GameImport.dropPreviousCode(code, "title.so");
+        require(!new File(code, "title.so.previous-" + uuid).exists() && code.list().length == 6);
+        write(new File(code, "title.so.previous-" + uuid), "x"); require(new File(code, "title.so").delete());
+        GameImport.dropPreviousCode(code, "title.so"); require(new File(code, "title.so.previous-" + uuid).isFile());
+        if (links) {
+            write(new File(code, "title.so"), "x");
+            Files.createSymbolicLink(new File(dir, "rebuild/linked").toPath(), code.toPath());
+            GameImport.dropPreviousCode(new File(dir, "rebuild/linked"), "title.so"); require(new File(code, "title.so.previous-" + uuid).isFile());
+        }
+        files = pair.call(); now = new File(files, "imports/" + fresh);
+        write(new File(now, "data/states/" + id + "/0.state"), "state");
+        write(new File(files, "cache/zakuro/pipelines/" + id + ".bin"), "1234"); write(new File(files, "cache/zakuro/programs/" + id + ".bin"), "12");
+        write(new File(files, "cache/zakuro/pipelines/0004000000AAAA00.bin"), "other");
+        java.util.List<StorageUse.Usage> games = StorageUse.usage(files);
+        require(games.size() == 1);
+        StorageUse.Usage game = games.get(0);
+        require(game.name.equals("Game") && game.rom == 3 && game.code == 2 && game.states == 5 && game.cache == 6 && game.saves == 7 && game.other == 4);
+        require(StorageUse.clearShaderCache(files, "../../savedata") == -1 && StorageUse.clearShaderCache(files, id) == 6 && StorageUse.clearShaderCache(files, id) == -1);
+        require(new File(files, "cache/zakuro/pipelines/0004000000AAAA00.bin").isFile() && new File(files, "savedata/" + id + "/user/save.bin").isFile()
+                && new File(now, "data/states/" + id + "/0.state").isFile());
+        if (links) {
+            Files.createSymbolicLink(new File(files, "cache/zakuro/pipelines/" + id + ".keys").toPath(), new File(files, "outside/title.so").toPath());
+            require(StorageUse.clearShaderCache(files, id) == -1 && new File(files, "outside/title.so").isFile());
+        }
+        System.out.println("Superseded-file checks passed" + (links ? " (with symlinks)" : ""));
+    }
     @SuppressWarnings("unchecked")
     static void checkSettings() throws Exception {
         java.util.function.Function<String, GameSettings> fresh = id -> GameSettings.from(java.util.Collections.emptyMap(), id);
@@ -218,16 +300,13 @@ public final class GameImportCheck {
         require(a2.resolution == 3 && !a2.textures && a2.values.equals(a.values) && a2.controllerBindings.equals(a.controllerBindings) && a2.enhancements.equals(a.enhancements));
         require(a2.driver.isEmpty() && !back.get("00040000001B5200").flag("custom_driver"));
         require(SettingsTransfer.toMap(back.values()).equals(exported));
-        // All games goes along, and like a game it is checked
         java.util.Map<String, Object> withAll = SettingsTransfer.toMap(java.util.Arrays.asList(fresh.apply(GameSettings.DEFAULTS), a));
         require(SettingsTransfer.parse(withAll, fresh).keySet().equals(new java.util.HashSet<>(java.util.Arrays.asList(GameSettings.DEFAULTS, a.id))));
-        // the importing device keeps what the file does not say
         java.util.Map<String, Object> small = new java.util.LinkedHashMap<>(), games = new java.util.LinkedHashMap<>(), game = new java.util.LinkedHashMap<>(), advanced = new java.util.LinkedHashMap<>();
         advanced.put("volume", 0.5); game.put("advanced", advanced); games.put("00040000001B5100", game); small.put("format", "zakuroishi-settings"); small.put("version", 1); small.put("games", games);
         GameSettings current = fresh.apply("00040000001B5100"); current.resolution = 2; current.driver = "01234567-89ab-cdef-0123-456789abcdef";
         GameSettings merged = SettingsTransfer.parse(small, id -> current).get("00040000001B5100");
         require(merged.resolution == 2 && merged.driver.equals(current.driver) && merged.number("volume") == 0.5f && current.number("volume") == 1f);
-        // each of these changes one thing in an otherwise valid export and must refuse the whole file
         String[] bad = {"surprise", "resolution=6", "volume=2", "filter=blurry", "touch_controls=1", "nonsense=1", "custom_driver=true", "resolution=1", "binding 99999=a", "binding 5=teleport", "binding x=a", "enhancements=", "id"};
         for (String change : bad) {
             java.util.Map<String, Object> allGames = new java.util.LinkedHashMap<>((java.util.Map<String, Object>) exported.get("games")), root = new java.util.LinkedHashMap<>(exported);
@@ -250,27 +329,22 @@ public final class GameImportCheck {
         java.util.Map<String, Object> wrong = new java.util.LinkedHashMap<>(exported); wrong.put("format", "other");
         try { SettingsTransfer.parse(wrong, fresh); throw new AssertionError(); } catch (IllegalArgumentException expectedRefusal) { }
     }
-    /** Cheat files: what is accepted, switching one cheat touches only its marker line, the write replaces atomically. */
     static void checkCheats(File dir) throws Exception {
-        // Add cheat: switched on, codes normalised, appended after a file without a final newline, the result is a valid file
         require(GameImport.withCheat(null, " Money ", "04000000 00000001\n\n0400000000000002 \n").equals("[Money]\n*citra_enabled\n04000000 00000001\n04000000 00000002\n"));
         require(GameImport.withCheat("[A]\n04000000 00000001", "B", "0a000000   0000ffff").equals("[A]\n04000000 00000001\n[B]\n*citra_enabled\n0A000000 0000FFFF\n"));
-        rejects(() -> GameImport.withCheat("[A]\n04000000 00000001\n", "A", "04000000 00000001")); // same name
+        rejects(() -> GameImport.withCheat("[A]\n04000000 00000001\n", "A", "04000000 00000001"));
         rejects(() -> GameImport.withCheat(null, "x]", "04000000 00000001")); rejects(() -> GameImport.withCheat(null, "", "04000000 00000001"));
         rejects(() -> GameImport.withCheat(null, "Bad", "0400 0001")); rejects(() -> GameImport.withCheat(null, "None", " \n "));
-        // Camera picture: the bytes camera.rs's TWO_PIXELS test reads (alpha dropped), and sizes it refuses
         require(java.util.Arrays.equals(GameImport.cameraBytes(2, 1, new int[]{0xFF112233, 0x80445566}),
             new byte[]{'Z','K','C','A','M','1', 2,0,0,0, 1,0,0,0, 0x11,0x22,0x33, 0x44,0x55,0x66}));
         for (int[] bad : new int[][]{{0, 1, 0}, {641, 1, 641}, {2, 2, 3}}) {
             try { GameImport.cameraBytes(bad[0], bad[1], new int[bad[2]]); throw new AssertionError("camera size accepted"); }
             catch (IllegalArgumentException expected) { }
         }
-        // readUpTo stands in for API 33's readNBytes: the limit, a short stream, a stream that gives one byte a call
         byte[] ten = "0123456789".getBytes("UTF-8");
         require(GameImport.readUpTo(new ByteArrayInputStream(ten), 4).length == 4 && GameImport.readUpTo(new ByteArrayInputStream(ten), 64).length == 10);
         InputStream trickle = new ByteArrayInputStream(ten) { @Override public synchronized int read(byte[] b, int off, int len) { return super.read(b, off, Math.min(len, 1)); } };
         require(new String(GameImport.readUpTo(trickle, 7), "UTF-8").equals("0123456") && GameImport.readUpTo(new ByteArrayInputStream(new byte[0]), 5).length == 0);
-        // update/DLC files: a plain name ending in .cia whatever was picked, and the CIA header-size check
         require(GameImport.addonFileName("Pokemon UM v1.2 (Update).CIA").equals("Pokemon UM v1.2 (Update).cia"));
         require(GameImport.addonFileName("../../evil/x.cia").equals("evil_x.cia") && GameImport.addonFileName(null).equals("addon.cia"));
         require(GameImport.addonFileName("...").equals("addon.cia") && GameImport.addonFileName("dlcé.bin").equals("dlc_.bin.cia"));
@@ -279,7 +353,7 @@ public final class GameImportCheck {
         String on = "*citra_enabled", a = "[Money]\r\n" + on + "\r\n*note\r\n04000000 00000001\r\n\r\n", b = "[Health]\r\n  0A000000 0000FFFF  \r\n# keep\r\n";
         String ok = "[Money]\n04000000 00000001\n";
         require(GameImport.cheatText(ok.getBytes("UTF-8")).equals(ok));
-        require(GameImport.cheatText(("﻿" + ok).getBytes("UTF-8")).equals(ok)); // the core would not see a [name] behind a byte-order mark
+        require(GameImport.cheatText(("﻿" + ok).getBytes("UTF-8")).equals(ok));
         String[] bad = {"", "[Money]\n", "04000000 00000001\n[Money]\n", "[Money]\n0400000 00000001\n", "[Money]\n04000000-00000001\n", "[Money]\nhello\n", "[Money\n04000000 00000001\n", "[]\n04000000 00000001\n", "[Money]\n04000000 0000000G\n", "[Money]\0\n04000000 00000001\n"};
         for (String text : bad) { final String t = text; rejects(() -> GameImport.cheatText(t.getBytes("UTF-8"))); }
         rejects(() -> GameImport.cheatText(new byte[]{'[', 'a', ']', '\n', (byte) 0xff}));
@@ -296,12 +370,11 @@ public final class GameImportCheck {
         File version = new File(dir, "cheat-version"); String id = "00040000001B0000";
         require(GameImport.readCheats(version, id) == null && GameImport.cheatsFile(version, id).getPath().replace('\\', '/').endsWith("data/cheats/" + id + ".txt"));
         GameImport.writeCheats(version, id, a.getBytes("UTF-8")); GameImport.writeCheats(version, id, file.getBytes("UTF-8"));
-        require(GameImport.readCheats(version, id).equals(file) && GameImport.cheatsFile(version, id).getParentFile().list().length == 1); // replaced, no temp file left
-        File carried = new File(dir, "cheat-new-import"); // what install does for a re-import: the old bytes go into the new data folder
+        require(GameImport.readCheats(version, id).equals(file) && GameImport.cheatsFile(version, id).getParentFile().list().length == 1);
+        File carried = new File(dir, "cheat-new-import");
         GameImport.writeCheats(carried, id, Files.readAllBytes(GameImport.cheatsFile(version, id).toPath()));
         require(GameImport.readCheats(carried, id).equals(file));
     }
-    /** B1/B3/B4, C2, J3, J7. */
     static void checkSmallThings(File dir) throws Exception {
         require(GameImport.margin(0) == 256L << 20 && GameImport.margin(4L << 30) == 256L << 20 && GameImport.margin(10L << 30) == (10L << 30) / 20 && GameImport.margin(100L << 20) == 256L << 20);
         require(GameImport.outOfSpace(new IOException("write failed: ENOSPC (No space left on device)")) && GameImport.outOfSpace(new IOException("copy", new IOException("No space left on device")))
@@ -318,7 +391,6 @@ public final class GameImportCheck {
         require(report.contains(hex.substring(0, 32)) && report.contains(hex.substring(32)) && report.contains("zakuro-build-title") && report.contains("identifies the build") && report.contains("runs inside"));
         require(!GameImport.codeReport(current).contains("older generator"));
     }
-    /** What a killed build leaves behind, and the source wiring that only a device could otherwise exercise. */
     static void checkRecovery(File dir, String repo) throws Exception {
         File files = new File(dir, "recovery"), imports = new File(files, "imports");
         String id = "00040000001B5100", live = "11111111-1111-1111-1111-111111111111", half = "22222222-2222-2222-2222-222222222222", old = "33333333-3333-3333-3333-333333333333",
@@ -326,24 +398,23 @@ public final class GameImportCheck {
         for (String name : new String[]{live, half, old, unmarked}) require(new File(imports, name + "/game").mkdirs());
         require(new File(imports, live + "/data").mkdirs() && new File(imports, old + "/data").mkdirs());
         require(new File(files, "device-build").mkdirs() && new File(files, "device-build-low").mkdirs());
-        // only what an import or build marked as its own unfinished work goes; a referenced folder stays even with a marker
         for (String marked : new String[]{"imports/" + half, "imports/" + live, "device-build"}) require(new File(files, marked + "/.unfinished").createNewFile());
-        require(GameImport.unfinished(files).size() == 3); // no index yet: live has no pointer, its marker alone decides
+        require(GameImport.unfinished(files).size() == 3);
         Files.write(new File(imports, id + ".active").toPath(), live.getBytes("UTF-8"));
         java.util.Set<String> found = new java.util.HashSet<>();
         for (File file : GameImport.unfinished(files)) found.add(file.getName());
         require(found.equals(new java.util.HashSet<>(java.util.Arrays.asList(half, "device-build"))));
         Files.write(new File(imports, id + ".active").toPath(), "damaged".getBytes("UTF-8"));
-        rejects(() -> GameImport.unfinished(files)); // when unsure, nothing is swept
-        if (repo == null) return; // an older runner passes no repository: nothing to read
+        rejects(() -> GameImport.unfinished(files));
+        if (repo == null) return;
         String source = repo + "/android/app/src/main/java/io/github/zakuro/android/";
         String launcher = new String(Files.readAllBytes(new File(source + "Launcher.java").toPath()), "UTF-8");
         String updater = new String(Files.readAllBytes(new File(source + "Updater.java").toPath()), "UTF-8");
         require(updater.contains("BuildService.running()"));
-        if (!new File(source + "Backdrop.java").exists()) return; // the checks below are about the release library screen
-        require(launcher.contains("static boolean busy")); // survives a swipe from Recents
-        require(launcher.contains("GameImport.needsBuild(")); // no service when nothing needs building
-        require(launcher.contains("\"Copying game files")); // Cancel works while copying
+        if (!new File(source + "Backdrop.java").exists()) return;
+        require(launcher.contains("static boolean busy"));
+        require(launcher.contains("GameImport.needsBuild("));
+        require(launcher.contains("\"Copying game files"));
         require(launcher.contains("Updater.confirmPending(this)"));
     }
     public static void main(String[] args) throws Exception {
@@ -351,7 +422,6 @@ public final class GameImportCheck {
         try {
             String id = "00040000001B0000";
             checkSmdh(dir, id);
-            // icon: source pixel 1 is (1,0), 2 is (0,1), 3 is (1,1); the second tile starts at x=8; red/green/blue expand to 8 bits
             byte[] px = new byte[48 * 48 * 2];
             px[2] = 0; px[3] = (byte) 0xf8; px[4] = (byte) 0xe0; px[5] = 0x07; px[6] = 0x1f; px[64 * 2] = (byte) 0xff; px[64 * 2 + 1] = (byte) 0xff;
             int[] icon = GameMetadata.icon(px, 0);
@@ -411,10 +481,9 @@ public final class GameImportCheck {
             File saves = new File(dir, "saves"); saves.mkdir();
             Files.write(new File(saves, "keep").toPath(), new byte[]{1});
             File stage = new File(dir, "stage"); stage.mkdir();
-            // A normal directory named user must not prevent staging cleanup.
             new File(stage, "user").mkdir();
             GameImport.remove(stage); require(!stage.exists()); require(new File(saves, "keep").exists());
-            checkSwap(dir); checkAddMods(dir); checkStorage(dir); checkSettings(); checkCheats(dir); checkSmallThings(dir); checkRecovery(dir, args.length == 0 ? null : args[0]);
+            checkSwap(dir); checkAddMods(dir); checkStorage(dir); checkSupersede(dir); checkSettings(); checkCheats(dir); checkSmallThings(dir); checkRecovery(dir, args.length == 0 ? null : args[0]);
             System.out.println("Import boundary checks passed (swap rollback, storage selection, settings round trip, margin, hashes)");
         } finally { GameImport.remove(dir); }
     }

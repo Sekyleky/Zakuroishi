@@ -1,9 +1,5 @@
-//! PICA200 texture decoding.
-
 use crate::format::morton_offset;
 
-/// A PICA texture format, straight from GPUREG_TEXUNIT0_TYPE and the
-/// equivalent registers for units 1/2. The numbering is fixed by hardware.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextureFormat {
     Rgba8,
@@ -11,19 +7,12 @@ pub enum TextureFormat {
     Rgba5551,
     Rgb565,
     Rgba4,
-    /// luminance-alpha, 8 bits each.
     La8,
-    /// two-component 8-bit, used for normal maps. Decoded as (0, g, r, 1).
     Hilo8,
-    /// luminance only, 8 bit.
     L8,
-    /// Alpha only, 8 bit.
     A8,
-    /// luminance-alpha, 4 bits each.
     La4,
-    /// luminance only, 4 bit.
     L4,
-    /// Alpha only, 4 bit.
     A4,
     Etc1,
     Etc1A4,
@@ -51,7 +40,6 @@ impl TextureFormat {
         }
     }
 
-    /// bits per pixel.
     pub fn bits_per_pixel(self) -> u32 {
         match self {
             TextureFormat::Rgba8 => 32,
@@ -63,8 +51,6 @@ impl TextureFormat {
             | TextureFormat::Hilo8 => 16,
             TextureFormat::L8 | TextureFormat::A8 | TextureFormat::La4 => 8,
             TextureFormat::L4 | TextureFormat::A4 => 4,
-            // ETC1 packs a 4x4 block (16 pixels) into 8 bytes = 4 bits/pixel,
-            // ETC1A4 adds a 4-bit alpha per pixel on top, for 8 bits/pixel.
             TextureFormat::Etc1 => 4,
             TextureFormat::Etc1A4 => 8,
             TextureFormat::Unknown(_) => 32,
@@ -72,7 +58,6 @@ impl TextureFormat {
     }
 }
 
-/// reads one texel as straight RGBA8.
 pub fn sample_texel(data: &[u8], format: TextureFormat, width: u32, x: u32, y: u32) -> [u8; 4] {
     match format {
         TextureFormat::Etc1 | TextureFormat::Etc1A4 => sample_etc1(data, format, width, x, y),
@@ -96,8 +81,6 @@ fn sample_uncompressed(
         };
         decode_bytes(format, bytes_slice)
     } else {
-        // sub-byte formats (L4, A4), the Morton tile index addresses a
-        // nibble, two texels per byte, low nibble first.
         let bit_offset = morton_offset(x, y, width, bits) ;
         let byte_index = (bit_offset / 8) as usize;
         let Some(&byte) = data.get(byte_index) else {
@@ -112,10 +95,6 @@ fn sample_uncompressed(
     }
 }
 
-/// a whole non-ETC texture as RGBA8 rows, the same texels sample_texel gives
-/// (also for data cut short), the format matched once and the tiles walked in
-/// memory order. none for sizes not made of 8x8 tiles, and for ETC1 and unknown
-/// formats, which are left to the others.
 pub fn decode_texture(data: &[u8], format: TextureFormat, width: u32, height: u32) -> Option<Vec<[u8; 4]>> {
     use TextureFormat::*;
     if width % 8 != 0 || height % 8 != 0 || width == 0 || height == 0 {
@@ -124,7 +103,6 @@ pub fn decode_texture(data: &[u8], format: TextureFormat, width: u32, height: u3
     match format {
         Rgba8 => Some(decode_tiles::<4>(data, width, height, |b| decode_bytes(Rgba8, b))),
         Rgb8 => Some(decode_tiles::<3>(data, width, height, |b| [b[2], b[1], b[0], 0xFF])),
-        // each format its own closure, so the match leaves the texel loop
         Rgba5551 => Some(decode_tiles::<2>(data, width, height, |b| decode_bytes(Rgba5551, b))),
         Rgb565 => Some(decode_tiles::<2>(data, width, height, |b| decode_bytes(Rgb565, b))),
         Rgba4 => Some(decode_tiles::<2>(data, width, height, |b| decode_bytes(Rgba4, b))),
@@ -137,7 +115,6 @@ pub fn decode_texture(data: &[u8], format: TextureFormat, width: u32, height: u3
             let (w, h) = (width as usize, height as usize);
             let mut out = vec![[0u8; 4]; w * h];
             let offsets = tile_offsets(w);
-            // 32 bytes a tile, two texels a byte, low nibble first
             for (tile, bytes) in data.chunks(32).take(w * h / 64).enumerate() {
                 let origin = tile_origin(tile, w);
                 for (pair, &byte) in offsets.chunks_exact(2).zip(bytes) {
@@ -151,7 +128,6 @@ pub fn decode_texture(data: &[u8], format: TextureFormat, width: u32, height: u3
     }
 }
 
-/// x + width * y inside an 8x8 tile, for each position in memory order.
 fn tile_offsets(width: usize) -> [usize; 64] {
     let mut offsets = [0usize; 64];
     for y in 0..8 {
@@ -162,16 +138,12 @@ fn tile_offsets(width: usize) -> [usize; 64] {
     offsets
 }
 
-/// the row-major index of the tile-th 8x8 tile's top-left texel.
 fn tile_origin(tile: usize, width: usize) -> usize {
     let tiles_per_row = width / 8;
     tile / tiles_per_row * 8 * width + tile % tiles_per_row * 8
 }
 
-/// the texels of BYTES-wide formats, texels cut off by short data left clear.
 fn decode_tiles<const BYTES: usize>(data: &[u8], width: u32, height: u32, decode: impl Fn(&[u8]) -> [u8; 4]) -> Vec<[u8; 4]> {
-    // a tile's memory order is a Z curve: where each of its rows starts, and
-    // where the row's four pairs of side by side texels are from there
     const ROWS: [usize; 8] = [0, 2, 8, 10, 32, 34, 40, 42];
     const PAIRS: [usize; 4] = [0, 4, 16, 20];
     let (w, h) = (width as usize, height as usize);
@@ -198,8 +170,6 @@ fn decode_tiles<const BYTES: usize>(data: &[u8], width: u32, height: u32, decode
 
 fn decode_bytes(format: TextureFormat, b: &[u8]) -> [u8; 4] {
     match format {
-        // textures store components in the same reversed byte order the
-        // framebuffer formats do.
         TextureFormat::Rgba8 => [b[3], b[2], b[1], b[0]],
         TextureFormat::Rgb8 => [b[2], b[1], b[0], 0xFF],
         TextureFormat::Rgba5551 => {
@@ -248,17 +218,11 @@ fn decode_nibble(format: TextureFormat, nibble: u8) -> [u8; 4] {
             let l = expand4(nibble);
             [l, l, l, 0xFF]
         }
-        // alpha alone reads with black color, as in OpenGL ES
         TextureFormat::A4 => [0, 0, 0, expand4(nibble)],
         _ => [0, 0, 0, 0],
     }
 }
 
-// ---------------------------------------------------------------------------
-// ETC1 / ETC1A4
-// ---------------------------------------------------------------------------
-
-/// the four per-table delta values for each of ETC1's 8 modifier tables.
 const ETC1_MODIFIERS: [[i32; 4]; 8] = [
     [2, 8, -2, -8],
     [5, 17, -5, -17],
@@ -271,8 +235,6 @@ const ETC1_MODIFIERS: [[i32; 4]; 8] = [
 ];
 
 fn sample_etc1(data: &[u8], format: TextureFormat, width: u32, x: u32, y: u32) -> [u8; 4] {
-    // like every other format, the texture is split into 8x8 tiles stored row
-    // by row.
     let block_size = if format == TextureFormat::Etc1A4 { 16 } else { 8 };
     let tile = (y / 8) * (width / 8).max(1) + x / 8;
     let sub_block = (x % 8) / 4 + 2 * ((y % 8) / 4);
@@ -299,9 +261,6 @@ fn sample_etc1(data: &[u8], format: TextureFormat, width: u32, x: u32, y: u32) -
     [rgb[0], rgb[1], rgb[2], alpha]
 }
 
-/// a whole ETC1 or ETC1A4 texture as RGBA8 rows, each 4x4 block decoded once,
-/// the same texels sample_texel gives. none for sizes not made of 8x8 tiles,
-/// which are left to it.
 pub fn decode_etc1_texture(data: &[u8], format: TextureFormat, width: u32, height: u32) -> Option<Vec<[u8; 4]>> {
     if width % 8 != 0 || height % 8 != 0 || width == 0 || height == 0 {
         return None;
@@ -313,10 +272,8 @@ pub fn decode_etc1_texture(data: &[u8], format: TextureFormat, width: u32, heigh
     })
 }
 
-/// BLOCK is 16 bytes with an alpha plane (ETC1A4), 8 without.
 fn decode_etc1_tiles<const BLOCK: usize>(data: &[u8], w: usize, h: usize) -> Vec<[u8; 4]> {
     let mut out = vec![[0u8; 4]; w * h];
-    // blocks the data is too short for stay clear, as sample_texel has it
     for (tile, blocks) in data.chunks(4 * BLOCK).take(w * h / 64).enumerate() {
         let origin = tile_origin(tile, w);
         for (sub_block, block) in blocks.chunks_exact(BLOCK).enumerate() {
@@ -325,13 +282,10 @@ fn decode_etc1_tiles<const BLOCK: usize>(data: &[u8], w: usize, h: usize) -> Vec
             let word = u64::from_le_bytes(block[BLOCK - 8..].try_into().unwrap());
             let (low, high) = (word as u32, (word >> 32) as u32);
             let colors = etc1_colors(high);
-            // the pixels of the second half, one bit a pixel index: the lower
-            // two rows of a flipped block, else the right two columns
             let second: u32 = if high & 1 != 0 { 0xCCCC } else { 0xFF00 };
             for y in 0..4 {
                 let row: &mut [[u8; 4]; 4] = (&mut out[corner + y * w..][..4]).try_into().unwrap();
                 *row = std::array::from_fn(|x| {
-                    // the index planes are column-major
                     let i = x * 4 + y;
                     let index = ((second >> i) & 1) << 2 | ((low >> (i + 16)) & 1) << 1 | ((low >> i) & 1);
                     let mut texel = colors[(index & 7) as usize];
@@ -346,7 +300,6 @@ fn decode_etc1_tiles<const BLOCK: usize>(data: &[u8], w: usize, h: usize) -> Vec
     out
 }
 
-/// what each table's four modifiers add to, and take from, four RGBA colors.
 const ETC1_OFFSETS: [[[u8; 16]; 2]; 8] = {
     let mut offsets = [[[0u8; 16]; 2]; 8];
     let mut i = 0;
@@ -361,7 +314,6 @@ const ETC1_OFFSETS: [[[u8; 16]; 2]; 8] = {
     offsets
 };
 
-/// the eight opaque colors a block's texels pick from, four for each half.
 fn etc1_colors(high: u32) -> [[u8; 4]; 8] {
     let bases = etc1_bases(high);
     let tables = [(high >> 5) & 0x7, (high >> 2) & 0x7];
@@ -369,7 +321,6 @@ fn etc1_colors(high: u32) -> [[u8; 4]; 8] {
     for half in 0..2 {
         let [r, g, b] = bases[half];
         let [add, subtract] = &ETC1_OFFSETS[tables[half] as usize];
-        // saturating bytes side by side, which compiles to vector clamps
         let bytes: [u8; 16] = std::array::from_fn(|i| [r, g, b, 0xFF][i % 4].saturating_add(add[i]).saturating_sub(subtract[i]));
         for (color, bytes) in colors[half * 4..][..4].iter_mut().zip(bytes.chunks_exact(4)) {
             color.copy_from_slice(bytes);
@@ -378,7 +329,6 @@ fn etc1_colors(high: u32) -> [[u8; 4]; 8] {
     colors
 }
 
-/// the two base colors of an ETC1 block's halves, from its high word.
 fn etc1_bases(high: u32) -> [[u8; 3]; 2] {
     if high & 2 != 0 {
         let r0 = ((high >> 27) & 0x1F) as i32;
@@ -403,9 +353,7 @@ fn etc1_bases(high: u32) -> [[u8; 3]; 2] {
     }
 }
 
-/// decodes one pixel of a plain 8-byte ETC1 block.
 fn decode_etc1_block(block: &[u8], x: u32, y: u32) -> [u8; 3] {
-    // little-endian, because why the hell would it match the spec
     let word = u64::from_le_bytes(block.try_into().unwrap());
     let low = (word & 0xFFFF_FFFF) as u32;
     let high = (word >> 32) as u32;
@@ -446,9 +394,6 @@ fn decode_etc1_block(block: &[u8], x: u32, y: u32) -> [u8; 3] {
     let table0 = ((high >> 5) & 0x7) as usize;
     let table1 = ((high >> 2) & 0x7) as usize;
 
-    // which sub-block this pixel belongs to depends on the flip bit, an
-    // unflipped block splits into left/right halves, a flipped one into
-    // top/bottom.
     let first_half = if flip { y < 2 } else { x < 2 };
     let (base, table) = if first_half {
         (base0, table0)
@@ -456,14 +401,9 @@ fn decode_etc1_block(block: &[u8], x: u32, y: u32) -> [u8; 3] {
         (base1, table1)
     };
 
-    // the two 16-bit pixel-index planes are stored transposed (column-major)
-    // relative to (x, y).
     let pixel_index = x * 4 + y;
     let msb = (low >> (pixel_index + 16)) & 1;
     let lsb = (low >> pixel_index) & 1;
-    // the table's four entries already alternate sign (e.g. [2, 8, -2, -8]),
-    // so the (msb, lsb) pair selecting one of them via modifier_index
-    // already encodes the sign, nothing further needs to branch on msb.
     let modifier_index = ((msb << 1) | lsb) as usize;
     let delta = ETC1_MODIFIERS[table][modifier_index];
 
@@ -474,7 +414,6 @@ fn decode_etc1_block(block: &[u8], x: u32, y: u32) -> [u8; 3] {
     ]
 }
 
-/// decodes one pixel's alpha from ETC1A4's 8-byte, 4-bit-per-texel alpha plane.
 fn decode_etc1a4_alpha(block: &[u8], x: u32, y: u32) -> u8 {
     let word = u64::from_le_bytes(block.try_into().unwrap());
     let pixel_index = x * 4 + y;
@@ -513,14 +452,11 @@ mod tests {
 
     #[test]
     fn rgba8_round_trips() {
-        // ABGR in memory (reversed), so bytes [A,B,G,R] decode to [R,G,B,A].
         let bytes = [0x11u8, 0x22, 0x33, 0x44];
         let decoded = decode_bytes(TextureFormat::Rgba8, &bytes);
         assert_eq!(decoded, [0x44, 0x33, 0x22, 0x11]);
     }
 
-    /// the block-wise decode gives the very texels the per-texel one does,
-    /// also for data cut short.
     #[test]
     fn etc1_block_decode_matches_per_texel() {
         let mut seed = 0x1234_5678_9ABC_DEF1u64;
@@ -550,8 +486,6 @@ mod tests {
         assert!(decode_etc1_texture(&[0; 64], TextureFormat::Etc1, 12, 8).is_none());
     }
 
-    /// the whole-texture decode gives the very texels the per-texel one does,
-    /// also for data cut short.
     #[test]
     fn texture_decode_matches_per_texel() {
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
@@ -583,8 +517,6 @@ mod tests {
         assert!(decode_texture(&[0; 64], TextureFormat::Etc1, 8, 8).is_none());
     }
 
-    /// microseconds per whole decode of random bytes, best of 5, for comparing
-    /// changes: cargo test --release --lib -- --ignored --nocapture decode_speed
     #[test]
     #[ignore]
     fn decode_speed() {
@@ -617,7 +549,6 @@ mod tests {
         }
     }
 
-    /// alpha alone comes with black color, luminance alone with full alpha.
     #[test]
     fn a4_and_l4_expand_to_full_range() {
         assert_eq!(decode_nibble(TextureFormat::A4, 0xF), [0, 0, 0, 0xFF]);
@@ -626,8 +557,6 @@ mod tests {
         assert_eq!(decode_bytes(TextureFormat::A8, &[0x80]), [0, 0, 0, 0x80]);
     }
 
-    /// builds a diff-mode (diff=1) ETC1 block from named fields, using the
-    /// exact same bit positions [decode_etc1_block] reads.
     #[allow(clippy::too_many_arguments)]
     fn build_diff_block(
         r0: u8,
@@ -650,23 +579,16 @@ mod tests {
             | (three(db) << 8)
             | ((table0 as u32 & 0x7) << 5)
             | ((table1 as u32 & 0x7) << 2)
-            | (1 << 1) // diff
+            | (1 << 1)
             | (flip as u32);
         let mut block = [0u8; 8];
-        // little-endian 64-bit word, the index planes in the low half, the
-        // colors and flags in the high half.
         block[0..4].copy_from_slice(&pixel_bits.to_le_bytes());
         block[4..8].copy_from_slice(&high.to_le_bytes());
         block
     }
 
-    /// a solid-color block (zero deltas, every pixel selecting the same
-    /// modifier) must decode to one uniform color across all 16 texels,
-    /// the standard "does the bit-unpacking hang together" smoke test.
     #[test]
     fn etc1_flat_block_is_uniform() {
-        // all pixel-index bits zero selects modifier 0 for every texel in
-        // both sub-blocks, so a flat base color stays flat.
         let block = build_diff_block(16, 16, 16, 0, 0, 0, 0, 0, false, 0);
 
         let mut colors = std::collections::HashSet::new();
@@ -678,15 +600,8 @@ mod tests {
         assert_eq!(colors.len(), 1, "a flat block must decode to one color");
     }
 
-    /// an unflipped block's two sub-blocks are its left and right halves
-    /// (x<2 vs x>=2), each with its own base color, so making the two base
-    /// colors different must produce different left/right averages while
-    /// every row stays internally consistent between x=0/x=1 and x=2/x=3.
     #[test]
     fn etc1_unflipped_splits_left_and_right() {
-        // a non-zero delta makes sub-block 1's base color (base0 + delta)
-        // different from sub-block 0's, which is what should actually make
-        // the two halves differ.
         let block = build_diff_block(4, 4, 4, 3, 3, 3, 0, 0, false, 0);
         let left = decode_etc1_block(&block, 0, 0);
         let right = decode_etc1_block(&block, 3, 0);
@@ -695,7 +610,6 @@ mod tests {
         assert_eq!(decode_etc1_block(&block, 2, 0), decode_etc1_block(&block, 3, 0));
     }
 
-    /// a flipped block's sub-blocks are its top and bottom halves instead.
     #[test]
     fn etc1_flipped_splits_top_and_bottom() {
         let block = build_diff_block(4, 4, 4, 3, 3, 3, 0, 0, true, 0);
@@ -706,13 +620,10 @@ mod tests {
         assert_eq!(decode_etc1_block(&block, 0, 2), decode_etc1_block(&block, 0, 3));
     }
 
-    /// blocks sit in 8x8 tiles stored row by row, four blocks per tile in
-    /// Z order, not a Morton curve over the blocks themselves.
     #[test]
     fn etc1_blocks_are_laid_out_in_row_major_tiles() {
         let width = 32;
         let height = 8;
-        // one flat block per 4x4 region, each a different gray.
         let mut data = vec![0u8; (width * height / 2) as usize];
         for block in 0..(data.len() / 8) {
             let gray = (block as u8) * 2;
@@ -721,7 +632,6 @@ mod tests {
         }
         let gray_at = |x: u32, y: u32| sample_etc1(&data, TextureFormat::Etc1, width, x, y)[0];
         let block_gray = |n: usize| sample_etc1(&data[n * 8..], TextureFormat::Etc1, 8, 0, 0)[0];
-        // tile 1 (pixels 8..16 across) holds blocks 4-7.
         assert_eq!(gray_at(8, 0), block_gray(4));
         assert_eq!(gray_at(12, 0), block_gray(5));
         assert_eq!(gray_at(8, 4), block_gray(6));

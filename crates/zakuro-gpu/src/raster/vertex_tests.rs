@@ -1,11 +1,6 @@
-//! the vertex work on the CPU, over a frame's worth of draws like titles'.
-
 use super::tests::{float24, target_registers};
 use super::*;
 
-/// a frame's draws: count of them, of 20 to 2000 vertices, from three
-/// arrays to six, of floats, shorts and bytes, lists and strips, half of
-/// them skinned, most narrowed, and with some clipped.
 fn frame_of_draws(count: usize) -> Vec<(Arc<Seen>, Arrays)> {
     const FULL: u32 = 0x1B;
     const END: u32 = 0x22 << 26;
@@ -15,8 +10,6 @@ fn frame_of_draws(count: usize) -> Vec<(Arc<Seen>, Arrays)> {
     };
     let mad = |destination: u32, a: u32, wide: u32, c: u32, descriptor: u32| 0b111 << 29 | destination << 24 | a << 17 | wide << 10 | c << 5 | descriptor;
     let [add, dp3, dp4, mul, rsq, mova, mov] = [0, 1, 2, 8, 0xF, 0x12, 0x13];
-    // one component each, then all from .x, all from .y, w from .w, the
-    // second source's .x and .y, xy for the address registers
     let descriptors = [
         descriptor(8, FULL, FULL, FULL),
         descriptor(4, FULL, FULL, FULL),
@@ -32,9 +25,6 @@ fn frame_of_draws(count: usize) -> Vec<(Arc<Seen>, Arrays)> {
         descriptor(12, FULL, FULL, FULL),
         descriptor(14, FULL, FULL, 0x00),
     ];
-    // the model's rows from c0, the constants in c7 to c9, the view's from
-    // c10, the projection's from c20, the coordinates' from c30, the bones'
-    // from c40
     let program = |skinned: bool| {
         let uniform = |c: u32| 0x20 + c;
         let mut program = vec![op(mul, 0x10, 0, uniform(7), 0x00, 6), op(mov, 0x10, 0, uniform(8), 0, 8), op(mul, 0x13, 0, uniform(7), 0x01, 7)];
@@ -61,8 +51,6 @@ fn frame_of_draws(count: usize) -> Vec<(Arc<Seen>, Arrays)> {
         program.extend((0..3).map(|row| op(dp4, 0x12, 0, uniform(10 + row), 0x11, row)));
         program.push(op(mov, 0x12, 0, uniform(8), 0, 8));
         program.extend((0..4).map(|row| op(dp4, 0x00, 0, uniform(20 + row), 0x12, row)));
-        // the normal in the view, made one long, and the quaternion half
-        // way to it
         program.extend((0..3).map(|row| op(dp3, 0x15, 0, uniform(10 + row), 0x14, row)));
         program.extend([op(dp3, 0x16, 0, 0x15, 0x15, 5), op(rsq, 0x16, 0, 0x16, 0, 5), op(mul, 0x15, 0, 0x15, 0x16, 5)]);
         program.extend([op(add, 0x16, 0, uniform(8), 0x15, 5), op(mov, 0x01, 0, 0x15, 0, 5), op(mul, 0x01, 0, uniform(8), 0x16, 3)]);
@@ -85,7 +73,6 @@ fn frame_of_draws(count: usize) -> Vec<(Arc<Seen>, Arrays)> {
         for i in 0..54 {
             unit.float_uniforms[40 + i] = row(i % 3, 0.0005 * (i / 3) as f32);
         }
-        // seen from in front, z from the near end to the far one
         unit.float_uniforms[12] = [0.0, 0.0, 1.0, -3.0];
         unit.float_uniforms[22] = [0.0, 0.0, 0.5, 0.0];
         unit.float_uniforms[23] = [0.0, 0.0, -1.0, 0.0];
@@ -114,8 +101,6 @@ fn frame_of_draws(count: usize) -> Vec<(Arc<Seen>, Arrays)> {
         let outputs = [0x0302_0100, 0x0706_0504, 0x0B0A_0908, 0x1F1F_0D0C, 0x1F14_1312];
         registers[REG_SHADER_OUTPUT_MAP..REG_SHADER_OUTPUT_MAP + 5].copy_from_slice(&outputs);
         registers[REG_VS_OUTPUT_MASK] = 0b11111;
-        // the position in floats or shorts, the normal, the color, the
-        // coordinates, the bones' first uniforms and their weights
         let formats = [if draw % 3 == 0 { (2, 3) } else { (3, 3) }, (0, 3), (1, 4), (2, 2), (1, 2), (1, 2)];
         let count = if skinned { 6 } else { 3 + draw / 2 % 2 };
         let packed = formats.iter().enumerate().fold(0u64, |packed, (i, &(ty, count))| packed | (((count - 1) << 2 | ty) as u64) << (i * 4));
@@ -151,11 +136,8 @@ fn frame_of_draws(count: usize) -> Vec<(Arc<Seen>, Arrays)> {
             unit.float_uniforms[7][0] = 0.01;
         }
         if draw % 10 == 4 {
-            // near enough to reach behind the viewer
             unit.float_uniforms[12][3] = -1.0;
         }
-        // a strip a row, joined by triangles without a size, or lists of
-        // squares
         let strip = draw % 4 == 3;
         registers[REG_PRIMITIVE_CONFIG] = (strip as u32) << 8;
         let mut indices = Vec::new();
@@ -177,14 +159,12 @@ fn frame_of_draws(count: usize) -> Vec<(Arc<Seen>, Arrays)> {
             registers: registers.into(),
         };
         let count = indices.len() as u32;
-        let indices = Some((indices.iter().flat_map(|&i| (i as u16).to_le_bytes()).collect(), true));
+        let indices = Some(Arc::new(Named::new(indices.iter().flat_map(|&i| (i as u16).to_le_bytes()).collect(), true)));
         (Arc::new(seen), Arrays { plan, indices, first: 0, count, low: 0, arrays })
     };
     (0..count).map(draw).collect()
 }
 
-/// how long the vertex work of a frame's draws takes on one thread. a
-/// measurement, run on its own with --release --ignored --nocapture.
 #[test]
 #[ignore]
 fn vertex_frame_speed() {
@@ -214,10 +194,6 @@ fn vertex_frame_speed() {
     eprintln!("vertex_frame_speed: {:?} a frame, median of 201, {:?} the tenth best", times[100], times[10]);
 }
 
-/// how long a walk through a frame's draws takes that has 20 us of its own
-/// to do for each, and how much of it it waits, the pool doing the vertex
-/// work. a measurement, run on its own as vertex_frame_speed is, with
-/// RAYON_NUM_THREADS=3 as a phone has it.
 #[test]
 #[ignore]
 fn vertex_wait_speed() {
@@ -243,8 +219,6 @@ fn vertex_wait_speed() {
     eprintln!("vertex_wait_speed: {:?} a frame, {:?} of it taking the vertex work, median of 201", times[100].0, times[100].1);
 }
 
-/// a walk that reaches a draw another thread is at does the draws ahead
-/// that no thread started on meanwhile, and gets the draw once it is done.
 #[test]
 fn a_walk_that_waits_does_the_draws_ahead() {
     let [first, second] = <[_; 2]>::try_from(frame_of_draws(2)).ok().expect("two draws").map(|(seen, arrays)| {
@@ -254,7 +228,6 @@ fn a_walk_that_waits_does_the_draws_ahead() {
     let Work::Waiting(fetched) = std::mem::replace(&mut *first.job.state.lock().unwrap(), Work::Running) else { unreachable!() };
     let (seen, job, after) = (first.seen.clone(), first.job.clone(), second.job.clone());
     let other = std::thread::spawn(move || {
-        // done only after the draw ahead, which only the walk can do
         while !matches!(*after.state.lock().unwrap(), Work::Done(_)) {
             std::thread::yield_now();
         }
@@ -266,15 +239,13 @@ fn a_walk_that_waits_does_the_draws_ahead() {
     other.join().unwrap();
 }
 
-/// a draw's vertex work a vertex at a time, what prepare has to give.
 fn prepare_one_by_one(seen: &Seen, fetched: Fetched) -> Option<(Vec<Vertex>, Placement)> {
     let registers = &seen.registers[..];
     let viewport = viewport(registers)?;
     let (inputs, order) = match fetched {
         Fetched::Inputs(inputs, order) => (inputs, order),
         Fetched::Arrays(arrays) => {
-            // each vertex named once, in the order they come
-            let index = |i: u32| match &arrays.indices {
+            let index = |i: u32| match arrays.indices.as_ref().map(|named| (&named.bytes, named.short)) {
                 Some((bytes, true)) => u16::from_le_bytes([bytes[2 * i as usize], bytes[2 * i as usize + 1]]) as u32,
                 Some((bytes, false)) => bytes[i as usize] as u32,
                 None => arrays.first + i,
@@ -316,7 +287,6 @@ fn prepare_one_by_one(seen: &Seen, fetched: Fetched) -> Option<(Vec<Vertex>, Pla
     Some((shaded, placement))
 }
 
-/// place a vertex and a triangle at a time, what place has to give.
 fn place_one_by_one(registers: &[u32], shaded: &[Vertex], order: Option<&[u32]>, viewport: (f32, f32, f32, f32), kept: Option<View>) -> Placement {
     let narrowed: Vec<Vertex>;
     let shaded = match narrows(registers, viewport, kept) {
@@ -326,17 +296,10 @@ fn place_one_by_one(registers: &[u32], shaded: &[Vertex], order: Option<&[u32]>,
         }
         None => shaded,
     };
-    // GPUREG_PRIMITIVE_CONFIG bits [9:8], 0 = triangle list, 1 = strip,
-    // 2 = fan, 3 = whatever the geometry shader emitted, which is a list.
     let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 0x3;
-    // GPUREG_FACECULLING_CONFIG, 0 keeps everything, 1 keeps triangles
-    // wound clockwise and 2 counter-clockwise, as seen with y pointing up.
     let cull_mode = registers[REG_FACE_CULLING] & 0x3;
-    // which of the vertices made each vertex of the draw is
     let at = |i: usize| order.map_or(i, |order| order[i] as usize);
     let triangle_indices = assemble(topology, order.map_or(shaded.len(), <[u32]>::len));
-    // on a buffer upside down the window's rows run from its top, and the
-    // triangles that turns over cull as they would the right way up
     let flip = upside_down(registers).then(|| buffer_size(registers, viewport).1 as f32);
     let to_window = |vertex: &Vertex| {
         to_screen(vertex, viewport).map(|screen| match flip {
@@ -397,7 +360,6 @@ fn place_one_by_one(registers: &[u32], shaded: &[Vertex], order: Option<&[u32]>,
     Placement { placed, indices, triangles, clipped_away, culled }
 }
 
-/// numbers the same every run.
 struct Random(u64);
 
 impl Random {
@@ -414,8 +376,6 @@ impl Random {
         self.below(n) == 0
     }
 
-    /// a coordinate about the volume's, now and then on a side of it, or no
-    /// number.
     fn float(&mut self) -> f32 {
         match self.below(60) {
             0 => 0.0,
@@ -431,10 +391,6 @@ impl Random {
     }
 }
 
-/// a draw of arrays laid out anyhow, of any types, with vertices named
-/// anyhow, in lists, strips and fans, through a shader that moves its
-/// inputs to its outputs and works a little with them, a geometry shader
-/// after it at times.
 fn random_draw(random: &mut Random) -> (Seen, Arrays) {
     const IDENTITY: u32 = 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
     let op = |opcode: u32, destination: u32, wide: u32, narrow: u32, descriptor: u32| opcode << 26 | destination << 21 | wide << 12 | narrow << 7 | descriptor;
@@ -443,9 +399,7 @@ fn random_draw(random: &mut Random) -> (Seen, Arrays) {
     for (i, descriptor) in unit.descriptors.iter_mut().enumerate() {
         *descriptor = [0xF, 1 << (i % 4)][(i >= 4) as usize] | IDENTITY;
     }
-    // the position from the first inputs, z brought into the volume
     let mut program = vec![op(mul, 0x10, 0x20, 0, 0), op(add, 0x00, 0x21, 0x10, 0)];
-    // one of 300, for the compiled code of other tests not to be let go of
     let mut pick = Random(0x9E37_79B9 * (1 + random.below(300) as u64));
     for output in 1..6 {
         program.push(match pick.below(4) {
@@ -481,7 +435,6 @@ fn random_draw(random: &mut Random) -> (Seen, Arrays) {
     registers[REG_VS_OUTPUT_MASK] = [0, 0x3F, 0b110111][random.below(3) as usize];
     let geometry = random.one_in(6);
     if geometry {
-        // a vertex an invocation, or three, giving the triangle back
         registers[REG_GEOSTAGE_CONFIG] = 2;
         registers[REG_VS_OUTPUT_MASK] = 0b11;
         registers[REG_VS_OUTPUT_TOTAL] = 1;
@@ -504,14 +457,11 @@ fn random_draw(random: &mut Random) -> (Seen, Arrays) {
         unit
     });
 
-    // the arrays, one or more attributes and padding in each, the fixed
-    // attributes in between
     let attributes = 1 + random.below(8);
     let mut fixed_attributes = [shader::ZERO; 16];
     fixed_attributes.iter_mut().flatten().for_each(|value| *value = random.float());
     let mut formats = 0u64;
     for attribute in 0..attributes {
-        // the position in floats mostly
         let (ty, count) = if attribute == 0 && !random.one_in(4) { (3, 2 + random.below(3)) } else { (random.below(4), 1 + random.below(4)) };
         formats |= (((count - 1) << 2 | ty) as u64) << (attribute * 4);
     }
@@ -547,17 +497,15 @@ fn random_draw(random: &mut Random) -> (Seen, Arrays) {
     let (indices, first, high) = match random.below(3) {
         0 => (None, low, low + count - 1),
         kind => {
-            // the first and the last of them named, and any between
             let indices: Vec<u32> = (0..count + 2).map(|i| [low, low + span - 1].get(i as usize).copied().unwrap_or_else(|| low + random.below(span))).collect();
             let bytes = match kind {
                 1 => indices.iter().map(|&i| i as u8).collect(),
                 _ => indices.iter().flat_map(|&i| (i as u16).to_le_bytes()).collect(),
             };
-            (Some((bytes, kind == 2)), 0, low + span - 1)
+            (Some(Arc::new(Named::new(bytes, kind == 2))), 0, low + span - 1)
         }
     };
     let count = if indices.is_some() { count + 2 } else { count };
-    // floats where the vertices have some, any bytes are anything else
     let arrays = plan
         .loaders
         .iter()
@@ -580,9 +528,6 @@ fn random_draw(random: &mut Random) -> (Seen, Arrays) {
     (seen, Arrays { plan, indices, first, count, low, arrays })
 }
 
-/// draws of every kind come out of prepare as they do a vertex and a
-/// triangle at a time: the same vertices, on the screen the same, the same
-/// triangles in the same order.
 #[test]
 fn draws_are_prepared_as_one_vertex_at_a_time() {
     let bits = |values: &[f32]| values.iter().map(|v| if v.is_nan() { u32::MAX } else { v.to_bits() }).collect::<Vec<_>>();
@@ -613,4 +558,61 @@ fn draws_are_prepared_as_one_vertex_at_a_time() {
         culled += got.culled;
     }
     assert!(drawn > 10_000 && clipped > 1000 && culled > 1000, "too little of a kind to tell: {drawn} drawn, {clipped} clipped, {culled} culled");
+}
+
+#[test]
+#[ignore]
+fn vertex_frame_ahead_speed() {
+    let draws = frame_of_draws(300);
+    for known in [true, false] {
+        let mut times: Vec<_> = (0..201)
+            .map(|_| {
+                let job = |arrays: &Arrays| {
+                    let mut arrays = arrays.clone();
+                    if !known {
+                        arrays.indices = arrays.indices.map(|named| Arc::new(Named::new(named.bytes.clone(), named.short)));
+                    }
+                    Fetched::Arrays(Box::new(arrays))
+                };
+                let jobs: Vec<_> = draws.iter().map(|(seen, arrays)| (seen, job(arrays))).collect();
+                let start = std::time::Instant::now();
+                let prepared: Vec<_> = jobs.into_iter().map(|(seen, fetched)| prepare(seen, fetched)).collect();
+                drop(prepared);
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        eprintln!("vertex_frame_ahead_speed: indices known {known}, {:?} a frame held whole, median of 201, {:?} the tenth best", times[100], times[10]);
+    }
+}
+
+#[test]
+fn kept_names_follow_the_index_data() {
+    let mut registers = vec![0; 0x300];
+    registers[REG_INDEX_ARRAY] = 0x100;
+    let mut kept = KeptNames::default();
+    let first = kept.get(&registers, &[7, 9, 7, 8]);
+    assert_eq!((first.range, first.names()), ((7, 9), &(vec![7, 9, 8], vec![0, 1, 0, 2])));
+    assert!(Arc::ptr_eq(&first, &kept.get(&registers, &[7, 9, 7, 8])));
+    let changed = kept.get(&registers, &[7, 9, 7, 7]);
+    assert_eq!(changed.names(), &(vec![7, 9], vec![0, 1, 0, 0]));
+    registers[REG_INDEX_ARRAY] |= 1 << 31;
+    let short = kept.get(&registers, &[7, 9, 7, 7]);
+    assert_eq!((short.range, short.names()), ((0x707, 0x907), &(vec![0x907, 0x707], vec![0, 1])));
+    for i in 0..40u32 {
+        registers[REG_ATTRIBUTE_BASE] = i;
+        kept.get(&registers, &vec![i as u8; 60_000]);
+        assert!(kept.size <= KEPT_INDEX_BYTES && kept.size == kept.kept.values().map(|named| named.bytes.len()).sum::<usize>());
+    }
+}
+
+#[test]
+fn a_spare_buffer_with_room_is_taken_first() {
+    static KEPT: Spare<Vec<u8>> = Spare::new(4000, Vec::capacity, Vec::capacity);
+    for size in [64, 1024, 256] {
+        KEPT.give(Vec::with_capacity(size));
+    }
+    KEPT.give(Vec::with_capacity(4096));
+    assert_eq!([200, 65, 5000, 1].map(|count| KEPT.take(count).capacity()), [256, 1024, 64, 0]);
+    assert_eq!(KEPT.kept.lock().unwrap().1, 0);
 }

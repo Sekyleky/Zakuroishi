@@ -1,5 +1,3 @@
-//! turning a ROM into a running process.
-
 use zakuro_common::memory_map::*;
 use zakuro_common::ConsoleModel;
 use zakuro_fs::{MemoryType, Title};
@@ -17,14 +15,10 @@ pub enum LoadError {
     NativeLibrary(String),
 }
 
-/// whether a title id is the same game's, its update's or its DLC's, which
-/// share the low half.
 fn same_game(title_id: u64, program_id: u64) -> bool {
     title_id & 0xFFFF_FFFF == program_id & 0xFFFF_FFFF
 }
 
-/// runs the title with the update at path, when it is the title's, and
-/// says whether it is.
 pub fn attach_update(title: &mut Title, path: &std::path::Path) -> bool {
     match zakuro_fs::Update::load(path) {
         Ok(update) if same_game(update.title_id, title.program_id()) => {
@@ -43,7 +37,6 @@ pub fn attach_update(title: &mut Title, path: &std::path::Path) -> bool {
     }
 }
 
-/// the DLC at paths that is the title's.
 fn load_dlc(title: &Title, paths: &[std::path::PathBuf]) -> Vec<zakuro_fs::Dlc> {
     let mut found = Vec::new();
     for path in paths {
@@ -60,16 +53,12 @@ fn load_dlc(title: &Title, paths: &[std::path::PathBuf]) -> Vec<zakuro_fs::Dlc> 
     found
 }
 
-/// the main thread's stack ends where the shared-memory region begins, which
-/// is what the retail kernel does.
 const STACK_TOP: u32 = SHARED_MEMORY_VADDR;
 
 pub fn load(path: impl AsRef<std::path::Path>, config: Config) -> Result<System, LoadError> {
     load_with_patch(path, config, |_, _| None)
 }
 
-/// Patch the effective executable before mapping and validating native functions.
-/// A successful patch returns its minimum BSS allocation in bytes.
 pub fn load_with_patch(
     path: impl AsRef<std::path::Path>,
     mut config: Config,
@@ -93,8 +82,6 @@ pub fn load_with_patch(
         MemoryType::Base => memory::MemoryRegion::Base,
     };
 
-    // a title marked New3DS-only has to run as one, and a New 3DS is one
-    // all the way through
     if title.ncch.platform() == 2 {
         config.new3ds = true;
     }
@@ -103,8 +90,6 @@ pub fn load_with_patch(
     }
     let app_bytes = exheader.application_memory(config.new3ds);
 
-    // the console's region follows the title's own, so a European or
-    // Japanese dump finds its localised files instead of the Americas'.
     config.region = crate::services::cfg::region_for_product_code(&title.ncch.product_code);
 
     let mut system = System::new(config);
@@ -140,7 +125,6 @@ pub fn load_with_patch(
     let build = crate::enhancements::build(&title);
     let on = system.config.enhancements.get(&title.program_id()).cloned().unwrap_or_default();
     let mut enhancements = crate::enhancements::cheats(title.program_id(), &build, &on);
-    // in the code as memory has it, mods and all
     let mut code = vec![0; exheader.text.size as usize];
     system.memory.read_bytes(exheader.text.address, &mut code);
     let have: Vec<String> = enhancements.iter().map(|cheat| cheat.name.clone()).collect();
@@ -154,7 +138,6 @@ pub fn load_with_patch(
 
     system.kernel.heap_top = HEAP_VADDR;
 
-    // the main thread starts at the beginning of .text.
     let entry = exheader.text.address;
     let priority = exheader.main_thread_priority as u32;
     let main = system.kernel.create_thread(
@@ -182,8 +165,6 @@ pub fn load_with_patch(
             );
         } else {
             match crate::recompiled::Library::linked(linked) {
-                // code a mod or the update changed would go on running as it
-                // was recompiled, and crash where the update moved things
                 Ok(library) if (modded || updated) && !library.checks_itself() => log::warn!(
                     "{} changed the game's code and the code linked in can't tell where, which a program 3dsrecomp port makes now can, interpreting everything",
                     if modded { "a mod" } else { "the update" }
@@ -204,9 +185,6 @@ pub fn load_with_patch(
     } else if let Some(path) = system.config.recompiled.clone().or_else(|| installed(&system, &title)) {
         let path = if path.is_dir() { path.join(recomp_abi::library_name(title.program_id())) } else { path };
         match crate::recompiled::Library::open(&path) {
-            // code a mod or the update changed would go on running as it was
-            // recompiled. a library that can't tell is older than recompiling
-            // with the update, it was made from the game without it
             Ok(library) if (modded || updated) && !library.checks_itself() => {
                 let reason = format!("{} changed the game's code, but this native library cannot verify changed functions. Rebuild it from the same game and update.", if modded { "A mod" } else { "An update" });
                 if system.config.require_recompiled { return Err(LoadError::NativeLibrary(reason)); }
@@ -270,12 +248,6 @@ pub fn load_with_patch(
     Ok(system)
 }
 
-/// switches a running game to the library at path, which 3dsrecomp has just
-/// built for it, between two steps, when no recompiled code is running. the
-/// old library goes first, so that the new file is the one loaded even where
-/// it took the old one's place, then the new one is checked against memory
-/// and told where the modules already loaded are, as at boot. the game goes
-/// on from where it was. an error says why it can't.
 pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<(), String> {
     if system.config.linked.is_some() || !system.config.find_recompiled {
         return Err("the game runs code linked in, or a library given to it, or nothing but the interpreter".to_owned());
@@ -308,14 +280,11 @@ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<()
     Ok(())
 }
 
-/// where the executable's code is.
 fn exheader_text(title: &Title) -> std::ops::Range<u32> {
     let text = &title.exheader.text;
     text.address..text.address + text.num_pages * PAGE_SIZE
 }
 
-/// the library 3dsrecomp build installed for the title, when the system is
-/// to look for one.
 fn installed(system: &System, title: &Title) -> Option<std::path::PathBuf> {
     if !system.config.find_recompiled {
         return None;
@@ -350,7 +319,6 @@ fn map_special_pages(system: &mut System, app_bytes: u32, app_mem_type: u32) {
     let clock = system.boot_clock;
     memory::config::init_shared_page(system.memory.phys.shared_page_mut(), model, slider, clock);
 
-    // both pages are read-only to the guest and live in AXI WRAM.
     system.memory.map(
         CONFIG_MEM_VADDR,
         AXI_WRAM_PADDR,
@@ -366,7 +334,6 @@ fn map_special_pages(system: &mut System, app_bytes: u32, app_mem_type: u32) {
         MemoryState::Static,
     );
 
-    // VRAM is mapped into every process.
     system.memory.map(
         VRAM_VADDR,
         VRAM_PADDR,
@@ -374,7 +341,6 @@ fn map_special_pages(system: &mut System, app_bytes: u32, app_mem_type: u32) {
         Permission::RW,
         MemoryState::Static,
     );
-    // so is the DSP's memory.
     system.memory.map(
         DSP_RAM_VADDR,
         DSP_RAM_PADDR,
@@ -384,7 +350,6 @@ fn map_special_pages(system: &mut System, app_bytes: u32, app_mem_type: u32) {
     );
 }
 
-/// Map the executable, including any extra BSS requested by a boot patch.
 fn map_code(system: &mut System, title: &Title, code: &[u8], patch_bss: u32) -> Result<(), LoadError> {
     let exheader = &title.exheader;
 
@@ -422,17 +387,11 @@ fn map_code(system: &mut System, title: &Title, code: &[u8], patch_bss: u32) -> 
             MemoryState::Code,
         );
 
-        // zero the whole mapped region first so the padding between the
-        // segment's real size and its page-aligned size is defined.
         system.memory.zero_physical(block.addr, mapped_size);
 
         let start = source_offset as usize;
         let end = start + info.size as usize;
         code.get(start..end).ok_or(LoadError::ShortCodeImage)?;
-        // the image's bytes to the end of the segment's pages, as the console
-        // loads them, a mod's code among them in what padded the segment.
-        // the write has to go to physical memory, .text and .rodata are about
-        // to be visible to the guest without write permission.
         let paged = &code[start..code.len().min(start + mapped_size as usize)];
         system.memory.write_physical(block.addr, paged);
 
@@ -443,8 +402,6 @@ fn map_code(system: &mut System, title: &Title, code: &[u8], patch_bss: u32) -> 
         );
     }
 
-    // BSS starts right where .data's bytes end, in the rest of its last page,
-    // and must start zeroed. what does not fit there gets pages of its own.
     let bss_start = exheader.data.address + exheader.data.num_pages * PAGE_SIZE;
     let bss_end = (exheader.data.address + exheader.data.size + exheader.bss_size)
         .max(bss_start.checked_add(patch_bss).ok_or(LoadError::ShortCodeImage)?);
@@ -464,9 +421,6 @@ fn map_code(system: &mut System, title: &Title, code: &[u8], patch_bss: u32) -> 
         );
         system.memory.zero_physical(block.addr, bss_size);
         log::debug!("mapped .bss at 0x{bss_start:08X}, 0x{bss_size:X} bytes");
-        // the image goes on past .data's pages into the BSS, flat, as Luma3DS
-        // and Citra lay it, where mods made with Magikoopa put their code, in
-        // BSS their exheader.bin makes bigger
         let past_data = ((exheader.text.num_pages + exheader.rodata.num_pages + exheader.data.num_pages) * PAGE_SIZE) as usize;
         if let Some(tail) = code.get(past_data..).filter(|tail| !tail.is_empty()) {
             let fits = tail.len().min(bss_size as usize);
@@ -504,17 +458,13 @@ fn map_stack(system: &mut System, stack_size: u32) {
 mod tests {
     use super::*;
 
-    /// the id of the game the tests make, which no real game has.
     const PROGRAM_ID: u64 = 0x0004_0000_0FF3_DE01;
 
     fn put(out: &mut [u8], at: usize, bytes: &[u8]) {
         out[at..at + bytes.len()].copy_from_slice(bytes);
     }
 
-    /// writes a decrypted .cxi whose code is all text and that has no RomFS.
     fn rom(test: &str, code: &[u8]) -> std::path::PathBuf {
-        // the NCCH header, the exheader after it, and the ExeFS at 0x600
-        // with .code its only file
         let mut out = vec![0; 0x800];
         put(&mut out, 0x100, b"NCCH");
         put(&mut out, 0x118, &PROGRAM_ID.to_le_bytes());
@@ -555,8 +505,8 @@ mod tests {
     fn new3ds_extended_memory_reaches_allocator_and_config_page() {
         let rom = rom("extended-memory", &[0; 8]);
         let mut bytes = std::fs::read(&rom).unwrap();
-        bytes[0x40D] = 2; // ExHeader ACI+0x0D, 178 MiB mode.
-        bytes[0x40E] = 0x30; // Old3DS 80 MiB fallback.
+        bytes[0x40D] = 2;
+        bytes[0x40E] = 0x30;
         std::fs::write(&rom, bytes).unwrap();
         for (new3ds, mib) in [(false, 80), (true, 178)] {
             let mut system = load(&rom, Config { new3ds, ..Config::default() }).unwrap();
@@ -589,22 +539,18 @@ mod tests {
         std::fs::remove_file(rom).unwrap();
     }
 
-    /// a mod's code past .data, in a BSS its exheader.bin makes bigger, is
-    /// in memory once the game loads, the way Magikoopa's mods put it.
     #[test]
     fn code_a_mod_puts_past_data_lands_in_the_bss() {
         let rom = rom("bss-code", &[0; 8]);
         let data_dir = std::env::temp_dir().join(format!("zakuro-loader-{}-bss-code", std::process::id()));
         let mods = crate::mods::dir(&data_dir, PROGRAM_ID);
         std::fs::create_dir_all(&mods).unwrap();
-        // the text in one page, then two pages of BSS right after it
         let mut exheader = vec![0; 0x400];
         put(&mut exheader, 0x10, &[0x0010_0000u32, 1, 8].map(u32::to_le_bytes).concat());
         put(&mut exheader, 0x20, &[0x0010_1000u32, 0, 0].map(u32::to_le_bytes).concat());
         put(&mut exheader, 0x30, &[0x0010_1000u32, 0, 0].map(u32::to_le_bytes).concat());
         put(&mut exheader, 0x3C, &0x2000u32.to_le_bytes());
         std::fs::write(mods.join("exheader.bin"), &exheader).unwrap();
-        // the text, a stub in its padding, and code past it
         let mut code = vec![0; 0x1000];
         put(&mut code, 0x800, &[0x22; 4]);
         code.extend_from_slice(&[0x11; 16]);
@@ -623,8 +569,6 @@ mod tests {
         std::fs::remove_file(rom).unwrap();
     }
 
-    /// a game given its update runs the update's code, and has its DLC,
-    /// and an update or DLC of another game is left out.
     #[test]
     fn a_game_runs_with_its_update_and_dlc() {
         use zakuro_fs::testing::{cia, ncch, write};
@@ -648,9 +592,6 @@ mod tests {
         }
     }
 
-    /// a game with an enhancement for its build has it among its cheats,
-    /// on when the player turned it on, and an old kernel's game gets its
-    /// linear heap at 0x14000000.
     #[test]
     fn a_game_has_the_enhancements_for_its_build() {
         use zakuro_fs::testing::{ncch, write};

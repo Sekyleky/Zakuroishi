@@ -9,9 +9,6 @@
    E5FC2001 E1A00C20 E1800222 E2805011 EAFFFFCB E8BD03F0 E12FFF1E */
 #include "overrides.h"
 
-/* the sdk's LZ10/LZ11 decompressor without checks, (source, destination),
-   done natively. it leaves r1 past what it wrote and r12 past what it read,
-   the rest its callers don't count on, as it gives nothing back */
 RECOMP_OVERRIDE(ADDRESS) {
 #ifdef RECOMP_FASTMEM
     uint8_t *const view = RECOMP_VIEW(ctx);

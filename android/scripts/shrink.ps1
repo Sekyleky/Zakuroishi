@@ -1,6 +1,3 @@
-# R8 as the release does it: shrinks classes.jar into <Output>/classes.dex and fails if a class or method the native
-# libraries look up by name did not survive. build-windows.ps1 runs it for every release; a QA build that must match
-# a release runs it too.
 param(
     [Parameter(Mandatory)][string]$Manifest,
     [Parameter(Mandatory)][string]$ClassesJar,
@@ -14,19 +11,19 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot/../..").Path
 $app = "$repo/android/app/src/main/java/io/github/zakuro/android"
 
-# names used from outside stay: manifest classes, native methods, and every method whose name is a string in the Rust bridges
 function Get-RustText([string]$folder) { (Get-ChildItem "$repo/$folder" -Filter '*.rs' -Recurse | ForEach-Object { Get-Content -Raw -LiteralPath $_.FullName }) -join "`n" }
 $engines = @{ Game = (Get-RustText 'crates/zakuro-android/src'); LowPowerGame = (Get-RustText 'lowpower/android/src') }
 $native = [regex]::Matches($engines.Game, '"([a-z]\w+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 $java = Get-Content -Raw -LiteralPath "$app/Game.java"
 $called = @($native | Where-Object { $java -match "\b$_\s*\(" })
-$called = @($called + 'clipState' + 'gameDrawn' + 'videoState' | Sort-Object -Unique)   # the native side looks them up by name
+$called = @($called + 'clipState' + 'gameDrawn' + 'videoState' | Sort-Object -Unique)
 if ($called -notcontains 'prepareSaves') { throw 'No native-called Game methods found for the R8 rules' }
 $components = @([regex]::Matches((Get-Content -Raw -LiteralPath $Manifest), '<(?:activity|service|receiver|provider)\s[^>]*?android:name="(?:\.|io\.github\.zakuro\.android\.)(\w+)"') | ForEach-Object { $_.Groups[1].Value })
 $rules = @($components | ForEach-Object { "-keep class io.github.zakuro.android.$_ { <init>(); }" }) +
     '-keepclasseswithmembers,includedescriptorclasses class * { native <methods>; }' +
     "-keepclassmembers class io.github.zakuro.android.Game { $(($called | ForEach-Object { "*** $_(...);" }) -join ' ') }" +
-    '-keepclassmembers class io.github.zakuro.android.LowPowerGame { *** finishWith(...); *** refreshAt(...); *** keepScreenOn(...); }' +
+    '-keepclassmembers class io.github.zakuro.android.LowPowerGame { *** finishWith(...); *** refreshAt(...); *** keepScreenOn(...); *** openMenu(...); *** engineEvent(...); }' +
+    '-keep class io.github.zakuro.android.LowPowerMenu { <init>(io.github.zakuro.android.LowPowerGame); }' +
     '-keepclassmembers class io.github.zakuro.android.LowPowerScreen { *** show(...); }' +
     '-keep class io.github.zakuro.android.SaveSafety { *** beforeNormalGame(...); }' +
     '-keepattributes LineNumberTable' + '-renamesourcefileattribute' + "-repackageclasses ''" + '-allowaccessmodification'
@@ -56,5 +53,6 @@ foreach ($engine in $engines.GetEnumerator()) {
         "$name`: $($declared -join ' ')"
     }
 }
+if ((Test-Path -LiteralPath "$app/LowPowerMenu.java") -and !$kept.ContainsKey('LowPowerMenu')) { $missing += 'LowPowerMenu' }
 if ($missing) { throw "R8 removed or renamed what native code looks up: $($missing -join ', '). Add a keep rule in android/scripts/shrink.ps1." }
 "Shrunk: every name native code looks up is there."

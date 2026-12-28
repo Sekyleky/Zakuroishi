@@ -1,28 +1,16 @@
-//! a folder from before 0.7.0 put in the layout of now, as engine/run does a
-//! card's and the Android app its own storage: Pocket Native/pocket-native/
-//! held the engine, and games/<id>/ the game's ROM, its data/, mods/ and
-//! cheats/ with its build. Everything moves by rename, nothing is written
-//! over, and what can't move stays where it was, said in migration.txt.
-
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use recomp_abi::folders::{self, Folders};
 
-/// the folder everything was in, beside the launchers.
 pub const OLD: &str = "pocket-native";
 
-/// what a build put in a game's folder, which a newer build there has again.
-/// title.hints isn't one of them, the handheld wrote it.
 fn built(name: &str) -> bool {
     ["title.so", "vertex", "sysdata", "name.txt", "icon.png", "built.txt", ".temporary"].contains(&name) || name.starts_with("banner.")
 }
 
-/// the engine's own files in the old folder, which go once nothing else is
-/// left in it.
 const ENGINE: &[&str] = &["pocket-native", "run.sh", "power.sh", "3ds.sh", "titles", "LICENSE", "CREDITS.md", "OFL.txt", "THIRD_PARTY_LICENSES.txt"];
 
-/// the moves said, each line in migration.txt once.
 struct Log<'a> {
     file: PathBuf,
     said: std::cell::RefCell<std::collections::HashSet<String>>,
@@ -41,13 +29,10 @@ impl Log<'_> {
     }
 }
 
-/// the old folder in root moved into the layout, when there is one.
 pub fn migrate(root: &Path, say: &dyn Fn(String)) {
     migrate_from(root, &root.join(OLD), say);
 }
 
-/// an old folder moved into the layout at root, the launchers beside it
-/// changed.
 pub fn migrate_from(root: &Path, old: &Path, say: &dyn Fn(String)) {
     let games = old.join(folders::GAMES);
     if !games.is_dir() && !old.join("run.sh").is_file() {
@@ -75,7 +60,6 @@ pub fn migrate_from(root: &Path, old: &Path, say: &dyn Fn(String)) {
     launchers(old.parent().unwrap_or(root), &log);
     let left: Vec<String> = entries(old).into_iter().map(|(name, _)| name).filter(|name| !ENGINE.contains(&name.as_str())).collect();
     if left.is_empty() {
-        // the engine's files by name, and the profiles in titles/ two deep
         for (_, path) in entries(old).into_iter().filter(|(name, _)| name != "titles") {
             let _ = std::fs::remove_file(&path);
         }
@@ -101,15 +85,12 @@ pub fn migrate_from(root: &Path, old: &Path, say: &dyn Fn(String)) {
     }
 }
 
-/// a folder's entries by name, in order.
 fn entries(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path())).collect();
     found.sort();
     found
 }
 
-/// a game's folder from before: what playing made and its ROM to their
-/// places, its build into games/, or gone where a newer build is there.
 fn game(folders: &Folders, folder: &Path, id: &str, log: &Log) {
     if !folder.is_dir() {
         return;
@@ -121,8 +102,6 @@ fn game(folders: &Folders, folder: &Path, id: &str, log: &Log) {
     place(&folder.join(folders::MODS), &folders.mods(id), log);
     cheats(&folder.join(folders::CHEATS), &folders.cheats_folder(), log);
     if id != folders::DOWNLOAD_PLAY {
-        // a copy from a host whose ROM in roms was there before keeps it
-        // when the copy goes
         let there = folders.rom(id).exists();
         place(&folder.join("game.3ds"), &folders.rom(id), log);
         if there && folder.join(".temporary").is_file() {
@@ -131,11 +110,9 @@ fn game(folders: &Folders, folder: &Path, id: &str, log: &Log) {
     }
     let target = folders.game(id);
     let newer = target.join("title.so").is_file();
-    // the code last, so that a move cut short finds the rest still to do
     let mut rest = entries(folder);
     rest.sort_by_key(|(name, _)| name == "title.so");
     for (name, path) in rest {
-        // what playing made, or the ROM, that could not move stays
         if ["data", "cheats.txt", folders::MODS, folders::CHEATS, "game.3ds"].contains(&name.as_str()) || (id == folders::DOWNLOAD_PLAY && path.is_dir()) {
             continue;
         }
@@ -151,8 +128,6 @@ fn game(folders: &Folders, folder: &Path, id: &str, log: &Log) {
     }
 }
 
-/// a file or folder a build made, a newer one having its own: its files go,
-/// and the folder once nothing else is in it.
 fn drop_built(path: &Path) {
     if path.is_dir() {
         for (_, file) in entries(path).into_iter().filter(|(_, file)| file.is_file()) {
@@ -164,9 +139,6 @@ fn drop_built(path: &Path) {
     }
 }
 
-/// from moved to to when nothing is there; a folder into the one there,
-/// entry by entry; a file that is there the same goes, one that differs
-/// stays where it was.
 fn place(from: &Path, to: &Path, log: &Log) {
     let Ok(meta) = std::fs::symlink_metadata(from) else { return };
     if std::fs::symlink_metadata(to).is_err() {
@@ -189,7 +161,6 @@ fn place(from: &Path, to: &Path, log: &Log) {
     }
 }
 
-/// whether two files hold the same bytes.
 fn same(a: &Path, b: &Path) -> bool {
     let size = |path: &Path| std::fs::metadata(path).map(|meta| meta.len()).ok();
     if size(a).is_none() || size(a) != size(b) {
@@ -208,9 +179,6 @@ fn same(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// cheat files into the cheats folder. One already there takes the cheats
-/// of the old file it doesn't have, by name, as Import adds them, and the old
-/// file stays.
 fn cheats(from: &Path, to: &Path, log: &Log) {
     if !from.is_dir() {
         return;
@@ -239,14 +207,12 @@ fn cheats(from: &Path, to: &Path, log: &Log) {
     let _ = std::fs::remove_dir(from);
 }
 
-/// a cheat's name from its "[name]" line.
 fn cheat_name(line: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(line);
     let text = text.trim();
     (text.len() >= 2 && text.starts_with('[')).then(|| text[1..].strip_suffix(']').unwrap_or(&text[1..]).trim().to_owned())
 }
 
-/// the cheats of old whose names new lacks, as old has them.
 fn missing_cheats(old: &[u8], new: &[u8]) -> Vec<u8> {
     let have: Vec<String> = new.split(|&byte| byte == b'\n').filter_map(cheat_name).collect();
     let mut out = Vec::new();
@@ -268,8 +234,6 @@ fn missing_cheats(old: &[u8], new: &[u8]) -> Vec<u8> {
     out
 }
 
-/// the launchers that started the old folder's run.sh, as a build wrote
-/// them, start the engine where it is now.
 fn launchers(root: &Path, log: &Log) {
     for (name, path) in entries(root) {
         let Some(target) = name.strip_suffix(".sh") else { continue };
@@ -313,7 +277,6 @@ mod tests {
         dir
     }
 
-    /// a card as 0.6.6 left it, MK7 played, with its child.
     fn old_card(root: &Path) {
         let old = root.join(OLD);
         for (path, bytes) in [
@@ -375,14 +338,11 @@ mod tests {
         assert_eq!(read(folders.amiibo().join("Mario.bin")), [1; 540]);
         assert_eq!(read(folders.filters().join("crt.glsl")), b"void main() {}");
         assert_eq!(read(folders.config().join("settings.toml")), b"name = \"Me\"\n");
-        // the game's own cheats keep their switches, the collection's file
-        // gives it those it lacks and stays
         let cheats = String::from_utf8(read(folders.cheats(MK7))).unwrap();
         assert!(cheats.starts_with("[Fast]\n00100004 00000002\n[Mine]\n00100008 00000003\n"), "{cheats}");
         assert!(cheats.contains("[Moon jump]\n00100000 00000001\n") && cheats.matches("[Fast]").count() == 1, "{cheats}");
         assert_eq!(read(folders.cheats("00040000000EC300")), b"[Rupees]\n00100000 00000999\n");
         assert!(root.join(OLD).join("cheats").join("0004000000030800.txt").is_file());
-        // what's left is said, the engine's files with it
         assert!(!root.join(OLD).join("games").exists() && !root.join(OLD).join("config").exists());
         assert!(root.join(OLD).join("pocket-native").is_file());
         assert_eq!(read(root.join("Mario Kart 7.sh")), folders::launcher(MK7).as_bytes());
@@ -390,11 +350,9 @@ mod tests {
         assert_eq!(read(root.join("Mine.sh")), b"#!/bin/bash\necho my own\n");
         let said = String::from_utf8(read(root.join("migration.txt"))).unwrap();
         assert!(said.contains("stays, it still has cheats"), "{said}");
-        // again: nothing moves, nothing is lost, the old cheats aren't added twice
         migrate(&root, &|_| {});
         assert_eq!(read(folders.saves(MK7).join("user").join("save.bin")), b"precious");
         assert_eq!(String::from_utf8(read(folders.cheats(MK7))).unwrap(), cheats);
-        // what kept the old folder gone, the engine there goes too
         std::fs::remove_dir_all(root.join(OLD).join("cheats")).unwrap();
         migrate(&root, &|_| {});
         assert!(!root.join(OLD).exists());
@@ -412,8 +370,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// a card the new engine and games were copied over: the old build goes,
-    /// a ROM the same as the new one goes, one that differs stays.
     #[test]
     fn a_newer_build_copied_over_replaces_the_old() {
         let root = dir("newer");
@@ -429,7 +385,6 @@ mod tests {
         let old = root.join(OLD).join("games");
         assert_eq!(std::fs::read(folders.game(MK7).join("title.so")).unwrap(), b"new code");
         assert_eq!(std::fs::read(folders.game(MK7).join("vertex").join("vertex.txt")).unwrap(), b"new v");
-        // the hints the handheld wrote come along, the build had none
         assert_eq!(std::fs::read(folders.game(MK7).join("title.hints")).unwrap(), b"hints");
         assert!(!old.join(MK7).exists(), "{:?}", entries(&old.join(MK7)));
         assert_eq!(std::fs::read(folders.saves(MK7).join("user").join("save.bin")).unwrap(), b"precious");
@@ -438,8 +393,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// a move cut short, its saves half in place, goes on where it stopped,
-    /// and a save on both sides that differs isn't written over.
     #[test]
     fn a_move_cut_short_goes_on_and_writes_nothing_over() {
         let root = dir("half");
@@ -461,8 +414,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// an old folder moved up beside its launchers, as ArkOS's ports list
-    /// had it, goes into the Pocket Native folder beside it.
     #[test]
     fn an_old_folder_moved_up_goes_into_the_one_beside() {
         let dir = dir("up");
@@ -476,8 +427,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// a copy from a host whose ROM in roms was there before is marked to
-    /// keep it.
     #[test]
     fn a_hosts_copy_keeps_a_rom_that_was_there() {
         let root = dir("kept");

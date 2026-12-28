@@ -1,10 +1,6 @@
-//! the Download Play child a game card carries, a CIA in the RomFS of the
-//! card's partition 2, which the console sends to others to play along.
-
 use crate::reader::Reader;
 use crate::{NcchHeader, Ncsd, RomFs};
 
-/// where the child's CIA is in a card's image, its offset and size.
 pub fn child_cia(image: &[u8]) -> Option<(u64, u64)> {
     if !Ncsd::detect(image) {
         return None;
@@ -18,7 +14,6 @@ pub fn child_cia(image: &[u8]) -> Option<(u64, u64)> {
         return None;
     }
     let romfs = RomFs::parse(image, partition.offset + ncch.romfs_offset).ok()?;
-    // the CIA is the only file, at the root or under it
     let mut dirs = vec![romfs.root().ok()?];
     while let Some(dir) = dirs.pop() {
         let found = romfs.files(&dir).into_iter().find(|(_, file)| file.name.to_ascii_lowercase().ends_with(".cia"));
@@ -30,8 +25,6 @@ pub fn child_cia(image: &[u8]) -> Option<(u64, u64)> {
     None
 }
 
-/// a CIA's SMDH, its titles and icons, which its meta section holds past
-/// the dependency list, none for a CIA without one.
 pub fn cia_icon(cia: &[u8]) -> Option<&[u8]> {
     const ALIGN: u64 = 0x40;
     const SMDH_SIZE: usize = 0x36C0;

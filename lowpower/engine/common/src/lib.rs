@@ -1,18 +1,15 @@
-//! types and constants shared by every Zakuro crate.
-
 pub mod bits;
+#[path = "../../../../crates/zakuro-common/src/display_lock.rs"]
+pub mod display_lock;
 pub mod memory_map;
 pub mod result;
 pub mod serial;
 
 pub use result::{ResultCode, ResultValue};
 
-/// a virtual address inside an emulated process.
 pub type VAddr = u32;
-/// a physical address on the 3DS bus.
 pub type PAddr = u32;
 
-/// both 3DS screens, as the GPU and the presentation layer see them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Screen {
     Top,
@@ -22,8 +19,6 @@ pub enum Screen {
 impl Screen {
     pub const fn width(self) -> u32 {
         match self {
-            // the framebuffers are stored rotated 90 degrees, the "width" the
-            // GPU writes is the physical height of the panel.
             Screen::Top => 400,
             Screen::Bottom => 320,
         }
@@ -34,7 +29,6 @@ impl Screen {
     }
 }
 
-/// which console we pretend to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConsoleModel {
     #[default]

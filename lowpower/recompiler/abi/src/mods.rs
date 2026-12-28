@@ -1,22 +1,11 @@
-//! code mods: the code.bin, code.ips or code.bps of the mods a game has on,
-//! and the cheats that write into its code where a build can put them. a build
-//! translates the code with them and keeps the bytes they changed in the
-//! library, for the host to put the same in memory, with a stamp of them
-//! to tell when the game's have changed since.
-
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::cheats::{self, Cheat};
 use crate::folders::{self, Folders};
 
-/// a patch's changes, each an offset and the bytes there.
 pub type Records = Vec<(u32, Vec<u8>)>;
 
-/// an IPS patch read whole: "PATCH", records of a 3-byte offset, a 2-byte
-/// size and the bytes, or a size of 0, a 2-byte count and the byte to
-/// repeat, then "EOF" and maybe a 3-byte size to cut the file to. IPS32 is
-/// the same from "IPS32" with 4-byte offsets, up to "EEOF".
 pub fn records(patch: &[u8]) -> Result<(Records, Option<u32>), String> {
     let (wide, end): (usize, &[u8]) = if patch.starts_with(b"IPS32") {
         (4, b"EEOF")
@@ -56,8 +45,6 @@ pub fn records(patch: &[u8]) -> Result<(Records, Option<u32>), String> {
     Ok((records, size))
 }
 
-/// applies an IPS patch to code, all of it or, when it doesn't fit in the
-/// code, none.
 pub fn apply_ips(code: &mut [u8], patch: &[u8]) -> Result<(), String> {
     let (records, size) = records(patch)?;
     if let Some(size) = size.filter(|&size| size as usize != code.len()) {
@@ -72,11 +59,8 @@ pub fn apply_ips(code: &mut [u8], patch: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// what a mod's code.bin is kept behind among the patches, the whole code
-/// in place of the game's.
 const WHOLE: &[u8] = b"CODE.BIN";
 
-/// puts a code.bin in place of the code, zeros past its end.
 pub fn apply_bin(code: &mut [u8], bin: &[u8]) -> Result<(), String> {
     if bin.len() > code.len() {
         return Err(format!("is 0x{:X} bytes, past the code's end at 0x{:X}", bin.len(), code.len()));
@@ -86,10 +70,6 @@ pub fn apply_bin(code: &mut [u8], bin: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// applies a BPS patch to code, all of it or none: "BPS1", the sizes of
-/// what it was made from, of what it makes and of a note, then copies, the
-/// low two bits of each length saying from where, and the CRC-32 of both and
-/// of the patch. code may be longer than what it was made from, zeros there.
 pub fn apply_bps(code: &mut [u8], patch: &[u8]) -> Result<(), String> {
     let crc32 = |bytes: &[u8]| !bytes.iter().fold(!0u32, |crc, &byte| (0..8).fold(crc ^ byte as u32, |crc, _| crc >> 1 ^ (crc & 1) * 0xEDB8_8320));
     let body = patch.len().checked_sub(12).filter(|&body| body >= 4 && patch.starts_with(b"BPS1")).ok_or("is not a BPS patch")?;
@@ -144,7 +124,6 @@ pub fn apply_bps(code: &mut [u8], patch: &[u8]) -> Result<(), String> {
             }
             _ => {
                 target = moved(target)?;
-                // it may reach what it makes itself, a byte at a time
                 for _ in 0..length {
                     made.push(*made.get(target).ok_or("copies from outside the code")?);
                     target += 1;
@@ -160,7 +139,6 @@ pub fn apply_bps(code: &mut [u8], patch: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// the IPS32 patch that turns original into patched, of the same size.
 pub fn diff(original: &[u8], patched: &[u8]) -> Vec<u8> {
     let mut patch = b"IPS32".to_vec();
     let mut at = 0;
@@ -181,8 +159,6 @@ pub fn diff(original: &[u8], patched: &[u8]) -> Vec<u8> {
     patch
 }
 
-/// the C a library carries code mods in, their stamp and the patch of
-/// what they changed, which Library::code_mods reads back.
 pub fn source(stamp: u64, patch: &[u8]) -> String {
     let mut source = format!(
         "#include \"recomp.h\"\n\nRECOMP_EXPORT const uint64_t recomp_mods_stamp = 0x{stamp:016X}ull;\nRECOMP_EXPORT const uint32_t recomp_mods_size = {};\nRECOMP_EXPORT const uint8_t recomp_mods[] = {{\n",
@@ -195,7 +171,6 @@ pub fn source(stamp: u64, patch: &[u8]) -> String {
     source + "};\n"
 }
 
-/// the entry of dir called name, in any case, the one in its own first.
 pub fn child(dir: &Path, name: &str) -> Option<PathBuf> {
     let exact = dir.join(name);
     if exact.exists() {
@@ -205,11 +180,7 @@ pub fn child(dir: &Path, name: &str) -> Option<PathBuf> {
     entries.map(|entry| entry.path()).find(|path| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(name)))
 }
 
-/// where a mod keeps its romfs folder and code patch: the mod's folder, or
-/// one inside it up to 5 deep, as a Luma mod's luma/titles/<title id>.
 pub fn root(dir: &Path, program_id: u64) -> Option<PathBuf> {
-    // a pack for more than one game keeps each under its title id: the one
-    // of the game it is a mod of, never another's
     let title = |name: &str| name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
     let id = folders::id(program_id);
     let other = |path: &Path| {
@@ -231,32 +202,22 @@ pub fn root(dir: &Path, program_id: u64) -> Option<PathBuf> {
     None
 }
 
-/// a mod's file, at the top of its root or in its exefs folder (Luma's and
-/// Citra's ways), named in any case.
 fn file_of(root: &Path, name: &str) -> Option<PathBuf> {
     child(root, name).filter(|file| file.is_file()).or_else(|| child(&child(root, "exefs")?, name))
 }
 
-/// a mod's code.bin, code.bps or code.ips, in that order: a code.bin is
-/// the whole code, which Citra takes over a patch beside it.
 pub fn code_patch(root: &Path) -> Option<PathBuf> {
     file_of(root, "code.bin").or_else(|| file_of(root, "code.bps")).or_else(|| file_of(root, "code.ips"))
 }
 
-/// the exheader.bin of the last mod on that brings one with its code, with
-/// the mod's name: the game's code laid out with room for the mod's own.
 pub fn exheader(folders: &Folders, program_id: u64) -> Option<(String, PathBuf)> {
     enabled(folders, program_id).ok()?.into_iter().rev().find_map(|(name, root)| code_patch(&root).and_then(|_| Some((name, file_of(&root, "exheader.bin")?))))
 }
 
-/// FNV-1a, what tells a module a mod brings from another.
 pub fn hash(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xCBF2_9CE4_8422_2325u64, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01B3))
 }
 
-/// the hash of a CRO module, as far as its header says the file goes, eight
-/// bytes at a time: the engine hashes each module a game loads, and runs its
-/// translation only when it is the one the library was built from.
 pub fn module_hash(bytes: &[u8]) -> u64 {
     let size = bytes.get(0x90..0x94).map_or(0, |size| u32::from_le_bytes(size.try_into().unwrap()) as usize);
     let bytes = &bytes[..if (0x94..=bytes.len()).contains(&size) { size } else { bytes.len() }];
@@ -265,33 +226,24 @@ pub fn module_hash(bytes: &[u8]) -> u64 {
     tail.iter().fold(words, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01B3))
 }
 
-/// the source of the library's list of its modules with their hashes,
-/// "name HASH" a line.
 pub fn modules_source(modules: &[(String, u64)]) -> String {
     let listed: String = modules.iter().map(|(name, hash)| format!("{} {hash:016X}\\n", c_string(name))).collect();
     format!("#include \"recomp.h\"\n\nRECOMP_EXPORT const char recomp_module_hashes[] = \"{listed}\";\n")
 }
 
-/// the hash of the game's .code a library was translated from, the zeros a
-/// mod's exheader makes room with left off.
 pub fn code_hash(code: &[u8]) -> u64 {
     let end = code.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1);
     code[..end].iter().fold(0xCBF2_9CE4_8422_2325u64, |hash, &byte| (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01B3))
 }
 
-/// the source of the library's own word for which game it was made from.
 pub fn title_source(program_id: u64, code_hash: u64) -> String {
     format!("#include \"recomp.h\"\n\nRECOMP_EXPORT const uint64_t recomp_title_id = 0x{program_id:016X}ull;\nRECOMP_EXPORT const uint64_t recomp_code_hash = 0x{code_hash:016X}ull;\n")
 }
 
-/// whether a library saying identity was made from this game's code. one
-/// from before libraries said can't be told apart, and is taken.
 pub fn made_for(identity: Option<(u64, u64)>, program_id: u64, code: &[u8]) -> bool {
     identity.is_none_or(|(title, hash)| title == program_id && hash == code_hash(code))
 }
 
-/// text for inside a C string literal: a name from a mod's files or a
-/// module's header, which could otherwise close the string and go on as code.
 pub fn c_string(text: &str) -> String {
     text.bytes().map(|byte| if byte.is_ascii_alphanumeric() || b" _.-".contains(&byte) { (byte as char).to_string() } else { format!("\\{byte:03o}") }).collect()
 }
@@ -300,13 +252,8 @@ fn at(path: &Path, error: std::io::Error) -> String {
     format!("{}, {error}", path.display())
 }
 
-/// what a mod of a title's mods folder is listed as when its files were put
-/// straight into that folder, as Import mod folder does.
 pub const IMPORTED: &str = "Imported folder";
 
-/// the folders that may each be a mod, in the order they apply: the title's
-/// mods folder itself when it holds a mod's files, then the folders in it by
-/// name, those that are a part of that mod or a leftover apart.
 pub fn dirs(mods: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
     let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(mods)?
         .flatten()
@@ -323,8 +270,6 @@ pub fn dirs(mods: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
     Ok(dirs)
 }
 
-/// the mods a game has on, mods/<title id>/<name>/ in the order of their
-/// names, each with its root. a mod with a file named off in it is off.
 fn enabled(folders: &Folders, program_id: u64) -> Result<Vec<(String, PathBuf)>, String> {
     let mods = folders.mods(&folders::id(program_id));
     if !mods.is_dir() {
@@ -333,7 +278,6 @@ fn enabled(folders: &Folders, program_id: u64) -> Result<Vec<(String, PathBuf)>,
     Ok(dirs(&mods).map_err(|e| at(&mods, e))?.into_iter().filter(|(_, dir)| !dir.join("off").exists()).filter_map(|(name, dir)| Some((name, root(&dir, program_id)?))).collect())
 }
 
-/// the code.bin, code.ips or code.bps of each mod a game has on, in turn.
 pub fn patches(folders: &Folders, program_id: u64) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut found = Vec::new();
     for (name, root) in enabled(folders, program_id)? {
@@ -345,8 +289,6 @@ pub fn patches(folders: &Folders, program_id: u64) -> Result<Vec<(String, Vec<u8
     Ok(found)
 }
 
-/// the modules, .cro files, the mods on bring in their romfs, by file name
-/// without .cro, a later mod's over an earlier one's.
 pub fn modules(folders: &Folders, program_id: u64) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut found: Vec<(String, Vec<u8>)> = Vec::new();
     for (_, root) in enabled(folders, program_id)? {
@@ -368,21 +310,15 @@ pub fn modules(folders: &Folders, program_id: u64) -> Result<Vec<(String, Vec<u8
     Ok(found)
 }
 
-/// the code mods and code cheats a game has on: each mod's code patch, and
-/// each cheat's fixed writes into text, the executable's code.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CodeMods {
     pub patches: Vec<(String, Vec<u8>)>,
-    /// the modules the mods bring, by file name, see [modules].
     pub modules: Vec<(String, Vec<u8>)>,
-    /// the cheats by name, with their writes, an address and the bytes.
     pub cheats: Vec<(String, Vec<(u32, Vec<u8>)>)>,
-    /// the found cheats on that the code has no place for, left out.
     pub lost: Vec<String>,
 }
 
 impl CodeMods {
-    /// the mods' patches with the cheats that are on.
     pub fn new(patches: Vec<(String, Vec<u8>)>, cheats: &[Cheat], text: &Range<u32>) -> CodeMods {
         let cheats = cheats
             .iter()
@@ -397,10 +333,6 @@ impl CodeMods {
         CodeMods { modules, ..self }
     }
 
-    /// those of a game a build can put in, its mods and
-    /// cheats/<title id>.txt, the found ones where the code has them. a mod
-    /// with an exheader.bin has its code beside the game's, which the host
-    /// lays out and runs as the game starts.
     pub fn find(folders: &Folders, program_id: u64, text: &Range<u32>, code: &[u8]) -> Result<CodeMods, String> {
         let file = folders.cheats(&folders::id(program_id));
         let mut cheats = match std::fs::read(&file) {
@@ -419,12 +351,10 @@ impl CodeMods {
         self.patches.is_empty() && self.cheats.is_empty() && self.modules.is_empty()
     }
 
-    /// what tells one set of them from another, 0 for none.
     pub fn stamp(&self) -> u64 {
         if self.is_empty() {
             return 0;
         }
-        // FNV-1a
         let mut hash = 0xCBF2_9CE4_8422_2325u64;
         let mut eat = |bytes: &[u8]| {
             for &byte in bytes {
@@ -450,9 +380,6 @@ impl CodeMods {
         hash.max(1)
     }
 
-    /// patches code, the executable's .code decompressed, text at its
-    /// start: the mods in turn, then the cheats. one that doesn't fit the
-    /// code is left out, and why is given back, a line each.
     pub fn apply(&mut self, code: &mut [u8], text: &Range<u32>) -> Vec<String> {
         let mut left_out = Vec::new();
         self.patches.retain(|(name, patch)| {
@@ -484,7 +411,6 @@ impl CodeMods {
     }
 }
 
-/// a cheat's fixed writes into text.
 pub fn writes(cheat: &Cheat, text: &Range<u32>) -> Vec<(u32, Vec<u8>)> {
     cheats::fixed_writes(&cheat.lines).into_iter().filter(|(_, address, _)| text.contains(address)).map(|(_, address, bytes)| (address, bytes)).collect()
 }
@@ -497,10 +423,10 @@ mod tests {
     fn code_is_only_the_code_it_was_translated_from() {
         let code = [1u8, 2, 3, 0, 4];
         let identity = Some((0x0004_0000_0012_ABCD, code_hash(&code)));
-        assert!(made_for(identity, 0x0004_0000_0012_ABCD, &[1, 2, 3, 0, 4, 0, 0])); // a mod's room past the end
+        assert!(made_for(identity, 0x0004_0000_0012_ABCD, &[1, 2, 3, 0, 4, 0, 0]));
         assert!(!made_for(identity, 0x0004_0000_0012_ABCE, &code));
         assert!(!made_for(identity, 0x0004_0000_0012_ABCD, &[1, 2, 3, 0, 5]));
-        assert!(made_for(None, 1, &code)); // made before libraries said which game
+        assert!(made_for(None, 1, &code));
         assert!(title_source(0x0004_0000_0012_ABCD, 7).contains("recomp_title_id = 0x000400000012ABCDull;"));
     }
 
@@ -529,7 +455,6 @@ mod tests {
         let mut code = vec![0u8; 16];
         let mut patch = ips(&[(2, &[1, 2, 3])]);
         patch.truncate(patch.len() - 3);
-        // a run of five 9s from 8
         patch.extend([0, 0, 8, 0, 0, 0, 5, 9]);
         patch.extend(b"EOF");
         apply_ips(&mut code, &patch).unwrap();
@@ -566,8 +491,6 @@ mod tests {
         assert_eq!(code[0], 7);
     }
 
-    /// a BPS patch of the actions, each a length and kind with its bytes,
-    /// with the checksums it ends on.
     fn bps(from: &[u8], to: &[u8], actions: &[u8]) -> Vec<u8> {
         let crc32 = |bytes: &[u8]| !bytes.iter().fold(!0u32, |crc, &byte| (0..8).fold(crc ^ byte as u32, |crc, _| crc >> 1 ^ (crc & 1) * 0xEDB8_8320));
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
@@ -590,8 +513,6 @@ mod tests {
     #[test]
     fn a_bps_patch_makes_longer_code_in_the_room_there_is() {
         let original: Vec<u8> = (0..200).collect();
-        // 0..8 kept, 7 8 9 new, 4 from 100, 4 from 98, then those 7 8 9 over
-        // and over
         let actions = [vec![0x80 | 7 << 2, 0x80 | 2 << 2 | 1, 7, 8, 9], vec![0x80 | 3 << 2 | 2, 200 & 0x7F, 0x80], vec![0x80 | 3 << 2 | 2, 0x80 | 6 << 1 | 1], vec![0x80 | 8 << 2 | 3, 0x80 | 8 << 1]].concat();
         let made = [&original[..8], &[7, 8, 9], &original[100..104], &original[98..102], &[7, 8, 9, 100, 101, 102, 103, 98, 99]].concat();
         let patch = bps(&original, &made, &actions);
@@ -599,7 +520,6 @@ mod tests {
         apply_bps(&mut code, &patch).unwrap();
         assert_eq!(code[..made.len()], made);
         assert!(code[made.len()..].iter().all(|&byte| byte == 0));
-        // the last copy reaches what it makes
         let made = [&original[..1], &[5, 6], &[5, 6, 5, 6, 5, 6, 5, 6, 5][..]].concat();
         let patch = bps(&original[..4], &made, &[0x80, 0x80 | 1 << 2 | 1, 5, 6, 0x80 | 8 << 2 | 3, 0x80 | 1 << 1]);
         let mut code = [&original[..4], &[0; 12]].concat();
@@ -624,7 +544,6 @@ mod tests {
         }
     }
 
-    /// a mod with room of its own for its code is left to the host, whole.
     #[test]
     fn a_mod_with_an_exheader_stays_out_of_a_build() {
         let top = folder("exheader");
@@ -714,7 +633,6 @@ mod tests {
         let mut code = vec![0u8; 0x40];
         assert!(mods.apply(&mut code, &TEXT).is_empty());
         assert_eq!(code[0x10..0x14], [0x01, 0x00, 0xA0, 0xE3]);
-        // the same set read by the host, from its own list, stamps the same
         let host = CodeMods::new(patches(&game, id).unwrap(), &cheats::parse(cheats), &TEXT);
         assert_eq!(host.stamp(), mods.stamp());
         assert_ne!(mods.stamp(), 0);
@@ -743,7 +661,6 @@ mod tests {
         assert!(said[1].starts_with("left out the mod c broken") && said[1].ends_with("damaged"), "{}", said[1]);
         assert!(said[2].starts_with("left out the cheat Far"), "{}", said[2]);
         assert_eq!(code[0], 1);
-        // what's left stamps as a set of only the fine one would
         let fine = CodeMods::new(vec![("a fine".to_owned(), ips(&[(0, &[1])]))], &[], &TEXT);
         assert_eq!(mods.stamp(), fine.stamp());
         std::fs::remove_dir_all(top).unwrap();

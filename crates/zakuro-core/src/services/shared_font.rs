@@ -1,70 +1,41 @@
-//! a stand-in for the console's shared font. its characters come from a
-//! font the host has for Japanese, the alphabets and Japanese a title
-//! writes in, or where there is none, printable ASCII from a small bitmap
-//! font of our own.
-
-/// where the font block a title is handed starts, past the status word and
-/// the rest of the block header.
 pub const FONT_OFFSET: u32 = 0x80;
 
-/// section offsets inside a BCFNT point at the section's *body*, past its
-/// magic and size, and are absolute addresses in the block as mapped.
 const SECTION_BODY: u32 = 8;
 
-/// every glyph's cell, in both fonts.
 const CELL_WIDTH: u8 = 24;
 const CELL_HEIGHT: u8 = 24;
-/// cells sit a pixel apart on the sheet, which is where a font's renderer
-/// looks for each glyph.
 const CELL_STRIDE_X: u16 = CELL_WIDTH as u16 + 1;
 const CELL_STRIDE_Y: u16 = CELL_HEIGHT as u16 + 1;
 const SHEET_WIDTH: u16 = 256;
 const SHEET_HEIGHT: u16 = 256;
 const COLUMNS: u16 = SHEET_WIDTH / CELL_STRIDE_X;
 const ROWS: u16 = SHEET_HEIGHT / CELL_STRIDE_Y;
-/// 4-bit alpha, the format a real shared font's sheets use.
 const SHEET_FORMAT_A4: u16 = 11;
-/// the GPU takes a texture's address in 8-byte steps, a console's font has
-/// its sheets further aligned, to 128 bytes.
 const SHEET_ALIGN: u32 = 0x80;
-/// the console's own font block, which a title may map no more of.
 const BLOCK_LIMIT: u32 = 0x33_2000;
-/// characters in a row that get a map of their own rather than going in
-/// the list of the rest.
 const DIRECT_RUN: usize = 16;
 
-/// the bitmap font enlarges each pixel this much, and moves on less than
-/// the cell, its glyphs leave a column or two of their eight blank.
 const GLYPH_SCALE: u16 = 3;
 const CHARACTER_WIDTH: u8 = 21;
 
-/// the host's font at this many pixels an em, with its baseline on this
-/// row of the cell, which leaves room below for descenders.
 const EM: f32 = 22.0;
 const HOST_BASELINE: u8 = 20;
 
-/// one character, its image in its cell and how wide it is.
 #[derive(Clone)]
 struct Glyph {
     code: u16,
-    /// the cell's pixels, rows of CELL_WIDTH, each 0 to 15.
     alpha: Box<[u8]>,
-    /// where the image starts from the pen, how much of it to draw, and
-    /// how far the pen moves on.
     left: i8,
     width: u8,
     advance: u8,
 }
 
-/// a font's glyphs in the order of their characters, the row its baseline
-/// is on, and how far its widest characters move the pen.
 struct Face {
     glyphs: Vec<Glyph>,
     baseline: u8,
     advance: u8,
 }
 
-/// builds the font block, laid out for being mapped at base.
 pub fn build(base: u32) -> Vec<u8> {
     match host_face() {
         Some(face) => write(base, face),
@@ -72,16 +43,14 @@ pub fn build(base: u32) -> Vec<u8> {
     }
 }
 
-/// the font block for face, laid out for being mapped at base.
 fn write(base: u32, face: &Face) -> Vec<u8> {
     let glyphs = &face.glyphs;
     let count = glyphs.len() as u32;
     let per_sheet = (COLUMNS * ROWS) as u32;
     let sheets = count.div_ceil(per_sheet).max(1);
-    let sheet_size = SHEET_WIDTH as u32 * SHEET_HEIGHT as u32 / 2; // 4 bits per pixel
+    let sheet_size = SHEET_WIDTH as u32 * SHEET_HEIGHT as u32 / 2;
     let maps = maps(glyphs);
 
-    // sizes first, so every section can be given the address of the next.
     const CFNT_SIZE: u32 = 0x14;
     const FINF_SIZE: u32 = 0x20;
     const TGLP_HEADER_SIZE: u32 = 0x20;
@@ -106,43 +75,34 @@ fn write(base: u32, face: &Face) -> Vec<u8> {
 
     let mut out = vec![0u8; total as usize];
 
-    // the status word a title polls before it touches anything else, the
-    // region's font, the standard one, and how big the font is, which some
-    // titles read to tell the font from a resource of their own
     put32(&mut out, 0x00, 2);
     put32(&mut out, 0x04, 1);
     put32(&mut out, 0x08, total - FONT_OFFSET);
 
-    // the file header, CFNU rather than CFNT as the console keeps the font,
-    // its pointers already absolute, which the SDK takes as it is instead
-    // of turning offsets into pointers a second time
     write_magic(&mut out, FONT_OFFSET, b"CFNU");
-    put16(&mut out, FONT_OFFSET + 4, 0xFEFF); // little endian
+    put16(&mut out, FONT_OFFSET + 4, 0xFEFF);
     put16(&mut out, FONT_OFFSET + 6, CFNT_SIZE as u16);
-    put32(&mut out, FONT_OFFSET + 8, 0x0300_0000); // version
+    put32(&mut out, FONT_OFFSET + 8, 0x0300_0000);
     put32(&mut out, FONT_OFFSET + 12, total - FONT_OFFSET);
-    put32(&mut out, FONT_OFFSET + 16, 3 + maps.len() as u32); // FINF, TGLP, CWDH, the CMAPs
+    put32(&mut out, FONT_OFFSET + 16, 3 + maps.len() as u32);
 
-    // FINF, the font's metrics, and where the other sections are. a
-    // character the font lacks shows as its question mark
     let unknown = glyphs.iter().position(|glyph| glyph.code == u16::from(b'?')).unwrap_or(0);
     write_magic(&mut out, finf_at, b"FINF");
     put32(&mut out, finf_at + 4, FINF_SIZE);
-    out[finf_at as usize + 8] = 1; // glyph-sheet font
-    out[finf_at as usize + 9] = CELL_HEIGHT + 1; // line feed
+    out[finf_at as usize + 8] = 1;
+    out[finf_at as usize + 9] = CELL_HEIGHT + 1;
     put16(&mut out, finf_at + 10, unknown as u16);
-    out[finf_at as usize + 12] = 0; // default left spacing
-    out[finf_at as usize + 13] = CELL_WIDTH; // default glyph width
-    out[finf_at as usize + 14] = face.advance; // default character width
-    out[finf_at as usize + 15] = 1; // UTF-16
+    out[finf_at as usize + 12] = 0;
+    out[finf_at as usize + 13] = CELL_WIDTH;
+    out[finf_at as usize + 14] = face.advance;
+    out[finf_at as usize + 15] = 1;
     put32(&mut out, finf_at + 16, base + tglp_at + SECTION_BODY);
     put32(&mut out, finf_at + 20, base + cwdh_at + SECTION_BODY);
     put32(&mut out, finf_at + 24, base + cmap_at[0] + SECTION_BODY);
     out[finf_at as usize + 28] = CELL_HEIGHT;
     out[finf_at as usize + 29] = CELL_WIDTH;
-    out[finf_at as usize + 30] = face.baseline; // ascent
+    out[finf_at as usize + 30] = face.baseline;
 
-    // TGLP, the sheets the glyph images live in.
     write_magic(&mut out, tglp_at, b"TGLP");
     put32(&mut out, tglp_at + 4, cwdh_at - tglp_at);
     out[tglp_at as usize + 8] = CELL_WIDTH;
@@ -162,12 +122,11 @@ fn write(base: u32, face: &Face) -> Vec<u8> {
         draw_glyph(&mut out[(sheet_at + sheet * sheet_size) as usize..][..sheet_size as usize], cell as u16, glyph);
     }
 
-    // CWDH, how wide each glyph is.
     write_magic(&mut out, cwdh_at, b"CWDH");
     put32(&mut out, cwdh_at + 4, cwdh_size);
     put16(&mut out, cwdh_at + 8, 0);
     put16(&mut out, cwdh_at + 10, count.saturating_sub(1) as u16);
-    put32(&mut out, cwdh_at + 12, 0); // no further width sections
+    put32(&mut out, cwdh_at + 12, 0);
     for (index, glyph) in glyphs.iter().enumerate() {
         let at = (cwdh_at + CWDH_HEADER_SIZE) as usize + index * 3;
         out[at] = glyph.left as u8;
@@ -175,8 +134,6 @@ fn write(base: u32, face: &Face) -> Vec<u8> {
         out[at + 2] = glyph.advance;
     }
 
-    // CMAP, which glyph each character uses, each map pointing on to the
-    // next, runs of characters in a row first and the list of the rest last.
     for (i, (map, &at)) in maps.iter().zip(&cmap_at).enumerate() {
         let next = cmap_at.get(i + 1).map_or(0, |&next| base + next + SECTION_BODY);
         write_magic(&mut out, at, b"CMAP");
@@ -186,13 +143,13 @@ fn write(base: u32, face: &Face) -> Vec<u8> {
             Map::Direct { begin, end, first } => {
                 put16(&mut out, at + 8, *begin);
                 put16(&mut out, at + 10, *end);
-                put16(&mut out, at + 12, 0); // direct
+                put16(&mut out, at + 12, 0);
                 put16(&mut out, at + 20, *first);
             }
             Map::Scan(pairs) => {
                 put16(&mut out, at + 8, pairs.first().map_or(0, |pair| pair.0));
                 put16(&mut out, at + 10, pairs.last().map_or(0, |pair| pair.0));
-                put16(&mut out, at + 12, 2); // scan
+                put16(&mut out, at + 12, 2);
                 put16(&mut out, at + 20, pairs.len() as u16);
                 for (n, &(code, index)) in pairs.iter().enumerate() {
                     put16(&mut out, at + 22 + n as u32 * 4, code);
@@ -205,12 +162,8 @@ fn write(base: u32, face: &Face) -> Vec<u8> {
     out
 }
 
-/// how a CMAP gives the glyph of a character.
 enum Map {
-    /// characters from begin to end, the glyphs from first on in order.
     Direct { begin: u16, end: u16, first: u16 },
-    /// pairs of a character and its glyph, in the order of the characters,
-    /// which the SDK searches.
     Scan(Vec<(u16, u16)>),
 }
 
@@ -223,9 +176,6 @@ impl Map {
     }
 }
 
-/// the maps that give each glyph's character, glyphs in order of their
-/// characters: runs of characters in a row each a direct map, the rest in
-/// one scanned list after them.
 fn maps(glyphs: &[Glyph]) -> Vec<Map> {
     let mut maps = Vec::new();
     let mut rest = Vec::new();
@@ -248,22 +198,17 @@ fn maps(glyphs: &[Glyph]) -> Vec<Map> {
     maps
 }
 
-/// puts a glyph's image in a cell of a sheet, laid out as the GPU reads
-/// a texture.
 fn draw_glyph(sheet: &mut [u8], cell: u16, glyph: &Glyph) {
-    // past the line that starts each cell
     let cell_x = (cell % COLUMNS) * CELL_STRIDE_X + 1;
     let cell_y = (cell / COLUMNS) * CELL_STRIDE_Y + 1;
     for (row, line) in glyph.alpha.chunks(CELL_WIDTH as usize).enumerate() {
         for (column, &alpha) in line.iter().enumerate().filter(|&(_, &alpha)| alpha != 0) {
             let texel = morton_index((cell_x + column as u16) as u32, (cell_y + row as u16) as u32, SHEET_WIDTH as u32);
-            // two 4-bit texels per byte, low nibble first.
             sheet[texel as usize / 2] |= (alpha & 0xF) << if texel.is_multiple_of(2) { 0 } else { 4 };
         }
     }
 }
 
-/// printable ASCII from the 8x8 bitmap font, each pixel enlarged.
 fn bitmap_face() -> Face {
     use crate::services::glyphs::GLYPHS;
 
@@ -288,9 +233,6 @@ fn bitmap_face() -> Face {
     Face { glyphs, baseline: CELL_HEIGHT - GLYPH_SCALE as u8, advance: CHARACTER_WIDTH }
 }
 
-/// the characters the console's font has, near enough: JIS X 0208's, with
-/// the NEC row of circled numbers, the Latin alphabets of European titles,
-/// and full and half width forms.
 fn characters() -> Vec<char> {
     let mut characters: Vec<char> = include_str!("jis0208.txt").chars().filter(|&c| c != '\n').collect();
     let ranges = [
@@ -312,8 +254,6 @@ fn characters() -> Vec<char> {
     characters
 }
 
-/// the host's font for Japanese made into glyphs, the first time a title
-/// asks for the shared font, none where the host has no such font.
 fn host_face() -> Option<&'static Face> {
     static FACE: std::sync::OnceLock<Option<Face>> = std::sync::OnceLock::new();
     FACE.get_or_init(|| {
@@ -325,7 +265,6 @@ fn host_face() -> Option<&'static Face> {
     .as_ref()
 }
 
-/// glyphs for the characters a font has, at EM pixels an em.
 fn rasterize(data: &[u8]) -> Option<Face> {
     use ab_glyph::{point, Font, FontRef, PxScale};
     use rayon::prelude::*;
@@ -338,7 +277,6 @@ fn rasterize(data: &[u8]) -> Option<Face> {
         .par_iter()
         .filter_map(|&character| {
             let id = font.glyph_id(character);
-            // the glyph a font has for what it lacks
             if id.0 == 0 {
                 return None;
             }
@@ -360,7 +298,6 @@ fn rasterize(data: &[u8]) -> Option<Face> {
             Some(Glyph { code: character as u16, alpha, left, width: drawn, advance })
         })
         .collect();
-    // a font that has none of Japanese is no better than the bitmap one
     if !glyphs.iter().any(|glyph| glyph.code == 0x3042) {
         return None;
     }
@@ -368,19 +305,16 @@ fn rasterize(data: &[u8]) -> Option<Face> {
     Some(Face { glyphs, baseline: HOST_BASELINE, advance })
 }
 
-/// the first font for Japanese the host has, and where it is.
 fn host_font() -> Option<(std::path::PathBuf, Vec<u8>)> {
     font_candidates().into_iter().find_map(|path| Some((path.clone(), std::fs::read(&path).ok()?)))
 }
 
-/// where Windows keeps its fonts for Japanese.
 #[cfg(windows)]
 fn font_candidates() -> Vec<std::path::PathBuf> {
     let folder = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
     ["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"].iter().map(|name| folder.join(name)).collect()
 }
 
-/// where macOS keeps its fonts for Japanese.
 #[cfg(target_os = "macos")]
 fn font_candidates() -> Vec<std::path::PathBuf> {
     ["/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc", "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc"]
@@ -389,8 +323,6 @@ fn font_candidates() -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// where Linux distributions put Noto's fonts for Japanese, the medium
-/// weight nearest the console's, or else the font fontconfig picks.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn font_candidates() -> Vec<std::path::PathBuf> {
     let folders = ["/usr/share/fonts/noto-cjk", "/usr/share/fonts/opentype/noto", "/usr/share/fonts/google-noto-cjk", "/usr/share/fonts/noto"];
@@ -407,9 +339,6 @@ fn font_candidates() -> Vec<std::path::PathBuf> {
     paths
 }
 
-/// moves a font block's internal pointers to the address the guest has just
-/// mapped it at, from wherever it was laid out for before, a dump's console
-/// or an earlier mapping.
 pub fn relocate(memory: &mut crate::memory::Memory, block: u32, paddr: u32) {
     use zakuro_cpu::Bus;
 
@@ -440,22 +369,17 @@ pub fn relocate(memory: &mut crate::memory::Memory, block: u32, paddr: u32) {
     }
     let (Some(finf), Some(tglp)) = (finf, tglp) else { return };
 
-    // FINF's pointer to TGLP tells where the block was laid out for
     let laid_out = memory.read32(finf + 16).wrapping_sub(tglp - block + SECTION_BODY);
     let delta = block.wrapping_sub(laid_out);
     if delta == 0 {
         return;
     }
-    // the block is mapped read-only, so the edits go to the physical pages
-    // behind it rather than through the guest's view of them.
     let moved = |memory: &mut crate::memory::Memory, at: u32| -> u32 {
         let pointer = memory.read32(at);
         let moved = pointer.wrapping_add(delta);
         memory.write_physical(paddr + (at - block), &moved.to_le_bytes());
         moved
     };
-    // FINF's three, the sheet's, then the widths and maps chained on, each
-    // pointing at the body of the next past its magic and size
     for field in [16, 20, 24] {
         moved(memory, finf + field);
     }
@@ -473,8 +397,6 @@ pub fn relocate(memory: &mut crate::memory::Memory, block: u32, paddr: u32) {
     log::debug!("relocated the shared font for its mapping at 0x{block:08X}");
 }
 
-/// index of a texel in a PICA-tiled image, 8x8 tiles in raster order, and a
-/// Z-order curve inside each tile.
 fn morton_index(x: u32, y: u32, width: u32) -> u32 {
     let (tile_x, tile_y) = (x / 8, y / 8);
     let (px, py) = (x % 8, y % 8);
@@ -517,9 +439,6 @@ mod tests {
     const BASE: u32 = 0x1800_0000;
     const FINF: u32 = FONT_OFFSET + 0x14;
 
-    /// the glyph a character has, the way a title's font library finds it:
-    /// down the maps from FINF's first, a direct one counting from its
-    /// first glyph, a scanned one searched.
     fn glyph_of(font: &[u8], code: u16) -> Option<u16> {
         let mut body = read32(font, FINF + 24);
         while body != 0 {
@@ -543,7 +462,6 @@ mod tests {
         None
     }
 
-    /// the 4-bit alpha of a pixel of a glyph's cell.
     fn pixel(font: &[u8], glyph: u16, x: u16, y: u16) -> u8 {
         let tglp = read32(font, FINF + 16) - BASE - SECTION_BODY;
         let sheet_size = read32(font, tglp + 12);
@@ -555,8 +473,6 @@ mod tests {
         if texel.is_multiple_of(2) { byte & 0xF } else { byte >> 4 }
     }
 
-    /// a face of the given characters, each with one pixel lit where its
-    /// character says, and its code for a width.
     fn face_of(codes: &[u16]) -> Face {
         let glyphs = codes
             .iter()
@@ -569,9 +485,6 @@ mod tests {
         Face { glyphs, baseline: 20, advance: 22 }
     }
 
-    /// walks the block the way a title's font loader does, check the status,
-    /// find the header, then follow each section offset and confirm it lands
-    /// on that section's magic.
     #[test]
     fn the_block_parses_as_a_font() {
         let font = write(BASE, &bitmap_face());
@@ -585,11 +498,9 @@ mod tests {
             "the recorded size should match the block"
         );
 
-        // FINF follows the header, and its three offsets are absolute.
         assert_eq!(&font[FINF as usize..FINF as usize + 4], b"FINF");
         for (offset_at, magic) in [(16, b"TGLP"), (20, b"CWDH"), (24, b"CMAP")] {
             let pointer = read32(&font, FINF + offset_at);
-            // the offset points past the magic and size, so step back.
             let at = (pointer - BASE - SECTION_BODY) as usize;
             assert_eq!(
                 &font[at..at + 4],
@@ -602,8 +513,6 @@ mod tests {
         assert_eq!(glyph_of(&font, 0x3042), None);
     }
 
-    /// the sheets are where the GPU can be pointed at, an address it takes
-    /// in 8-byte steps. one 4 bytes off had it read every glyph shifted.
     #[test]
     fn the_glyph_sheets_are_aligned() {
         let font = write(BASE, &face_of(&(0x20..0x400).collect::<Vec<u16>>()));
@@ -612,8 +521,6 @@ mod tests {
         assert_eq!(read32(&font, tglp + 12) % SHEET_ALIGN, 0, "and each sheet after the first");
     }
 
-    /// the sheets have to be entirely inside the block, or a title reading a
-    /// glyph walks off the end of the mapping.
     #[test]
     fn the_glyph_sheets_are_within_the_block() {
         for face in [bitmap_face(), face_of(&(0x20..0x1000).collect::<Vec<u16>>())] {
@@ -626,9 +533,6 @@ mod tests {
         }
     }
 
-    /// every character finds its own glyph, in runs of characters in a row
-    /// and scattered ones alike, the glyph's pixel and widths where it put
-    /// them, and a character the font lacks finds none.
     #[test]
     fn every_character_finds_its_glyph() {
         let mut codes: Vec<u16> = (0x20..=0x7E).collect();
@@ -651,9 +555,6 @@ mod tests {
         }
     }
 
-    /// with a font for Japanese on the host, kana, kanji and the alphabet
-    /// all have glyphs with something drawn, and the block stays as small
-    /// as the console's.
     #[test]
     fn the_host_font_draws_japanese() {
         let Some(face) = host_face() else {

@@ -1,7 +1,3 @@
-//! updates and mods found beside a game's ROM: in its folder and in the
-//! folders in that, a mod as a folder or a .zip, for the kit to show under
-//! the game and build with the ones picked.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -10,7 +6,6 @@ use crate::{Cia, NcchHeader, Title};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
-    /// a game's update, at its title version.
     Update { version: u16 },
     Mod,
 }
@@ -18,34 +13,24 @@ pub enum Kind {
 #[derive(Debug, Clone)]
 pub struct Extra {
     pub kind: Kind,
-    /// the update's file, or the mod's folder or .zip.
     pub path: PathBuf,
-    /// where the mod is inside its folder or .zip, "" at the top.
     pub inner: String,
     pub name: String,
-    /// the games it is for, more than one when only its file names said.
     pub games: Vec<u64>,
-    /// found by a title id, not by matching file names.
     pub by_id: bool,
-    /// its files are the RomFS's own, with no romfs folder around them.
     pub loose: bool,
 }
 
 impl Extra {
-    /// whether it starts ticked: an update named for its game, never a mod.
     pub fn ticked(&self) -> bool {
         matches!(self.kind, Kind::Update { .. }) && self.by_id
     }
 
-    /// a title version as the console's title list shows it, v2.2.0: a
-    /// game's own version number isn't in it.
     pub fn version_text(version: u16) -> String {
         format!("v{}.{}.{}", version >> 10, version >> 4 & 0x3F, version & 0xF)
     }
 }
 
-/// the picks for a build as lines of text, a game's id, then what, the
-/// file and where in it, and the name, between tabs.
 pub fn lines(picks: &[(u64, &Extra)]) -> String {
     picks
         .iter()
@@ -60,7 +45,6 @@ pub fn lines(picks: &[(u64, &Extra)]) -> String {
         .collect()
 }
 
-/// the picks lines gave.
 pub fn from_lines(text: &str) -> Vec<Extra> {
     text.lines()
         .filter_map(|line| {
@@ -77,10 +61,8 @@ pub fn from_lines(text: &str) -> Vec<Extra> {
         .collect()
 }
 
-/// folders a kit or a console card keeps its own things in, never a mod.
 const SKIPPED: [&str; 4] = ["pocket native", "pocket-native", ".work", "toolchain"];
 
-/// the game a title id is the game, update or DLC of.
 fn game_of(id: u64) -> Option<u64> {
     matches!(id >> 32, 0x0004_0000 | 0x0004_000E | 0x0004_008C).then_some(id & 0xFFFF_FFFF | 0x0004_0000_0000_0000)
 }
@@ -89,11 +71,8 @@ fn hex_id(name: &str) -> Option<u64> {
     (name.len() == 16).then(|| u64::from_str_radix(name, 16).ok()).flatten().and_then(game_of)
 }
 
-/// the title id and version of a ROM file, a .cia, card image or .cxi.
 pub fn title_of(path: &Path) -> Option<(u64, u16)> {
     let mut file = std::fs::File::open(path).ok()?;
-    // the header, certificates and ticket come first, a CIA's TMD in the
-    // first 16 KiB in every CIA there is
     let mut head = Vec::new();
     (&mut file).take(0x4000).read_to_end(&mut head).ok()?;
     let ncch = |file: &mut std::fs::File, at: u64| -> Option<(u64, u16)> {
@@ -111,22 +90,16 @@ pub fn title_of(path: &Path) -> Option<(u64, u16)> {
     }
 }
 
-/// the updates and mods in the folders the games' ROMs are in and the
-/// folders in those, for the games given as their title id and ROM.
 pub fn scan(games: &[(u64, PathBuf)]) -> Vec<Extra> {
     scan_in(Tree::Disk, games)
 }
 
-/// the folders and files a scan reads where it can't read the disk, as
-/// Android's picked folders: each by its path, a file with what opens it if
-/// it can be opened.
 pub struct Listing {
     children: BTreeMap<PathBuf, Vec<PathBuf>>,
     files: HashMap<PathBuf, Option<PathBuf>>,
 }
 
 impl Listing {
-    /// the entries, a folder with no opener, a file with one or none.
     pub fn new(entries: impl IntoIterator<Item = (PathBuf, bool, Option<PathBuf>)>) -> Listing {
         let mut listing = Listing { children: BTreeMap::new(), files: HashMap::new() };
         for (path, folder, opener) in entries {
@@ -144,7 +117,6 @@ impl Listing {
     }
 }
 
-/// a scan of a listing, the games by their paths in it.
 pub fn scan_listed(games: &[(u64, PathBuf)], listing: &Listing) -> Vec<Extra> {
     scan_in(Tree::Listed(listing), games)
 }
@@ -174,7 +146,6 @@ impl Tree<'_> {
         }
     }
 
-    /// a path a file reads from.
     fn open(self, path: &Path) -> Option<PathBuf> {
         match self {
             Tree::Disk => Some(path.to_path_buf()),
@@ -195,8 +166,6 @@ fn scan_in(tree: Tree, games: &[(u64, PathBuf)]) -> Vec<Extra> {
             look(tree, &entry, &roms, &mut found, true);
         }
     }
-    // a mod without a title id goes under each game whose files it fits,
-    // one with only the game's files from where they line up with its
     let names: Vec<(u64, Names)> = match found.iter().any(|extra| !extra.by_id) {
         true => games.iter().filter_map(|(id, rom)| Some((*id, Names::of(&tree.open(rom)?)?))).collect(),
         false => Vec::new(),
@@ -226,8 +195,6 @@ fn scan_in(tree: Tree, games: &[(u64, PathBuf)]) -> Vec<Extra> {
     placed
 }
 
-/// where in a mod's files, at the top or up to three folders down, they
-/// are a game's RomFS's, the shallowest, with the games they fit.
 fn line_up(files: &[String], names: &[(u64, Names)]) -> Vec<(String, Vec<u64>)> {
     if files.len() > 50_000 || names.is_empty() {
         return Vec::new();
@@ -264,8 +231,6 @@ fn name_of(path: &Path) -> String {
     path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// what an entry of a ROM folder is: an update, a mod, or at the top a
-/// folder of those.
 fn look(tree: Tree, path: &Path, roms: &HashSet<PathBuf>, found: &mut Vec<Extra>, top: bool) {
     let name = name_of(path);
     let lower = name.to_ascii_lowercase();
@@ -275,8 +240,6 @@ fn look(tree: Tree, path: &Path, roms: &HashSet<PathBuf>, found: &mut Vec<Extra>
         }
         let files = walk(tree, path);
         let roots = roots(&files);
-        // a mod's own folder, or a Luma layout under a title id; else, at
-        // the top, a folder of mods and updates, as mods/ or updates/
         let own = |root: &str| {
             let first = root.split('/').next().unwrap_or_default().to_ascii_lowercase();
             root.is_empty() || first == "luma" || first == "titles" || hex_id(&first).is_some()
@@ -284,8 +247,6 @@ fn look(tree: Tree, path: &Path, roms: &HashSet<PathBuf>, found: &mut Vec<Extra>
         if roots.iter().any(|(root, _)| own(root)) {
             push_mods(path, &name, &roots, found);
         } else if top {
-            // the mods in it with a romfs folder each, else the whole of it
-            // lined up with the games; the .zips and updates in it either way
             for child in tree.children(path) {
                 if !roots.is_empty() || !tree.is_dir(&child) {
                     look(tree, &child, roms, found, false);
@@ -322,8 +283,6 @@ fn look(tree: Tree, path: &Path, roms: &HashSet<PathBuf>, found: &mut Vec<Extra>
     }
 }
 
-/// a folder or .zip with no romfs folder in it, which may be a game's
-/// files as they are.
 fn loose(path: &Path, name: &str) -> Extra {
     Extra { kind: Kind::Mod, path: path.to_path_buf(), inner: String::new(), name: name.to_owned(), games: Vec::new(), by_id: false, loose: true }
 }
@@ -331,8 +290,6 @@ fn loose(path: &Path, name: &str) -> Extra {
 fn push_mods(path: &Path, name: &str, roots: &[(String, Option<u64>)], found: &mut Vec<Extra>) {
     for (root, id) in roots {
         let inner = root.trim_end_matches('/');
-        // a mod in more than one form, one a version of the game say, by
-        // the folder each is in
         let shown = match inner.rsplit('/').find(|part| hex_id(part).is_none() && !["luma", "titles"].contains(&part.to_ascii_lowercase().as_str())) {
             Some(part) if roots.len() > 1 => format!("{name} / {part}"),
             _ => name.to_owned(),
@@ -341,8 +298,6 @@ fn push_mods(path: &Path, name: &str, roots: &[(String, Option<u64>)], found: &m
     }
 }
 
-/// a folder's files, by their paths in it with / between, 8 deep at most
-/// and no more than a mod has.
 fn walk(tree: Tree, dir: &Path) -> Vec<String> {
     let mut files = Vec::new();
     let mut level = vec![(dir.to_path_buf(), String::new())];
@@ -366,8 +321,6 @@ fn walk(tree: Tree, dir: &Path) -> Vec<String> {
     files
 }
 
-/// where in a set of files mods start, each with the title id it is under:
-/// the folders a romfs or exefs folder or a code patch is in, the shallowest.
 fn roots(files: &[String]) -> Vec<(String, Option<u64>)> {
     let mut roots: Vec<String> = Vec::new();
     for file in files {
@@ -398,14 +351,12 @@ fn roots(files: &[String]) -> Vec<(String, Option<u64>)> {
     }).collect()
 }
 
-/// a mod's RomFS files, lowercased, by their paths in its romfs folder.
 fn romfs_files(tree: Tree, path: &Path, inner: &str) -> Vec<String> {
     let prefix = format!("{}romfs/", inner.to_ascii_lowercase());
     let all = if tree.is_dir(path) { walk(tree, path) } else { tree.open(path).and_then(|opened| zip_names(&opened)).unwrap_or_default() };
     all.iter().map(|file| file.to_ascii_lowercase()).filter_map(|file| file.strip_prefix(&prefix).map(str::to_owned)).filter(|file| !file.is_empty()).collect()
 }
 
-/// a game's RomFS by its files' and folders' paths, lowercased.
 struct Names {
     files: HashSet<String>,
     dirs: HashSet<String>,
@@ -431,8 +382,6 @@ impl Names {
         Some(Names { files, dirs })
     }
 
-    /// whether a mod's files go in this game: one at least over a file of
-    /// its, and half in folders it has, the rest an update's say.
     fn fits(&self, files: &[String]) -> bool {
         let folder = |file: &str| file.rfind('/').map_or(String::new(), |at| file[..=at].to_owned());
         let placed = files.iter().filter(|file| self.dirs.contains(&folder(file))).count();
@@ -440,7 +389,6 @@ impl Names {
     }
 }
 
-/// a .zip's entries: their names, the method, sizes and where each starts.
 struct ZipEntry {
     name: String,
     method: u16,
@@ -452,7 +400,6 @@ struct ZipEntry {
 fn zip_entries(path: &Path) -> Option<Vec<ZipEntry>> {
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    // the end of central directory record, in the last 64 KiB with its comment
     let tail_len = len.min(0x10000 + 22);
     let mut tail = vec![0u8; tail_len as usize];
     file.seek(SeekFrom::Start(len - tail_len)).ok()?;
@@ -462,7 +409,6 @@ fn zip_entries(path: &Path) -> Option<Vec<ZipEntry>> {
     let u32_at = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
     let u64_at = |b: &[u8], i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
     let (mut count, mut size, mut offset) = (u16_at(&tail, end + 10) as u64, u32_at(&tail, end + 12) as u64, u32_at(&tail, end + 16) as u64);
-    // a zip64 one past 65535 entries or 4 GiB, its locator just before
     if (count == 0xFFFF || offset == 0xFFFF_FFFF) && end >= 20 && tail[end - 20..end - 16] == [0x50, 0x4B, 0x06, 0x07] {
         let mut record = vec![0u8; 56];
         file.seek(SeekFrom::Start(u64_at(&tail, end - 12))).ok()?;
@@ -487,7 +433,6 @@ fn zip_entries(path: &Path) -> Option<Vec<ZipEntry>> {
         let (name_len, extra_len, comment_len) = (u16_at(&directory, i + 28) as usize, u16_at(&directory, i + 30) as usize, u16_at(&directory, i + 32) as usize);
         let name = String::from_utf8_lossy(directory.get(i + 46..i + 46 + name_len)?).replace('\\', "/");
         let (mut packed, mut size, mut at) = (u32_at(&directory, i + 20) as u64, u32_at(&directory, i + 24) as u64, u32_at(&directory, i + 42) as u64);
-        // zip64 sizes and offset in the extra field, the ones that overflowed
         let mut extra = directory.get(i + 46 + name_len..i + 46 + name_len + extra_len)?;
         while extra.len() >= 4 {
             let (tag, length) = (u16_at(extra, 0), u16_at(extra, 2) as usize);
@@ -508,13 +453,10 @@ fn zip_entries(path: &Path) -> Option<Vec<ZipEntry>> {
     Some(entries)
 }
 
-/// a .zip's files by their paths in it.
 fn zip_names(path: &Path) -> Option<Vec<String>> {
     Some(zip_entries(path)?.into_iter().filter(|entry| !entry.name.ends_with('/')).map(|entry| entry.name).collect())
 }
 
-/// a mod put into a folder: a folder's copied, a .zip's unpacked, from
-/// where the mod is in it.
 pub fn install(extra: &Extra, into: &Path) -> Result<(), String> {
     let fail = |what: &dyn std::fmt::Display| format!("{}: {what}", extra.path.display());
     let into = &if extra.loose { into.join("romfs") } else { into.to_path_buf() };
@@ -535,7 +477,6 @@ pub fn install(extra: &Extra, into: &Path) -> Result<(), String> {
     let lower = extra.inner.to_ascii_lowercase();
     for entry in entries.iter().filter(|entry| !entry.name.ends_with('/')) {
         let Some(inside) = entry.name.get(lower.len()..).filter(|_| entry.name.to_ascii_lowercase().starts_with(&lower)) else { continue };
-        // nothing out of the folder it goes in
         if inside.split('/').any(|part| part == ".." || part.contains(':')) || inside.starts_with('/') {
             return Err(fail(&format!("{} points out of the folder", entry.name)));
         }
@@ -578,7 +519,6 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
     }
 
-    /// a .zip of stored files.
     fn zip(path: &Path, entries: &[(&str, &[u8])]) {
         let (mut out, mut central) = (Vec::new(), Vec::new());
         for (name, data) in entries {
@@ -610,7 +550,6 @@ mod tests {
         put(path, &out);
     }
 
-    /// a card image whose partition is title id at version, headers only.
     fn card(path: &Path, id: u64, version: u16) {
         let mut image = vec![0u8; 0x400];
         image[0x100..0x104].copy_from_slice(b"NCSD");
@@ -645,8 +584,6 @@ mod tests {
         let shown: Vec<(&str, bool)> = found.iter().map(|extra| (extra.name.as_str(), extra.ticked())).collect();
         assert_eq!(shown, [("MKW3DS", false), ("Update v2.2.0", true)]);
         assert_eq!((found[1].kind.clone(), found[1].games.clone()), (Kind::Update { version: 0x0820 }, vec![mk7]));
-        // the same folder listed, as Android gives it, by other names, its
-        // files opened by their real ones
         let mut entries = Vec::new();
         let mut level = vec![dir.clone()];
         while let Some(at) = level.pop() {

@@ -1,6 +1,3 @@
-//! the executable image of a title, split into its segments at the addresses
-//! the title expects to run at.
-
 use crate::rom::{CodeSetInfo, Error, Title};
 
 use crate::discover::{Program, Source};
@@ -38,7 +35,6 @@ impl Segment {
         Some(u16::from_le_bytes(bytes.try_into().unwrap()))
     }
 
-    /// every aligned word in the segment, with its address.
     pub fn words(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.bytes
             .as_chunks::<4>()
@@ -52,15 +48,12 @@ impl Segment {
 pub struct Image {
     pub entry: u32,
     pub text: Segment,
-    /// where .text's own bytes end, the rest of its last page padding
     pub text_end: u32,
     pub rodata: Segment,
     pub data: Segment,
 }
 
 impl Image {
-    /// the segments sit one after another in the decompressed code, each
-    /// padded to whole pages, the same way the loader maps them.
     pub fn from_title(title: &Title) -> Result<Image, Error> {
         let code = title.code()?;
         let header = &title.exheader;
@@ -73,18 +66,12 @@ impl Image {
         Ok(Image {
             entry: header.text.address,
             text_end: header.text.address + header.text.size,
-            // all of .text's pages, a translation's patch puts code in the
-            // padding after it
             text: segment(header.text, 0, rodata_offset),
             rodata: segment(header.rodata, rodata_offset, header.rodata.size as usize),
             data: segment(header.data, data_offset, header.data.size as usize),
         })
     }
 
-    /// the executable as discovery sees it, starting from the entry point,
-    /// the exports and what modules take from it without a name. nothing
-    /// says where it keeps pointers, so any word in the data segments that
-    /// lands in the code is taken for one.
     pub fn into_program(self, exports: &[u32], imported: &[u32]) -> Program {
         let entry = std::iter::once((self.entry, Source::Entry));
         let exports = exports.iter().map(|&address| (address, Source::Export));
@@ -114,7 +101,6 @@ mod tests {
     fn a_call_into_the_padding_after_text_is_followed_but_no_pointer_there() {
         let image = Image {
             entry: BASE,
-            // bl to the padding, bx lr, and in the padding a bx lr
             text: segment(BASE, &[0xEB00_0000, 0xE12F_FF1E, 0xE12F_FF1E]),
             text_end: BASE + 8,
             rodata: segment(0x0020_0000, &[BASE + 8]),

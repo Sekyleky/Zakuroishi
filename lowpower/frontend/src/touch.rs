@@ -1,8 +1,3 @@
-//! buttons and a circle pad drawn over the screens for a touch screen with
-//! no gamepad, a phone's: where they go around the screens, or which ones
-//! the player put where and how big, which of them the fingers hold, and
-//! the overlay they are drawn in.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -12,29 +7,21 @@ use zakuro_gpu::Overlay;
 use crate::font::{rgba, Canvas, Font};
 use crate::input::{A, B, BLOW, DOWN, FN, L1, L2, LEFT, R1, R2, RIGHT, SELECT, START, UP, X, Y};
 
-/// the font's faces, the menu's list and its small one.
 const BIG: usize = 0;
 const SMALL: usize = 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Round(u16, &'static str),
-    /// a small flat one, select, start and the menu's.
     Flat(u16, &'static str),
     Dpad,
     Stick,
-    /// the New 3DS's C-stick, for its games.
     CStick,
-    /// tilts the console the way it's pushed, for phones without a gyroscope.
     Tilt,
 }
 
-/// a part of a control: how far from its middle, and its radius, in units,
-/// see [unit]. a flat one's goes by its name.
 type Part = (Kind, f32, f32, f32);
 
-/// the controls there are to place, by the names the player's file and the
-/// list to add them from have.
 const CONTROLS: [(&str, &[Part]); 17] = [
     ("Circle pad", &[(Kind::Stick, 0.0, 0.0, 1.7)]),
     ("D-pad", &[(Kind::Dpad, 0.0, 0.0, 1.45)]),
@@ -55,32 +42,25 @@ const CONTROLS: [(&str, &[Part]); 17] = [
     ("Blow", &[(Kind::Flat(BLOW, "Blow"), 0.0, 0.0, 0.0)]),
 ];
 
-/// the four face buttons as one control.
 const FACE: &str = "ABXY";
 
 fn parts(name: &str) -> &'static [Part] {
     CONTROLS.iter().find(|(control, _)| *control == name).map_or(&[], |(_, parts)| parts)
 }
 
-/// what the controls are sized by, in a layout that size.
 fn unit((width, height): (u32, u32)) -> f32 {
     width.min(height) as f32 * 0.075
 }
 
-/// a part where it is drawn.
 #[derive(Clone, Copy)]
 struct Control {
     kind: Kind,
-    /// the placed control it is of.
     of: usize,
     at: [f32; 2],
-    /// a flat one's half width, and its half height.
     radius: f32,
     tall: f32,
 }
 
-/// a control where the player put it: its middle across and down the layout
-/// from 0 to 1, and how many times its size.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 struct Placed {
     control: String,
@@ -89,9 +69,6 @@ struct Placed {
     size: f32,
 }
 
-/// what a finger does from when it came down: holds the circle pad or the
-/// d-pad wherever it goes, presses the buttons it slides over, or touches
-/// the screens.
 #[derive(Clone, Copy)]
 enum Grip {
     Control(usize),
@@ -99,9 +76,6 @@ enum Grip {
     Free,
 }
 
-/// what the fingers hold: keys, the circle pad and the C-stick from -1 to 1
-/// across and down, and the fingers on none of them, which touch the
-/// screens.
 pub struct Held {
     pub keys: HashSet<u16>,
     pub stick: Option<(f32, f32)>,
@@ -120,52 +94,39 @@ impl Held {
     }
 }
 
-/// the player's own controls, held upright and sideways, none where they go
-/// around the screens by themselves.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Custom {
     upright: Option<Vec<Placed>>,
     sideways: Option<Vec<Placed>>,
-    /// what 0.6.6 and before moved, by its names for them: middle and size.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     portrait: BTreeMap<String, [f32; 3]>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     landscape: BTreeMap<String, [f32; 3]>,
 }
 
-/// the sizes a control can have.
 const SIZES: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 
 struct Editing {
     picked: Option<usize>,
-    /// the finger on the one picked, and what it does.
     drag: Option<(i32, Drag)>,
-    /// the list of controls to add is up.
     adding: bool,
-    /// the fingers down the frame before, none on the first frame, whose
-    /// fingers were down already.
     down: Option<HashSet<i32>>,
     before: Custom,
 }
 
 #[derive(Clone, Copy)]
 enum Drag {
-    /// where the control's middle is from the finger.
     Move([f32; 2]),
-    /// the size for each pixel the finger is from the middle.
     Size(f32),
 }
 
-/// a button of the editor, its middle and half width.
 type Tool = (&'static str, [f32; 2], f32);
 
 #[derive(Default)]
 pub struct Controls {
     placed: Vec<Control>,
-    /// the layout's size and the screens' areas they were placed around.
     around: Option<((u32, u32), [Option<[i32; 4]>; 2])>,
-    /// the keys, circle pad and C-stick the overlay last drawn shows held.
     drawn: Option<(Vec<u16>, [Option<(i8, i8)>; 3], Arc<Overlay>)>,
     grips: HashMap<i32, Grip>,
     custom: Custom,
@@ -176,7 +137,6 @@ fn path() -> std::path::PathBuf {
     crate::settings::config_dir().join("touch.toml")
 }
 
-/// the control nearest a point, within its reach, of those which takes.
 fn nearest(placed: &[Control], (x, y): (f32, f32), which: impl Fn(&Control) -> bool) -> Option<usize> {
     let reach = |control: &Control| control.radius * if matches!(control.kind, Kind::Stick | Kind::CStick | Kind::Tilt) { 1.6 } else { 1.3 };
     (0..placed.len())
@@ -187,13 +147,10 @@ fn nearest(placed: &[Control], (x, y): (f32, f32), which: impl Fn(&Control) -> b
         .map(|(_, index)| index)
 }
 
-/// where the screens end down the layout.
 fn below(screens: [Option<[i32; 4]>; 2]) -> f32 {
     screens.iter().flatten().map(|area| (area[1] + area[3]) as f32).fold(0.0, f32::max)
 }
 
-/// the controls under the screens of a portrait window, else beside them,
-/// out of their way where there is room.
 fn usual(size: (u32, u32), screens: [Option<[i32; 4]>; 2]) -> Vec<Placed> {
     let (w, h, u) = (size.0 as f32, size.1 as f32, unit(size));
     let places = if h > w {
@@ -214,8 +171,6 @@ fn usual(size: (u32, u32), screens: [Option<[i32; 4]>; 2]) -> Vec<Placed> {
             (FACE, w - 2.7 * u, row(0.58), 1.0),
         ]
     } else {
-        // the middle of the room left and right of the screens, or near
-        // the edge over them when there is little
         let placed = || screens.iter().flatten();
         let (left, right) = (placed().map(|a| a[0] as f32).fold(w, f32::min), placed().map(|a| (a[0] + a[2]) as f32).fold(0.0, f32::max));
         let left = if left >= 5.0 * u { left / 2.0 } else { 2.5 * u };
@@ -238,13 +193,10 @@ fn usual(size: (u32, u32), screens: [Option<[i32; 4]>; 2]) -> Vec<Placed> {
 }
 
 impl Controls {
-    /// the controls, as the player last edited them.
     pub fn load() -> Controls {
         Controls { custom: crate::settings::load(&path()), ..Default::default() }
     }
 
-    /// the controls of a layout that size: the player's own, or the usual
-    /// ones with what an older version moved.
     fn list(&self, size: (u32, u32), screens: [Option<[i32; 4]>; 2]) -> Vec<Placed> {
         let (own, moved) = if size.1 > size.0 { (&self.custom.upright, &self.custom.portrait) } else { (&self.custom.sideways, &self.custom.landscape) };
         own.clone().unwrap_or_else(|| {
@@ -266,7 +218,6 @@ impl Controls {
         })
     }
 
-    /// the same as the player's own, to change.
     fn own(&mut self, size: (u32, u32), screens: [Option<[i32; 4]>; 2]) -> &mut Vec<Placed> {
         let list = self.list(size, screens);
         self.around = None;
@@ -275,13 +226,11 @@ impl Controls {
         own.get_or_insert(list)
     }
 
-    /// puts each part of the controls where it is drawn.
     fn place(&mut self, font: &Font, size: (u32, u32), screens: [Option<[i32; 4]>; 2]) {
         if self.around == Some((size, screens)) {
             return;
         }
         (self.around, self.drawn) = (Some((size, screens)), None);
-        // the fingers take hold anew, other controls may be there
         self.grips.clear();
         let (w, h, u) = (size.0 as f32, size.1 as f32, unit(size));
         let list = self.list(size, screens);
@@ -301,8 +250,6 @@ impl Controls {
             .collect();
     }
 
-    /// what fingers at these places in the layout hold, by their ids: each
-    /// keeps to what it came down on.
     pub fn hold(&mut self, font: &Font, size: (u32, u32), screens: [Option<[i32; 4]>; 2], fingers: &[(i32, f32, f32)]) -> Held {
         self.place(font, size, screens);
         self.grips.retain(|id, _| fingers.iter().any(|finger| finger.0 == *id));
@@ -332,7 +279,6 @@ impl Controls {
                     held.keys.insert(key);
                 }
                 Kind::Dpad => {
-                    // eight ways, the diagonals between
                     let distance = dx.hypot(dy);
                     if distance > control.radius * 0.15 {
                         if dx.abs() > distance * 0.38 {
@@ -353,8 +299,6 @@ impl Controls {
         held
     }
 
-    /// the controls drawn over the whole layout, the ones held lit, the
-    /// same overlay again while nothing changed.
     pub fn overlay(&mut self, font: &Font, held: &Held) -> Arc<Overlay> {
         let mut keys: Vec<u16> = held.keys.iter().copied().collect();
         keys.sort_unstable();
@@ -434,22 +378,17 @@ impl Controls {
         self.editing = Some(Editing { picked: None, drag: None, adding: false, down: None, before: self.custom.clone() });
     }
 
-    /// the area a placed control's parts are in.
     fn bounds(&self, of: usize) -> [f32; 4] {
         self.placed.iter().filter(|control| control.of == of).fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |[l, t, r, b], c| {
             [l.min(c.at[0] - c.radius), t.min(c.at[1] - c.tall), r.max(c.at[0] + c.radius), b.max(c.at[1] + c.tall)]
         })
     }
 
-    /// the corner of the picked control a finger sizes it by, the one
-    /// nearest the layout's middle.
     fn corner(&self, of: usize) -> [f32; 2] {
         let ((w, h), [left, top, right, bottom]) = (self.size(), self.bounds(of));
         [if left + right < w as f32 { right } else { left }, if top + bottom < h as f32 { bottom } else { top }]
     }
 
-    /// the editor's buttons in rows over the middle of the screens, or
-    /// above or below that where no control is under them.
     fn tools(&self, font: &Font) -> Vec<Tool> {
         let Some(editing) = self.editing.as_ref().filter(|editing| editing.drag.is_none()) else { return Vec::new() };
         let face = editing.picked.is_some_and(|picked| self.placed.iter().filter(|control| control.of == picked).count() > 1);
@@ -487,16 +426,12 @@ impl Controls {
             .collect()
     }
 
-    /// a frame of editing with these fingers: one coming down on a control
-    /// picks and drags it, on the corner of the one picked sizes it, on a
-    /// tool uses it. True once Done or Cancel, or when done anyway.
     pub fn edit(&mut self, font: &Font, size: (u32, u32), screens: [Option<[i32; 4]>; 2], fingers: &[(i32, f32, f32)], mut done: bool) -> bool {
         let turned = self.around.is_some_and(|((w, h), _)| (h > w) != (size.1 > size.0));
         self.place(font, size, screens);
         let tools = self.tools(font);
         let Some(mut editing) = self.editing.take() else { return true };
         if turned {
-            // the other way up has controls of its own
             (editing.picked, editing.drag) = (None, None);
         }
         let (w, h, u) = (size.0 as f32, size.1 as f32, unit(size));
@@ -519,7 +454,6 @@ impl Controls {
                 Some("Add") => editing.adding = true,
                 Some("Back") => editing.adding = false,
                 Some(name) if editing.adding => {
-                    // in the open, picked to be dragged where it goes
                     let y = if h > w { (below(screens) + h) / 2.0 / h } else { 0.75 };
                     let list = self.own(size, screens);
                     list.push(Placed { control: name.to_owned(), x: 0.5, y, size: 1.0 });
@@ -595,8 +529,6 @@ impl Controls {
         done
     }
 
-    /// the controls as they are edited, the one picked lit and framed, the
-    /// tools and a word on what to do over the screens, darkened.
     pub fn edit_overlay(&self, font: &Font) -> Arc<Overlay> {
         let (w, h) = self.size();
         let u = unit((w, h));
@@ -628,14 +560,12 @@ impl Controls {
     }
 }
 
-/// the editor's blue.
 const TOOL: [u8; 3] = [47, 111, 224];
 
 fn shade(on: bool) -> [u8; 4] {
     rgba([255, 255, 255], if on { 130 } else { 50 })
 }
 
-/// text centred on a point.
 fn label(canvas: &mut Canvas, face: usize, name: &str, [x, y]: [f32; 2]) {
     let width = canvas.measure(face, name);
     let top = y - canvas.ascent(face) * 0.6;
@@ -652,10 +582,8 @@ fn finish(canvas: Canvas) -> Arc<Overlay> {
 mod tests {
     use super::*;
 
-    /// a phone held upright, the top screen over the bottom one.
     const UPRIGHT: ((u32, u32), [Option<[i32; 4]>; 2]) = ((1080, 2340), [Some([0, 0, 1080, 648]), Some([135, 648, 810, 607])]);
 
-    /// a finger down at one place and up at another.
     fn slide(controls: &mut Controls, font: &Font, from: [f32; 2], to: [f32; 2]) -> bool {
         let (size, screens) = UPRIGHT;
         let done = [[(1, from[0], from[1])].as_slice(), &[(1, to[0], to[1])], &[]].map(|fingers| controls.edit(font, size, screens, fingers, false));
@@ -667,8 +595,6 @@ mod tests {
         slide(controls, font, at, at)
     }
 
-    /// controls added, moved, sized, split and removed one by one, the
-    /// layout the other way up left alone, and all of it back on Cancel
     #[test]
     fn the_player_adds_moves_sizes_and_removes_controls() {
         let font = Font::load();
@@ -688,14 +614,12 @@ mod tests {
         slide(&mut controls, &font, from, [300.0, 1400.0]);
         let at = middle(&controls, tilt);
         assert!((at[0] - 300.0).hypot(at[1] - 1400.0) < 1.0, "{at:?}");
-        // the corner pulled twice as far out doubles it
         let corner = controls.corner(tilt);
         slide(&mut controls, &font, corner, [2.0 * corner[0] - at[0], 2.0 * corner[1] - at[1]]);
         assert!((controls.list(size, screens)[tilt].size - 2.0).abs() < 0.01);
         tap(&mut controls, &font, "Remove");
         assert_eq!(names(&controls), usual.iter().map(|placed| placed.control.clone()).collect::<Vec<_>>());
 
-        // the face buttons picked by one of them, then each on its own
         let face = controls.placed.iter().find(|control| control.kind == Kind::Round(Y, "Y")).unwrap().at;
         slide(&mut controls, &font, face, face);
         tap(&mut controls, &font, "Split");
@@ -709,14 +633,11 @@ mod tests {
         let held = controls.hold(&font, size, screens, &[(1, split[0], split[1])]);
         assert!(!held.keys.contains(&Y));
 
-        // nothing picked any more: Cancel is there
         assert!(tap(&mut controls, &font, "Cancel"));
         assert!(!controls.editing() && controls.custom.upright.is_none());
         assert_eq!(controls.list(size, screens), usual);
     }
 
-    /// a layout with every control removed, one from a newer version's
-    /// list, and what 0.6.6 kept
     #[test]
     fn files_keep_what_the_player_placed() {
         let (size, screens) = UPRIGHT;
@@ -736,9 +657,6 @@ mod tests {
         assert!(controls.placed.is_empty());
     }
 
-    /// a phone held upright: a finger on each stick keeps it however far it
-    /// slides off, the C-stick as the circle pad, both pushed all the way
-    /// that way, while a third finger holds A
     #[test]
     fn both_sticks_keep_their_fingers_off_them() {
         let font = Font::load();
@@ -756,10 +674,8 @@ mod tests {
         assert!(near(held.stick, (-1.0, 0.0)), "{:?}", held.stick);
         assert!(near(held.c_stick, (0.0, -1.0)), "{:?}", held.c_stick);
         assert!(held.keys.contains(&A) && held.free.is_empty());
-        // the C-stick's finger lifted, the circle pad's still held
         let held = controls.hold(&font, size, screens, &[(1, stick[0] - 900.0, stick[1])]);
         assert!(held.c_stick.is_none() && near(held.stick, (-1.0, 0.0)));
-        // the Tilt pad, pushed right, tilts and holds nothing else
         controls.hold(&font, size, screens, &[(4, tilt[0], tilt[1])]);
         let held = controls.hold(&font, size, screens, &[(4, tilt[0] + 500.0, tilt[1])]);
         assert!(near(held.tilt, (1.0, 0.0)) && held.stick.is_none() && held.keys.is_empty(), "{:?}", held.tilt);

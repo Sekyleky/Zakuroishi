@@ -1,9 +1,5 @@
 #version 450
 
-// the PICA200's fragment stages for one draw, the texture units, fragment
-// lighting and the six combiners, then the alpha test. they follow the
-// software rasterizer, which follows the hardware.
-
 layout(location = 0) in vec4 in_color;
 layout(location = 1) in vec4 in_texcoords01;
 layout(location = 2) in vec2 in_texcoord2;
@@ -13,12 +9,6 @@ layout(location = 5) in vec4 in_view;
 
 layout(location = 0) out vec4 out_color;
 
-// what decides the shape of the fragment stages comes in as specialization
-// constants, a pipeline for each combination, so the driver compiles away
-// the combiners' switches and the stages a draw does not use. per combiner
-// stage the source, operand, combiner and scale registers, then the buffer
-// update, the texture units' configuration, whether lighting is on, the
-// alpha test's switch and function, and the depth mode
 layout(constant_id = 0) const uint SOURCE0 = 0u;
 layout(constant_id = 1) const uint SOURCE1 = 0u;
 layout(constant_id = 2) const uint SOURCE2 = 0u;
@@ -48,18 +38,11 @@ layout(constant_id = 25) const uint TEXTURE_CONFIG = 0u;
 layout(constant_id = 26) const uint LIGHTING = 0u;
 layout(constant_id = 27) const uint ALPHA_TEST = 0u;
 layout(constant_id = 28) const uint DEPTH_MODE = 0u;
-// set, a generic pipeline that reads the above from the draw's registers
-// instead, to draw with while the one for its combination compiles. it
-// keeps lighting and the procedural texture's switch, a lot of code it goes
-// without when they are off. it masks the rest as hardware.rs masks the
-// constants, so the two draw the same
 layout(constant_id = 29) const uint DYNAMIC = 0u;
-// what a program can't reach the generator leaves out with the WITH_ switches
 
 layout(set = 0, binding = 0) uniform sampler2D texture0;
 layout(set = 0, binding = 1) uniform sampler2D texture1;
 layout(set = 0, binding = 2) uniform sampler2D texture2;
-// ETC1A4's alpha, which the GPU's ETC1 leaves out
 layout(set = 0, binding = 3) uniform sampler2D alpha0;
 layout(set = 0, binding = 4) uniform sampler2D alpha1;
 layout(set = 0, binding = 5) uniform sampler2D alpha2;
@@ -78,49 +61,27 @@ struct Light {
     vec4 position;
     vec4 direction;
     vec4 spot;
-    // bias and scale into the distance table
     vec4 distance;
-    // x, 1 directional, 2 two sided, 4 and 8 geometric factors, 16 distance
-    // attenuation, 32 spotlight, 64 shadowed, y, which light it is
     uvec4 flags;
 };
 
 layout(std140, set = 0, binding = 3) uniform Draw {
-    // per stage the source, operand, combiner, constant and scale registers
     uvec4 tev[12];
-    // the buffer update and buffer color registers, the alpha test and the
-    // texture unit configuration
     uvec4 misc;
-    // per unit the configuration word and the border color
     uvec4 units[3];
-    // x, 1 a w-buffer, 2 depth from the fragment's z, y, lighting is on,
-    // z and w, the depth map's scale and offset
     uvec4 flags;
-    // x, the configuration, y, how many lights, z, bump mapping, w, shadow
     uvec4 light_config;
-    // x, fresnel into the primary alpha, y, into the secondary, z, clamp
-    // highlights, w, 1 when the half vector is read, 2 the view vector
     uvec4 light_flags;
-    // distribution 0 and 1, fresnel, reflection red, green and blue and the
-    // spotlight, each whether it is read, its input, abs and scale
     uvec4 lookups[7];
     vec4 global_ambient;
     Light lights[8];
-    // the procedural texture's registers, the configuration, the noise's
-    // u and v and its frequencies, then its table's configuration and
-    // offset
     uvec4 proctex[2];
-    // the six combiner stages' constant colors and the buffer color, then in
-    // x the alpha test's reference, as floats
     vec4 colors[7];
     vec4 reference;
-    // x, the fog's color
     uvec4 fog;
 };
 
 #if WITH_DYNAMIC
-// a combiner stage's source, operand, combiner and scale registers, the
-// pipeline's constants or, generic, the draw's
 uvec4 stage_registers(uint stage, uvec4 constants) {
     if (DYNAMIC == 0u) {
         return constants;
@@ -131,10 +92,6 @@ uvec4 stage_registers(uint stage, uvec4 constants) {
 #endif
 
 layout(std430, set = 0, binding = 4) readonly buffer Tables {
-    // 24 tables of 256 entries, a value and the step to the next, then the
-    // procedural texture's noise, color map and alpha map, 128 entries
-    // each, and its 256 colors and their steps, two pairs an entry, then
-    // the fog's 128, a value and a step
     vec2 tables[];
 };
 
@@ -156,21 +113,12 @@ vec4 unpack_color(uint value) {
     return unpackUnorm4x8(value);
 }
 
-// a texture unit's sample, with v = 0 at the bottom row as the PICA has it
-// and the border color outside the texture where the unit clamps to it. a
-// unit reading a drawn buffer in place has its rows the other way up. the
-// texture configuration constant tells, bit 16 on for each unit in place
-// and bit 20 for each that never clamps to the border, the generic pipeline
-// reads both from the unit
 vec4 sample_unit(uint unit, vec2 uv) {
     uint config = units[unit].x;
     uint wrap_t = (config >> 8) & 7u;
     uint wrap_s = (config >> 12) & 7u;
     bool in_place = DYNAMIC != 0u ? (units[unit].z & 1u) != 0u : (TEXTURE_CONFIG & (0x10000u << unit)) != 0u;
-    // the unit's level of detail bias, in 256ths in the word's top half
     float bias = float(int(units[unit].z) >> 16) / 256.0;
-    // precise as the combiners are. the coordinate itself the driver may
-    // still interpolate a hair apart from one shader to another
     precise vec2 st = vec2(uv.x, in_place ? uv.y : 1.0 - uv.y);
 #if WITH_BORDER
     if (DYNAMIC != 0u || (TEXTURE_CONFIG & (0x100000u << unit)) == 0u) {
@@ -182,7 +130,6 @@ vec4 sample_unit(uint unit, vec2 uv) {
     }
 #endif
 #if WITH_APART
-    // bit 24 on for each unit with its alpha apart
     if (DYNAMIC != 0u ? units[unit].w != 0u : (TEXTURE_CONFIG & (0x1000000u << unit)) != 0u) {
         if (unit == 0u) {
             return vec4(texture(texture0, st, bias).rgb, texture(alpha0, st, bias).r);
@@ -217,7 +164,6 @@ precise float lookup(uint table, uint entry, float delta) {
 #endif
 
 #if WITH_PROCTEX
-// a procedural texture map read at a coordinate from 0 to 1
 precise float proctex_lookup(uint map, float coordinate) {
     float at = coordinate * 128.0;
     uint entry = min(uint(max(at, 0.0)), 127u);
@@ -229,7 +175,6 @@ vec4 proctex_color(uint entry, uint base) {
     return vec4(tables[base + entry * 2u], tables[base + entry * 2u + 1u]);
 }
 
-// a pseudo-random value from -1 to 1 for a point of the noise's grid
 float proctex_random(uint x, uint y) {
     const uint rows[16] = uint[16](0u, 4u, 10u, 8u, 4u, 9u, 7u, 12u, 5u, 15u, 13u, 14u, 11u, 15u, 2u, 11u);
     const uint mixes[16] = uint[16](10u, 2u, 15u, 8u, 0u, 7u, 4u, 5u, 5u, 13u, 2u, 6u, 13u, 9u, 3u, 14u);
@@ -288,8 +233,6 @@ precise float proctex_combine(float u, float v, uint function) {
     }
 }
 
-// texture 3, made up from its coordinates, as the software rasterizer has
-// it. precise as the combiners are, as is lighting
 precise vec4 procedural(vec2 uv) {
     uint config = proctex[0].x;
     uvec2 clamps = uvec2(config & 7u, (config >> 3) & 7u);
@@ -332,7 +275,6 @@ precise vec4 procedural(vec2 uv) {
         color = proctex_color(min(uint(max(round(at), 0.0)), 255u), PROCTEX_COLORS);
     }
     color = clamp(color / 255.0, 0.0, 1.0);
-    // alpha of its own skips the color table, the map gives it
     if ((config & (1u << 14)) != 0u) {
         color.a = clamp(proctex_lookup(2u, proctex_combine(u, v, (config >> 10) & 0xFu)), 0.0, 1.0);
     }
@@ -350,7 +292,6 @@ precise float quantize(float c) {
     return floor(clamp(c, 0.0, 1.0) * 255.0) / 255.0;
 }
 
-// what fragment lighting leaves in the primary and secondary colors
 void shade(vec4 textures[4], out vec4 diffuse_out, out vec4 specular_out) {
     uint config = light_config.x;
     float length_q = length(in_quaternion);
@@ -438,7 +379,6 @@ void shade(vec4 textures[4], out vec4 diffuse_out, out vec4 specular_out) {
                 entry = uint(e);
                 delta = result * 256.0 - e;
             } else {
-                // the signed index wraps into the upper half of the table
                 float e = clamp(floor(result * 128.0), -128.0, 127.0);
                 entry = uint(int(e)) & 0xFFu;
                 delta = result * 128.0 - e;
@@ -459,7 +399,6 @@ void shade(vec4 textures[4], out vec4 diffuse_out, out vec4 specular_out) {
         vec3 specular0 = light.specular0.rgb * values[0];
         vec3 specular1 = values[1] * reflect_color * light.specular1.rgb;
 
-        // only the last light applies fresnel
         if (slot == count - 1u && lookups[2].x != 0u) {
             if (light_flags.x != 0u) {
                 diffuse_sum.a = values[2];
@@ -535,9 +474,6 @@ precise float alpha_operand(vec4 s, uint operand) {
     }
 }
 
-// the operations' results are precise, so the driver fuses no multiply
-// into an add, which it would do one way where it knows the operation and
-// another where the generic shader does not, rounding differently
 vec3 combine_rgb(uint op, vec3 a, vec3 b, vec3 c) {
     precise vec3 result;
     switch (op) {
@@ -549,7 +485,6 @@ vec3 combine_rgb(uint op, vec3 a, vec3 b, vec3 c) {
         case 5u: result = max(a - b, vec3(0.0)); break;
         case 6u:
         case 7u: {
-            // both inputs are signed values packed into 0..1
             float d = clamp(dot(a * 2.0 - 1.0, b * 2.0 - 1.0), 0.0, 1.0);
             result = vec3(d);
             break;
@@ -604,7 +539,6 @@ bool compare(uint function, float value, float reference) {
 #endif
 
 #if WITH_DYNAMIC
-// a source's value for a combiner stage
 vec4 source_value(uint s, vec4 primary, vec4 fragment_primary, vec4 fragment_secondary, vec4 textures[4], vec4 previous, vec4 held, vec4 constant) {
     switch (s) {
         case 0x0u: return primary;
@@ -620,8 +554,6 @@ vec4 source_value(uint s, vec4 primary, vec4 fragment_primary, vec4 fragment_sec
     }
 }
 
-// one combiner stage, its registers and the buffer update register
-// constant in each pipeline but the generic one
 void combine_stage(
     uint stage, uvec4 registers, uint update,
     vec4 primary, vec4 fragment_primary, vec4 fragment_secondary, vec4 textures[4],
@@ -631,10 +563,6 @@ void combine_stage(
     uint operand = registers.y;
     uint combiner = registers.z;
     uint scale = registers.w;
-    // a stage handing the previous color on as it is changes nothing, as
-    // the color is between 0 and 1 already. titles leave most stages so,
-    // and the generic shader, which cannot drop them as it compiles, skips
-    // them as it runs
     bool passes = (source & 0x000F000Fu) == 0x000F000Fu && (operand & 0x700Fu) == 0u
         && (combiner & 0x000F000Fu) == 0u && scale == 0u;
     if (!passes) {
@@ -678,9 +606,6 @@ void combine_stage(
 #endif
 
 #if WITH_SHADOW
-// a shadow map's word keeps a depth in its top 24 bits, the light let
-// through in front of it in its low 8 (alpha): none where the depth is at
-// or in front of z
 float shadow_texel(ivec2 at, highp uint z) {
     if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, textureSize(texture0, 0)))) {
         return 1.0;
@@ -690,9 +615,6 @@ float shadow_texel(ivec2 at, highp uint z) {
     return depth <= z ? 0.0 : float(bytes.a) / 255.0;
 }
 
-// the light at uv, the four texels nearest compared with w's depth and
-// blended. unit 0's shadow register, bit 0 leaves uv undivided by w, the
-// rest a bias taken off the depth
 float shadow(highp vec2 uv, highp float w) {
     uint config = fog.y;
     if ((config & 1u) == 0u) {
@@ -709,10 +631,6 @@ float shadow(highp vec2 uv, highp float w) {
 #endif
 
 #ifdef WRITES_DEPTH
-// what the GPU shaded maps z/w itself, which the clipper got exactly.
-// precise as the combiners are. built so only for a w-buffer and for a
-// depth map the viewport can't hold, the rest leave depth to the
-// rasterizer, which lets the GPU skip what is hidden before shading it
 highp float fragment_depth() {
     precise float depth = in_depth;
     uint depth_mode = DYNAMIC != 0u ? flags.x : DEPTH_MODE;
@@ -725,17 +643,12 @@ highp float fragment_depth() {
     return clamp(depth, 0.0, 1.0);
 }
 #else
-// the viewport mapped the depth as the PICA does
 highp float fragment_depth() {
     return gl_FragCoord.z;
 }
 #endif
 
 #if WITH_SHADOW_WRITE
-// a shadow map keeps the nearest depth, and where something nearer lets
-// light through, the least light let through, dimmed by how far in front
-// of the depth it is
-// the image holds the word as the color's bytes in memory order, reversed
 highp uint swapped(highp uint word) {
     return word << 24 | (word & 0xFF00u) << 8 | (word >> 8) & 0xFF00u | word >> 24;
 }
@@ -771,20 +684,15 @@ void shadow_write(uint light) {
 void main() {
     vec4 primary = clamp(in_color, 0.0, 1.0);
 
-    // the units the configuration turns on, unit 2 can read coordinate
-    // set 1 instead of its own
     uint texture_config = DYNAMIC != 0u ? (misc.w & 0x2307u) | (TEXTURE_CONFIG & 0x400u) : TEXTURE_CONFIG;
     vec4 textures[4] = vec4[4](vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0));
 #if WITH_UNIT0
     if ((texture_config & 1u) != 0u) {
 #if WITH_SHADOW
-        // a shadow map, set 0's w the depth its texels are compared with
         textures[0] = vec4(shadow(in_texcoords01.xy, in_view.w));
 #elif WITH_CUBE
-        // a cube map, its face picked by set 0's s, t and w
         textures[0] = texture(cube0, vec3(in_texcoords01.xy, in_view.w), float(int(units[0].z) >> 16) / 256.0);
 #else
-        // a projected unit 0 divides its coordinates by set 0's w
         bool projected = DYNAMIC != 0u ? ((units[0].x >> 28) & 7u) == 3u : (TEXTURE_CONFIG & 0x10000000u) != 0u;
         textures[0] = sample_unit(0u, projected ? in_texcoords01.xy / in_view.w : in_texcoords01.xy);
 #endif
@@ -807,8 +715,6 @@ void main() {
     }
 #endif
 
-    // without fragment lighting both are zero: Xenoblade's glow blends
-    // towards red by the primary one
     vec4 fragment_primary = vec4(0.0);
     vec4 fragment_secondary = vec4(0.0);
 #if WITH_LIGHTING
@@ -818,15 +724,10 @@ void main() {
 #endif
 
     vec4 previous = primary;
-    // the buffer lags a stage behind, the first stage reads zero, the second
-    // the configured buffer color
     vec4 held = vec4(0.0);
     vec4 next_buffer = colors[6];
     uint update = (DYNAMIC != 0u ? misc.x : UPDATE) & 0xFF00u;
     if (DYNAMIC != 0u) {
-        // the generic program, which reads every stage's registers, goes
-        // through them in a loop: the stage with all its cases is built once
-        // rather than six times over, which took Mali seconds a program
         for (uint stage = 0u; stage < 6u; stage++) {
             combine_stage(stage, stage_registers(stage, uvec4(0u)), update, primary, fragment_primary, fragment_secondary, textures, previous, held, next_buffer);
         }
@@ -839,10 +740,6 @@ void main() {
         combine_stage(5u, stage_registers(5u, uvec4(SOURCE5, OPERAND5, COMBINER5, SCALE5)), update, primary, fragment_primary, fragment_secondary, textures, previous, held, next_buffer);
     }
 
-    // the color leaves as whole bytes, the way the software path truncates.
-    // precise, as everything from the operands on is, or where the driver
-    // knows the operands it works 1 - a times 255 out as 255 - 255a, which
-    // rounds to the other side of a byte
     precise vec4 color = floor(previous * 255.0);
     uint alpha_test = DYNAMIC != 0u ? misc.z & 0x71u : ALPHA_TEST;
 #if WITH_ALPHA_TEST
@@ -854,11 +751,6 @@ void main() {
     shadow_write(uint(color.g));
     return;
 #endif
-    // the fog, by the fragment's depth through its table, the table's factor
-    // of the color and the rest of the fog's, which the alpha test came
-    // before. 5 turns it on, 7 is gas
-    // known when built, as the rest of the update register, so programs
-    // without it leave it and its table out
     uint fog_mode = DYNAMIC != 0u ? misc.x : UPDATE;
 #if WITH_FOG
     if ((fog_mode & 7u) == 5u) {
@@ -872,7 +764,6 @@ void main() {
     }
 #endif
     precise vec4 written = color / 255.0;
-    // what nothing reads, as the alpha test constant tells, leaves as zero
     if ((ALPHA_TEST & 0x100u) != 0u) {
         written.rgb = vec3(0.0);
     }

@@ -1,23 +1,11 @@
-//! the shaders the CPU runs compiled to the host's own code, with Cranelift.
-//! a compiled program shades four vertices at a time, each register a row
-//! of lanes per component the way batch keeps eight, and computes exactly
-//! what the interpreter computes, operation for operation. the flow of the
-//! program is followed ahead of time: each instruction is compiled once for
-//! every way of being in the calls, ifs and loops it is reached in, every
-//! such state found first, with the ways into each, and then compiled, a
-//! run of states nothing else leads into making up one block. where the
-//! vertices of a batch go different ways at a branch, ifs, calls and jumps
-//! ahead over instructions that only work out values run for the lanes
-//! going each way under masks, and elsewhere it gives the batch back, which
-//! batch shades following each way.
-
 use std::collections::HashMap;
-use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::mem::{offset_of, MaybeUninit};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{types, AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, Value};
+use cranelift_codegen::ir::{types, AbiParam, Block, FuncRef, Function, InstBuilder, MemFlagsData, Value};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -25,37 +13,19 @@ use cranelift_module::{Linkage, Module};
 
 use super::batch::Triangle;
 use super::isa::OpCode;
-use super::{if_ranges, to_rows, Op, Operand, Program, Rows, ShaderUnit, Vec4};
+use super::{if_ranges, registers, to_rows, Op, Operand, Program, Rows, ShaderUnit, Vec4};
 use super::{FLOAT_UNIFORMS, INPUT_REGISTERS, OUTPUT_REGISTERS, PROGRAM_SIZE, TEMP_REGISTERS};
 
-/// how many vertices a compiled program shades together, a vector of the
-/// host's each.
 const LANES: usize = super::QUAD;
 
-/// how many instructions the interpreter runs at most, past which it takes
-/// a program for broken and stops it.
 const BUDGET: i64 = 0x10000;
 
-/// how many ways of reaching its instructions a program compiles at most,
-/// each one at most once between two looks at the budget.
 const MOST_STATES: usize = 16_384;
 
-/// how deep calls, ifs and loops go, past which a program is left to the
-/// interpreter.
 const DEEPEST: usize = 16;
 
-/// how many programs' code is kept, past which it starts over.
 const KEPT: usize = 1024;
 
-/// how hard a program is compiled: quickly the first time, with the register
-/// allocator that takes a third of the time for code a fifth slower, so that
-/// it runs compiled soon after it is first drawn with, and again in full
-/// once it has shaded HOT batches, the quick code shading meanwhile.
-///
-/// both multiply without the shader's rule that zero times infinity is
-/// zero, which takes seven instructions more, and give the batch back when
-/// a NaN came out, as one does wherever the rule would have done anything.
-/// a program that gets there often is compiled a last time with the rule.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Tier {
     Quick,
@@ -63,23 +33,15 @@ pub(super) enum Tier {
     Careful,
 }
 
-/// how many batches a program compiled quickly shades before it is compiled
-/// again in full.
 const HOT: u64 = 4096;
 
-/// what a compiled program reads and writes, the registers as rows of lanes.
 #[repr(C, align(16))]
 pub(super) struct Context {
     inputs: Rows,
     outputs: Rows,
-    /// what the helpers take and give back.
-    scratch: [[f32; LANES]; 4],
-    /// the uniforms the program reads by their number, a component in every
-    /// lane, one instruction to load rather than three.
-    rows: [[[f32; LANES]; 4]; FLOAT_UNIFORMS],
-    /// what a uniform past the last reads.
-    zero: [f32; 4],
-    uniforms: *const Vec4,
+    scratch: [f32; LANES],
+    rows: [MaybeUninit<[[f32; LANES]; 4]>; FLOAT_UNIFORMS],
+    table: [MaybeUninit<Vec4>; FLOAT_UNIFORMS + 1],
     bools: u32,
     ints: [[u8; 4]; 4],
     emitted: *mut Emitted,
@@ -87,28 +49,37 @@ pub(super) struct Context {
 
 impl Context {
     fn new(unit: &ShaderUnit, compiled: &Compiled) -> Context {
-        let mut rows = [[[0.0; LANES]; 4]; FLOAT_UNIFORMS];
-        for (i, (row, uniform)) in rows.iter_mut().zip(unit.float_uniforms.iter()).enumerate() {
-            if compiled.uniforms & (1 << i) != 0 {
-                *row = uniform.map(|component| [component; LANES]);
-            }
-        }
-        Context {
+        let mut context = Context {
             inputs: [[[0.0; LANES]; 4]; INPUT_REGISTERS],
             outputs: [[[0.0; LANES]; 4]; OUTPUT_REGISTERS],
-            scratch: [[0.0; LANES]; 4],
-            rows,
-            zero: [0.0; 4],
-            uniforms: unit.float_uniforms.as_ptr(),
+            scratch: [0.0; LANES],
+            rows: [MaybeUninit::uninit(); FLOAT_UNIFORMS],
+            table: [MaybeUninit::uninit(); FLOAT_UNIFORMS + 1],
             bools: unit.bool_uniforms as u32,
             ints: unit.int_uniforms,
             emitted: std::ptr::null_mut(),
+        };
+        let mut direct = compiled.uniforms.direct;
+        while direct != 0 {
+            let i = direct.trailing_zeros() as usize;
+            context.rows[i].write(unit.float_uniforms[i].map(|component| [component; LANES]));
+            direct &= direct - 1;
         }
+        if compiled.uniforms.indexed {
+            for (kept, uniform) in context.table.iter_mut().zip(unit.float_uniforms.iter().chain([&super::ZERO])) {
+                kept.write(*uniform);
+            }
+        }
+        context
     }
 }
 
-/// what the lanes of a geometry shader emit, the way batch's emitters keep
-/// it for eight.
+#[derive(Clone, Copy, Default)]
+struct Uniforms {
+    direct: u128,
+    indexed: bool,
+}
+
 pub(super) struct Emitted {
     outputs: u16,
     slot: [usize; LANES],
@@ -129,49 +100,23 @@ impl Emitted {
     }
 }
 
-// the operations too rare to be worth compiling, done the interpreter's way
-// on the rows in scratch
-
-extern "C" fn floor(context: *mut Context) {
-    // SAFETY: the compiled program passes its context, which nothing else
-    // touches while it runs
-    let scratch = unsafe { &mut (*context).scratch };
-    for row in scratch.iter_mut() {
-        *row = row.map(f32::floor);
-    }
-}
-
 extern "C" fn exp2(context: *mut Context) {
-    // SAFETY: as in floor
     let scratch = unsafe { &mut (*context).scratch };
-    scratch[0] = scratch[0].map(f32::exp2);
+    *scratch = scratch.map(f32::exp2);
 }
 
 extern "C" fn log2(context: *mut Context) {
-    // SAFETY: as in floor
     let scratch = unsafe { &mut (*context).scratch };
-    scratch[0] = scratch[0].map(f32::log2);
-}
-
-/// litp's x, y and w.
-extern "C" fn lit(context: *mut Context) {
-    // SAFETY: as in floor
-    let scratch = unsafe { &mut (*context).scratch };
-    scratch[0] = scratch[0].map(|x| x.max(0.0));
-    scratch[1] = scratch[1].map(|y| y.clamp(-127.9961, 127.9961));
-    scratch[2] = scratch[2].map(|w| w.max(0.0));
+    *scratch = scratch.map(f32::log2);
 }
 
 extern "C" fn set_emit(context: *mut Context, slot: u32, completes: u32) {
-    // SAFETY: as in floor, and emitted is the caller's for as long as the
-    // program runs, or none
     let Some(emitted) = (unsafe { (*context).emitted.as_mut() }) else { return };
     emitted.slot = [slot as usize; LANES];
     emitted.completes = [completes != 0; LANES];
 }
 
 extern "C" fn emit(context: *mut Context) {
-    // SAFETY: as in set_emit
     let (outputs, emitted) = unsafe { (&(*context).outputs, (*context).emitted.as_mut()) };
     let Some(emitted) = emitted else { return };
     let written = emitted.outputs;
@@ -186,52 +131,39 @@ extern "C" fn emit(context: *mut Context) {
     }
 }
 
-/// a program compiled for one entry point.
 pub(super) struct Compiled {
     module: Option<JITModule>,
     function: unsafe extern "C" fn(*mut Context) -> u32,
     tier: Tier,
-    /// the uniforms it reads by their number, one bit each.
-    uniforms: u128,
-    /// whether it is being compiled again, in full or with care.
+    #[cfg(test)]
+    bytes: usize,
+    uniforms: Uniforms,
     upgrading: AtomicBool,
-    /// the batches it ran and gave back, it gives up on a program whose
-    /// vertices part ways often, which batch shades better. wide enough
-    /// not to come round in a long session.
     runs: AtomicU64,
     returned: AtomicU64,
-    /// the batches given back for a NaN.
     nans: AtomicU64,
-    /// the batches given back where the lanes parted ways, for the tests.
     parted: AtomicU64,
     given_up: AtomicBool,
 }
 
-// SAFETY: the code is finished and never written again, and the module that
-// holds it is only touched again to free it, once no one has it
+// SAFETY: the code is never written again, and freed only once no one has it
 unsafe impl Send for Compiled {}
 unsafe impl Sync for Compiled {}
 
 impl Drop for Compiled {
     fn drop(&mut self) {
         if let Some(module) = self.module.take() {
-            // SAFETY: no one has the function any more, whoever ran it held
-            // the program
             unsafe { module.free_memory() };
         }
     }
 }
 
-/// what a program's code gives back a batch with.
 const PARTED: i64 = 1;
 const NAN: i64 = 2;
 
 impl Compiled {
-    /// runs it over up to LANES vertices filled in, false when it gave the
-    /// batch back.
     fn run(&self, context: &mut Context) -> bool {
-        // SAFETY: the function was compiled for a context laid out like this
-        // one, which outlives the call
+        // SAFETY: the function was compiled for a context laid out like this one, which outlives the call
         let gave = unsafe { (self.function)(context) } as i64;
         match gave {
             PARTED => self.parted.fetch_add(1, Ordering::Relaxed),
@@ -241,34 +173,31 @@ impl Compiled {
         false
     }
 
-    /// whether so many batches came back for a NaN that shading them again
-    /// costs more than the care would: one in thirty-two.
     fn wants_care(&self) -> bool {
         let nans = self.nans.load(Ordering::Relaxed);
         nans >= 16 && nans * 32 > self.runs.load(Ordering::Relaxed)
     }
 
-    /// how many batches it gave back where their lanes parted ways, for the
-    /// tests.
     #[cfg(test)]
     pub(super) fn parted(&self) -> u64 {
         self.parted.load(Ordering::Relaxed)
     }
 
-    /// whether it multiplies by the shader's rule, for the tests.
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     #[cfg(test)]
     pub(super) fn careful(&self) -> bool {
         self.tier == Tier::Careful
     }
 
-    /// how many batches it gave back for any reason, for the tests.
     #[cfg(test)]
     pub(super) fn returned(&self) -> u64 {
         self.returned.load(Ordering::Relaxed)
     }
 
-    /// counts batches run and given back, giving up once a quarter of them
-    /// came back for anything but a NaN.
     fn counted(&self, runs: u64, returned: u64) {
         let runs = self.runs.fetch_add(runs, Ordering::Relaxed) + runs;
         let returned = self.returned.fetch_add(returned, Ordering::Relaxed) + returned;
@@ -279,43 +208,42 @@ impl Compiled {
     }
 }
 
-/// whether compiling is on, ZAKURO_SHADER_JIT=0 turns it off.
 fn enabled() -> bool {
     if let Some(options) = crate::backend::renderer_options() { return options.cpu_shader_jit; }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("ZAKURO_SHADER_JIT").map_or(true, |value| value != "0"))
 }
 
-/// a program's code for an entry point, on its way or there.
 enum Slot {
     Compiling,
-    /// none where it can't be compiled.
     Done(Option<Arc<Compiled>>),
 }
 
-/// each program's code by its fingerprint and entry point, kept apart from
-/// the few programs a unit keeps decoded, which titles go through faster
-/// than they would want to compile them again.
-fn codes() -> std::sync::MutexGuard<'static, HashMap<(u64, u32), Slot>> {
-    static KEPT: OnceLock<Mutex<HashMap<(u64, u32), Slot>>> = OnceLock::new();
+type SlotKey = (u64, u32);
+
+fn codes() -> std::sync::MutexGuard<'static, HashMap<SlotKey, Slot>> {
+    static KEPT: OnceLock<Mutex<HashMap<SlotKey, Slot>>> = OnceLock::new();
     KEPT.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// whether the unit's program is still on its way, so that the interpreter
-/// shading it is first-time work.
-pub(super) fn pending(unit: &ShaderUnit, program: &Program) -> bool {
-    enabled() && matches!(codes().get(&(program.fingerprint, unit.entry_point)), Some(Slot::Compiling))
+fn shares_code() -> bool {
+    crate::backend::renderer_options().is_some_and(|options| options.share_vertex_code)
 }
 
-/// the unit's program compiled for its entry point, none while it compiles,
-/// where it can't be, or where it gave up. the first time it is asked for
-/// it starts compiling on a thread of its own, a big program takes long
-/// enough to hitch a frame, and the interpreter shades meanwhile.
+fn slot_key(program: &Program, entry: u32, shares: bool) -> SlotKey {
+    let shared = if shares { program.code_key(entry) } else { None };
+    (shared.unwrap_or(program.fingerprint), entry)
+}
+
+pub(super) fn pending(unit: &ShaderUnit, program: &Program) -> bool {
+    enabled() && matches!(codes().get(&slot_key(program, unit.entry_point, shares_code())), Some(Slot::Compiling))
+}
+
 pub(super) fn compiled(unit: &ShaderUnit, program: &Arc<Program>) -> Option<Arc<Compiled>> {
     if !enabled() {
         return None;
     }
-    let key = (program.fingerprint, unit.entry_point);
+    let key = slot_key(program, unit.entry_point, shares_code());
     let mut kept = codes();
     match kept.get(&key) {
         Some(Slot::Done(found)) => {
@@ -341,7 +269,6 @@ pub(super) fn compiled(unit: &ShaderUnit, program: &Arc<Program>) -> Option<Arc<
     if kept.len() >= KEPT {
         kept.clear();
     }
-    // the tests look at what the compiled code gives from the first run
     if cfg!(test) {
         let found = compile_logged(program, key.1, Tier::Full);
         kept.insert(key, Slot::Done(found.clone()));
@@ -349,42 +276,29 @@ pub(super) fn compiled(unit: &ShaderUnit, program: &Arc<Program>) -> Option<Arc<
     }
     kept.insert(key, Slot::Compiling);
     drop(kept);
-    // remembered for the next launch once it compiles, when warming is on
-    let record = saving().then(|| Saved::of(unit, key));
+    let record = saving().then(|| Saved::of(unit, (program.fingerprint, unit.entry_point)));
     queue().push(Job { source: Source::Ready(program.clone()), key, record, warm: false, tier: Tier::Quick, quick: None });
     None
 }
 
-/// compiles a program again, in full or with care, behind the game's own
-/// quick compiles, its code so far shading meanwhile, and puts it in that
-/// code's place, unless that has gone since.
-fn upgrade(program: Arc<Program>, key: (u64, u32), quick: Arc<Compiled>, tier: Tier) {
+fn upgrade(program: Arc<Program>, key: SlotKey, quick: Arc<Compiled>, tier: Tier) {
     queue().push(Job { source: Source::Ready(program), key, record: None, warm: false, tier, quick: Some(quick) });
 }
 
-/// a program to compile.
 struct Job {
     source: Source,
-    key: (u64, u32),
-    /// what to save of it once compiled, for the game's own.
+    key: SlotKey,
     record: Option<Saved>,
-    /// from the programs saved, not the game's.
     warm: bool,
     tier: Tier,
-    /// the code it replaces, see upgrade.
     quick: Option<Arc<Compiled>>,
 }
 
-/// a program decoded, or the words of one saved that are decoded when its
-/// turn comes, so that thousands of them queued do not all sit decoded.
 enum Source {
     Ready(Arc<Program>),
     Saved(Saved),
 }
 
-/// the game's programs first, then its hot ones again in full, then those
-/// warmed up from earlier launches. only one of the workers takes the last
-/// two, so that another is always free for the game.
 struct Queue {
     jobs: Mutex<[std::collections::VecDeque<Job>; 3]>,
     ready: std::sync::Condvar,
@@ -403,9 +317,7 @@ impl Queue {
         self.ready.notify_all();
     }
 
-    /// a warm-up job a draw is waiting for goes before every other, compiled
-    /// quickly like any of the game's; it stays warm, to be counted.
-    fn promote(&self, key: (u64, u32)) {
+    fn promote(&self, key: SlotKey) {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let Some(at) = jobs[2].iter().position(|job| job.key == key) else { return };
         let Some(mut job) = jobs[2].remove(at) else { return };
@@ -415,11 +327,10 @@ impl Queue {
         self.ready.notify_all();
     }
 
-    /// the next job, the game's before any other, waiting for one.
-    fn take(&self, warms: bool) -> Job {
+    fn take(&self, warms: impl Fn() -> bool) -> Job {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let lines = if warms { 3 } else { 1 };
+            let lines = if warms() { 3 } else { 1 };
             if let Some(job) = jobs[..lines].iter_mut().find_map(std::collections::VecDeque::pop_front) {
                 return job;
             }
@@ -428,9 +339,10 @@ impl Queue {
     }
 }
 
-/// a few threads compiling queued programs in turn. a thread for each
-/// program put a dozen compilers (7-70 ms each) on a handheld's few fast
-/// cores at once when a battle starts, starving the emulation thread.
+fn takes_warm_jobs(worker: usize, playing: bool) -> bool {
+    worker == 0 || !playing
+}
+
 fn queue() -> &'static Arc<Queue> {
     const WORKERS: usize = 2;
     static QUEUE: OnceLock<Arc<Queue>> = OnceLock::new();
@@ -439,25 +351,21 @@ fn queue() -> &'static Arc<Queue> {
         for worker in 0..WORKERS {
             let queue = queue.clone();
             let spawned = std::thread::Builder::new().name("shader jit".to_owned()).spawn(move || loop {
-                // the one that warms up and recompiles; the other, which only
-                // compiles what the game waits for, keeps its priority
                 if worker == 0 {
                     static GIVEN_WAY: std::sync::Once = std::sync::Once::new();
                     GIVEN_WAY.call_once(crate::threads::give_way);
                 }
-                // the lock is held only to take the next program, not while compiling it
-                let Job { source, key, record, warm, tier, quick } = queue.take(worker == 0);
+                let Job { source, key, record, warm, tier, quick } = queue.take(|| takes_warm_jobs(worker, crate::playing()));
                 let program = match source {
                     Source::Ready(program) => program,
                     Source::Saved(saved) => Arc::new(Program::from_saved(&saved.program, &saved.descriptors)),
                 };
                 let found = compile_logged(&program, key.1, tier);
+                crate::count_compile_work(crate::COMPILED_PROGRAMS, 1);
                 if let (Some(record), Some(_)) = (record, &found) {
                     record_saved(record);
                 }
                 match quick {
-                    // a full compile takes the quick code's place, unless that
-                    // went, or gave up while it compiled, which it stays
                     Some(quick) => {
                         let mut kept = codes();
                         let given_up = quick.given_up.load(Ordering::Relaxed);
@@ -481,7 +389,6 @@ fn queue() -> &'static Arc<Queue> {
     })
 }
 
-/// compiles the program for an entry point, saying why not when it can't.
 fn compile_logged(program: &Program, entry: u32, tier: Tier) -> Option<Arc<Compiled>> {
     crate::PROGRAMS_COMPILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let start = std::time::Instant::now();
@@ -502,8 +409,6 @@ fn compile_logged(program: &Program, entry: u32, tier: Tier) -> Option<Arc<Compi
     found
 }
 
-/// shades count vertices as run_quads does, giving the batches the program
-/// gives back to fallback.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_quads(
     compiled: &Compiled,
@@ -516,7 +421,9 @@ pub(super) fn run_quads(
     mut fallback: impl FnMut(&Rows, &mut Rows),
 ) {
     let mut context = Context::new(unit, compiled);
-    context.inputs = start.map(|register| register.map(|component| [component; LANES]));
+    for register in registers(program.inputs) {
+        context.inputs[register] = start[register].map(|component| [component; LANES]);
+    }
     let (mut runs, mut returned) = (0, 0);
     for first in (0..count).step_by(LANES) {
         load(first, program.inputs, &mut context.inputs);
@@ -530,9 +437,6 @@ pub(super) fn run_quads(
     compiled.counted(runs, returned);
 }
 
-/// runs the geometry shader over the primitives' inputs, LANES at a time,
-/// giving each one's triangles, the batches the program gives back going to
-/// fallback.
 pub(super) fn run_geometry(
     compiled: &Compiled,
     unit: &ShaderUnit,
@@ -560,54 +464,33 @@ pub(super) fn run_geometry(
     compiled.counted(runs, returned);
 }
 
-/// a call, if or loop the program is in, as the interpreter's blocks keep
-/// it. a loop's repeats left are counted where the code runs, by depth.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Frame {
     end: u32,
     return_address: u32,
     start: u32,
-    /// the integer uniform a loop steps aL by, none for anything else.
     integer: Option<u32>,
 }
 
-/// where the program is, an instruction and the frames it is in.
 type State = (u32, Vec<Frame>);
 
-/// what compiling a state does, and the states it goes on to by their
-/// number in the graph.
 #[derive(Clone, Copy)]
 enum Step {
-    /// the program ends.
     Finish,
-    /// blocks ending there are left, without running anything.
     Leave(usize),
-    /// an iteration of a loop ends, aL steps, and it goes again or on.
     Iterate { integer: u32, level: usize, again: usize, done: usize },
-    /// an instruction that goes on to one state, a loop it starts at depth
-    /// included, or a call or break, which always go.
     Run { pc: u32, depth: usize, next: usize },
-    /// a branch on a boolean uniform, taken or not.
     Uniform { pc: u32, taken: usize, other: usize },
-    /// a branch on the conditions, taken or not, and how the lanes going
-    /// each way run under masks where they part, then on together.
     Conditional { pc: u32, taken: usize, other: usize, parted: Option<(Parted, usize)> },
 }
 
-/// how the lanes of a batch that part at a conditional branch each run their
-/// own way under masks, see Program::maskable.
 #[derive(Clone, Copy)]
 enum Parted {
-    /// an if's bodies, the lanes taking it running the first and the others
-    /// the second, or a call's routine and nothing.
     Bodies([(u32, u32); 2]),
-    /// a jump ahead, the lanes not taking it running on from the next
-    /// instruction and the others from where it lands, to the end.
     Ahead { lands: u32, end: u32 },
 }
 
 impl Step {
-    /// the states it goes on to.
     fn onward(&self) -> impl Iterator<Item = usize> {
         let (first, second, third) = match *self {
             Step::Finish => (None, None, None),
@@ -620,23 +503,14 @@ impl Step {
     }
 }
 
-/// every state a program reaches from an entry point, found before any is
-/// compiled, so that a state nothing else leads into is compiled in the
-/// block of the one before it, and a block is sealed once everything that
-/// goes into it is there.
 struct Graph {
     steps: Vec<Step>,
-    /// how many jumps and branches go into each state, the first one's
-    /// from the function's start counted, and whether any is a branch.
     into: Vec<u32>,
     branched: Vec<bool>,
-    /// the states each ahead of those it leads to, but by going back.
     order: Vec<usize>,
 }
 
 impl Graph {
-    /// the states from the entry point on, none when there are too many or
-    /// they go too deep.
     fn explore(program: &Program, entry: u32) -> Option<Graph> {
         let first: State = (entry, Vec::new());
         let mut index = HashMap::from([(first.clone(), 0)]);
@@ -672,7 +546,6 @@ impl Graph {
             steps[at] = Some(step);
         }
         let steps: Vec<Step> = steps.into_iter().map(|step| step.expect("every state planned")).collect();
-        // depth first, each state after all it leads to, then the other way
         let mut seen = vec![false; steps.len()];
         let mut order = Vec::with_capacity(steps.len());
         let mut walk = vec![(0, steps[0].onward())];
@@ -694,13 +567,9 @@ impl Graph {
     }
 }
 
-/// what a state does, the states it goes on to found or added by reach,
-/// with whether it branches to them. none where it goes too deep.
-/// masked counts the instructions compiled under masks so far, see parted.
 fn plan(program: &Program, (pc, frames): &State, masked: &mut usize, reach: &mut impl FnMut(State, bool) -> Option<usize>) -> Option<Step> {
     let (mut pc, mut frames) = (*pc, frames.clone());
     let depth = frames.len();
-    // the blocks ending there, as the interpreter leaves them
     while let Some(top) = frames.last().copied() {
         if pc != top.end {
             break;
@@ -767,12 +636,6 @@ fn plan(program: &Program, (pc, frames): &State, masked: &mut usize, reach: &mut
     }
 }
 
-/// how the lanes of a batch run their own ways where they part at a
-/// conditional branch, an if, a call or a jump ahead over instructions that
-/// only work out values, and where all of them go on from, as they would
-/// have going each way. jumps ahead overlapping one another each compile
-/// what the others jumped over, so past MOST_STATES instructions compiled
-/// under masks, counted in masked, the batch goes back instead.
 fn parted(program: &Program, op: &Op, pc: u32, frames: &[Frame], masked: &mut usize) -> Option<(Parted, u32)> {
     let (destination, count) = op.instruction.flow_target();
     let parted = match op.opcode {
@@ -784,8 +647,6 @@ fn parted(program: &Program, op: &Op, pc: u32, frames: &[Frame], masked: &mut us
             let routine = (destination, destination + count);
             program.maskable(routine, 0, &[]).then_some((Parted::Bodies([routine, (pc + 1, pc + 1)]), pc + 1))
         }
-        // the lanes not jumping must not leave a block on the way to where
-        // all of them meet
         OpCode::JmpC if destination > pc => {
             let end = program.ahead(pc, destination)?;
             frames.last().is_none_or(|top| !(pc + 1..end).contains(&top.end)).then_some((Parted::Ahead { lands: destination, end }, end))
@@ -800,32 +661,21 @@ fn parted(program: &Program, op: &Op, pc: u32, frames: &[Frame], masked: &mut us
     (*masked <= MOST_STATES).then_some(parted)
 }
 
-/// the helpers compiled code calls.
 struct Helpers {
-    floor: FuncRef,
     exp2: FuncRef,
     log2: FuncRef,
-    lit: FuncRef,
     set_emit: FuncRef,
     emit: FuncRef,
 }
 
-/// compiles the program for an entry point, why not when the host has no
-/// backend or the program goes too many ways.
 pub(super) fn compile(program: &Program, entry: u32, tier: Tier) -> Result<Compiled, String> {
     let mut flags = settings::builder();
-    // the verifier looks the code over for Cranelift's own sake, a quarter
-    // of the time compiling took, the tests have it
     let verify = if cfg!(debug_assertions) { "true" } else { "false" };
     let allocator = match tier {
         Tier::Quick => "single_pass",
         Tier::Full | Tier::Careful => "backtracking",
     };
     let flagged = [
-        // optimizing moves what is worked out down to where it is stored,
-        // the end of the program, but not the loads it comes from, so all
-        // of those are alive at once and go through the stack. the code is
-        // built in the order it should run in, with nothing twice
         ("opt_level", "none"),
         ("use_colocated_libcalls", "false"),
         ("is_pic", "false"),
@@ -842,11 +692,9 @@ pub(super) fn compile(program: &Program, entry: u32, tier: Tier) -> Result<Compi
         return Err("the host's pointers are not 64-bit".to_owned());
     }
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-    let helpers: [(&str, *const u8); 6] = [
-        ("zakuro_floor", floor as *const u8),
+    let helpers: [(&str, *const u8); 4] = [
         ("zakuro_exp2", exp2 as *const u8),
         ("zakuro_log2", log2 as *const u8),
-        ("zakuro_lit", lit as *const u8),
         ("zakuro_set_emit", set_emit as *const u8),
         ("zakuro_emit", emit as *const u8),
     ];
@@ -862,10 +710,8 @@ pub(super) fn compile(program: &Program, entry: u32, tier: Tier) -> Result<Compi
     on_slot.params.extend([AbiParam::new(types::I32), AbiParam::new(types::I32)]);
     let mut declare = |name: &str, signature| module.declare_function(name, Linkage::Import, signature).map_err(|error| error.to_string());
     let ids = [
-        declare("zakuro_floor", &on_context)?,
         declare("zakuro_exp2", &on_context)?,
         declare("zakuro_log2", &on_context)?,
-        declare("zakuro_lit", &on_context)?,
         declare("zakuro_set_emit", &on_slot)?,
         declare("zakuro_emit", &on_context)?,
     ];
@@ -875,33 +721,32 @@ pub(super) fn compile(program: &Program, entry: u32, tier: Tier) -> Result<Compi
     context.func.signature.returns.push(AbiParam::new(types::I32));
     let mut functions = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut context.func, &mut functions);
-    let [floor, exp2, log2, lit, set_emit, emit] = ids.map(|id| module.declare_func_in_func(id, builder.func));
-    let helpers = Helpers { floor, exp2, log2, lit, set_emit, emit };
+    let [exp2, log2, set_emit, emit] = ids.map(|id| module.declare_func_in_func(id, builder.func));
+    let helpers = Helpers { exp2, log2, set_emit, emit };
 
-    // none when its states go too many ways or too deep, found before
-    // anything is built
     let uniforms = Compiler::build(&mut builder, program, entry, helpers, tier == Tier::Careful).ok_or("it goes too many ways or too deep")?;
     builder.seal_all_blocks();
     builder.finalize(module.target_config());
 
     let id = module.declare_function("shader", Linkage::Export, &context.func.signature).map_err(|error| error.to_string())?;
-    // ZAKURO_SHADER_JIT_DUMP=1 prints the host's code each program became
     let dump = std::env::var_os("ZAKURO_SHADER_JIT_DUMP").is_some();
     context.set_disasm(dump);
     module.define_function(id, &mut context).map_err(|error| format!("{error:?}"))?;
     if let Some(code) = context.compiled_code().and_then(|code| code.vcode.clone()).filter(|_| dump) {
         eprintln!("{code}");
     }
+    #[cfg(test)]
+    let bytes = context.compiled_code().map_or(0, |code| code.code_buffer().len());
     module.clear_context(&mut context);
     module.finalize_definitions().map_err(|error| error.to_string())?;
     let code = module.get_finalized_function(id);
-    // SAFETY: the function takes a pointer to a context and gives back a
-    // 32-bit word, as its signature says
     let function = unsafe { std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut Context) -> u32>(code) };
     Ok(Compiled {
         module: Some(module),
         function,
         tier,
+        #[cfg(test)]
+        bytes,
         uniforms,
         upgrading: AtomicBool::new(false),
         runs: AtomicU64::new(0),
@@ -912,7 +757,6 @@ pub(super) fn compile(program: &Program, entry: u32, tier: Tier) -> Result<Compi
     })
 }
 
-/// the memory the code reads that nothing writes while it runs.
 fn constant() -> MemFlagsData {
     MemFlagsData::trusted().with_readonly()
 }
@@ -922,76 +766,46 @@ struct Compiler<'a, 'b, 'c> {
     program: &'c Program,
     helpers: Helpers,
     context: Value,
-    uniforms: Value,
+    table: Value,
+    outside: Value,
     temps: [[Variable; 4]; TEMP_REGISTERS],
     outputs: [[Variable; 4]; OUTPUT_REGISTERS],
-    /// a0 and a1, a lane each.
     address: [Variable; 2],
     loop_counter: Variable,
-    /// the condition registers, a lane each, all ones for true.
     conditions: [Variable; 2],
-    /// each depth's loop's repeats left.
     repeats: [Variable; DEEPEST],
-    /// the instructions the interpreter would still run, counted only in a
-    /// program that can come back to an instruction it ran, see may_loop.
     budget: Variable,
     counted: bool,
     graph: Graph,
-    /// each state's block, made when something first jumps or branches to
-    /// it, none for a state compiled in the block of the one before.
     blocks: Vec<Option<Block>>,
-    /// whether each state's code is there.
     done: Vec<bool>,
-    /// the jumps and branches still to come into each state's block, which
-    /// is sealed once there are none, so that the variables read in it are
-    /// looked up right away rather than all left open to the end.
     awaited: Vec<u32>,
-    /// the states the jump or branch being made goes to, see to.
     landing: Vec<usize>,
-    /// jumps back to a state compiled before, which may close a loop, and so
-    /// look at the budget first, the block that looks and the state.
     checks: Vec<(Block, usize)>,
-    /// gives the batch back, where its lanes parted ways.
     give_back: Block,
-    /// the lanes the code being compiled runs for, all of them when none,
-    /// the others keeping what they had, inside a branch the vertices
-    /// parted at.
     mask: Option<Value>,
-    /// whether multiplying keeps the shader's rule, see Tier.
     careful: bool,
-    /// what NaNs came out so far, in the blocks before, a NaN or all ones in
-    /// the lanes that had any.
     nan: Variable,
-    /// what multiplying gave in the block being compiled that nothing looked
-    /// at yet for NaNs, nor went into something that is still to be, which
-    /// would have the NaN too.
     unchecked: Vec<Value>,
-    /// values negated, and what of.
     negated: Vec<(Value, Value)>,
-    /// what came of a reciprocal, infinite for a zero, which titles do
-    /// multiply with zero, making a vector of no length one long. these keep
-    /// the rule.
-    reciprocals: Vec<Value>,
-    /// the uniforms read by their number.
-    direct: u128,
-    /// the uniforms read through an address register in the block being
-    /// compiled, by the register's value and the number added, and each
-    /// lane of such values.
+    reciprocals: Vec<(Value, Value)>,
+    covered: Vec<Value>,
+    numbers: Vec<Value>,
+    uniforms: Uniforms,
     indexed: Vec<((Value, i64), [Value; 4])>,
     lanes: Vec<(Value, [Value; LANES])>,
 }
 
 impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
-    /// compiles it all, giving the uniforms it reads by their number.
-    fn build(builder: &'a mut FunctionBuilder<'b>, program: &'c Program, entry: u32, helpers: Helpers, careful: bool) -> Option<u128> {
+    fn build(builder: &'a mut FunctionBuilder<'b>, program: &'c Program, entry: u32, helpers: Helpers, careful: bool) -> Option<Uniforms> {
         let graph = Graph::explore(program, entry)?;
-        // the first block filled in is the one the function starts at
         let start = builder.create_block();
         builder.append_block_params_for_function_params(start);
         let give_back = builder.create_block();
         builder.switch_to_block(start);
         let context = builder.block_params(start)[0];
-        let uniforms = builder.ins().load(types::I64, constant(), context, offset_of!(Context, uniforms) as i32);
+        let table = builder.ins().iadd_imm_s(context, offset_of!(Context, table) as i64);
+        let outside = builder.ins().iconst(types::I32, FLOAT_UNIFORMS as i64);
         let vector = |builder: &mut FunctionBuilder, value: f32| {
             let scalar = builder.ins().f32const(value);
             builder.ins().splat(types::F32X4, scalar)
@@ -1020,7 +834,8 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
             program,
             helpers,
             context,
-            uniforms,
+            table,
+            outside,
             temps,
             outputs,
             address,
@@ -1042,14 +857,13 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
             unchecked: Vec::new(),
             negated: Vec::new(),
             reciprocals: Vec::new(),
-            direct: 0,
+            covered: Vec::new(),
+            numbers: Vec::new(),
+            uniforms: Uniforms::default(),
             indexed: Vec::new(),
             lanes: Vec::new(),
         };
         compiler.builder.seal_block(start);
-        // the first state, in the start's block unless something goes back
-        // to it, then the rest, each with its block ahead of the states it
-        // leads to but by going back
         compiler.onward(0);
         compiler.check_budget();
         for at in 0..compiler.graph.order.len() {
@@ -1065,44 +879,75 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         compiler.builder.switch_to_block(give_back);
         let returned = compiler.builder.ins().iconst(types::I32, PARTED);
         compiler.builder.ins().return_(&[returned]);
-        Some(compiler.direct)
+        Some(compiler.uniforms)
     }
 
-    /// ends the block being compiled: the NaNs in it are kept for the end of
-    /// the program, and its values, which the next block may not have, are
-    /// forgotten.
     fn leave_block(&mut self) {
-        let unchecked = std::mem::take(&mut self.unchecked);
-        if !unchecked.is_empty() {
-            let mut nan = self.builder.use_var(self.nan);
-            if cfg!(target_arch = "aarch64") {
-                // the larger of two is NaN when either is, in one instruction
-                for value in unchecked {
-                    nan = self.builder.ins().fmax(nan, value);
-                }
-            } else {
-                for pair in unchecked.chunks(2) {
-                    let nans = self.builder.ins().fcmp(FloatCC::Unordered, pair[0], pair[pair.len() - 1]);
-                    let nans = self.floats(nans);
-                    nan = self.builder.ins().bor(nan, nans);
-                }
-            }
-            self.builder.def_var(self.nan, nan);
-        }
+        self.check_where_made();
         self.negated.clear();
         self.reciprocals.clear();
+        self.numbers.clear();
+        self.covered.clear();
         self.indexed.clear();
         self.lanes.clear();
     }
 
-    /// a value goes into another that is looked at for NaNs, or into one
-    /// that is.
-    fn absorb(&mut self, value: Value) {
-        let of = self.negated.iter().find(|(negated, _)| *negated == value).map_or(value, |&(_, of)| of);
-        self.unchecked.retain(|&unchecked| unchecked != of && unchecked != value);
+    fn check_where_made(&mut self) {
+        let mut unchecked = std::mem::take(&mut self.unchecked);
+        let Some(block) = self.builder.current_block().filter(|_| !unchecked.is_empty()) else { return };
+        let mut nan = self.builder.use_var(self.nan);
+        let func = &mut *self.builder.func;
+        let made = |func: &Function, value: Value| func.dfg.value_def(value).inst().filter(|&inst| func.layout.inst_block(inst) == Some(block));
+        unchecked.sort_by(|&a, &b| match (made(func, a), made(func, b)) {
+            (Some(a), Some(b)) => func.layout.pp_cmp(a, b),
+            (a, b) => a.is_none().cmp(&b.is_none()),
+        });
+        let together = if cfg!(target_arch = "aarch64") { 1 } else { 2 };
+        for checked in unchecked.chunks(together) {
+            let last = checked[checked.len() - 1];
+            let at = [made(func, last), made(func, nan)];
+            let mut cursor = FuncCursor::new(func);
+            match at {
+                [Some(value), Some(nan)] if cursor.func.layout.pp_cmp(value, nan).is_lt() => cursor.goto_after_inst(nan),
+                [Some(value), _] => cursor.goto_after_inst(value),
+                [None, _] => cursor.goto_bottom(block),
+            }
+            nan = if together == 1 {
+                cursor.ins().fmax(nan, last)
+            } else {
+                let nans = cursor.ins().fcmp(FloatCC::Unordered, checked[0], last);
+                let nans = cursor.ins().bitcast(types::F32X4, MemFlagsData::new(), nans);
+                cursor.ins().bor(nan, nans)
+            };
+        }
+        self.builder.def_var(self.nan, nan);
     }
 
-    /// an instruction run, counted against the budget where it is kept.
+    fn unnegated(&self, value: Value) -> Value {
+        self.negated.iter().find(|(negated, _)| *negated == value).map_or(value, |&(_, of)| of)
+    }
+
+    fn absorb(&mut self, value: Value) {
+        let of = self.unnegated(value);
+        self.unchecked.retain(|&unchecked| unchecked != of && unchecked != value);
+        self.covered.push(of);
+    }
+
+    fn reciprocal_of(&self, value: Value) -> Option<Value> {
+        self.reciprocals.iter().find(|(reciprocal, _)| *reciprocal == value).map(|&(_, of)| of)
+    }
+
+    fn check_once(&mut self, value: Value) {
+        let of = self.unnegated(value);
+        if self.unchecked.contains(&of) || self.covered.contains(&of) {
+            return;
+        }
+        self.check(of);
+        if let Some(source) = self.reciprocal_of(of) {
+            self.absorb(source);
+        }
+    }
+
     fn spend(&mut self) {
         if self.counted {
             let budget = self.builder.use_var(self.budget);
@@ -1111,8 +956,6 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         }
     }
 
-    /// fills in the blocks that look at the budget before going back to a
-    /// state, the batch going back once the interpreter would have stopped.
     fn check_budget(&mut self) {
         while let Some((check, state)) = self.checks.pop() {
             self.builder.seal_block(check);
@@ -1126,15 +969,10 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         }
     }
 
-    /// a state's block, made the first time it is asked for.
     fn block(&mut self, state: usize) -> Block {
         *self.blocks[state].get_or_insert_with(|| self.builder.create_block())
     }
 
-    /// the block a jump or branch to a state goes to: the state's own, or,
-    /// going back to one compiled before in a program that keeps the budget,
-    /// one that looks at the budget first. the state is counted in once the
-    /// jump or branch is there, see landed.
     fn to(&mut self, state: usize) -> Block {
         if self.counted && self.done[state] {
             let check = self.builder.create_block();
@@ -1145,8 +983,6 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         self.block(state)
     }
 
-    /// counts in the jump or branch just made to the states to gave, sealing
-    /// each block nothing more goes into.
     fn landed(&mut self) {
         while let Some(state) = self.landing.pop() {
             self.awaited[state] -= 1;
@@ -1157,14 +993,10 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         }
     }
 
-    /// whether a state is compiled where the one jumping to it is, nothing
-    /// else leading into it.
     fn inline(&self, state: usize) -> bool {
         self.graph.into[state] == 1 && !self.graph.branched[state]
     }
 
-    /// goes on to a state with a jump, compiling it right there when nothing
-    /// else leads into it.
     fn onward(&mut self, state: usize) {
         if self.inline(state) {
             self.emit(state);
@@ -1175,7 +1007,6 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         self.landed();
     }
 
-    /// compiles a state, and on into the states only it leads to.
     fn emit(&mut self, mut state: usize) {
         loop {
             self.done[state] = true;
@@ -1189,8 +1020,6 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
                 }
                 Step::Leave(next) => next,
                 Step::Iterate { integer, level, again, done } => {
-                    // an iteration of a loop ends, aL steps, and it goes again
-                    // while it has repeats left
                     let at = offset_of!(Context, ints) as u32 + integer * 4 + 2;
                     let increment = self.builder.ins().sload8(types::I32, constant(), self.context, at as i32);
                     let counter = self.builder.use_var(self.loop_counter);
@@ -1236,7 +1065,6 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         }
     }
 
-    /// an instruction that goes on to the next state.
     fn instruction(&mut self, pc: u32, depth: usize) {
         let op = self.program.ops[pc as usize];
         let instruction = op.instruction;
@@ -1258,19 +1086,16 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
                 self.builder.def_var(self.loop_counter, first);
                 self.builder.def_var(self.repeats[depth], repeats);
             }
-            // calls and breaks are where they go
             OpCode::Nop | OpCode::Call | OpCode::Break => {}
             _ => self.arithmetic(&op),
         }
     }
 
-    /// a branch on a boolean uniform, every lane the same way.
     fn uniform(&mut self, pc: u32, taken: usize, other: usize) {
         let op = self.program.ops[pc as usize];
         let instruction = op.instruction;
         let bools = self.builder.ins().load(types::I32, constant(), self.context, offset_of!(Context, bools) as i32);
         let set = self.builder.ins().band_imm_u(bools, 1i64 << instruction.bool_index());
-        // jmpu can test for either value, the low bit of its count inverts it
         let inverted = op.opcode == OpCode::JmpU && instruction.flow_target().1 & 1 != 0;
         let (taken, other) = (self.to(taken), self.to(other));
         if inverted {
@@ -1281,9 +1106,6 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         self.landed();
     }
 
-    /// a branch on the conditions, every lane the same way, or where they
-    /// part each running its own way under masks, else the batch going
-    /// back. the state they go on to together comes back.
     fn conditional(&mut self, pc: u32, taken: usize, other: usize, parted: Option<(Parted, usize)>) -> Option<usize> {
         let lanes = self.condition(self.program.ops[pc as usize].instruction);
         let all = self.builder.ins().vall_true(lanes);
@@ -1300,9 +1122,6 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
             self.landed();
             return None;
         };
-        // where the lanes part, an if, a call or a jump ahead over what only
-        // works out values runs for the lanes going each way, the others
-        // keeping theirs, as they would have going the other way
         let both = self.builder.create_block();
         self.builder.ins().brif(any, both, &[], other, &[]);
         self.landed();
@@ -1319,14 +1138,10 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         Some(next)
     }
 
-    /// compiles a range Program::maskable allows for the lanes in mask, ifs
-    /// inside narrowing it, jumps ahead taking their lanes to where they land.
-    /// lands are lanes that jumps from before it land later in it.
     fn predicated(&mut self, (start, end): (u32, u32), mask: Value, mut lands: Vec<(u32, Value)>) {
         let mut flowing = mask;
         let mut pc = start;
         while pc < end {
-            // the lanes landing here run on with those already here
             for at in (0..lands.len()).rev() {
                 if lands[at].0 == pc {
                     let (_, landed) = lands.swap_remove(at);
@@ -1350,8 +1165,6 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
                     pc = next;
                 }
                 OpCode::JmpC | OpCode::JmpU => {
-                    // jmpu can test for either value, the low bit of its count
-                    // inverts it
                     let lanes = match op.opcode {
                         OpCode::JmpC => self.condition(op.instruction),
                         _ => self.uniform_lanes(op.instruction.bool_index(), count & 1 != 0),
@@ -1371,8 +1184,6 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         }
     }
 
-    /// a boolean uniform in every lane, all ones where it is set, or where it
-    /// is not when inverted.
     fn uniform_lanes(&mut self, index: u32, inverted: bool) -> Value {
         let bools = self.builder.ins().load(types::I32, constant(), self.context, offset_of!(Context, bools) as i32);
         let set = self.builder.ins().band_imm_u(bools, 1i64 << index);
@@ -1382,8 +1193,6 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         self.builder.ins().splat(types::I32X4, set)
     }
 
-    /// sets a variable to a value, in the lanes being compiled for, the
-    /// others keeping what they had.
     fn assign(&mut self, variable: Variable, value: Value) {
         let value = match self.mask {
             Some(mask) => {
@@ -1397,7 +1206,6 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         self.builder.def_var(variable, value);
     }
 
-    /// the lanes a conditional flow instruction goes its way in, all ones.
     fn condition(&mut self, instruction: super::isa::Instruction) -> Value {
         let reference = instruction.condition_reference();
         let [x, y] = [0, 1].map(|component| {
@@ -1413,7 +1221,7 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
     }
 
     fn store_outputs(&mut self) {
-        for register in (0..OUTPUT_REGISTERS).filter(|register| self.program.outputs & (1 << register) != 0) {
+        for register in registers(self.program.outputs) {
             for component in 0..4 {
                 let value = self.builder.use_var(self.outputs[register][component]);
                 let at = offset_of!(Context, outputs) + (register * 4 + component) * 16;
@@ -1428,10 +1236,10 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
             self.builder.ins().iconst(types::I32, 0)
         } else {
             let nan = self.builder.use_var(self.nan);
-            let nan = self.builder.ins().fcmp(FloatCC::Unordered, nan, nan);
-            let any = self.builder.ins().vany_true(nan);
-            let any = self.builder.ins().uextend(types::I32, any);
-            self.builder.ins().imul_imm_s(any, NAN)
+            let number = self.builder.ins().fcmp(FloatCC::Equal, nan, nan);
+            let numbers = self.builder.ins().vall_true(number);
+            let [fine, nan] = [0, NAN].map(|gave| self.builder.ins().iconst(types::I32, gave));
+            self.builder.ins().select(numbers, fine, nan)
         };
         self.builder.ins().return_(&[gave]);
     }
@@ -1441,33 +1249,25 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         self.builder.ins().splat(types::F32X4, scalar)
     }
 
-    /// a mask's lanes as floats, to pick between floats with.
     fn floats(&mut self, mask: Value) -> Value {
         self.builder.ins().bitcast(types::F32X4, MemFlagsData::new(), mask)
     }
 
-    /// the four components of a uniform at a pointer, the same in every lane.
-    fn uniform_at(&mut self, pointer: Value, flags: MemFlagsData) -> [Value; 4] {
+    fn uniform_at(&mut self, pointer: Value) -> [Value; 4] {
         std::array::from_fn(|component| {
-            let scalar = self.builder.ins().load(types::F32, flags, pointer, (component * 4) as i32);
+            let scalar = self.builder.ins().load(types::F32, constant(), pointer, (component * 4) as i32);
             self.builder.ins().splat(types::F32X4, scalar)
         })
     }
 
-    /// where uniform index is, or what reads as zero when it is past the
-    /// last one.
     fn uniform_pointer(&mut self, index: Value) -> Value {
-        let inside = self.builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, index, FLOAT_UNIFORMS as i64);
+        self.uniforms.indexed = true;
+        let index = self.builder.ins().umin(index, self.outside);
         let wide = self.builder.ins().uextend(types::I64, index);
         let offset = self.builder.ins().ishl_imm_u(wide, 4);
-        let at = self.builder.ins().iadd(self.uniforms, offset);
-        let zero = self.builder.ins().iadd_imm_s(self.context, offset_of!(Context, zero) as i64);
-        self.builder.ins().select(inside, at, zero)
+        self.builder.ins().iadd(self.table, offset)
     }
 
-    /// a source's components, swizzled and negated as its descriptor says,
-    /// those of needed, a bit each, x the lowest. the others are not
-    /// loaded, zeros stand for them.
     fn source(&mut self, operand: &Operand, needed: u8) -> [Value; 4] {
         let flags = constant();
         let register = operand.register as usize;
@@ -1485,17 +1285,16 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
                 let base = register as i64 - 0x20;
                 match operand.index {
                     0 => {
-                        self.direct |= 1 << base;
+                        self.uniforms.direct |= 1 << base;
                         load(self, offset_of!(Context, rows) + base as usize * 64)
                     }
                     3 => {
                         let counter = self.builder.use_var(self.loop_counter);
                         let index = self.builder.ins().iadd_imm_s(counter, base);
                         let pointer = self.uniform_pointer(index);
-                        self.uniform_at(pointer, flags)
+                        self.uniform_at(pointer)
                     }
                     index => {
-                        // each lane's own uniform, an address register apart
                         let offsets = self.builder.use_var(self.address[index as usize - 1]);
                         self.uniforms_apart(offsets, base)
                     }
@@ -1509,16 +1308,13 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         value.map(|row| {
             let negated = self.builder.ins().fneg(row);
             self.negated.push((negated, row));
-            if self.reciprocals.contains(&row) {
-                self.reciprocals.push(negated);
+            if let Some(of) = self.reciprocal_of(row) {
+                self.reciprocals.push((negated, of));
             }
             negated
         })
     }
 
-    /// each lane's own uniform, its offset and a number added, as rows. a
-    /// matrix is read a row after the other, and often for the normal again
-    /// after the position, so what was read is kept to the end of the block.
     fn uniforms_apart(&mut self, offsets: Value, base: i64) -> [Value; 4] {
         if let Some((_, rows)) = self.indexed.iter().find(|(key, _)| *key == (offsets, base)) {
             return *rows;
@@ -1536,8 +1332,6 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
             let pointer = self.uniform_pointer(index);
             self.builder.ins().load(types::I8X16, constant(), pointer, 0)
         });
-        // four vectors turned into four rows, words of the first two
-        // interleaved, then halves
         const LOW_WORDS: [u8; 4] = [0, 4, 1, 5];
         const HIGH_WORDS: [u8; 4] = [2, 6, 3, 7];
         const LOW_HALVES: [u8; 4] = [0, 1, 4, 5];
@@ -1556,7 +1350,6 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         rows
     }
 
-    /// four words picked out of the eight of two vectors.
     fn words(&mut self, a: Value, b: Value, picked: [u8; 4]) -> Value {
         let bytes: Vec<u8> = picked.iter().flat_map(|word| (0..4).map(move |byte| word * 4 + byte)).collect();
         let picked = self.builder.func.dfg.immediates.push(bytes.into());
@@ -1570,7 +1363,6 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
             0x10..=0x1F => self.temps[register - 0x10],
             _ => return,
         };
-        // the mask's most significant bit selects x
         for (component, variable) in row.into_iter().enumerate() {
             if op.mask & (0b1000 >> component) != 0 {
                 self.assign(variable, value[component]);
@@ -1578,41 +1370,39 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         }
     }
 
-    /// the shader's multiply, zero rather than NaN for zero times infinity,
-    /// a NaN product of two numbers zeroed in each lane the way the
-    /// interpreter's is, without a branch. left as it comes, for whoever
-    /// asked to have what becomes of it looked at, unless it keeps the rule.
     fn multiply(&mut self, a: Value, b: Value) -> Value {
         let product = self.builder.ins().fmul(a, b);
-        if !self.careful && !self.reciprocals.contains(&a) && !self.reciprocals.contains(&b) {
-            self.absorb(a);
-            self.absorb(b);
-            return product;
+        if !self.careful {
+            if self.reciprocal_of(a).or(self.reciprocal_of(b)).is_none() {
+                self.absorb(a);
+                self.absorb(b);
+                return product;
+            }
+            self.check_once(a);
+            self.check_once(b);
+            let number = self.builder.ins().fcmp(FloatCC::Equal, product, product);
+            let number = self.floats(number);
+            let zeroed = self.builder.ins().band(product, number);
+            self.numbers.push(zeroed);
+            return zeroed;
         }
         let [product_number, a_number, b_number] = [product, a, b].map(|value| self.builder.ins().fcmp(FloatCC::Equal, value, value));
         let numbers = self.builder.ins().band(a_number, b_number);
         let zeroed = self.builder.ins().band_not(numbers, product_number);
         let zeroed = self.floats(zeroed);
-        // the bits of +0.0 are none, one and-not on x86
         self.builder.ins().band_not(product, zeroed)
     }
 
-    /// has a value that products went into looked at for NaNs at the end of
-    /// the block, see unchecked.
     fn check(&mut self, value: Value) -> Value {
-        if !self.careful {
+        if !self.careful && !self.numbers.contains(&value) {
             self.unchecked.push(value);
         }
         value
     }
 
-    /// a dot product of an instruction's two sources over the first count
-    /// components, which adds up exactly the way the interpreter's does, its
-    /// fourth source's w added after for dph.
     fn dot(&mut self, a: &[Value; 4], b: &[Value; 4], count: usize, w: bool) -> Value {
         let start = std::iter::empty::<f32>().sum::<f32>();
         let mut sum = self.multiply(a[0], b[0]);
-        // adding to the negative zero sums start from changes nothing
         if start.to_bits() != (-0.0f32).to_bits() {
             let start = self.splat(start);
             sum = self.builder.ins().fadd(start, sum);
@@ -1627,17 +1417,25 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         self.check(sum)
     }
 
-    /// floats through a helper, the rows in scratch and back.
-    fn helped(&mut self, helper: FuncRef, rows: &[Value]) -> Vec<Value> {
-        let at = |row: usize| (offset_of!(Context, scratch) + row * 16) as i32;
-        for (row, &value) in rows.iter().enumerate() {
-            self.builder.ins().store(MemFlagsData::trusted(), value, self.context, at(row));
-        }
+    fn helped(&mut self, helper: FuncRef, value: Value) -> Value {
+        let at = offset_of!(Context, scratch) as i32;
+        self.builder.ins().store(MemFlagsData::trusted(), value, self.context, at);
         self.builder.ins().call(helper, &[self.context]);
-        (0..rows.len()).map(|row| self.builder.ins().load(types::F32X4, MemFlagsData::trusted(), self.context, at(row))).collect()
+        self.builder.ins().load(types::F32X4, MemFlagsData::trusted(), self.context, at)
     }
 
-    /// true or false in every lane, as one and zero.
+    fn greater(&mut self, x: Value, y: Value) -> Value {
+        let greater = self.builder.ins().fcmp(FloatCC::GreaterThan, x, y);
+        let greater = self.floats(greater);
+        self.builder.ins().bitselect(greater, x, y)
+    }
+
+    fn lesser(&mut self, x: Value, y: Value) -> Value {
+        let less = self.builder.ins().fcmp(FloatCC::LessThan, x, y);
+        let less = self.floats(less);
+        self.builder.ins().bitselect(less, x, y)
+    }
+
     fn ones(&mut self, mask: Value) -> Value {
         let one = self.splat(1.0);
         let one = self.builder.ins().bitcast(types::I32X4, MemFlagsData::new(), one);
@@ -1645,16 +1443,25 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
         self.floats(picked)
     }
 
+    fn each_apart(&mut self, components: u8, values: &[[Value; 4]; 3], mut f: impl FnMut(&mut Self, [Value; 3]) -> Value) -> [Value; 4] {
+        let mut result = values[0];
+        for component in registers(components as u16) {
+            let from = values.map(|value| value[component]);
+            let before = registers(components as u16).take_while(|&before| before < component).find(|&before| values.map(|value| value[before]) == from);
+            result[component] = match before {
+                Some(before) => result[before],
+                None => f(self, from),
+            };
+        }
+        result
+    }
+
     fn arithmetic(&mut self, op: &Op) {
         if !op.opcode.writes() && !matches!(op.opcode, OpCode::Mova | OpCode::Cmp) {
-            // what the interpreter leaves alone
             return;
         }
-        // the components the mask leaves out are not worked out, whose NaNs
-        // would count
         let written = |component: usize| op.mask & (0b1000 >> component) != 0;
         let each = (0..4).filter(|&component| written(component)).fold(0u8, |each, component| each | 1 << component);
-        // the components of each source that make a difference
         let needed = match op.opcode {
             OpCode::Mad | OpCode::MadI => [each; 3],
             OpCode::Dp3 => [0b0111, 0b0111, 0],
@@ -1676,61 +1483,41 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
             }
         }
         let [a, b, _] = values;
-        let pairs = |compiler: &mut Self, f: fn(&mut Self, Value, Value) -> Value| -> [Value; 4] {
-            std::array::from_fn(|component| if written(component) { f(compiler, a[component], b[component]) } else { a[component] })
-        };
+        let pairs = |compiler: &mut Self, f: fn(&mut Self, Value, Value) -> Value| compiler.each_apart(each, &values, |compiler, [x, y, _]| f(compiler, x, y));
         let result: [Value; 4] = match op.opcode {
             OpCode::Add => pairs(self, |c, x, y| c.builder.ins().fadd(x, y)),
             OpCode::Mul => pairs(self, |c, x, y| {
                 let product = c.multiply(x, y);
                 c.check(product)
             }),
-            OpCode::Mad | OpCode::MadI => {
-                let c = values[2];
-                std::array::from_fn(|component| {
-                    if !written(component) {
-                        return c[component];
-                    }
-                    let product = self.multiply(a[component], b[component]);
-                    self.absorb(c[component]);
-                    let sum = self.builder.ins().fadd(product, c[component]);
-                    self.check(sum)
-                })
-            }
-            // x when it is greater, else y, which is how NaN behaves on hardware
-            OpCode::Max => pairs(self, |c, x, y| {
-                let greater = c.builder.ins().fcmp(FloatCC::GreaterThan, x, y);
-                let greater = c.floats(greater);
-                c.builder.ins().bitselect(greater, x, y)
+            OpCode::Mad | OpCode::MadI => self.each_apart(each, &values, |compiler, [x, y, z]| {
+                let product = compiler.multiply(x, y);
+                compiler.absorb(z);
+                let sum = compiler.builder.ins().fadd(product, z);
+                compiler.check(sum)
             }),
-            OpCode::Min => pairs(self, |c, x, y| {
-                let less = c.builder.ins().fcmp(FloatCC::LessThan, x, y);
-                let less = c.floats(less);
-                c.builder.ins().bitselect(less, x, y)
-            }),
+            OpCode::Max => pairs(self, Self::greater),
+            OpCode::Min => pairs(self, Self::lesser),
             OpCode::Dp3 => [self.dot(&a, &b, 3, false); 4],
             OpCode::Dp4 => [self.dot(&a, &b, 4, false); 4],
             OpCode::Dph | OpCode::DphI => [self.dot(&a, &b, 3, true); 4],
             OpCode::Mov => a,
-            OpCode::Flr => {
-                let floored = self.helped(self.helpers.floor, &a);
-                std::array::from_fn(|component| floored[component])
-            }
+            OpCode::Flr => a.map(|row| self.builder.ins().floor(row)),
             OpCode::Rcp => {
                 let one = self.splat(1.0);
                 let result = self.builder.ins().fdiv(one, a[0]);
-                self.reciprocals.push(result);
+                self.reciprocals.push((result, a[0]));
                 [result; 4]
             }
             OpCode::Rsq => {
                 let one = self.splat(1.0);
                 let root = self.builder.ins().sqrt(a[0]);
                 let result = self.builder.ins().fdiv(one, root);
-                self.reciprocals.push(result);
+                self.reciprocals.push((result, a[0]));
                 [result; 4]
             }
-            OpCode::Ex2 => [self.helped(self.helpers.exp2, &[a[0]])[0]; 4],
-            OpCode::Lg2 => [self.helped(self.helpers.log2, &[a[0]])[0]; 4],
+            OpCode::Ex2 => [self.helped(self.helpers.exp2, a[0]); 4],
+            OpCode::Lg2 => [self.helped(self.helpers.log2, a[0]); 4],
             OpCode::Sge | OpCode::SgeI => pairs(self, |c, x, y| {
                 let mask = c.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, x, y);
                 c.ones(mask)
@@ -1751,8 +1538,10 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
                 let w = self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, a[3], zero);
                 self.assign(self.conditions[0], x);
                 self.assign(self.conditions[1], w);
-                let lit = self.helped(self.helpers.lit, &[a[0], a[1], a[3]]);
-                [lit[0], lit[1], zero, lit[2]]
+                let (low, high) = (self.splat(-127.9961), self.splat(127.9961));
+                let raised = self.greater(low, a[1]);
+                let clamped = self.lesser(high, raised);
+                [self.greater(a[0], zero), clamped, zero, self.greater(a[3], zero)]
             }
             OpCode::Mova => {
                 if op.mask & 0b1000 != 0 {
@@ -1794,16 +1583,9 @@ impl<'a, 'b, 'c> Compiler<'a, 'b, 'c> {
     }
 }
 
-/// how deep ifs inside a branch the lanes parted at are compiled for both.
 const DEEPEST_PARTED: usize = 8;
 
 impl Program {
-    /// whether the program can come back to an instruction it ran, by a
-    /// loop, a jump back, an if whose blocks come back to before it, or a
-    /// break, which out of any loop leaves every block and goes on after
-    /// itself, before the call that may have brought it there. one that
-    /// can't runs each of its ways of reaching an instruction at most once,
-    /// far fewer instructions than the interpreter stops a program at.
     fn may_loop(&self) -> bool {
         self.ops.iter().zip(0u32..).any(|(op, pc)| {
             let (destination, count) = op.instruction.flow_target();
@@ -1816,16 +1598,10 @@ impl Program {
         })
     }
 
-    /// whether a range of instructions only works out values, with ifs
-    /// inside that come back within it and jumps ahead that land in it, no
-    /// deeper in ifs than they are, which compiles for the lanes going
-    /// either way of a branch under masks. lands are where jumps from before
-    /// the range land in it, which have to be at its own depth too.
     fn maskable(&self, (start, end): (u32, u32), depth: usize, lands: &[u32]) -> bool {
         if depth > DEEPEST_PARTED || start > end || end as usize > PROGRAM_SIZE {
             return false;
         }
-        // the instructions at this depth, where a jump may land
         let mut level = Vec::new();
         let mut landing = lands.to_vec();
         let mut pc = start;
@@ -1862,9 +1638,6 @@ impl Program {
         landing.iter().all(|&at| at == end || level.binary_search(&at).is_ok())
     }
 
-    /// where the lanes that part at a jump ahead from pc to destination all
-    /// run on together again, the furthest the jumps between land, when what
-    /// they run apart is maskable.
     fn ahead(&self, pc: u32, destination: u32) -> Option<u32> {
         let mut end = destination;
         let mut at = pc + 1;
@@ -1889,8 +1662,6 @@ impl Program {
     }
 }
 
-/// where a flow instruction goes, taken or not, and the frames it is in
-/// then, as the interpreter's blocks would be.
 fn branch(op: &Op, pc: u32, taken: bool, frames: &[Frame]) -> State {
     let (destination, count) = op.instruction.flow_target();
     let mut frames = frames.to_vec();
@@ -1903,7 +1674,6 @@ fn branch(op: &Op, pc: u32, taken: bool, frames: &[Frame]) -> State {
         OpCode::JmpC | OpCode::JmpU if taken => destination,
         OpCode::IfC | OpCode::IfU if taken => enter(pc + 1, destination - (pc + 1).min(destination), destination + count),
         OpCode::IfC | OpCode::IfU => enter(destination, count, destination + count),
-        // leave the innermost loop, and any if or call inside it
         OpCode::Break | OpCode::BreakC if taken => {
             let mut next = pc + 1;
             while let Some(frame) = frames.pop() {
@@ -1919,8 +1689,6 @@ fn branch(op: &Op, pc: u32, taken: bool, frames: &[Frame]) -> State {
     (next, frames)
 }
 
-/// what a program is saved by, the words of its unit without the zeros that
-/// end them, which make the same fingerprint when put back.
 #[derive(Clone, Debug, PartialEq)]
 struct Saved {
     key: (u64, u32),
@@ -1939,9 +1707,6 @@ impl Saved {
     }
 }
 
-/// the programs file starts with this and a version, then the number of
-/// programs, then each as its fingerprint, entry point, the lengths of its
-/// words and its descriptors and those, all little endian.
 const MAGIC: &[u8; 4] = b"ZKVP";
 const VERSION: u32 = 1;
 const MAX_SAVED: usize = 4096;
@@ -1964,8 +1729,6 @@ fn encode(entries: &[Saved]) -> Vec<u8> {
     bytes
 }
 
-/// the programs a file keeps, none where it is not of this format, and
-/// those only that still make the fingerprint they are kept by.
 fn decode(bytes: &[u8]) -> Vec<Saved> {
     fn word(bytes: &[u8]) -> u32 {
         u32::from_le_bytes(bytes.try_into().unwrap())
@@ -1977,7 +1740,6 @@ fn decode(bytes: &[u8]) -> Vec<Saved> {
         Some(found)
     };
     let mut found = Vec::new();
-    // a truncated file keeps the programs read before its end
     let _ = (|| -> Option<()> {
         if take(4)? != MAGIC || word(take(4)?) != VERSION {
             return None;
@@ -2014,12 +1776,10 @@ fn memory() -> std::sync::MutexGuard<'static, Memory> {
     MEMORY.get_or_init(|| Mutex::new(Memory::default())).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// whether programs are being remembered for the next launch.
 fn saving() -> bool {
     memory().path.is_some()
 }
 
-/// a compiled program to keep, if it is not kept yet and there is room.
 fn record_saved(saved: Saved) {
     let mut memory = memory();
     if memory.path.is_none()
@@ -2034,8 +1794,6 @@ fn record_saved(saved: Saved) {
     memory.dirty = true;
 }
 
-/// writes the programs kept when new ones came, through a temporary file so
-/// that a launch cut short leaves the last whole one.
 fn save_if_dirty() {
     let (path, bytes) = {
         let mut memory = memory();
@@ -2057,23 +1815,62 @@ fn save_if_dirty() {
 static WARM_START: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 fn warmed_one() {
-    if crate::WARM_LEFT[0].fetch_sub(1, Ordering::Relaxed) == 1 {
-        let started = WARM_START.lock().unwrap_or_else(|e| e.into_inner()).take();
-        log::info!("warmed up the shader programs of the last launch in {:?}", started.map(|at| at.elapsed()).unwrap_or_default());
+    if finish_one(&crate::WARM_LEFT[0]) == 0 {
+        if let Some(started) = WARM_START.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            log::info!("warmed up the shader programs in {:?}", started.elapsed());
+        }
     }
 }
 
-/// starts a title: remembers the programs it compiles in the file at
-/// path, which is read now to compile what it keeps in the background
-/// behind the game's own. none where warming is off, then nothing is read
-/// or written.
+fn finish_one(left: &AtomicUsize) -> usize {
+    left.fetch_sub(1, Ordering::Relaxed) - 1
+}
+
+fn exchange_reading_for_jobs(left: &AtomicUsize, jobs: usize) -> usize {
+    left.fetch_add(jobs, Ordering::Relaxed);
+    finish_one(left)
+}
+
+const MOST_SCANNED: usize = 256;
+
+fn warm_key(saved: &Saved, shares: bool) -> SlotKey {
+    if !shares {
+        return saved.key;
+    }
+    slot_key(&Program::from_saved(&saved.program, &saved.descriptors), saved.key.1, shares)
+}
+
+fn scanned_to_warm(dir: &std::path::Path) -> Vec<(SlotKey, Saved)> {
+    super::ahead::scanned_programs(dir)
+        .into_iter()
+        .map(|super::ahead::ScannedProgram { code, descriptors, entry }| {
+            let program = Program::from_saved(&code, &descriptors);
+            (slot_key(&program, entry, true), Saved { key: (program.fingerprint, entry), program: code, descriptors })
+        })
+        .collect()
+}
+
+fn warm_jobs(slots: &mut HashMap<SlotKey, Slot>, most_slots: usize, wanted: Vec<(SlotKey, Saved)>) -> Vec<Job> {
+    let mut jobs = Vec::new();
+    for (key, saved) in wanted {
+        if slots.len() >= most_slots {
+            break;
+        }
+        if slots.contains_key(&key) {
+            continue;
+        }
+        slots.insert(key, Slot::Compiling);
+        jobs.push(Job { source: Source::Saved(saved), key, record: None, warm: true, tier: Tier::Full, quick: None });
+    }
+    jobs
+}
+
 pub(crate) fn start_title(path: Option<std::path::PathBuf>) {
     let on = crate::backend::renderer_options().is_none_or(|options| options.warm_vertex_programs);
     let path = path.filter(|_| on && enabled());
     *memory() = Memory { path: path.clone(), ..Memory::default() };
     let Some(path) = path else { return };
-    // until the thread below has read the file, one program stands for the unknown count
-    crate::WARM_LEFT[0].store(1, Ordering::Relaxed);
+    crate::WARM_LEFT[0].fetch_add(1, Ordering::Relaxed);
     static SAVER: OnceLock<()> = OnceLock::new();
     SAVER.get_or_init(|| {
         let spawned = std::thread::Builder::new().name("shader programs".to_owned()).spawn(|| loop {
@@ -2085,7 +1882,6 @@ pub(crate) fn start_title(path: Option<std::path::PathBuf>) {
         }
     });
     let spawned = std::thread::Builder::new().name("shader warm-up".to_owned()).spawn(move || {
-        // the compilers start first, else they would inherit this thread's priority
         queue();
         crate::threads::give_way();
         let bytes = match std::fs::metadata(&path) {
@@ -2093,37 +1889,31 @@ pub(crate) fn start_title(path: Option<std::path::PathBuf>) {
             _ => Vec::new(),
         };
         let found = decode(&bytes);
-        let mut jobs = Vec::new();
-        {
+        let shares = shares_code();
+        let recorded = found.iter().map(|saved| (warm_key(saved, shares), saved.clone())).collect();
+        let scanned = crate::ahead_dir().filter(|_| shares).map(|dir| scanned_to_warm(&dir)).unwrap_or_default();
+        let (mut jobs, scanned) = {
             let mut kept = codes();
-            for saved in &found {
-                if kept.len() >= KEPT / 2 {
-                    break;
-                }
-                if kept.contains_key(&saved.key) {
-                    continue;
-                }
-                kept.insert(saved.key, Slot::Compiling);
-                // in full at once, off the game's way, so that it needs no second compile
-                jobs.push(Job { source: Source::Saved(saved.clone()), key: saved.key, record: None, warm: true, tier: Tier::Full, quick: None });
-            }
-        }
+            let recorded = warm_jobs(&mut kept, KEPT / 2, recorded);
+            let most_slots = kept.len() + MOST_SCANNED;
+            (recorded, warm_jobs(&mut kept, most_slots, scanned))
+        };
         {
             let mut memory = memory();
-            // the file is of this title only while the path is still its
             if memory.path.as_ref() == Some(&path) {
                 memory.bytes = found.iter().map(Saved::size).sum();
                 memory.entries = found;
             }
         }
-        log::info!("queued {} shader programs of the last launch to warm up", jobs.len());
+        log::info!("queued {} shader programs of the last launch and {} of the game's files to warm up", jobs.len(), scanned.len());
+        jobs.extend(scanned);
         if jobs.is_empty() {
-            crate::WARM_LEFT[0].store(0, Ordering::Relaxed);
+            warmed_one();
             return;
         }
         *WARM_START.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
-        crate::WARM_QUEUED[0].store(jobs.len(), Ordering::Relaxed);
-        crate::WARM_LEFT[0].store(jobs.len(), Ordering::Relaxed);
+        let left = exchange_reading_for_jobs(&crate::WARM_LEFT[0], jobs.len());
+        crate::WARM_QUEUED[0].store(left, Ordering::Relaxed);
         let queue = queue();
         for job in jobs {
             queue.push(job);
@@ -2131,7 +1921,7 @@ pub(crate) fn start_title(path: Option<std::path::PathBuf>) {
     });
     if let Err(error) = spawned {
         log::warn!("could not start warming up the shader programs, {error}");
-        crate::WARM_LEFT[0].store(0, Ordering::Relaxed);
+        warmed_one();
     }
 }
 
@@ -2171,7 +1961,7 @@ mod saved_tests {
         assert!(decode(b"junkjunkjunkjunkjunk").is_empty());
         assert_eq!(decode(&good[..good.len() - 3]).len(), 1);
         let mut flipped = good.clone();
-        flipped[32] ^= 0xFF; // a word of the first program
+        flipped[32] ^= 0xFF;
         assert_eq!(decode(&flipped).len(), 1);
         let mut huge = good.clone();
         huge[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -2179,6 +1969,101 @@ mod saved_tests {
         for cut in 0..good.len() {
             decode(&good[..cut]);
         }
+    }
+
+    fn moves_an_input(leftover: u32) -> ShaderUnit {
+        let mut unit = ShaderUnit::new();
+        unit.program[0] = 0x13 << 26;
+        unit.program[1] = 0x22 << 26;
+        unit.program[9] = leftover;
+        unit.descriptors[0] = 0x0000_036F;
+        unit.descriptors[100] = leftover;
+        unit
+    }
+
+    fn to_warm(units: &[ShaderUnit], shares: bool) -> Vec<(SlotKey, Saved)> {
+        let saved = units.iter().map(|unit| Saved::of(unit, (Program::decode(unit).fingerprint, 0)));
+        saved.map(|saved| (warm_key(&saved, shares), saved)).collect()
+    }
+
+    #[test]
+    fn saved_programs_that_run_the_same_code_warm_once_when_shared() {
+        let mut other = moves_an_input(0);
+        other.program[0] |= 1 << 21;
+        let units = [moves_an_input(0), moves_an_input(5), moves_an_input(6), other];
+        assert_eq!(warm_jobs(&mut HashMap::new(), KEPT, to_warm(&units, true)).len(), 2);
+        assert_eq!(warm_jobs(&mut HashMap::new(), KEPT, to_warm(&units, false)).len(), 4);
+        assert_eq!(warm_jobs(&mut HashMap::new(), 1, to_warm(&units, true)).len(), 1);
+    }
+
+    #[test]
+    fn a_scanned_program_is_found_by_a_draw_with_leftovers_and_not_queued_twice() {
+        let folder = super::super::ahead::ScanFolder::new("found-by-a-draw");
+        folder.write("index.tsv", b"0\t2\tv0-1,g1-1\t/a\n");
+        folder.write("0.bin", &[0x13u32 << 26, 0x22 << 26, 0x0000_036F].map(u32::to_le_bytes).concat());
+        let mut slots = HashMap::new();
+        let recorded = warm_jobs(&mut slots, KEPT, to_warm(&[moves_an_input(3)], true));
+        let scanned = warm_jobs(&mut slots, KEPT, scanned_to_warm(&folder.0));
+        assert_eq!((recorded.len(), scanned.len()), (1, 1));
+        let drawn = Program::decode(&moves_an_input(77));
+        for entry in [0, 1] {
+            assert!(slots.contains_key(&slot_key(&drawn, entry, true)));
+            assert!(!slots.contains_key(&slot_key(&drawn, entry, false)));
+        }
+    }
+
+    #[test]
+    fn a_restart_during_warming_keeps_the_true_number_left() {
+        let left = AtomicUsize::new(1);
+        assert_eq!(exchange_reading_for_jobs(&left, 3), 3);
+        assert_eq!(finish_one(&left), 2);
+        left.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(finish_one(&left), 2);
+        assert_eq!(exchange_reading_for_jobs(&left, 4), 5);
+        let counted_down: Vec<usize> = (0..5).map(|_| finish_one(&left)).collect();
+        assert_eq!(counted_down, [4, 3, 2, 1, 0]);
+        left.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(exchange_reading_for_jobs(&left, 0), 0);
+    }
+
+    #[test]
+    fn a_restart_during_warming_ends_with_nothing_left_to_warm() {
+        const PROGRAMS: u32 = 300;
+        let saved: Vec<Saved> = (0..PROGRAMS)
+            .map(|n| {
+                let unit = moves_an_input(0x00AB_0000 + n);
+                Saved::of(&unit, (Program::decode(&unit).fingerprint, 0))
+            })
+            .collect();
+        let folder = super::super::ahead::ScanFolder::new("restart");
+        folder.write("title.bin", &encode(&saved));
+        let left = || crate::WARM_LEFT[0].load(Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let wait_until = |done: &dyn Fn(usize) -> bool| {
+            while !done(left()) {
+                assert!(left() <= 2 * PROGRAMS as usize + 2, "{} left", left());
+                assert!(started.elapsed().as_secs() < 60, "{} left", left());
+                std::thread::yield_now();
+            }
+        };
+        start_title(Some(folder.0.join("title.bin")));
+        wait_until(&|left| left > 1);
+        start_title(Some(folder.0.join("title.bin")));
+        wait_until(&|left| left == 0);
+        let all_warmed = || saved.iter().all(|saved| matches!(codes().get(&saved.key), Some(Slot::Done(_))));
+        while !all_warmed() {
+            assert!(started.elapsed().as_secs() < 60, "programs were never warmed");
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(left(), 0);
+        start_title(None);
+    }
+
+    #[test]
+    fn both_workers_warm_before_play_and_one_after() {
+        assert_eq!([0, 1].map(|worker| takes_warm_jobs(worker, false)), [true, true]);
+        assert_eq!([0, 1].map(|worker| takes_warm_jobs(worker, true)), [true, false]);
     }
 
     #[test]
@@ -2200,10 +2085,9 @@ mod saved_tests {
         queue.push(job(3, false));
         queue.promote((2, 0));
         queue.promote((9, 0));
-        // the worker kept for the game takes it too
-        let first = queue.take(false);
+        let first = queue.take(|| false);
         assert_eq!((first.key.0, first.warm, first.tier), (2, true, Tier::Quick));
-        let order: Vec<u64> = (0..2).map(|_| queue.take(true).key.0).collect();
+        let order: Vec<u64> = (0..2).map(|_| queue.take(|| true).key.0).collect();
         assert_eq!(order, [3, 1]);
     }
 
@@ -2227,13 +2111,13 @@ mod saved_tests {
         queue.push(job(3, false, false));
         queue.push(job(4, true, false));
         queue.push(job(5, false, false));
-        let order: Vec<u64> = (0..5).map(|_| queue.take(true).key.0).collect();
+        let order: Vec<u64> = (0..5).map(|_| queue.take(|| true).key.0).collect();
         assert_eq!(order, [3, 5, 2, 1, 4]);
         queue.push(job(6, true, false));
         queue.push(job(7, false, true));
         queue.push(job(8, false, false));
-        assert_eq!(queue.take(false).key.0, 8);
-        assert_eq!(queue.take(true).key.0, 7);
+        assert_eq!(queue.take(|| false).key.0, 8);
+        assert_eq!(queue.take(|| true).key.0, 7);
     }
 }
 
@@ -2241,12 +2125,9 @@ mod saved_tests {
 mod tests {
     use super::*;
 
-    /// quick code asked for once it has shaded HOT batches comes back as it
-    /// is while the program compiles in full, which then takes its place.
     #[test]
     fn hot_quick_code_is_compiled_again_in_full() {
         let mut unit = ShaderUnit::new();
-        // mov o5, c77, which no other test runs
         unit.program[0] = (0x13 << 26) | (0x05 << 21) | ((0x20 + 77) << 12);
         unit.program[1] = 0x22 << 26;
         unit.prepare();

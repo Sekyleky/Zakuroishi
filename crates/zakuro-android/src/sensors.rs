@@ -47,7 +47,6 @@ impl Samples {
     }
 }
 unsafe extern "C" fn sensor_ready(_: i32, _: i32, data: *mut std::ffi::c_void) -> i32 {
-    // The boxed state lives until the queue is destroyed; callbacks run on android_main only.
     (&mut *data.cast::<Samples>()).drain();
     1
 }
@@ -67,7 +66,6 @@ impl Sensors {
         log::info!("gyro calibration reset: hold the handheld still briefly");
     }
     pub fn new() -> Option<Self> {
-        // Use a callback so android-activity never sees an unknown looper ident.
         unsafe {
             let manager =
                 ffi::ASensorManager_getInstanceForPackage(c"io.github.zakuro.android".as_ptr());
@@ -132,7 +130,6 @@ impl Sensors {
                 }
             }
         }
-        // Discard samples queued before pause/resume.
         unsafe {
             let mut event = std::mem::zeroed();
             while ffi::ASensorEventQueue_getEvents(self.queue, &mut event, 1) > 0 {}
@@ -144,7 +141,6 @@ impl Sensors {
             return None;
         }
         self.samples.drain();
-        // Android measures support acceleration; HID expects gravity (upright: -Y).
         let acceleration = crate::transform::display_vector(self.samples.acceleration?, rotation)
             .map(|v| -v / 9.80665);
         let angular_velocity = crate::transform::display_vector(

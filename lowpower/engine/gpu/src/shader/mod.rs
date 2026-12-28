@@ -1,5 +1,3 @@
-//! the PICA200's shader units, which run both vertex and geometry shaders.
-
 use serde::{Deserialize, Serialize};
 
 pub mod isa;
@@ -15,15 +13,12 @@ use isa::{Instruction, OpCode, OperandDescriptor};
 pub const PROGRAM_SIZE: usize = 4096;
 pub const DESCRIPTOR_SIZE: usize = 128;
 
-// fingerprint hashes both four words at a time
 const _: () = assert!(PROGRAM_SIZE.is_multiple_of(4) && DESCRIPTOR_SIZE.is_multiple_of(4));
 pub const FLOAT_UNIFORMS: usize = 96;
 pub const INPUT_REGISTERS: usize = 16;
 pub const OUTPUT_REGISTERS: usize = 16;
 pub const TEMP_REGISTERS: usize = 16;
 
-/// a float uniform from the words that upload it, four singles, or four
-/// 24-bit floats packed most significant first across three words.
 fn float_uniform(staged: &[u32], wide: bool) -> Vec4 {
     if wide {
         [f32::from_bits(staged[3]), f32::from_bits(staged[2]), f32::from_bits(staged[1]), f32::from_bits(staged[0])]
@@ -37,20 +32,14 @@ fn float_uniform(staged: &[u32], wide: bool) -> Vec4 {
     }
 }
 
-/// a four-component vector, which is the only data type the shader has.
 pub type Vec4 = [f32; 4];
 
-/// how many decoded programs a unit keeps before starting over.
 const DECODED_KEPT: usize = 64;
 
 pub const ZERO: Vec4 = [0.0; 4];
 
-/// what a temporary register holds before the program writes it, which
-/// titles count on. Project Mirai DX takes r15.w for a position's w before
-/// ever writing it, and a w of 0 leaves out the line its notes run along.
 pub const TEMP_START: Vec4 = [0.0, 0.0, 0.0, 1.0];
 
-/// shader state that persists between vertices.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ShaderUnit {
     #[serde(with = "zakuro_common::serial::big")]
@@ -63,22 +52,16 @@ pub struct ShaderUnit {
     pub bool_uniforms: u16,
     pub entry_point: u32,
 
-    /// upload cursors, driven by the command list.
     pub program_write_offset: usize,
     pub descriptor_write_offset: usize,
-    /// the uploads went in from the start of each memory at one go, as a
-    /// title uploads a shader binary whole.
     program_from_start: bool,
     descriptors_from_start: bool,
     float_uniform_index: usize,
     float_uniform_component: usize,
     float_uniform_wide: bool,
     float_uniform_staging: [u32; 4],
-    /// the program decoded, none since it or its descriptors changed.
     #[serde(skip)]
     decoded: Option<Arc<Program>>,
-    /// programs decoded before, by fingerprint. titles upload the program
-    /// again each time they switch shaders, often the same few.
     #[serde(skip)]
     decoded_before: HashMap<u64, Arc<Program>>,
 }
@@ -147,8 +130,6 @@ impl ShaderUnit {
         }
     }
 
-    /// decodes the program, if it changed, before running it on many
-    /// vertices.
     pub fn prepare(&mut self) {
         if self.decoded.is_some() {
             return;
@@ -168,26 +149,18 @@ impl ShaderUnit {
         self.decoded = Some(program);
     }
 
-    /// the input registers the program reads, one bit each, all of them
-    /// until it is prepared.
     pub fn inputs_read(&self) -> u16 {
         self.decoded.as_ref().map_or(u16::MAX, |program| program.inputs)
     }
 
-    /// the on/off uniforms the program's flow reads, one bit each, none
-    /// until it is prepared.
     pub fn switches_read(&self) -> u16 {
         self.decoded.as_ref().map_or(0, |program| program.switches)
     }
 
-    /// a hash of the program and its descriptors, the same for the same
-    /// words.
     pub fn fingerprint(&self) -> u64 {
         if let Some(program) = &self.decoded {
             return program.fingerprint;
         }
-        // four lanes the CPU works on side by side, titles switch programs
-        // often enough for one chain through every word to show
         let mix = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517C_C1B7_2722_0A95);
         let mut lanes = [0u64; 4];
         let words = self.program.as_chunks::<4>().0.iter().chain(self.descriptors.as_chunks::<4>().0);
@@ -199,17 +172,13 @@ impl ShaderUnit {
         lanes.into_iter().fold(0, mix)
     }
 
-    /// starts a float uniform upload at the register the raw value names.
     pub fn set_float_uniform_index(&mut self, raw: u32) {
         self.float_uniform_index = (raw & 0x7F) as usize;
         self.float_uniform_component = 0;
         self.float_uniform_wide = raw & 0x8000_0000 != 0;
     }
 
-    /// float uniforms arrive component by component, three words carry four
-    /// packed 24-bit floats, or four words carry plain singles.
     pub fn upload_float_uniforms(&mut self, mut words: &[u32]) {
-        // a vector begun before goes on word by word, whole ones at once
         while self.float_uniform_component != 0 && !words.is_empty() {
             self.upload_float_uniform(words[0]);
             words = &words[1..];
@@ -224,8 +193,6 @@ impl ShaderUnit {
         }
     }
 
-    /// whether uploading words from the register the raw index value names
-    /// would leave every float uniform as it is.
     pub fn uploads_nothing_new(&self, raw: u32, words: &[u32]) -> bool {
         let wide = raw & 0x8000_0000 != 0;
         let size = if wide { 4 } else { 3 };
@@ -270,29 +237,21 @@ impl ShaderUnit {
     }
 }
 
-/// per-vertex shader state.
 pub struct ShaderState {
     pub input: [Vec4; INPUT_REGISTERS],
     pub output: [Vec4; OUTPUT_REGISTERS],
     temp: [Vec4; TEMP_REGISTERS],
     address: [i32; 3],
     condition: [bool; 2],
-    /// open calls, if bodies and loops, innermost last.
     blocks: Vec<Block>,
 }
 
-/// a range of instructions that, once finished, sends execution elsewhere.
 #[derive(Debug, Clone, Copy)]
 struct Block {
-    /// the address just past the block's last instruction.
     end: u32,
-    /// where execution goes once the block is done.
     return_address: u32,
-    /// further iterations to run, zero for anything but a loop.
     repeat: u32,
-    /// added to the loop counter each time the block completes.
     increment: i32,
-    /// where each further iteration starts.
     start: u32,
     is_loop: bool,
 }
@@ -323,7 +282,6 @@ impl ShaderState {
         self.blocks.clear();
     }
 
-    /// enters a block starting at start and running count instructions.
     fn enter(&mut self, start: u32, count: u32, return_address: u32) -> u32 {
         self.blocks.push(Block {
             end: start + count,
@@ -337,36 +295,27 @@ impl ShaderState {
     }
 }
 
-/// what a geometry shader's emit produces, up to three vertices at a time,
-/// sent on as a triangle when setemit says the next one completes it.
 #[derive(Default)]
 pub struct Emitter {
     slots: [[Vec4; OUTPUT_REGISTERS]; 3],
     slot: usize,
     completes_primitive: bool,
-    /// finished triangles, as each vertex's output registers.
     pub triangles: Vec<[[Vec4; OUTPUT_REGISTERS]; 3]>,
 }
 
-/// one source of an instruction, with its descriptor applied ahead of time.
 #[derive(Debug, Clone, Copy, Default)]
 struct Operand {
     register: u32,
-    /// the component each one takes.
     swizzle: [u8; 4],
     negate: bool,
-    /// the address register that offsets it, zero for none.
     index: u32,
 }
 
-/// an instruction with everything it reads from its encoding and its
-/// descriptor worked out, which only the program changing changes.
 #[derive(Debug, Clone, Copy)]
 struct Op {
     instruction: Instruction,
     opcode: OpCode,
     destination: u32,
-    /// the components written, the most significant bit being x.
     mask: u32,
     sources: [Operand; 3],
 }
@@ -383,8 +332,6 @@ impl Op {
                 let descriptor =
                     OperandDescriptor(descriptors[instruction.mad_descriptor_index() as usize % DESCRIPTOR_SIZE]);
                 let (src1, src2, src3) = instruction.mad_sources();
-                // the address register applies to whichever source is the
-                // wide one
                 let index = instruction.mad_address_register_index();
                 let (index2, index3) = if opcode == OpCode::MadI { (0, index) } else { (index, 0) };
                 Op {
@@ -403,8 +350,6 @@ impl Op {
                 let descriptor =
                     OperandDescriptor(descriptors[instruction.descriptor_index() as usize % DESCRIPTOR_SIZE]);
                 let (src1, src2) = instruction.sources();
-                // only the wide operand can be a uniform, and only a uniform
-                // read can be indexed by an address register
                 let index = instruction.address_register_index();
                 let (index1, index2) = if opcode.is_inverted() { (0, index) } else { (index, 0) };
                 Op {
@@ -423,19 +368,12 @@ impl Op {
     }
 }
 
-/// a shader unit's program, decoded once to be run on every vertex.
 pub struct Program {
     ops: Ops,
-    /// the input registers anything reads and the output registers
-    /// anything writes, one bit each.
     inputs: u16,
     outputs: u16,
-    /// a hash of the words it came from, which the GPU keeps programs by.
     fingerprint: u64,
-    /// the on/off uniforms its flow instructions read, one bit each.
     pub(crate) switches: u16,
-    /// the key of the shader binary the title uploaded, as a title's shader
-    /// list knows it: FNV-1a over the program and descriptors it sent.
     pub(crate) key: Option<u64>,
 }
 
@@ -472,8 +410,6 @@ impl Program {
     }
 }
 
-/// a program's ops up to its last word that isn't zero, every word after
-/// it the one zero op. titles fill a few hundred of the 4096.
 struct Ops {
     ops: Box<[Op]>,
     zero: Op,
@@ -497,8 +433,6 @@ impl std::ops::Index<usize> for Ops {
     }
 }
 
-/// runs the vertex shader over many vertices, a batch of them at a time,
-/// giving what running it on each would give.
 pub fn run_vertices(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Vec<[Vec4; OUTPUT_REGISTERS]> {
     let decoded;
     let program = match &unit.decoded {
@@ -508,7 +442,6 @@ pub fn run_vertices(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Ve
             &decoded
         }
     };
-    // tracing NaNs is the interpreter's
     let trace_nan = log::log_enabled!(target: "zakuro_gpu::shader::nan", log::Level::Trace);
     let mut outputs = vec![[ZERO; OUTPUT_REGISTERS]; inputs.len()];
     let (mut blocks, mut forks) = (Vec::with_capacity(16), Vec::new());
@@ -527,7 +460,6 @@ pub fn run_vertices(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Ve
     outputs
 }
 
-/// runs the shader over one vertex.
 pub fn run(unit: &ShaderUnit, state: &mut ShaderState) {
     match &unit.decoded {
         Some(program) => execute(unit, program, state, None),
@@ -535,9 +467,6 @@ pub fn run(unit: &ShaderUnit, state: &mut ShaderState) {
     }
 }
 
-/// runs a geometry shader over many primitives' inputs, a batch of them
-/// at a time, giving each one's triangles in order, what running it on
-/// each would give.
 pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Vec<Vec<batch::Triangle>> {
     let decoded;
     let program = match &unit.decoded {
@@ -568,8 +497,6 @@ pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) 
     triangles
 }
 
-/// runs a geometry shader over one primitive's worth of input, collecting
-/// what it emits.
 pub fn run_geometry(unit: &ShaderUnit, state: &mut ShaderState, emitter: &mut Emitter) {
     match &unit.decoded {
         Some(program) => execute(unit, program, state, Some(emitter)),
@@ -579,17 +506,12 @@ pub fn run_geometry(unit: &ShaderUnit, state: &mut ShaderState, emitter: &mut Em
 
 fn execute(unit: &ShaderUnit, program: &Program, state: &mut ShaderState, mut emitter: Option<&mut Emitter>) {
     state.reset();
-    // debugging aid, RUST_LOG=zakuro_gpu::shader::nan=trace reports the
-    // first instruction of each run whose result is NaN, with its operands.
     let trace_nan = log::log_enabled!(target: "zakuro_gpu::shader::nan", log::Level::Trace);
     let mut nan_reported = false;
     let mut pc = unit.entry_point;
-    // a program that never ends is a decoding bug, cap it rather than hang.
     let mut budget = 0u32;
 
     loop {
-        // finishing a block, go round a loop again, or return to whatever
-        // follows it. Several blocks can end at the same address.
         while let Some(top) = state.blocks.last_mut() {
             if pc != top.end {
                 break;
@@ -653,10 +575,8 @@ fn execute(unit: &ShaderUnit, program: &Program, state: &mut ShaderState, mut em
             OpCode::IfC | OpCode::IfU => {
                 let (destination, count) = instruction.flow_target();
                 next = if flow_condition(unit, state, instruction) {
-                    // run the body, then skip the else block.
                     state.enter(pc + 1, destination - (pc + 1).min(destination), destination + count)
                 } else {
-                    // run the else block, then carry on after it.
                     state.enter(destination, count, destination + count)
                 };
             }
@@ -677,7 +597,6 @@ fn execute(unit: &ShaderUnit, program: &Program, state: &mut ShaderState, mut em
                 if instruction.opcode() == OpCode::Break
                     || flow_condition(unit, state, instruction)
                 {
-                    // leave the innermost loop, and any if or call inside it.
                     while let Some(block) = state.blocks.pop() {
                         if block.is_loop {
                             next = block.return_address;
@@ -700,7 +619,6 @@ fn execute(unit: &ShaderUnit, program: &Program, state: &mut ShaderState, mut em
     }
 }
 
-/// the registers an instruction reads and their values, for tracing.
 fn operand_values(unit: &ShaderUnit, state: &ShaderState, instruction: Instruction) -> Vec<(u32, Vec4)> {
     let registers: Vec<u32> = match instruction.opcode() {
         OpCode::Mad | OpCode::MadI => {
@@ -718,7 +636,6 @@ fn operand_values(unit: &ShaderUnit, state: &ShaderState, instruction: Instructi
         .collect()
 }
 
-/// logs the instruction if it just produced the run's first NaN.
 fn report_nan(state: &ShaderState, pc: u32, instruction: Instruction, operands: &[(u32, Vec4)]) -> bool {
     let nan = |v: &Vec4| v.iter().any(|c| c.is_nan());
     if !state.temp.iter().chain(state.output.iter()).any(nan) {
@@ -736,14 +653,12 @@ fn report_nan(state: &ShaderState, pc: u32, instruction: Instruction, operands: 
     true
 }
 
-/// applies an address register to a uniform operand.
 fn indexed(state: &ShaderState, register: u32, index: u32) -> u32 {
     if register < 0x20 || index == 0 {
         return register;
     }
     let offset = state.address[(index - 1) as usize % 3];
     let uniform = (register as i32 - 0x20).wrapping_add(offset);
-    // out of range reads fall on no uniform at all.
     if (0..FLOAT_UNIFORMS as i32).contains(&uniform) {
         uniform as u32 + 0x20
     } else {
@@ -763,7 +678,6 @@ fn source_value(unit: &ShaderUnit, state: &ShaderState, register: u32) -> Vec4 {
     }
 }
 
-/// a source's value, swizzled and negated as its descriptor says.
 #[inline]
 fn operand(unit: &ShaderUnit, state: &ShaderState, operand: &Operand) -> Vec4 {
     let register = indexed(state, operand.register, operand.index);
@@ -784,14 +698,10 @@ fn arithmetic(unit: &ShaderUnit, state: &mut ShaderState, op: &Op) {
     let result: Vec4 = match op.opcode {
         OpCode::Add => component_wise(src1, src2, |a, b| a + b),
         OpCode::Mul => component_wise(src1, src2, multiply),
-        // written so NaN behaves as it does on hardware, max(0, NaN) is NaN
-        // but max(NaN, 0) is 0.
         OpCode::Max => component_wise(src1, src2, |a, b| if a > b { a } else { b }),
         OpCode::Min => component_wise(src1, src2, |a, b| if a < b { a } else { b }),
         OpCode::Dp3 => [dot(&src1[..3], &src2[..3]); 4],
         OpCode::Dp4 => [dot(&src1, &src2); 4],
-        // dph takes the fourth component of the first operand as one, which
-        // is how a position is transformed without padding it first.
         OpCode::Dph | OpCode::DphI => [dot(&src1[..3], &src2[..3]) + src2[3]; 4],
         OpCode::Mov => src1,
         OpCode::Flr => [
@@ -810,12 +720,9 @@ fn arithmetic(unit: &ShaderUnit, state: &mut ShaderState, op: &Op) {
         OpCode::Slt | OpCode::SltI => {
             component_wise(src1, src2, |a, b| (a < b) as u32 as f32)
         }
-        // dst builds the classic attenuation vector (1, d, d², 1/d).
         OpCode::Dst | OpCode::DstI => {
             [1.0, multiply(src1[1], src2[1]), src1[2], src2[3]]
         }
-        // prepares a lighting computation, and records which of the two
-        // terms that matter were non-negative.
         OpCode::LitP => {
             state.condition = [src1[0] >= 0.0, src1[3] >= 0.0];
             [
@@ -864,12 +771,9 @@ fn multiply_add(unit: &ShaderUnit, state: &mut ShaderState, op: &Op) {
     write_masked(state, op.destination, op.mask, result);
 }
 
-/// the shader's multiply, which gives zero rather than NaN for zero times
-/// infinity.
 #[inline(always)]
 fn multiply(a: f32, b: f32) -> f32 {
     let product = a * b;
-    // without short circuits, so that it stays a select many lanes do at once
     if product.is_nan() & !a.is_nan() & !b.is_nan() {
         0.0
     } else {
@@ -893,7 +797,6 @@ fn write_masked(state: &mut ShaderState, register: u32, mask: u32, value: Vec4) 
         0x10..=0x1F => &mut state.temp[(register - 0x10) as usize],
         _ => return,
     };
-    // the mask's most significant bit selects x.
     for component in 0..4 {
         if mask & (0b1000 >> component) != 0 {
             slot[component] = value[component];
@@ -918,8 +821,6 @@ fn flow_condition(unit: &ShaderUnit, state: &ShaderState, instruction: Instructi
     match instruction.opcode() {
         OpCode::Call => true,
         OpCode::CallU | OpCode::IfU => unit.bool_uniforms & (1 << instruction.bool_index()) != 0,
-        // jmpu can test for either value, the low bit of its (otherwise
-        // unused) count field inverts the condition.
         OpCode::JmpU => {
             let set = unit.bool_uniforms & (1 << instruction.bool_index()) != 0;
             set == (instruction.flow_target().1 & 1 == 0)
@@ -971,10 +872,8 @@ mod tests {
         unit
     }
 
-    /// descriptor 0, write every component, identity swizzle on both sources.
     const IDENTITY: u32 = 0xF | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
 
-    /// a little random number generator, the same numbers every run.
     struct Random(u64);
 
     impl Random {
@@ -987,7 +886,6 @@ mod tests {
             self.next() % n
         }
 
-        /// mostly ordinary numbers, now and then a zero, an infinity or a NaN.
         fn float(&mut self) -> f32 {
             match self.below(40) {
                 0 => 0.0,
@@ -1000,7 +898,6 @@ mod tests {
         }
     }
 
-    /// what shading each vertex on its own gives.
     fn one_by_one(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Vec<[Vec4; OUTPUT_REGISTERS]> {
         inputs
             .iter()
@@ -1013,15 +910,11 @@ mod tests {
             .collect()
     }
 
-    /// the same results, a NaN matching any NaN and zeros their sign.
     fn same(a: &[[Vec4; OUTPUT_REGISTERS]], b: &[[Vec4; OUTPUT_REGISTERS]]) -> bool {
         let same = |x: f32, y: f32| (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits();
         a.len() == b.len() && a.iter().flatten().flatten().zip(b.iter().flatten().flatten()).all(|(&x, &y)| same(x, y))
     }
 
-    /// the batches give exactly what the interpreter gives, over programs
-    /// made of every arithmetic instruction with random registers,
-    /// swizzles, masks and address registers.
     #[test]
     fn batches_shade_like_the_interpreter() {
         let mut random = Random(1);
@@ -1036,7 +929,6 @@ mod tests {
                 *descriptor = (random.next() & 0x7FFF_FFF0) | (random.below(15) + 1);
             }
             let mut program = Vec::new();
-            // address registers from an input, for the indexed reads after
             program.push((0x12 << 26) | (random.below(16) << 12) | random.below(32));
             for _ in 0..24 {
                 let (destination, index, descriptor) = (random.below(32), random.below(4), random.below(32));
@@ -1052,7 +944,6 @@ mod tests {
                         (op << 26) | (destination << 21) | (index << 19) | (narrow << 14) | (wide << 7) | descriptor
                     }
                     7 => {
-                        // cmp, whose first mode shares a bit with the opcode
                         let modes = (random.below(8) << 24) | (random.below(8) << 21);
                         (0x2E << 26) | modes | (index << 19) | (wide << 12) | (narrow << 7) | descriptor
                     }
@@ -1080,9 +971,6 @@ mod tests {
         }
     }
 
-    /// programs whose vertices branch apart every way the shader can, an
-    /// if and else, a conditional jump, a loop left early and a call, come
-    /// out the same batched as one vertex at a time.
     #[test]
     fn batches_that_branch_apart_shade_like_the_interpreter() {
         let mut random = Random(3);
@@ -1105,7 +993,6 @@ mod tests {
                 let modes = (random.below(6) << 24) | (random.below(6) << 21);
                 (0x2E << 26) | modes | (random.below(0x80) << 12) | (random.below(0x20) << 7)
             };
-            // which condition bits to compare against, and how x and y combine
             let test = |random: &mut Random| (random.below(4) << 24) | (random.below(4) << 22);
             let mut program: Vec<u32> = Vec::new();
             for _ in 0..6 {
@@ -1139,7 +1026,6 @@ mod tests {
                     }
                 }
             }
-            // a call to a routine past the end
             program.push(cmp(&mut random));
             let call = program.len();
             program.push(0);
@@ -1160,8 +1046,6 @@ mod tests {
         }
     }
 
-    /// how fast a typical transform and lighting program shades, compared
-    /// with one vertex at a time, cargo test -- --ignored --nocapture.
     #[test]
     #[ignore]
     fn batch_speed() {
@@ -1173,9 +1057,6 @@ mod tests {
         unit.descriptors[0] = IDENTITY;
         let dp4 = |dest: u32, uniform: u32, src: u32| (0x02 << 26) | (dest << 21) | (uniform << 12) | (src << 7);
         let mut program = Vec::new();
-        // four dot products into r0, four into o0, a multiply-add, a
-        // max, a mul, a mov, the kind of thing a vertex program does,
-        // eight times over, about as long as the programs titles run
         for _ in 0..8 {
             for i in 0..4 {
                 program.push(dp4(0x10, 0x20 + i, 0));
@@ -1210,12 +1091,8 @@ mod tests {
         );
     }
 
-    /// a branch half the vertices take and half do not still sends each
-    /// its own way.
     #[test]
     fn a_branch_that_splits_a_batch() {
-        // cmp c0, v0 with x less than, so v0 above zero, then an if on x,
-        // taking mov o0, c1 or the else, mov o0, c2
         let cmp = (0x2E << 26) | (2 << 24) | (0x20 << 12);
         let ifc = (0x28 << 26) | (1 << 25) | (2 << 22) | (3 << 10) | 1;
         let then = (0x13 << 26) | (0x21 << 12);
@@ -1238,10 +1115,8 @@ mod tests {
         assert!(same(&outputs, &one_by_one(&unit, &inputs)));
     }
 
-    /// a loop adds up the uniforms its counter walks over.
     #[test]
     fn a_loop_walks_uniforms_the_same_way() {
-        // loop i0 over add r0, r0, c0[aL], then mov o0, r0
         let looped = (0x29 << 26) | (1 << 10);
         let add = (0x10 << 21) | (3 << 19) | (0x20 << 12) | (0x10 << 7);
         let mov = (0x13 << 26) | (0x10 << 12);
@@ -1253,14 +1128,12 @@ mod tests {
         unit.prepare();
         let inputs = vec![[ZERO; INPUT_REGISTERS]; 5];
         let outputs = run_vertices(&unit, &inputs);
-        // four iterations, over c2 to c5, onto r0's (0, 0, 0, 1)
         assert_eq!(outputs[4][0], [14.0, 14.0, 14.0, 15.0]);
         assert!(same(&outputs, &one_by_one(&unit, &inputs)));
     }
 
     #[test]
     fn moves_an_input_to_an_output() {
-        // mov o0, v0, end
         let unit = unit_with(&[0x13 << 26, 0x22 << 26], &[IDENTITY]);
         let mut state = ShaderState::new();
         state.input[0] = [1.0, 2.0, 3.0, 4.0];
@@ -1270,7 +1143,6 @@ mod tests {
 
     #[test]
     fn adds_two_inputs() {
-        // add o0, v0, v1, end   (src1 = 0, src2 = 1, dest = 0)
         let add = 1 << 7;
         let unit = unit_with(&[add, 0x22 << 26], &[IDENTITY]);
         let mut state = ShaderState::new();
@@ -1282,7 +1154,6 @@ mod tests {
 
     #[test]
     fn honours_the_destination_mask() {
-        // only the x and z components are written.
         let descriptor = 0b1010 | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
         let unit = unit_with(&[0x13 << 26, 0x22 << 26], &[descriptor]);
         let mut state = ShaderState::new();
@@ -1291,21 +1162,16 @@ mod tests {
         assert_eq!(state.output[0], [1.0, 0.0, 3.0, 0.0]);
     }
 
-    /// a temporary read before anything is written to it holds a w of 1,
-    /// shaded on its own or in a batch.
     #[test]
     fn an_unwritten_temporary_has_a_w_of_one() {
-        // mov o0, r15, end
         let unit = unit_with(&[(0x13 << 26) | (0x1F << 12), 0x22 << 26], &[IDENTITY]);
         let inputs = [[ZERO; INPUT_REGISTERS]];
         assert_eq!(one_by_one(&unit, &inputs)[0][0], [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(run_vertices(&unit, &inputs)[0][0], [0.0, 0.0, 0.0, 1.0]);
     }
 
-    /// a shader with no end must still terminate.
     #[test]
     fn a_runaway_program_stops() {
-        // jmp 0, forever.
         let jump = 0x2C << 26;
         let unit = unit_with(&[jump], &[IDENTITY]);
         let mut state = ShaderState::new();
@@ -1314,7 +1180,6 @@ mod tests {
 
     #[test]
     fn dot_product_broadcasts_to_every_component() {
-        // dp4 o0, v0, v1, end
         let dp4 = (0x02 << 26) | (1 << 7);
         let unit = unit_with(&[dp4, 0x22 << 26], &[IDENTITY]);
         let mut state = ShaderState::new();
@@ -1324,12 +1189,10 @@ mod tests {
         assert_eq!(state.output[0], [10.0; 4]);
     }
 
-    /// descriptor with identity swizzles on all three sources.
     const IDENTITY3: u32 = IDENTITY | (0b00_01_10_11 << 23);
 
     #[test]
     fn opcode_eight_is_multiply() {
-        // mul o0, v0, v1, end
         let mul = (0x08 << 26) | (1 << 7);
         let unit = unit_with(&[mul, 0x22 << 26], &[IDENTITY]);
         let mut state = ShaderState::new();
@@ -1341,7 +1204,6 @@ mod tests {
 
     #[test]
     fn multiply_add_reads_a_uniform_through_its_wide_second_source() {
-        // mad o0, v0, c1, v1, end   (dest 0, src1 v0, src2 c1 = 0x21, src3 v1)
         let mad = (0x38 << 26) | (0x21 << 10) | (1 << 5);
         let mut unit = unit_with(&[mad, 0x22 << 26], &[IDENTITY3]);
         unit.float_uniforms[1] = [10.0, 10.0, 10.0, 10.0];
@@ -1354,7 +1216,6 @@ mod tests {
 
     #[test]
     fn inverted_multiply_add_reads_a_uniform_through_its_third_source() {
-        // madi o0, v0, v1, c2, end   (src2 v1 narrow, src3 c2 = 0x22 wide)
         let madi = (0x30 << 26) | (1 << 12) | (0x22 << 5);
         let mut unit = unit_with(&[madi, 0x22 << 26], &[IDENTITY3]);
         unit.float_uniforms[2] = [100.0; 4];
@@ -1365,15 +1226,8 @@ mod tests {
         assert_eq!(state.output[0], [102.0, 104.0, 106.0, 108.0]);
     }
 
-    /// a loop runs its whole body count + 1 times, not just its last
-    /// instruction.
     #[test]
     fn a_loop_repeats_its_whole_body() {
-        // 0  loop i0, last = 2
-        // 1  add r0, r0, v0
-        // 2  add r0, r0, v0
-        // 3  mov o0, r0
-        // 4  end
         let program = [
             (0x29 << 26) | (2 << 10),
             (0x10 << 21) | (0x10 << 12),
@@ -1386,15 +1240,11 @@ mod tests {
         let mut state = ShaderState::new();
         state.input[0] = [1.0; 4];
         run(&unit, &mut state);
-        // three iterations of two additions each, onto r0's (0, 0, 0, 1).
         assert_eq!(state.output[0], [6.0, 6.0, 6.0, 7.0]);
     }
 
     #[test]
     fn jmpu_can_jump_on_a_false_boolean() {
-        // 0  jmpu !b0, 2   (count bit 0 set inverts the test)
-        // 1  mov o0, v0
-        // 2  end
         let program = [
             (0x2D << 26) | (2 << 10) | 1,
             0x13 << 26,
@@ -1407,8 +1257,6 @@ mod tests {
         assert_eq!(state.output[0], ZERO, "b0 is false, so the move is skipped");
     }
 
-    /// a program decoded ahead of time is decoded again once the command
-    /// list uploads another.
     #[test]
     fn uploading_a_program_decodes_it_again() {
         let mut unit = unit_with(&[0x13 << 26, 0x22 << 26], &[IDENTITY]);
@@ -1418,7 +1266,6 @@ mod tests {
         state.input[1] = [10.0, 20.0, 30.0, 40.0];
         run(&unit, &mut state);
         assert_eq!(state.output[0], [1.0, 2.0, 3.0, 4.0]);
-        // add o0, v0, v1 in place of the move
         unit.program_write_offset = 0;
         unit.upload_program(1 << 7);
         unit.prepare();
@@ -1432,14 +1279,12 @@ mod tests {
         assert!(multiply(f32::NAN, 1.0).is_nan());
     }
 
-    /// a geometry shader turning one point into a triangle, three emits,
-    /// the last one completing the primitive.
     #[test]
     fn a_geometry_shader_emits_triangles() {
         let setemit = |slot: u32, primitive: bool| (0x2B << 26) | (slot << 24) | ((primitive as u32) << 23);
         let emit = 0x2A << 26;
-        let mov = 0x13 << 26; // mov o0, v0
-        let add = 1 << 7; // add o0, v0, v1
+        let mov = 0x13 << 26;
+        let add = 1 << 7;
         let program = [
             setemit(0, false),
             mov,

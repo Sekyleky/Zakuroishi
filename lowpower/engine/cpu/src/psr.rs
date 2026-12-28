@@ -1,10 +1,7 @@
-//! program status register.
-
 use serde::{Deserialize, Serialize};
 
 use zakuro_common::bits::bit;
 
-/// ARM processor modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Mode {
@@ -41,9 +38,7 @@ pub struct Psr {
     pub z: bool,
     pub c: bool,
     pub v: bool,
-    /// sticky saturation flag, set by the DSP and saturating-arithmetic ops.
     pub q: bool,
-    /// ARMv6 SIMD "greater than or equal" flags, one per byte lane.
     pub ge: u8,
     pub e: bool,
     pub a: bool,
@@ -105,11 +100,7 @@ impl Psr {
         }
     }
 
-    /// applies a write from MSR, honouring the field mask and dropping
-    /// privileged fields when in User mode.
     pub fn write_masked(&mut self, value: u32, field_mask: u32, privileged: bool) {
-        // bit 3 of the mask, flags (31:24), bit 2, status (23:16),
-        // bit 1, extension (15:8), bit 0, control (7:0).
         if field_mask & 0b1000 != 0 {
             self.n = bit(value, 31);
             self.z = bit(value, 30);
@@ -127,14 +118,11 @@ impl Psr {
         if field_mask & 0b0001 != 0 && privileged {
             self.i = bit(value, 7);
             self.f = bit(value, 6);
-            // the T bit is never written directly by MSR.
             self.mode = Mode::from_bits(value);
         }
     }
 }
 
-/// the four condition-code bits an instruction's condition field is tested
-/// against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Condition {
     Eq,
@@ -152,8 +140,6 @@ pub enum Condition {
     Gt,
     Le,
     Al,
-    /// 0b1111, on ARMv5 and later this encodes unconditional instructions
-    /// rather than "never".
     Nv,
 }
 

@@ -27,17 +27,14 @@ public class DeviceCompilerCheck {
         check(DeviceCompiler.workerCount(16, true) == 1);
         check(DeviceCompiler.weakWorkers(3, 12L << 30) == 2 && DeviceCompiler.weakWorkers(3, 4L << 30) == 1);
         check(DeviceCompiler.weakWorkers(1, 8L << 30) == 1 && DeviceCompiler.weakWorkers(3, 0) == 2);
-        // the progress pill after Cancel: the last count must not stay up
         check(DeviceCompiler.pill("Compiling game code \u00b7 3 of 9", false).endsWith("3 of 9"));
         check(DeviceCompiler.pill("Compiling game code \u00b7 3 of 9", true).equals("Cancelling build\u2026"));
-        // normal mode: one step, the command of before. low-performance mode: its target and flags, assembly in two steps
         check(String.join(" ", DeviceCompiler.compileSteps(false, "code000.c", 4).get(0)).equals("--target=aarch64-linux-gnu -O2 -ffp-contract=off"
                 + " -fno-math-errno -ffreestanding -nostdlibinc -isystem include -I. -fPIC -fvisibility=hidden -w -c code000.c -o 4.o"));
         List<String[]> assembly = DeviceCompiler.compileSteps(true, "a64_000.S", 4);
         check(assembly.size() == 2 && String.join(" ", assembly.get(0)).endsWith("-DRECOMP_FASTMEM -E -P a64_000.S -o 4.s"));
         check(String.join(" ", assembly.get(1)).startsWith("--target=aarch64-linux-android30 ") && String.join(" ", assembly.get(1)).endsWith("-c 4.s -o 4.o"));
         check(DeviceCompiler.compileSteps(true, "hand/x.c", 0).size() == 1);
-        // specs in, weak or not out: vulkan13, lowRam, total RAM, cores, top kHz, performance class
         long gib = 1L << 30;
         Object[][] devices = {
             {"Snapdragon 8 Gen 2 handheld", true, false, 11 * gib, 8, 3_360_000L, 33, false},

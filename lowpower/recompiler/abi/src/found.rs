@@ -1,27 +1,9 @@
-//! patches found by the game's code instead of its addresses, so one fits
-//! every version and region whose code has it. a patch is anchors, each a
-//! run of ARM words known by its hash, with branch targets and pc-relative
-//! offsets left out since those move between builds, and the words changed
-//! at fixed distances from it, each as it must be before. one goes in only
-//! where each anchor is in the code once and each word is as it must be.
-//! a new word written @n+distance is the game's own word that far from the
-//! patch's nth anchor, such as an address in another function's literals,
-//! and fps or ms the pictures a second the game is let make, or the
-//! milliseconds a picture, as a float.
-//! titles/patches.txt has those looked for in every game and
-//! titles/<title id>/patches.txt a game's own, a line each, "name =
-//! patch", and a cheat made from one keeps its patch in a note, so a build
-//! finds it again in the code it builds.
-
 use crate::cheats::Cheat;
 
-/// what starts a cheat's note that has the patch its codes were found by.
 pub const NOTE: &str = "pocket-native found ";
 
 const PRIME: u64 = 0x0000_0100_0000_01B3;
 
-/// a word as the anchors have it: a branch's target, and a load's offset
-/// from the pc, left out.
 fn masked(word: u32) -> u64 {
     let word = if (word >> 25) & 7 == 5 && word >> 28 != 0xF {
         word & 0xFF00_0000
@@ -35,7 +17,6 @@ fn masked(word: u32) -> u64 {
     word as u64
 }
 
-/// where in the words a run of `count` has the hash, when once.
 fn once(words: &[u64], count: usize, hash: u64) -> Option<usize> {
     if count == 0 || words.len() < count {
         return None;
@@ -55,20 +36,16 @@ fn once(words: &[u64], count: usize, hash: u64) -> Option<usize> {
     found
 }
 
-/// whether a patch's words follow the pictures a second.
 pub fn follows_rate(patch: &str) -> bool {
     patch.split_whitespace().any(|part| part.ends_with(":fps") || part.ends_with(":ms"))
 }
 
-/// the cheat's codes the patch makes in the code at base, at rate pictures
-/// a second: a 32-bit write each, none when it doesn't fit.
 pub fn find(patch: &str, code: &[u8], base: u32, rate: u32) -> Option<Vec<(u32, u32)>> {
     let words: Vec<u32> = code.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
     let masks: Vec<u64> = words.iter().map(|&word| masked(word)).collect();
     let hex = |text: &str| u32::from_str_radix(text, 16).ok();
     let mut anchors: Vec<usize> = Vec::new();
     let mut codes = Vec::new();
-    // the word a distance from an anchor, written +4 or -4
     let from = |anchor: usize, place: &str| {
         let (sign, distance) = place.split_at_checked(1)?;
         let distance = hex(distance).filter(|distance| distance.is_multiple_of(4))? as usize / 4;
@@ -109,7 +86,6 @@ pub fn find(patch: &str, code: &[u8], base: u32, rate: u32) -> Option<Vec<(u32, 
     (!codes.is_empty()).then_some(codes)
 }
 
-/// a file's patches, by name.
 pub fn parse(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter(|line| !line.trim_start().starts_with('#'))
@@ -119,26 +95,21 @@ pub fn parse(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// the patch a cheat was found by.
 pub fn patch_of(cheat: &Cheat) -> Option<&str> {
     cheat.notes.iter().find_map(|note| note.strip_prefix(NOTE))
 }
 
-/// the cheat a patch makes in the code, off.
 pub fn cheat(name: &str, patch: &str, codes: &[(u32, u32)]) -> Cheat {
     let mut cheat = Cheat { name: name.to_owned(), notes: vec![format!("{NOTE}{patch}")], ..Cheat::default() };
     set(&mut cheat, codes);
     cheat
 }
 
-/// a found cheat's codes, those of the code it is found in now.
 pub fn set(cheat: &mut Cheat, codes: &[(u32, u32)]) {
     cheat.lines = codes.to_vec();
     cheat.codes = codes.iter().map(|(address, value)| format!("{address:08X} {value:08X}")).collect();
 }
 
-/// the cheats found by a patch, each with its codes as the code has them
-/// now: the names of those it doesn't fit, which are left out.
 pub fn refresh(cheats: &mut Vec<Cheat>, code: &[u8], base: u32, rate: u32) -> Vec<String> {
     let mut lost = Vec::new();
     cheats.retain_mut(|cheat| {
@@ -173,18 +144,15 @@ mod tests {
 
     #[test]
     fn a_patch_is_found_by_its_anchor_wherever_the_code_moved() {
-        // a literal pool, then code with a call and a pc-relative load
         let anchor = [0xE92D_4010, 0xEB00_0123, 0xE59F_0010, 0xE1A0_0004, 0xE8BD_8010];
         let patch = format!("5:{:x} -8:BF800000:00000000 -4:3F800000:00000000 +4:EB000000/FF000000:E320F000", hash(&anchor));
         let mut words = vec![0xE1A0_0000; 7];
         words.extend([0xBF80_0000, 0x3F80_0000]);
         words.extend(anchor);
         assert_eq!(find(&patch, &code(&words), BASE, 60), Some(vec![(BASE + 28, 0), (BASE + 32, 0), (BASE + 40, 0xE320_F000)]));
-        // another build: moved, with another call target and load offset
         let mut moved = vec![0xE1A0_0000; 3];
         moved.extend([0xBF80_0000, 0x3F80_0000, 0xE92D_4010, 0xEB00_0456, 0xE59F_0024, 0xE1A0_0004, 0xE8BD_8010, 0xE1A0_0000]);
         assert_eq!(find(&patch, &code(&moved), BASE, 60), Some(vec![(BASE + 12, 0), (BASE + 16, 0), (BASE + 24, 0xE320_F000)]));
-        // not where a word isn't as it must be, nor where the anchor is twice
         let mut changed = moved.clone();
         changed[4] = 0x4000_0000;
         assert_eq!(find(&patch, &code(&changed), BASE, 60), None);
@@ -194,7 +162,6 @@ mod tests {
         assert_eq!(find(&patch, &code(&anchor[..4]), BASE, 60), None);
     }
 
-    /// a word can be the pictures a second or the milliseconds a picture.
     #[test]
     fn a_new_word_can_follow_the_rate() {
         let anchor = [0xE92D_4010, 0xE1A0_0004, 0xE8BD_8010];
@@ -206,7 +173,6 @@ mod tests {
 
     #[test]
     fn a_new_word_can_be_the_games_own_from_another_anchor() {
-        // a function with an address in its literals, and another that wants it
         let first = [0xE59F_1000, 0xE591_0000, 0xE12F_FF1E, 0x004B_DEF0];
         let second = [0xE92D_4010, 0xE1A0_0004, 0xE8BD_8010, 0x0000_0000];
         let patch = format!("3:{:x} 3:{:x} +C:0:@1+C", hash(&first[..3]), hash(&second[..3]));
@@ -214,7 +180,6 @@ mod tests {
         words.extend(first);
         words.extend(second);
         assert_eq!(find(&patch, &code(&words), BASE, 60), Some(vec![(BASE + 36, 0x004B_DEF0)]));
-        // another build, the address elsewhere
         let mut moved = second.to_vec();
         moved.extend([0xE1A0_0000, 0xE59F_1000, 0xE591_0000, 0xE12F_FF1E, 0x0050_0000]);
         assert_eq!(find(&patch, &code(&moved), BASE, 60), Some(vec![(BASE + 12, 0x0050_0000)]));

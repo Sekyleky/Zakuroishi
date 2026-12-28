@@ -1,5 +1,3 @@
-//! kernel objects and the per-process handle table.
-
 use serde::{Deserialize, Serialize};
 
 use rustc_hash::FxHashMap as HashMap;
@@ -9,14 +7,11 @@ use zakuro_common::VAddr;
 use super::sync::{AddressArbiter, Event, Mutex, Semaphore, Timer};
 use super::thread::ThreadId;
 
-/// a guest-visible handle.
 pub type Handle = u32;
 
-/// svcGetProcessId and friends accept these instead of a real handle.
 pub const CURRENT_PROCESS: Handle = 0xFFFF_8001;
 pub const CURRENT_THREAD: Handle = 0xFFFF_8000;
 
-/// index into the kernel's object slab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ObjectId(pub u32);
 
@@ -29,9 +24,7 @@ pub enum KObject {
     Timer(Timer),
     AddressArbiter(AddressArbiter),
     SharedMemory(SharedMemory),
-    /// the client end of an IPC session.
     ClientSession(ClientSession),
-    /// a named port a game can connect to, e.g. srv:.
     ClientPort(String),
     Process,
     ResourceLimit,
@@ -55,33 +48,24 @@ impl KObject {
     }
 }
 
-/// a block of memory shared between processes, or between a process and a
-/// service. GSP and HID both hand one of these to the game.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SharedMemory {
     pub name: String,
-    /// address in the owning process, or 0 when the kernel picks.
     pub address: VAddr,
     pub size: u32,
-    /// physical address backing it, so it can be mapped elsewhere.
     pub paddr: u32,
     pub mapped_at: Option<VAddr>,
 }
 
-/// the game's end of a connection to a service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientSession {
-    /// which HLE service handles requests on this session.
     pub service: String,
-    /// per-session state, used by services like FS that hand out sub-sessions.
     pub subhandle: u32,
 }
 
-/// one slab entry.
 #[derive(Debug, Serialize, Deserialize)]
 struct Slot {
     object: KObject,
-    /// number of handles naming this object.
     refcount: u32,
 }
 
@@ -89,10 +73,7 @@ struct Slot {
 pub struct ObjectStore {
     slots: Vec<Option<Slot>>,
     free: Vec<u32>,
-    /// a count that moves whenever an object a wait could end on may have
-    /// changed.
     changes: u64,
-    /// ended threads whose object went, their places free for new ones
     pub(crate) ended_threads: Vec<super::thread::ThreadId>,
 }
 
@@ -127,20 +108,16 @@ impl ObjectStore {
         object
     }
 
-    /// counts one more holder, which the kernel's own services use to keep an
-    /// object alive that no guest handle may be holding.
     pub(crate) fn add_ref(&mut self, id: ObjectId) {
         if let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) {
             slot.refcount += 1;
         }
     }
 
-    /// how many hold an object.
     pub(crate) fn holders(&self, id: ObjectId) -> u32 {
         self.slots.get(id.0 as usize).and_then(Option::as_ref).map_or(0, |slot| slot.refcount)
     }
 
-    /// counts one holder less, freeing the object with the last.
     pub(crate) fn release(&mut self, id: ObjectId) {
         let Some(Some(slot)) = self.slots.get_mut(id.0 as usize) else {
             return;
@@ -171,8 +148,6 @@ impl ObjectStore {
 pub struct HandleTable {
     entries: HashMap<Handle, ObjectId>,
     next: Handle,
-    /// names, kept only for logs, a handle leak is far easier to find when the
-    /// log can say what leaked.
     labels: HashMap<Handle, String>,
 }
 
@@ -180,8 +155,6 @@ impl Default for HandleTable {
     fn default() -> Self {
         HandleTable {
             entries: HashMap::default(),
-            // real handles start well above zero so that a zeroed variable
-            // used as a handle fails loudly.
             next: 0x0001_0000,
             labels: HashMap::default(),
         }
@@ -202,7 +175,6 @@ impl HandleTable {
         self.entries.get(&handle).copied()
     }
 
-    /// creates a second handle naming an object that is already known.
     pub fn duplicate_object(
         &mut self,
         store: &mut ObjectStore,

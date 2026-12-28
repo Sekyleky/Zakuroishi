@@ -1,16 +1,10 @@
-//! floats as their bits, which JSON keeps exactly, NaNs and infinities as
-//! well: a serializer and a deserializer around another, passing all else
-//! through.
-
 use std::fmt;
 
 use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 use serde::ser::{self, Serialize, Serializer};
 
-/// a serializer or deserializer, or one of their parts, with floats as bits.
 pub struct Bits<T>(pub T);
 
-/// a value serialized with floats as bits.
 struct Value<'a, T: ?Sized>(&'a T);
 
 impl<T: ?Sized + Serialize> Serialize for Value<'_, T> {

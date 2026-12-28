@@ -1,18 +1,11 @@
-//! QA builds only: where the guest code the interpreter runs despite a
-//! library is, as numbers, to tell changed functions from missing code.
-
 use std::collections::BTreeMap;
 
 use recomp_abi::{CodeHash, Origin, Piece, Run};
 
-/// bytes of code missing from the library that one bucket covers.
 const BUCKET: u32 = 256;
-/// buckets and changed functions told apart, the rest counted together.
 const BUCKETS: usize = 1024;
-/// lines of each report.
 const TOP: usize = 12;
 
-/// a stretch of a changed function's code, and where the function starts.
 #[derive(Debug, PartialEq)]
 pub struct Span {
     pub start: u32,
@@ -20,7 +13,6 @@ pub struct Span {
     pub function: u32,
 }
 
-/// the code of the functions whose bytes are not what they were made from.
 pub fn stale(pieces: &[Piece], functions: &[Origin], runs: &[Run], mut read: impl FnMut(u32, &mut [u8])) -> Vec<Span> {
     let changed: Vec<bool> = pieces
         .iter()
@@ -46,8 +38,6 @@ pub fn stale(pieces: &[Piece], functions: &[Origin], runs: &[Run], mut read: imp
     spans
 }
 
-/// why an instruction was interpreted: its function changed, the library has
-/// no code there, or it has but the budget did not cover the block.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Why {
     Changed,
@@ -62,7 +52,6 @@ pub struct Counter {
     missing: u64,
     budget: u64,
     other: u64,
-    /// the pc a block the budget did not cover goes on at.
     declined: Option<u32>,
 }
 
@@ -71,8 +60,6 @@ impl Counter {
         self.stale = stale;
     }
 
-    /// the library handed an instruction at pc to the interpreter step,
-    /// has_code saying whether it has code starting there.
     pub fn record(&mut self, pc: u32, thumb: bool, has_code: bool) {
         let at = pc & !1;
         let next = at.wrapping_add(if thumb { 2 } else { 4 });
@@ -95,7 +82,6 @@ impl Counter {
         }
     }
 
-    /// the counts since the last report, the largest first, and starts over.
     pub fn report(&mut self) -> Vec<String> {
         let mut lines = vec![format!(
             "qa interp changed={} missing={} budget={} other={} stale_spans={}",
@@ -146,7 +132,6 @@ mod tests {
         counter.record(0x1004, false, false);
         counter.record(0x1008, false, false);
         counter.record(0x2004, false, false);
-        // a block the budget did not cover, and the rest of it
         counter.record(0x3000, false, true);
         counter.record(0x3004, false, false);
         let lines = counter.report();

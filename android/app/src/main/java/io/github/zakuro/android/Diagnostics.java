@@ -8,10 +8,8 @@ import java.io.InputStream;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
-/** A text report for bug reports: app and device facts plus this app's own log. No ROM, save or texture data, and nothing leaves the device by itself. */
 final class Diagnostics {
     private static final int LOG_LINES = 3000, LOG_BYTES = 1 << 20;
-    // Folder names inside document-picker URIs can be personal, so the whole URI goes (file:// paths carry the same names).
     private static final Pattern URI = Pattern.compile("(?:content|file)://\\S*");
     private Diagnostics() {}
 
@@ -32,7 +30,6 @@ final class Diagnostics {
         return out.append(redact(log())).toString();
     }
 
-    /** An app can read its own uid's log without any permission; both of our processes share that uid. */
     private static String log() {
         try {
             Process process = new ProcessBuilder("logcat", "-d", "-t", String.valueOf(LOG_LINES)).redirectErrorStream(true).start();

@@ -1,16 +1,11 @@
-//! game controllers, any the system knows, read through gilrs.
-
 use gilrs::{Axis, Button, EventType, Gilrs};
 use zakuro_core::services::hid::{InputState, PadState};
 
 use crate::settings::PadButtons;
 
-/// how far a stick has to lean before it counts, some rest a little off
-/// center.
 const DEADZONE: f32 = 0.15;
 
 pub struct Gamepads {
-    /// none when the system could not be asked for controllers.
     gilrs: Option<Gilrs>,
     buttons: PadButtons,
 }
@@ -27,8 +22,6 @@ impl Gamepads {
         self.buttons = buttons;
     }
 
-    /// takes in what the controllers did since the last call, and returns the
-    /// buttons pressed meanwhile.
     pub fn poll(&mut self) -> Vec<Button> {
         let mut pressed = Vec::new();
         let Some(gilrs) = &mut self.gilrs else { return pressed };
@@ -45,12 +38,10 @@ impl Gamepads {
         pressed
     }
 
-    /// whether a controller holds button down.
     pub fn holding(&self, button: Button) -> bool {
         self.gilrs.as_ref().is_some_and(|gilrs| gilrs.gamepads().any(|(_, pad)| pad.is_pressed(button)))
     }
 
-    /// what the controllers hold down, over what the keyboard does.
     pub fn apply(&self, mut state: InputState) -> InputState {
         let Some(gilrs) = &self.gilrs else { return state };
         for (_, pad) in gilrs.gamepads() {
@@ -59,7 +50,6 @@ impl Gamepads {
                     state.buttons.set(button, true);
                 }
             }
-            // the d-pad of some controllers is a pair of axes
             let dpad = [
                 (PadState::RIGHT, pad.value(Axis::DPadX) > 0.5),
                 (PadState::LEFT, pad.value(Axis::DPadX) < -0.5),
@@ -71,8 +61,6 @@ impl Gamepads {
                     state.buttons.set(button, true);
                 }
             }
-            // the left stick is the circle pad and the right one the
-            // C-stick, up positive as the console has it
             let (x, y) = (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY));
             if x.hypot(y) > DEADZONE {
                 state.circle_x = x.clamp(-1.0, 1.0);
@@ -88,7 +76,6 @@ impl Gamepads {
     }
 }
 
-/// a controller button as a person would call it.
 pub fn button_name(button: Button) -> &'static str {
     match button {
         Button::South => "Bottom face",
@@ -118,8 +105,6 @@ pub fn button_name(button: Button) -> &'static str {
 mod tests {
     use super::*;
 
-    /// with no controller, or no way to ask for one, the keyboard's input
-    /// goes through as it was.
     #[test]
     fn no_controller_leaves_the_keyboard_alone() {
         let gamepads = Gamepads::new(PadButtons::default());

@@ -6,31 +6,26 @@ import java.nio.ByteOrder;
 import java.nio.channels.SeekableByteChannel;
 import java.util.*;
 
-/** Inspect exported ABI data without loading or executing untrusted native code. */
+/* Untrusted native code: inspect it, never load or execute it here. */
 final class NativeLibrary {
-    /** recomp_abi::ABI of the pinned 3dsrecomp, and OLDEST_ABI, the oldest code it still runs. */
+    /* Must match recomp_abi::ABI and OLDEST_ABI of the pinned 3dsrecomp. */
     static final int ABI = 8, OLDEST_ABI = 4;
-    /** The same for low-performance mode: ABI_MODS and OLDEST_ABI in lowpower/recompiler/abi. Its tables have the same sizes. */
+    /* Must match ABI_MODS and OLDEST_ABI in lowpower/recompiler/abi. */
     static final int LOW_ABI = 9, LOW_OLDEST_ABI = 5;
-    /** Low-performance mode's game code inside an import, beside the normal mode's code/title.so. */
     static final String LOW_POWER = "code/title-low.so";
-    /** recomp_abi::GENERATION of the pinned 3dsrecomp; older libraries run but are slower (recompiled.rs: outdated). */
     static final int GENERATION = 6;
-    /** size_of::<Entry>() and size_of::<Module>() on AArch64 (abi/src/lib.rs at 730fbac, repr(C)). */
+    /* Must match size_of Entry and Module (repr(C)) in the recomp ABI on AArch64. */
     static final int ENTRY_SIZE = 16, MODULE_SIZE = 32;
     private static final Set<String> DATA_EXPORTS = new HashSet<>(Arrays.asList("recomp_abi", "recomp_entry_count", "recomp_module_count", "recomp_generation", "recomp_title_id"));
     static final class Info {
         final int abi, generation;
         final boolean fastMemory;
-        /** The game low-performance code says it was made from; 0 in normal code and in builds from before. */
         long title;
         Info(int abi, boolean fastMemory, int generation) { this.abi = abi; this.fastMemory = fastMemory; this.generation = generation; }
         String describe() { return "ABI " + abi + (fastMemory ? " with Pocket Native fast memory" : ""); }
-        /** Libraries made before they said which generator built them report 0. */
         boolean outdated() { return generation < GENERATION; }
-        /** Where an import keeps it. The two engines call game code differently, so one's code must never reach the other. */
+        /* The two engines call game code differently: one's code must never reach the other. */
         String file() { return fastMemory ? LOW_POWER : "code/title.so"; }
-        /** Code either engine runs, each its own. */
         void requireUsable() throws IOException {
             if (!fastMemory) requireCompatible();
             else if (abi < LOW_OLDEST_ABI || abi > LOW_ABI) throw new IOException("This low-performance title.so uses " + describe()
@@ -66,7 +61,7 @@ final class NativeLibrary {
         Set<String> names = new HashSet<>();
         for (int i = 0; i < count; i++) {
             int at = i * stride;
-            if (sections.getInt(at + 4) != 11) continue; // SHT_DYNSYM
+            if (sections.getInt(at + 4) != 11) continue;
             long offset = sections.getLong(at + 24), size = sections.getLong(at + 32), entrySize = sections.getLong(at + 56);
             int stringsAt = sections.getInt(at + 40);
             if (entrySize != 24 || size <= 0 || size % 24 != 0 || size > 4 * 1024 * 1024 || stringsAt < 0 || stringsAt >= count)
@@ -101,7 +96,6 @@ final class NativeLibrary {
             if (!names.contains(required)) throw new IOException("Native library is missing " + required + ". Use title.so built by the matching Zakuroishi build-title tool.");
         Long abi = exported.get("recomp_abi");
         if (abi == null) throw new IOException("Cannot read the native-library ABI");
-        // The loader builds slices from these counts without checking them, so a count the file cannot hold is rejected here.
         tableFits(file, exported.get("recomp_entry_count"), ENTRY_SIZE);
         tableFits(file, exported.get("recomp_module_count"), MODULE_SIZE);
         Long generation = exported.get("recomp_generation");
@@ -110,7 +104,6 @@ final class NativeLibrary {
         if (title != null) info.title = bytes(file, title, 8).getLong();
         return info;
     }
-    /** Low-performance code from before builds said which game they are: it runs, building again is recommended. */
     static boolean unidentified(java.io.File version) {
         java.io.File code = new java.io.File(version, LOW_POWER);
         if (!code.isFile()) return false;

@@ -1,7 +1,3 @@
-//! a game's own textures at two or four times their size, for those no texture pack has
-//! a picture for. made on a thread of their own and drawn the way a pack's
-//! pictures are, the texture itself drawing until one is ready.
-
 use std::sync::Arc;
 
 use wide::f32x4;
@@ -10,44 +6,28 @@ use crate::pack::{Level, Picture};
 use crate::raster::Wrap;
 use crate::texture::TextureFormat;
 
-/// how textures are drawn upscaled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum TextureUpscale {
     #[default]
     Off,
-    /// a cubic, rounder than the GPU's filter and no sharper than the texture.
     Smooth,
-    /// a kernel drawn out along the edges, which come out sharp and without
-    /// steps.
     Crisp,
-    /// crisp, then doubled once more by the cubic, for small textures.
     Crisp4x,
 }
 
-/// the largest texture upscaled, in texels, so a picture is 11 MiB at most.
 const LARGEST: u32 = 1024 * 512;
 
-/// the largest made four times as large, for the same 11 MiB, larger ones
-/// being doubled once.
 const LARGEST_4X: u32 = 512 * 256;
 
-/// the largest sheet of text redrawn eight times as large, for 11 MiB.
 const LARGEST_8X: u32 = 256 * 128;
 
-/// whether a texture of the format and size can be a picture worth it:
-/// neither a pair of numbers a texel, nor too small, thin or large.
 pub(crate) fn worth(format: TextureFormat, width: u32, height: u32) -> bool {
     let (short, long) = (width.min(height), width.max(height));
     !matches!(format, TextureFormat::Hilo8 | TextureFormat::Unknown(_)) && short >= 16 && long / short < 16 && width * height <= LARGEST
 }
 
-/// the largest sheet of text redrawn, for 21 MiB.
 const LARGEST_TEXT: u32 = 1024 * 1024;
 
-/// whether a texture can be a sheet of text worth redrawing: a game's letters
-/// are its alpha, or its light. formats that pictures and models come in too
-/// are taken only without smaller sizes, which text is not given. nor is it
-/// ever mirrored.
 pub(crate) fn text(format: TextureFormat, width: u32, height: u32, levels: u32, wraps: [Wrap; 2]) -> bool {
     use TextureFormat::*;
     let letters = match format {
@@ -59,21 +39,15 @@ pub(crate) fn text(format: TextureFormat, width: u32, height: u32, levels: u32, 
     letters && short >= 16 && long / short < 32 && width * height <= LARGEST_TEXT && !wraps.contains(&Wrap::MirroredRepeat)
 }
 
-/// what became of a texture that could be text.
 struct Note {
-    /// address, format and size.
     of: (u32, TextureFormat, u32, u32),
     outcome: &'static str,
-    /// which of its contents that was, counted from 1, when last logged.
     content: u32,
-    /// how many of them were judged, drawn by the GPU, and dropped before
-    /// that as the texture had changed.
     judged: u32,
     used: u32,
     dropped: u32,
 }
 
-/// what became of each, and how many there were of each outcome past those.
 #[derive(Default)]
 struct Notes {
     textures: Vec<Note>,
@@ -83,11 +57,8 @@ struct Notes {
 
 static NOTES: std::sync::Mutex<Notes> = std::sync::Mutex::new(Notes { textures: Vec::new(), lines: 0, more: Vec::new() });
 
-/// how many lines about textures the log gets.
 const LINES: usize = 300;
 
-/// lets go of the outlines kept and what is written down about textures, for
-/// another game or with the option turned.
 pub(crate) fn forget_text() {
     crate::redraw::forget();
     if let Ok(mut notes) = NOTES.lock() {
@@ -100,9 +71,6 @@ impl Notes {
         self.textures.iter_mut().find(|note| note.of == of)
     }
 
-    /// the line to log about a texture's content, when its outcome is not
-    /// the one before or its contents have doubled, or how many there were of
-    /// each outcome once the lines are used up, each time those have doubled.
     fn line(&mut self, of: (u32, TextureFormat, u32, u32), content: u32, (outcome, value): crate::redraw::Refused) -> Option<String> {
         let mut was = "";
         let used_up = self.lines >= LINES;
@@ -135,43 +103,28 @@ impl Notes {
     }
 }
 
-/// writes down that a texture that could be text is written over and over,
-/// and the longest pause in that, in command lists.
 pub(crate) fn note_changing((address, format, width, height, levels): (u32, TextureFormat, u32, u32, u32), contents: u32, pause: u64) {
     if text(format, width, height, levels, [Wrap::ClampToEdge; 2]) {
         log::info!("redraw text: {width}x{height} {format:?} at {address:08x}, content {contents}: changing, for {pause} lists the same at most");
     }
 }
 
-/// a texture to upscale.
 pub(crate) struct Job {
-    /// its texels, those of its smaller sizes following.
     pub(crate) texels: Arc<[[u8; 4]]>,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) levels: u32,
-    /// how it goes on past its edges, across and down.
     pub(crate) wraps: [Wrap; 2],
-    /// whether its alpha is how solid its colors are, which are then
-    /// blended by it. colors added as they are have it in them already.
     pub(crate) straight: bool,
     pub(crate) filter: TextureUpscale,
-    /// whether the game draws it filtered rather than its texels as squares.
     pub(crate) linear: bool,
-    /// its format and address, when it is to be drawn from its outlines if
-    /// it is a sheet of text, and upscaled by filter if not.
     pub(crate) redraw: Option<(TextureFormat, u32)>,
-    /// which of the contents its texture had this is, from 1.
     pub(crate) content: u32,
-    /// whether it was text before more was written on it.
     pub(crate) known: bool,
-    /// whether it was redrawn as text, once it has run.
     pub(crate) redrawn: std::sync::atomic::AtomicBool,
 }
 
 impl Job {
-    /// writes down what became of it as text, its shape and the test it
-    /// failed and nothing of its picture.
     fn note(&self, refused: Option<crate::redraw::Refused>) {
         let Some((format, address)) = self.redraw else { return };
         self.redrawn.store(refused.is_none(), std::sync::atomic::Ordering::Relaxed);
@@ -190,22 +143,18 @@ impl Job {
         }
     }
 
-    /// the GPU draws it.
     pub(crate) fn note_used(&self) {
         self.count(|note| note.used += 1);
     }
 
-    /// its texture changed before it was run.
     pub(crate) fn note_dropped(&self) {
         self.count(|note| note.dropped += 1);
     }
 
-    /// how many times as wide and high as the texture it is upscaled.
     pub(crate) fn times(&self) -> u32 {
         if self.filter == TextureUpscale::Crisp4x && self.width * self.height <= LARGEST_4X { 4 } else { 2 }
     }
 
-    /// how many times as wide and high it is redrawn as text.
     fn redrawn_times(&self) -> u32 {
         match self.width * self.height {
             texels if texels <= LARGEST_8X => 8,
@@ -214,16 +163,12 @@ impl Job {
         }
     }
 
-    /// the bytes of the picture it makes, at most.
     pub(crate) fn bytes(&self) -> u64 {
         let times = if self.redraw.is_some() { self.redrawn_times() } else { self.times() };
         let finer: u64 = (1..=times.ilog2()).map(|by| 1 << (2 * by)).sum();
         (self.width as u64 * self.height as u64 * finer + self.texels.len() as u64) * 4
     }
 
-    /// the texture upscaled and then the sizes it has itself, so
-    /// from a distance it looks as it did. none when it has no edge in it, a
-    /// gradient or one color, which the GPU's filter does as well.
     pub(crate) fn run(&self) -> Option<Picture> {
         let (width, height) = (self.width as usize, self.height as usize);
         let largest = &self.texels[..width * height];
@@ -239,7 +184,6 @@ impl Job {
         });
         let times = if let Some(mut finer) = redrawn.flatten() {
             let times = self.redrawn_times();
-            // then each half of it, down to twice the texture's size
             for by in (1..=times.ilog2()).rev() {
                 texels.extend_from_slice(finer.as_flattened());
                 if by > 1 {
@@ -248,13 +192,11 @@ impl Job {
             }
             times
         } else if self.filter == TextureUpscale::Off || self.width * self.height > LARGEST {
-            // a sheet too large for the filters, which was no text
             return None;
         } else {
             let times = self.times();
             let twice = doubled(largest, width, height, self.wraps, self.straight, self.filter);
             if times == 4 {
-                // the cubic, a second crisp pass outlining what the first sharpened
                 let four = doubled(&twice, width * 2, height * 2, self.wraps, self.straight, TextureUpscale::Smooth);
                 texels.extend_from_slice(four.as_flattened());
             }
@@ -277,7 +219,6 @@ impl Job {
     }
 }
 
-/// a picture at half its size, colors weighed by their alpha.
 fn halved(texels: &[[u8; 4]], width: usize) -> Vec<[u8; 4]> {
     let height = texels.len() / width;
     let mut out = Vec::with_capacity(texels.len() / 4);
@@ -295,8 +236,6 @@ fn halved(texels: &[[u8; 4]], width: usize) -> Vec<[u8; 4]> {
     out
 }
 
-/// runs a texture's upscaling on the one thread they have, which gives way
-/// to the game's, or false when there is none.
 pub(crate) fn spawn(job: impl FnOnce() + Send + 'static) -> bool {
     static UPSCALER: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     let pool = UPSCALER.get_or_init(|| {
@@ -305,45 +244,32 @@ pub(crate) fn spawn(job: impl FnOnce() + Send + 'static) -> bool {
     pool.as_ref().map(|pool| pool.spawn_fifo(job)).is_some()
 }
 
-/// lowers the thread's priority to Android's background level.
 fn give_way() {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     {
         unsafe extern "C" {
             fn setpriority(which: i32, who: u32, priority: i32) -> i32;
         }
-        // SAFETY: a plain call, 0 and 0 being the calling thread
         unsafe { setpriority(0, 0, 10) };
     }
 }
 
-/// whether two texels side by side are further apart than the steps of a
-/// gradient in 4 bits.
 fn has_edges(texels: &[[u8; 4]], width: usize) -> bool {
     let apart = |a: &[u8; 4], b: &[u8; 4]| a.iter().zip(b).fold(0, |most, (a, b)| most.max(a.abs_diff(*b))) > 17;
     texels.chunks_exact(width).any(|row| row.windows(2).any(|pair| apart(&pair[0], &pair[1]))) || texels.iter().zip(&texels[width..]).any(|(a, b)| apart(a, b))
 }
 
-/// what alpha counts as beyond itself, so that colors blend where all of
-/// them are clear, as a texture's alpha need not be how solid it is.
 const CLEAR: f32 = 1.0 / 65536.0;
 
-/// a number for each of the sixteen texels around a new one, by rows.
 type Around = [f32x4; 4];
 
-/// how far each of them lies from it, x and y.
 type Away = [Around; 2];
 
 fn around(number: impl Fn(usize) -> f32) -> Around {
     std::array::from_fn(|row| f32x4::from(std::array::from_fn(|i| number(row * 4 + i))))
 }
 
-/// a texture at twice its size, by rows. each new texel lies a quarter off
-/// an old one's middle, and comes from the sixteen around it, straight
-/// colors weighed by their alpha, as a clear texel's color is often
-/// anything, and is kept between the four nearest, so that nothing glows.
 fn doubled(texels: &[[u8; 4]], width: usize, height: usize, wraps: [Wrap; 2], straight: bool, filter: TextureUpscale) -> Vec<[u8; 4]> {
-    // two texels more on every side, as the texture goes on there
     let across = width + 4;
     let at = |wrap: Wrap, i: usize, size: usize| wrap.apply(i as i32 - 2, size as u32) as usize;
     let columns: Vec<usize> = (0..across).map(|x| at(wraps[0], x, width)).collect();
@@ -362,14 +288,10 @@ fn doubled(texels: &[[u8; 4]], width: usize, height: usize, wraps: [Wrap; 2], st
     let quarters = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
     let places = quarters.map(|(x, y)| move |i: usize| ((i % 4) as f32 - 1.0 - x, (i / 4) as f32 - 1.0 - y));
     let away: [Away; 4] = places.map(|place| [around(|i| place(i).0), around(|i| place(i).1)]);
-    // at an edge of the alpha the colors weigh by nearness alone, falling
-    // off fast, which reaches past where the alpha ends
     let near = places.map(|place| around(|i| (-2.0 * (place(i).0 * place(i).0 + place(i).1 * place(i).1)).exp()));
     let cubic = places.map(|place| around(|i| catmull_rom(place(i).0) * catmull_rom(place(i).1)));
 
     let mut out = vec![[0; 4]; width * height * 4];
-    // every four old texels in a square have four new ones between them,
-    // some of those off the texture at its edges
     for y in 0..=height {
         for x in 0..=width {
             let corner = y * across + x;
@@ -382,8 +304,6 @@ fn doubled(texels: &[[u8; 4]], width: usize, height: usize, wraps: [Wrap; 2], st
             let least = nearest[0].fast_min(nearest[1]).fast_min(nearest[2].fast_min(nearest[3]));
             let most = nearest[0].fast_max(nearest[1]).fast_max(nearest[2].fast_max(nearest[3]));
             let edge = (!flat && filter != TextureUpscale::Smooth).then(|| Slopes::around(&light, corner, across));
-            // how much of the kernel along the edge against the cubic: where
-            // the light changes every way, as in noise, it would draw worms
             let (sure, along) = edge.as_ref().map_or((0.0, 0.0), |edge| {
                 let sure = edge.sureness();
                 let t = ((sure - 0.6) / 0.35).clamp(0.0, 1.0);
@@ -420,7 +340,6 @@ fn doubled(texels: &[[u8; 4]], width: usize, height: usize, wraps: [Wrap; 2], st
     out
 }
 
-/// the texels around by their weights, over what those come to.
 fn blend(taps: &[&[f32x4]; 4], weights: &Around) -> f32x4 {
     let mut sum = f32x4::ZERO;
     for (taps, weights) in taps.iter().zip(weights) {
@@ -431,8 +350,6 @@ fn blend(taps: &[&[f32x4]; 4], weights: &Around) -> f32x4 {
     sum / f32x4::splat((weights[0] + weights[1] + weights[2] + weights[3]).reduce_add())
 }
 
-/// a new texel moved towards the nearer side of the edge it lies on, never
-/// past either, for more contrast without halos.
 fn tightened(kept: f32x4, least: f32x4, most: f32x4, by: f32) -> f32x4 {
     let span = (most - least).fast_max(f32x4::splat(CLEAR));
     let t = (kept - least) / span;
@@ -449,8 +366,6 @@ fn catmull_rom(x: f32) -> f32 {
     }
 }
 
-/// how the light changes at the four texels in the middle of sixteen, its
-/// change across squared, down squared and the two multiplied.
 struct Slopes([[f32; 3]; 4]);
 
 impl Slopes {
@@ -462,14 +377,11 @@ impl Slopes {
         }))
     }
 
-    /// 0 where the light changes every way alike, 1 where only one way.
     fn sureness(&self) -> f32 {
         let [xx, yy, xy]: [f32; 3] = std::array::from_fn(|i| self.0.iter().map(|slopes| slopes[i]).sum::<f32>() / 4.0);
         ((xx - yy) * (xx - yy) + 4.0 * xy * xy).sqrt() / (xx + yy + 0.002)
     }
 
-    /// each texel's weight for a new one: present.frag's upscaler, drawn
-    /// further out along the edge and narrower across it, without the corners.
     fn weights(&self, [away_x, away_y]: &Away, (fx, fy): (f32, f32)) -> Around {
         let shares = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy];
         let [xx, yy, xy]: [f32; 3] = std::array::from_fn(|i| self.0.iter().zip(shares).map(|(slopes, share)| slopes[i] * share).sum());
@@ -530,10 +442,8 @@ mod tests {
         for filter in FILTERS {
             assert!(run(&drawn(32, |_, _| [9, 80, 200, 255]), 32, Wrap::Repeat, filter).is_none());
             assert!(run(&drawn(32, |x, y| [(x * 8) as u8, (y * 8) as u8, 0, 255]), 32, Wrap::ClampToEdge, filter).is_none());
-            // the filter itself keeps every color and alpha exact
             for color in [[0, 0, 0, 0], [255, 255, 255, 255], [9, 80, 200, 255], [255, 1, 128, 1], [17, 99, 3, 0]] {
                 assert!(doubled(&[color; 256], 16, 16, [Wrap::Repeat; 2], true, filter).iter().all(|&texel| texel == color));
-                // with an edge elsewhere, and where only the alpha changes
                 let edge = drawn(16, |x, _| if x < 8 { color } else { [color[0], color[1], color[2], 255 - color[3]] });
                 let out = doubled(&edge, 16, 16, [Wrap::ClampToEdge; 2], true, filter);
                 assert!(out.iter().all(|texel| (0..3).all(|i| texel[i].abs_diff(color[i]) <= 1)), "{filter:?} {color:?}");
@@ -541,7 +451,6 @@ mod tests {
         }
     }
 
-    /// a step stays where it was, no wider, and between its two sides.
     #[test]
     fn an_edge_stays_an_edge() {
         for filter in FILTERS {
@@ -553,8 +462,6 @@ mod tests {
         }
     }
 
-    /// a texture that repeats goes on over its border as it does inside, so
-    /// moved on by some texels it comes out moved on by twice as many.
     #[test]
     fn a_tiling_texture_shows_no_seam() {
         let noise = |x: usize, y: usize| ((x * 7919 + y * 104_729) * 2_654_435_761 >> 12) as u8;
@@ -567,20 +474,15 @@ mod tests {
                     assert_eq!(a, b, "{filter:?} at {x}, {y}");
                 }
             }
-            // clamped, the far side stays out of it
             let sides = drawn(16, |x, _| if x < 8 { [0, 0, 0, 255] } else { [255, 255, 255, 255] });
             let clamped = doubled(&sides, 16, 16, [Wrap::ClampToEdge; 2], true, filter);
             assert!(clamped.chunks(32).all(|row| row[0][0] == 0 && row[31][0] == 255));
             let repeated = doubled(&sides, 16, 16, [Wrap::Repeat; 2], true, filter);
-            // crisp leaves a straight edge with no texel in between
             assert!(filter == TextureUpscale::Crisp || repeated.chunks(32).all(|row| row[0][0] > 0 && row[31][0] < 255));
-            // mirrored, the edge texel comes twice, as clamped
             assert!(doubled(&sides, 16, 16, [Wrap::MirroredRepeat; 2], true, filter) == clamped);
         }
     }
 
-    /// a cut-out red leaf on clear black or clear white keeps its red right
-    /// over its edge, as far as the GPU's filter then reaches.
     #[test]
     fn a_cut_out_has_no_fringe() {
         for clear in [[0, 0, 0, 0], [255, 255, 255, 0]] {
@@ -597,7 +499,6 @@ mod tests {
                     }
                 }
                 assert!(out.iter().any(|texel| texel[3] > 0 && texel[3] < 255));
-                // colors added as they are fade with the alpha, or they would glow
                 if clear[0] == 0 {
                     let added = doubled(&leaf, 32, 32, [Wrap::ClampToEdge; 2], false, filter);
                     assert!(added.iter().all(|&[r, _, _, a]| (r as f32 - 210.0 / 255.0 * a as f32).abs() <= 1.5), "{filter:?}");
@@ -606,7 +507,6 @@ mod tests {
         }
     }
 
-    /// the texture's own sizes follow the one twice as large, as they were.
     #[test]
     fn a_picture_holds_the_textures_own_sizes() {
         let texels: Vec<[u8; 4]> = (0..32 * 16 + 16 * 8).map(|i| [(i * 37) as u8, (i * 11) as u8, i as u8, 255]).collect();
@@ -630,7 +530,6 @@ mod tests {
         assert_eq!((picture.width, picture.height, picture.texels.len() as u64), (128, 128, small.bytes()));
         let sizes: Vec<_> = picture.levels.iter().map(|level| (level.offset, level.width)).collect();
         assert_eq!(sizes, [(0, 128), (128 * 128 * 4, 64), ((128 * 128 + 64 * 64) * 4, 32), ((128 * 128 + 64 * 64 + 32 * 32) * 4, 16)]);
-        // no fringe on a cut-out four times as large either
         let (four, _) = picture.texels[..128 * 128 * 4].as_chunks::<4>();
         assert!(four.iter().filter(|texel| texel[3] > 0).all(|&[r, g, b, _]| r.abs_diff(210) <= 12 && g.abs_diff(40) <= 12 && b.abs_diff(30) <= 12));
         assert_eq!((job(256, 1).times(), job(512, 1).times()), (4, 2));
@@ -641,7 +540,6 @@ mod tests {
 
     #[test]
     fn redrawn_text_holds_every_size_and_other_textures_are_left_to_the_filter() {
-        // rings, as o's, their cover in alpha
         let ring = |x: usize, y: usize| {
             let off = [(7.0, 7.0, 3.5), (23.0, 9.0, 4.5), (14.0, 22.0, 6.0)].map(|(a, b, r): (f32, f32, f32)| ((x as f32 - a).hypot(y as f32 - b) - r).abs());
             let off = off.into_iter().fold(f32::MAX, f32::min);
@@ -652,7 +550,6 @@ mod tests {
         let picture = text.run().unwrap();
         assert_eq!((picture.width, picture.texels.len() as u64), (256, text.bytes()));
         assert_eq!(picture.levels.iter().map(|level| level.width).collect::<Vec<_>>(), [256, 128, 64, 32]);
-        // a soft light is no text: nothing with upscaling off, else the filter's
         let light = drawn(32, |x, y| [0, 0, 0, (255.0 - (x as f32 - 15.5).hypot(y as f32 - 15.5) * 24.0).max(0.0) as u8]);
         assert!(job(light.clone(), TextureUpscale::Off).run().is_none());
         assert_eq!(job(light, TextureUpscale::Crisp).run().map(|picture| picture.width), Some(64));
@@ -666,7 +563,6 @@ mod tests {
         assert!(!worth(TextureFormat::Hilo8, 64, 64));
     }
 
-    /// how long a texture takes, run by hand.
     #[test]
     #[ignore]
     fn time_upscaling() {

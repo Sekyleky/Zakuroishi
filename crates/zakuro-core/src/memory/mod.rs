@@ -1,5 +1,3 @@
-//! virtual memory, the guest page table, and the [Bus] the CPU talks to.
-
 pub mod config;
 pub mod physical;
 
@@ -12,7 +10,6 @@ use zakuro_cpu::Bus;
 pub use physical::{MemoryRegion, PhysicalBlock, PhysicalMemory};
 
 bitflags::bitflags! {
-    /// page permissions as svcQueryMemory reports them.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct Permission: u32 {
         const READ = 1;
@@ -26,7 +23,6 @@ impl Permission {
     pub const RX: Permission = Permission::READ.union(Permission::EXECUTE);
 }
 
-/// MemoryState as the kernel reports it through svcQueryMemory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(u32)]
 pub enum MemoryState {
@@ -44,7 +40,6 @@ pub enum MemoryState {
     Locked = 11,
 }
 
-/// one contiguous virtual mapping.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Mapping {
     pub base: VAddr,
@@ -54,7 +49,6 @@ pub struct Mapping {
     pub state: MemoryState,
 }
 
-/// what svcQueryMemory hands back.
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryInfo {
     pub base: VAddr,
@@ -66,58 +60,27 @@ pub struct MemoryInfo {
 pub struct Memory {
     pub phys: PhysicalMemory,
 
-    /// host pointer for each 4 KiB page, or null when unmapped.
     read_table: Vec<*mut u8>,
     write_table: Vec<*mut u8>,
-    /// the same for the CPU's reads, which recompiled code reads too, but
-    /// null over pages the host GPU drew and guest memory does not have yet,
-    /// so that the CPU reading one asks for it first, see guard_cpu_reads.
     cpu_read_table: Vec<*mut u8>,
-    /// the bytes of those pages the GPU drew, start to end, apart and in
-    /// order. pages are shared, a buffer's first and last with whatever
-    /// the title keeps next to it, which the CPU reads without waiting.
     guards: BTreeMap<VAddr, VAddr>,
-    /// the same for the CPU's writes, which recompiled code makes too, null
-    /// over pages the host GPU drew and guest memory does not have yet, so
-    /// that the drawing reaches memory before a write of the CPU there, see
-    /// guard_cpu_writes.
     cpu_write_table: Vec<*mut u8>,
-    /// the blocks of the tables anything was ever mapped in, all others are
-    /// null. looking through or clearing the whole of a table takes far
-    /// longer, which a point of crate::rewind did.
     mapped: [bool; PAGE_TABLE_ENTRIES / BLOCK],
-    /// the bytes of those, as guards.
     write_guards: BTreeMap<VAddr, VAddr>,
-    /// how the GPU's drawing comes down for such a read or write, while the
-    /// CPU runs.
     gpu_sync: Option<GpuSync>,
 
-    /// mappings keyed by base address, for svcQueryMemory and unmapping.
     mappings: BTreeMap<VAddr, Mapping>,
 
-    /// accesses to unmapped addresses, deduplicated so one bad loop does not
-    /// produce a gigabyte of log.
     faults: BTreeMap<VAddr, u32>,
-    /// accesses to unmapped pages so far, all of them.
     faulted: u64,
 
-    /// while a loop is watched for changing nothing, what each byte the CPU
-    /// wrote held before its first write, see crate::idle.
     write_log: Option<Box<WriteLog>>,
 
-    /// physical pages something keeps a copy of, the textures the GPU
-    /// decoded, by page number, each with the watch it has been watched
-    /// since, unwritten. the CPU writes them the slow way, through any
-    /// address that maps them, and the first write of anything ends the
-    /// watch, see watch_physical.
     watched: zakuro_common::hash::IntMap<u32, u64>,
-    /// the watches so far.
     watches: u64,
     speculation: Option<Speculation>,
 }
 
-// Physical stores are also written directly by devices, so a page fault in the CPU
-// tables alone cannot capture every write.
 struct Speculation {
     allocation: (Vec<bool>, [(u32, u32); 3]),
     tables: Option<[Vec<*mut u8>; 2]>,
@@ -130,49 +93,27 @@ struct Speculation {
     faulted: u64,
 }
 
-/// what the CPU's writes wrote over, byte by byte.
 #[derive(Default)]
 struct WriteLog {
     old: HashMap<VAddr, u8>,
-    /// it wrote more than is kept, too much for a loop that polls.
     overflowed: bool,
-    /// every write kept, however many, so that all can be undone, for a
-    /// turn of a loop run on the side, see crate::spin.
     all: bool,
 }
 
-/// the most bytes a write log keeps.
 const MOST_LOGGED: usize = 1024;
 
-/// what writes back the host GPU's drawing over a range, for a read or a
-/// write of the CPU waiting on it. the system sets it to its GPU while the
-/// CPU runs, when nothing else holds the GPU.
 #[derive(Debug, Clone, Copy)]
 pub struct GpuSync {
     pub gpu: *mut (),
     pub linear_base: u32,
-    /// # Safety
-    ///
-    /// gpu has to point at what the function takes it for, which nothing
-    /// else holds while it runs.
     pub sync: unsafe fn(gpu: *mut (), linear_base: u32, memory: &mut Memory, addr: VAddr, len: u32),
-    /// the same for a write of the CPU, which has what every buffer the
-    /// GPU drew there holds written back, depth or color.
-    ///
-    /// # Safety
-    ///
-    /// as sync.
     pub sync_write: unsafe fn(gpu: *mut (), linear_base: u32, memory: &mut Memory, addr: VAddr, len: u32),
 }
 
-// SAFETY: the pointers in the page tables all point into allocations owned by
-// phys, which lives in the same struct and whose buffers are never
-// reallocated. Nothing hands them out. the GPU sync's is only followed while
-// the system that set it runs the CPU.
+// SAFETY: page table pointers point into allocations phys owns and never reallocates
 unsafe impl Send for Memory {}
 
-/// puts a page in a copy of the memories, in the order a saved state has
-/// them, FCRAM, VRAM, the DSP's and AXI WRAM.
+// save-state format: FCRAM, VRAM, DSP, AXI WRAM, in this order
 pub(crate) fn put_in(memories: &mut [Vec<u8>; 4], page: u32, bytes: &[u8]) {
     let bases = [FCRAM_PADDR, VRAM_PADDR, DSP_RAM_PADDR, AXI_WRAM_PADDR];
     for (memory, base) in memories.iter_mut().zip(bases) {
@@ -183,19 +124,14 @@ pub(crate) fn put_in(memories: &mut [Vec<u8>; 4], page: u32, bytes: &[u8]) {
     }
 }
 
-/// what a saved state keeps of the memory map, the memory's bytes apart, see
-/// Memory::write_map.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MapState {
     mappings: Vec<Mapping>,
-    /// each page mapped, and the physical pages its reads and writes go
-    /// to, NO_PAGE where they go nowhere.
     pages: Vec<(u32, u32, u32)>,
     allocated: Vec<bool>,
     regions: [(u32, u32); 3],
 }
 
-/// a number as postcard writes one.
 fn varint(out: &mut Vec<u8>, mut value: u32) {
     while value >= 0x80 {
         out.push(value as u8 | 0x80);
@@ -204,17 +140,11 @@ fn varint(out: &mut Vec<u8>, mut value: u32) {
     out.push(value as u8);
 }
 
-/// the pages of a block, see Memory::mapped.
 const BLOCK: usize = 512;
 
-/// a page reads or writes nothing.
 const NO_PAGE: u32 = u32::MAX;
 
 impl Memory {
-    /// puts the memory map as a saved state keeps it after out, a MapState
-    /// as postcard writes it. the pages are written by hand, tens of
-    /// thousands of them going through serde one at a time took most of a
-    /// point of crate::rewind.
     pub(crate) fn write_map(&self, out: Vec<u8>) -> postcard::Result<Vec<u8>> {
         let paddr = |pointer: *mut u8| if pointer.is_null() { NO_PAGE } else { self.phys.paddr_of(pointer).unwrap_or(NO_PAGE) };
         let (mut pages, mut count) = (Vec::with_capacity(1 << 18), 0);
@@ -229,19 +159,16 @@ impl Memory {
         let mut out = postcard::to_extend(&mappings, out)?;
         varint(&mut out, count);
         out.extend_from_slice(&pages);
-        // by hand too, a byte each, as postcard writes them
         let (allocated, regions) = self.phys.allocation();
         varint(&mut out, allocated.len() as u32);
         out.extend(allocated.iter().map(|&used| used as u8));
         postcard::to_extend(&regions, out)
     }
 
-    /// the pages of the tables that can be other than null, in order.
     fn mapped_blocks(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
         self.mapped.iter().enumerate().filter(|(_, &mapped)| mapped).map(|(block, _)| block * BLOCK..(block + 1) * BLOCK)
     }
 
-    /// whether load_map can take the map, checked with nothing changed.
     pub(crate) fn check_map(&self, state: &MapState) -> Result<(), String> {
         if state.allocated.len() != self.phys.allocation().0.len() {
             return Err("the console's memory is not the size the state has".into());
@@ -259,8 +186,6 @@ impl Memory {
         Ok(())
     }
 
-    /// the memory map as a saved state had it, with nothing the GPU drew
-    /// held back from the CPU.
     pub fn load_map(&mut self, state: MapState) -> Result<(), String> {
         self.note_map_change();
         if !self.phys.set_allocation(state.allocated, state.regions) {
@@ -318,8 +243,6 @@ impl Memory {
         }
     }
 
-    /// Begin a single non-nested speculative frame. Keep the backing allocations
-    /// stable because CPU page tables and device code hold pointers into them.
     pub fn begin_speculation(&mut self) {
         assert!(self.speculation.is_none());
         self.speculation = Some(Speculation {
@@ -362,17 +285,11 @@ impl Memory {
         if self.speculation.is_none() { return }
         self.phys.end_speculation(false);
         self.speculation = None;
-        // The committed guards are already live. Reopen other pages lazily on
-        // first write instead of rebuilding both CPU tables between predictions.
     }
 
-    /// gives what each page written since the last call held before, by its
-    /// physical address, and notes that down anew, for crate::rewind. the
-    /// memory map is not in it. there is no run-ahead next to it.
     pub(crate) fn next_undo(&mut self) -> HashMap<u32, Box<[u8]>> {
         self.speculation.get_or_insert_with(|| Speculation {
             allocation: Default::default(),
-            // there already, so that a change of the map copies none
             tables: Some(Default::default()),
             guards: BTreeMap::new(),
             write_guards: BTreeMap::new(),
@@ -390,7 +307,6 @@ impl Memory {
         self.phys.next_speculation()
     }
 
-    /// how many bytes next_undo would give.
     pub(crate) fn undo_size(&self) -> usize {
         self.phys.noted().map_or(0, |pages| pages.len() * PAGE_SIZE as usize)
     }
@@ -399,7 +315,6 @@ impl Memory {
         self.phys.noted().into_iter().flatten().for_each(|(&page, bytes)| put(page, bytes));
     }
 
-    /// puts the pages back as they were at the last next_undo, and ends it.
     pub(crate) fn undo(&mut self) {
         self.phys.end_speculation(true);
         self.end_undo();
@@ -407,7 +322,6 @@ impl Memory {
 
     pub(crate) fn end_undo(&mut self) {
         self.phys.end_speculation(false);
-        // pages open again at their first write, as after a commit
         self.speculation = None;
     }
 
@@ -439,11 +353,6 @@ impl Memory {
         }
     }
 
-    /// watches the physical pages under a range for writes from now on,
-    /// the CPU's through every address mapping them, and gives what
-    /// unchanged_physical takes to tell whether one came since. the GPU
-    /// keeps textures it decoded this way, rather than reading them again
-    /// at each command list to see whether they changed.
     pub fn watch_physical(&mut self, paddr: u32, len: u32) -> u64 {
         self.watches += 1;
         let watch = self.watches;
@@ -458,14 +367,10 @@ impl Memory {
         watch
     }
 
-    /// whether nothing wrote the physical pages under a range since
-    /// watch_physical gave watch.
     pub fn unchanged_physical(&self, paddr: u32, len: u32, watch: u64) -> bool {
         physical_pages(paddr, len).all(|page| self.watched.get(&page).is_some_and(|&since| since <= watch))
     }
 
-    /// something wrote the physical pages under a range, which ends their
-    /// watches.
     pub(crate) fn wrote_physical(&mut self, paddr: u32, len: u32) {
         if self.watched.is_empty() {
             return;
@@ -482,7 +387,6 @@ impl Memory {
         }
     }
 
-    /// something wrote the page a virtual address falls in.
     fn wrote_page(&mut self, vaddr: VAddr) {
         if self.watched.is_empty() {
             return;
@@ -493,7 +397,6 @@ impl Memory {
         }
     }
 
-    /// whether the physical page behind a virtual one is watched.
     fn watched_page(&self, index: usize) -> bool {
         let pointer = self.write_table[index];
         !self.watched.is_empty()
@@ -501,8 +404,6 @@ impl Memory {
             && self.phys.paddr_of(pointer).is_some_and(|paddr| self.watched.contains_key(&(paddr >> PAGE_BITS)))
     }
 
-    /// starts noting what the CPU's writes write over, forgetting what was
-    /// noted before.
     pub(crate) fn log_writes(&mut self) {
         self.write_log = Some(Box::default());
     }
@@ -511,20 +412,14 @@ impl Memory {
         self.write_log = None;
     }
 
-    /// starts noting what every write of the CPU writes over, however many,
-    /// forgetting what was noted before, see undo_writes.
     pub(crate) fn log_all_writes(&mut self) {
         self.write_log = Some(Box::new(WriteLog { all: true, ..WriteLog::default() }));
     }
 
-    /// whether the CPU's writes are being noted, for a watched loop or a
-    /// turn of one run on the side.
     pub(crate) fn logging_writes(&self) -> bool {
         self.write_log.is_some()
     }
 
-    /// puts back what the CPU's writes since log_all_writes wrote over, the
-    /// way the emulator writes, and goes on noting from there.
     pub(crate) fn undo_writes(&mut self) {
         let Some(log) = self.write_log.take() else { return };
         for (&addr, &old) in &log.old {
@@ -533,30 +428,23 @@ impl Memory {
         self.log_all_writes();
     }
 
-    /// the bytes the CPU wrote since the log started, with what each held
-    /// before.
     pub(crate) fn logged_old(&self) -> Vec<(VAddr, u8)> {
         self.write_log.as_ref().map_or_else(Vec::new, |log| log.old.iter().map(|(&addr, &old)| (addr, old)).collect())
     }
 
-    /// whether the CPU wrote anything since the log started.
     #[inline]
     pub(crate) fn logged_any(&self) -> bool {
         self.write_log.as_ref().is_some_and(|log| !log.old.is_empty())
     }
 
-    /// what the CPU wrote over at addr since the log started, if it did.
     pub(crate) fn logged_old_at(&self, addr: VAddr) -> Option<u8> {
         self.write_log.as_ref().and_then(|log| log.old.get(&addr).copied())
     }
 
-    /// accesses to unmapped pages so far.
     pub(crate) fn faulted(&self) -> u64 {
         self.faulted
     }
 
-    /// whether every byte the CPU wrote since log_writes holds again what it
-    /// held before, but those in skip.
     pub(crate) fn writes_undone(&mut self, skip: std::ops::Range<VAddr>) -> bool {
         let Some(log) = self.write_log.take() else { return false };
         let undone = !log.overflowed
@@ -571,7 +459,6 @@ impl Memory {
         undone
     }
 
-    /// notes what a write of the CPU is about to write over.
     #[cold]
     fn note_write(&mut self, addr: VAddr, len: usize) {
         let mut old = [0u8; 4];
@@ -586,7 +473,6 @@ impl Memory {
         }
     }
 
-    /// maps size bytes of physical memory at vaddr.
     pub fn map(
         &mut self,
         vaddr: VAddr,
@@ -596,8 +482,6 @@ impl Memory {
         state: MemoryState,
     ) {
         self.note_map_change();
-        // services hand out blocks sized to their contents rather than to a
-        // page, so round up rather than refusing.
         let vaddr = vaddr & !PAGE_MASK;
         let size = (size + PAGE_MASK) & !PAGE_MASK;
 
@@ -637,8 +521,6 @@ impl Memory {
         );
     }
 
-    /// maps the physical pages behind source at destination as well, so
-    /// both addresses name the same memory.
     pub fn mirror(&mut self, destination: VAddr, source: VAddr, size: u32) -> bool {
         let size = (size + PAGE_MASK) & !PAGE_MASK;
         let mut done = 0;
@@ -671,8 +553,6 @@ impl Memory {
             self.cpu_read_table[index] = std::ptr::null_mut();
             self.cpu_write_table[index] = std::ptr::null_mut();
         }
-        // a mapping the range covers only part of keeps the rest, at the
-        // pages behind it, so freeing them later frees the right ones
         let end = vaddr as u64 + size as u64;
         let touched: Vec<Mapping> = self
             .mappings
@@ -704,8 +584,6 @@ impl Memory {
             .filter(|m| vaddr < m.base.wrapping_add(m.size))
     }
 
-    /// svcQueryMemory, describes the mapping containing vaddr, or the free
-    /// gap it sits in.
     pub fn query(&self, vaddr: VAddr) -> MemoryInfo {
         if let Some(m) = self.mapping_at(vaddr) {
             return MemoryInfo {
@@ -716,8 +594,6 @@ impl Memory {
             };
         }
 
-        // report the free gap between the surrounding mappings, which is what
-        // allocators walking the address space expect.
         let start = self
             .mappings
             .range(..=vaddr)
@@ -743,7 +619,6 @@ impl Memory {
         self.mappings.values()
     }
 
-    /// writes a word to any mapped page, whatever its permissions say.
     pub fn write32_privileged(&mut self, vaddr: VAddr, value: u32) -> bool {
         for address in [vaddr, vaddr.wrapping_add(3)] {
             let pointer = self.read_table[(address >> PAGE_BITS) as usize];
@@ -754,8 +629,6 @@ impl Memory {
         }
         let offset = (vaddr & PAGE_MASK) as usize;
         if offset > PAGE_SIZE as usize - 4 {
-            // straddles a page, fall back to the byte path, which resolves
-            // each page separately.
             let bytes = value.to_le_bytes();
             for (i, byte) in bytes.iter().enumerate() {
                 let address = vaddr.wrapping_add(i as u32);
@@ -763,7 +636,6 @@ impl Memory {
                 if ptr.is_null() {
                     return false;
                 }
-                // SAFETY: a non-null entry points at a live PAGE_SIZE slice.
                 unsafe { *ptr.add((address & PAGE_MASK) as usize) = *byte };
             }
             return true;
@@ -773,19 +645,16 @@ impl Memory {
         if ptr.is_null() {
             return false;
         }
-        // SAFETY: as above, and the offset is within the page.
         unsafe {
             std::ptr::copy_nonoverlapping(value.to_le_bytes().as_ptr(), ptr.add(offset), 4);
         }
         true
     }
 
-    /// true when instructions may be fetched from vaddr.
     pub fn is_executable(&self, vaddr: VAddr) -> bool {
         !self.read_table[(vaddr >> PAGE_BITS) as usize].is_null()
     }
 
-    /// true when every page in the range is mapped and readable.
     pub fn is_readable(&self, vaddr: VAddr, size: u32) -> bool {
         (0..size.div_ceil(PAGE_SIZE)).all(|page| {
             let index = ((vaddr.wrapping_add(page * PAGE_SIZE)) >> PAGE_BITS) as usize;
@@ -793,7 +662,6 @@ impl Memory {
         })
     }
 
-    /// true when every page in the range is mapped and writable.
     pub fn is_writable(&self, vaddr: VAddr, size: u32) -> bool {
         (0..size.div_ceil(PAGE_SIZE)).all(|page| {
             let index = ((vaddr.wrapping_add(page * PAGE_SIZE)) >> PAGE_BITS) as usize;
@@ -801,10 +669,6 @@ impl Memory {
         })
     }
 
-    // -- bulk access --------------------------------------------------------
-
-    /// copies a block of guest memory out, page by page so it can straddle
-    /// mappings. Bytes from unmapped pages read as zero.
     pub fn read_bytes(&mut self, vaddr: VAddr, out: &mut [u8]) {
         let mut done = 0usize;
         while done < out.len() {
@@ -841,8 +705,6 @@ impl Memory {
         }
     }
 
-    /// writes straight to physical memory, bypassing the page table and its
-    /// permissions.
     pub fn write_physical(&mut self, paddr: u32, data: &[u8]) -> bool {
         self.wrote_physical(paddr, data.len() as u32);
         match self.phys.host_slice_mut(paddr, data.len() as u32) {
@@ -860,7 +722,6 @@ impl Memory {
         }
     }
 
-    /// reads straight from physical memory, zeroes where nothing backs it.
     pub fn read_physical(&mut self, paddr: u32, out: &mut [u8]) -> bool {
         match self.phys.host_slice(paddr, out.len() as u32) {
             Some(slice) => {
@@ -874,7 +735,6 @@ impl Memory {
         }
     }
 
-    /// zeroes a physical range, for BSS and freshly allocated pages.
     pub fn zero_physical(&mut self, paddr: u32, size: u32) -> bool {
         self.wrote_physical(paddr, size);
         match self.phys.host_slice_mut(paddr, size) {
@@ -889,8 +749,6 @@ impl Memory {
         }
     }
 
-    /// reads a NUL-terminated ASCII string, capped so a corrupt pointer cannot
-    /// make us read forever.
     pub fn read_cstring(&mut self, vaddr: VAddr, max: usize) -> String {
         let mut bytes = Vec::new();
         for i in 0..max {
@@ -909,8 +767,6 @@ impl Memory {
         if ptr.is_null() {
             return None;
         }
-        // SAFETY: a non-null entry was installed by map from a live slice of
-        // phys that is exactly PAGE_SIZE long.
         Some(unsafe { std::slice::from_raw_parts(ptr, PAGE_SIZE as usize) })
     }
 
@@ -920,61 +776,35 @@ impl Memory {
         if ptr.is_null() {
             return None;
         }
-        // SAFETY: as above, and &mut self means no other borrow is live.
         Some(unsafe { std::slice::from_raw_parts_mut(ptr, PAGE_SIZE as usize) })
     }
 
-    /// the read and write page tables, a host pointer per 4 KiB page or
-    /// null, for code that reads memory without going through the bus.
-    /// the CPU's tables, for recompiled code.
     pub fn page_tables(&self) -> (*const *mut u8, *const *mut u8) {
         (self.cpu_read_table.as_ptr(), self.cpu_write_table.as_ptr())
     }
 
-    /// the host GPU drew over a range, which guest memory gets only when
-    /// asked, so the CPU's reads there ask first. games read what the GPU
-    /// drew, Ocarina of Time 3D the depth where the sun is, to tell whether
-    /// to draw its lens flare. the rest of a page the range shares is read
-    /// the slow way while it is guarded, without asking.
     pub fn guard_cpu_reads(&mut self, vaddr: VAddr, len: u32) {
         add_guard(&mut self.guards, &mut self.cpu_read_table, vaddr, len);
     }
 
-    /// the host GPU drew over a range, which guest memory gets only when
-    /// asked, so the CPU's writes there have it written back first. on the
-    /// console the drawing reached memory at once, and a title can put
-    /// something else where a buffer it is done with was, Tomodachi Life its
-    /// objects, which the drawing written back later would have broken.
     pub fn guard_cpu_writes(&mut self, vaddr: VAddr, len: u32) {
         add_guard(&mut self.write_guards, &mut self.cpu_write_table, vaddr, len);
     }
 
-    /// how the CPU's reads of what the GPU drew come down from now on.
-    ///
-    /// # Safety
-    ///
-    /// sync.gpu has to stay what sync.sync and sync.sync_write take it for,
-    /// and nothing else may hold it, until clear_gpu_sync, as reads and
-    /// writes of the CPU follow it.
     pub unsafe fn set_gpu_sync(&mut self, sync: GpuSync) {
         self.gpu_sync = Some(sync);
     }
 
-    /// the CPU stopped running, its reads and writes where the GPU drew see
-    /// memory as it is.
     pub fn clear_gpu_sync(&mut self) {
         self.gpu_sync = None;
     }
 
-    /// the page a read of the CPU of len bytes falls in, after what the GPU
-    /// drew there came down.
     #[inline(always)]
     fn cpu_page_read(&mut self, addr: VAddr, len: u32) -> Option<&[u8]> {
         let ptr = self.cpu_read_table[(addr >> PAGE_BITS) as usize];
         if ptr.is_null() {
             return self.cpu_page_read_guarded(addr, len);
         }
-        // SAFETY: as page_read, the CPU's table holds the same pointers
         Some(unsafe { std::slice::from_raw_parts(ptr, PAGE_SIZE as usize) })
     }
 
@@ -984,15 +814,9 @@ impl Memory {
         self.page_read(addr)
     }
 
-    /// has the GPU write back what it drew where a read of the CPU falls,
-    /// the whole of each range it guarded there, and lets the CPU read the
-    /// pages nothing guarded is left on. without a sync, outside the CPU,
-    /// they stay guarded.
     fn unguard(&mut self, addr: VAddr, len: u32) {
         let Some(sync) = self.gpu_sync else { return };
         for (from, to) in take_guards(&mut self.guards, addr, len) {
-            // SAFETY: the system set it while it runs the CPU, which is the
-            // only thing reading through this
             unsafe { (sync.sync)(sync.gpu, sync.linear_base, self, from, to - from) };
             for index in (from >> PAGE_BITS) as usize..=((to - 1) >> PAGE_BITS) as usize {
                 if !guarded_page(&self.guards, index) {
@@ -1002,15 +826,12 @@ impl Memory {
         }
     }
 
-    /// the page a write of the CPU of len bytes falls in, after what the
-    /// GPU drew there came down.
     #[inline(always)]
     fn cpu_page_write(&mut self, addr: VAddr, len: u32) -> Option<&mut [u8]> {
         let ptr = self.cpu_write_table[(addr >> PAGE_BITS) as usize];
         if ptr.is_null() {
             return self.cpu_page_write_guarded(addr, len);
         }
-        // SAFETY: as page_write, the CPU's table holds the same pointers
         Some(unsafe { std::slice::from_raw_parts_mut(ptr, PAGE_SIZE as usize) })
     }
 
@@ -1035,12 +856,9 @@ impl Memory {
         }
     }
 
-    /// has the GPU write back what it drew where a write of the CPU falls,
-    /// as unguard does for reads, before the write lands over it.
     fn unguard_writes(&mut self, addr: VAddr, len: u32) {
         let Some(sync) = self.gpu_sync else { return };
         for (from, to) in take_guards(&mut self.write_guards, addr, len) {
-            // SAFETY: as in unguard
             unsafe { (sync.sync_write)(sync.gpu, sync.linear_base, self, from, to - from) };
             for index in (from >> PAGE_BITS) as usize..=((to - 1) >> PAGE_BITS) as usize {
                 if self.speculation.is_none() && !guarded_page(&self.write_guards, index) && !self.watched_page(index) {
@@ -1050,21 +868,16 @@ impl Memory {
         }
     }
 
-    /// the word at addr when a read of the CPU there would do nothing but
-    /// read it, the word on one page and nothing guarding that.
     pub fn plain_read32(&self, addr: VAddr) -> Option<u32> {
         let offset = (addr & PAGE_MASK) as usize;
         let ptr = self.cpu_read_table[(addr >> PAGE_BITS) as usize];
         if offset > PAGE_SIZE as usize - 4 || ptr.is_null() {
             return None;
         }
-        // SAFETY: as cpu_page_read, a non-null entry is a whole page
         let page = unsafe { std::slice::from_raw_parts(ptr, PAGE_SIZE as usize) };
         Some(u32::from_le_bytes([page[offset], page[offset + 1], page[offset + 2], page[offset + 3]]))
     }
 
-    /// a word of guest memory as anything but the CPU reads it, what the GPU
-    /// drew there or not.
     pub fn peek32(&mut self, addr: VAddr) -> u32 {
         let mut buf = [0u8; 4];
         self.read_bytes(addr, &mut buf);
@@ -1081,20 +894,11 @@ impl Memory {
         }
     }
 
-    /// unmapped pages touched so far, for the diagnostics overlay.
     pub fn fault_summary(&self) -> Vec<(VAddr, u32)> {
         self.faults.iter().map(|(&a, &c)| (a, c)).collect()
     }
 }
 
-// ---------------------------------------------------------------------------
-// The CPU-facing bus
-// ---------------------------------------------------------------------------
-
-/// adds a range to those guarded, one range of the ones it overlaps, and
-/// takes the pages it covers out of the table the CPU goes through. buffers
-/// packed end to end stay apart, an access to one does not have the other
-/// written back.
 fn add_guard(guards: &mut BTreeMap<VAddr, VAddr>, table: &mut [*mut u8], vaddr: VAddr, len: u32) {
     let (mut start, mut end) = (vaddr, vaddr.saturating_add(len));
     if start >= end {
@@ -1111,12 +915,10 @@ fn add_guard(guards: &mut BTreeMap<VAddr, VAddr>, table: &mut [*mut u8], vaddr: 
     table[pages].fill(std::ptr::null_mut());
 }
 
-/// the numbers of the physical pages a range covers.
 fn physical_pages(paddr: u32, len: u32) -> std::ops::RangeInclusive<u32> {
     (paddr >> PAGE_BITS)..=(paddr.saturating_add(len.max(1) - 1) >> PAGE_BITS)
 }
 
-/// the virtual addresses of a physical page, one for each mapping of it.
 fn aliases(mappings: &BTreeMap<VAddr, Mapping>, page: u32) -> impl Iterator<Item = VAddr> + '_ {
     let paddr = page << PAGE_BITS;
     mappings
@@ -1125,17 +927,12 @@ fn aliases(mappings: &BTreeMap<VAddr, Mapping>, page: u32) -> impl Iterator<Item
         .map(move |mapping| mapping.base + (paddr - mapping.paddr))
 }
 
-/// whether any of a page is still guarded.
 fn guarded_page(guards: &BTreeMap<VAddr, VAddr>, index: usize) -> bool {
     let start = (index as u32) << PAGE_BITS;
     let end = start.wrapping_add(PAGE_SIZE);
-    // the ranges are apart, only the last one starting before the page's
-    // end can reach into it
     guards.range(..end).next_back().is_some_and(|(_, &to)| to > start)
 }
 
-/// the guarded ranges an access of len bytes at addr falls in, no longer
-/// guarded.
 fn take_guards(guards: &mut BTreeMap<VAddr, VAddr>, addr: VAddr, len: u32) -> Vec<(VAddr, VAddr)> {
     let end = addr.saturating_add(len.max(1));
     let hit: Vec<(VAddr, VAddr)> =
@@ -1170,7 +967,6 @@ impl Bus for Memory {
                 }
             }
         } else {
-            // straddles a page boundary.
             self.unguard(addr, 2);
             let mut buf = [0u8; 2];
             self.read_bytes(addr, &mut buf);
@@ -1252,8 +1048,6 @@ impl Bus for Memory {
 mod tests {
     use super::*;
 
-    /// the tables are only looked through where something was mapped, which
-    /// has to be all of them that a whole look finds.
     #[test]
     fn every_mapped_page_is_in_the_map_and_noted() {
         let mut memory = Memory::new(false, 64 << 20);
@@ -1295,7 +1089,6 @@ mod tests {
         assert_eq!(memory.read8(0x20000), 9);
     }
 
-    /// a GPU that writes back 0xAB over what it is asked for, counting.
     struct Drawn {
         asked: u32,
     }
@@ -1306,9 +1099,6 @@ mod tests {
         memory.write_bytes(addr, &vec![0xAB; len as usize]);
     }
 
-    /// a read of the CPU where the GPU drew has it written back first, once
-    /// for the whole of what was guarded, while the emulator's own reads,
-    /// and the CPU's with no GPU to ask, see memory as it is.
     #[test]
     fn the_cpu_reads_what_the_gpu_drew() {
         let mut memory = Memory::new(false, 0x0400_0000);
@@ -1319,7 +1109,6 @@ mod tests {
 
         let mut drawn = Drawn { asked: 0 };
         let gpu = &mut drawn as *mut Drawn as *mut ();
-        // SAFETY: drawn outlives the reads below, which are all that use it
         unsafe { memory.set_gpu_sync(GpuSync { gpu, linear_base: 0, sync: write_back, sync_write: write_back }) };
         let mut bytes = [0u8; 4];
         memory.read_bytes(0x1F00_1000, &mut bytes);
@@ -1330,38 +1119,29 @@ mod tests {
         assert_eq!(memory.read32(0x1F00_2004), 0xABAB_ABAB);
         assert_eq!(memory.read8(0x1F00_1000), 0xAB);
         assert_eq!(drawn.asked, 1);
-        // until the GPU draws there again
         memory.guard_cpu_reads(0x1F00_1000, 4);
         assert_eq!(memory.read16(0x1F00_1002), 0xABAB);
         assert_eq!(drawn.asked, 2);
-        // a page the GPU drew only part of, the title keeping its own next
-        // to it, which the CPU reads without waiting
         memory.write32(0x1F00_2000, 0x1234_5678);
         memory.guard_cpu_reads(0x1F00_2800, 0x100);
         assert_eq!(memory.read32(0x1F00_2000), 0x1234_5678);
         assert_eq!(drawn.asked, 2);
         assert_eq!(memory.read32(0x1F00_28FC), 0xABAB_ABAB);
         assert_eq!(drawn.asked, 3);
-        // a read starting before a range and ending in it asks too
         memory.guard_cpu_reads(0x1F00_2808, 0x10);
         assert_eq!(memory.read32(0x1F00_2806), 0xABAB_ABAB);
         assert_eq!(drawn.asked, 4);
-        // buffers end to end stay apart
         memory.guard_cpu_reads(0x1F00_1000, 0x800);
         memory.guard_cpu_reads(0x1F00_1800, 0x800);
         memory.read32(0x1F00_1C00);
         assert_eq!(drawn.asked, 5);
         assert_eq!(memory.guards.len(), 1);
-        // and mapping a page again keeps what is guarded on it
         memory.map(0x1F00_1000, block.addr + 0x1000, 0x1000, Permission::RW, MemoryState::Private);
         memory.read32(0x1F00_1000);
         assert_eq!(drawn.asked, 6);
         memory.clear_gpu_sync();
     }
 
-    /// a write of the CPU where the GPU drew has the drawing written back
-    /// first, once for the whole of what was guarded, so the write lands
-    /// over it, while reads, and writes elsewhere, go on as they are.
     #[test]
     fn the_cpu_writes_over_what_the_gpu_drew() {
         let mut memory = Memory::new(false, 0x0400_0000);
@@ -1371,7 +1151,6 @@ mod tests {
 
         let mut drawn = Drawn { asked: 0 };
         let gpu = &mut drawn as *mut Drawn as *mut ();
-        // SAFETY: drawn outlives the writes below, which are all that use it
         unsafe { memory.set_gpu_sync(GpuSync { gpu, linear_base: 0, sync: write_back, sync_write: write_back }) };
         assert_eq!(memory.read32(0x1F00_1000), 0);
         memory.write32(0x1F00_0FFC, 1);
@@ -1383,12 +1162,10 @@ mod tests {
         memory.write16(0x1F00_2FFE, 0x3456);
         assert_eq!(drawn.asked, 1);
         assert_eq!(memory.read32(0x1F00_2FFC), 0x3456_ABAB);
-        // a write from the page before reaching into a range asks too
         memory.guard_cpu_writes(0x1F00_1000, 0x10);
         memory.write32(0x1F00_0FFE, 0x7788_9900);
         assert_eq!(drawn.asked, 2);
         assert_eq!(memory.read32(0x1F00_1000), 0xABAB_7788);
-        // and a page mapped again keeps it
         memory.guard_cpu_writes(0x1F00_2000, 4);
         memory.map(0x1F00_2000, block.addr + 0x2000, 0x1000, Permission::RW, MemoryState::Private);
         memory.write8(0x1F00_2000, 0);
@@ -1397,10 +1174,6 @@ mod tests {
         memory.clear_gpu_sync();
     }
 
-    /// a watched range stays unchanged until something writes it: the CPU
-    /// through any address mapping it, a mapping made after the watch
-    /// among them, a service, or a write to physical memory. writes beside
-    /// it leave it alone, and the CPU writes the pages fast again after.
     #[test]
     fn a_watch_ends_at_any_write_over_it() {
         let mut memory = Memory::new(false, 0x0400_0000);
@@ -1421,7 +1194,6 @@ mod tests {
         ];
         for (what, write) in writes {
             let watch = memory.watch_physical(texture.0, texture.1);
-            // beside it
             memory.write32(0x1400_0000, 1);
             memory.write32(0x1400_2000, 1);
             assert!(memory.unchanged_physical(texture.0, texture.1, watch), "{what}: a write beside it");

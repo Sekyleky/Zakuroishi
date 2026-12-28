@@ -1,8 +1,5 @@
-//! vertex input and geometry: attribute loading, vertex shading, clipping.
-
 use super::*;
 
-/// values' little-endian bytes in one go.
 pub(crate) fn le_bytes<const N: usize, T: Copy>(values: &[T], bytes: impl Fn(T) -> [u8; N]) -> Vec<u8> {
     let mut out = Vec::with_capacity(values.len() * N);
     for &value in values {
@@ -11,20 +8,16 @@ pub(crate) fn le_bytes<const N: usize, T: Copy>(values: &[T], bytes: impl Fn(T) 
     out
 }
 
-/// reads a float24-encoded viewport register.
 pub(crate) fn read_float24(registers: &[u32], index: usize) -> f32 {
     crate::shader::isa::decode_float24(registers[index])
 }
 
-/// decodes a GPUREG_*_LOC register into a physical address.
 pub(super) fn loc_register(registers: &[u32], index: usize) -> u32 {
     (registers[index] & 0x0FFF_FFFF) << 3
 }
 
 struct AttributeLoader {
     offset: u32,
-    /// for each of the loader's up to twelve components, the attribute
-    /// (0-11) it holds, or 12-15 for four to sixteen bytes of padding.
     components: u64,
     stride: u32,
     component_count: u32,
@@ -35,20 +28,15 @@ fn read_loaders(registers: &[u32]) -> [AttributeLoader; REG_ATTRIBUTE_LOADER_COU
         let base = REG_ATTRIBUTE_LOADER + i * REG_ATTRIBUTE_LOADER_STRIDE;
         let word1 = registers[base + 1];
         let word2 = registers[base + 2];
-        // the third word holds components 8-11 in its low half, the bytes
-        // per vertex in bits [23:16] and the component count in [31:28].
         AttributeLoader {
             offset: registers[base] & 0x0FFF_FFFF,
             components: word1 as u64 | (((word2 & 0xFFFF) as u64) << 32),
-            // bits 16-23, not 24-31. wasted hours on this shit
             stride: (word2 >> 16) & 0xFF,
             component_count: (word2 >> 28) & 0xF,
         }
     })
 }
 
-/// (type, component_count) for attribute slot, from the combined 64-bit
-/// format register.
 fn attribute_format(registers: &[u32], slot: u32) -> (u32, u32) {
     let combined =
         registers[REG_ATTRIBUTE_FORMAT_LOW] as u64 | ((registers[REG_ATTRIBUTE_FORMAT_HIGH] as u64) << 32);
@@ -56,8 +44,6 @@ fn attribute_format(registers: &[u32], slot: u32) -> (u32, u32) {
     (nibble & 0x3, (nibble >> 2) + 1)
 }
 
-/// byte size of one component of the given attribute type (0=byte, 1=ubyte,
-/// 2=short, 3=float).
 fn component_size(ty: u32) -> u32 {
     match ty {
         0 | 1 => 1,
@@ -66,7 +52,6 @@ fn component_size(ty: u32) -> u32 {
     }
 }
 
-/// one component of an attribute, from its bytes.
 fn component(bytes: &[u8], ty: u32) -> f32 {
     match ty {
         0 => bytes[0] as i8 as f32,
@@ -76,7 +61,6 @@ fn component(bytes: &[u8], ty: u32) -> f32 {
     }
 }
 
-/// where an attribute sits in a loader's vertex.
 #[derive(Clone, Copy, Default)]
 struct Field {
     id: usize,
@@ -85,8 +69,6 @@ struct Field {
     count: u32,
 }
 
-/// up to twelve, in place rather than on the heap: a draw has at most twelve
-/// arrays of at most twelve attributes, and lays them out anew every time
 #[derive(Clone, Copy, Default)]
 pub(super) struct Twelve<T> {
     items: [T; 12],
@@ -115,29 +97,21 @@ impl<T> Twelve<T> {
     }
 }
 
-/// one attribute array, as a vertex of it is laid out.
 #[derive(Clone, Copy, Default)]
 pub(super) struct LoaderLayout {
     pub(super) offset: u32,
     pub(super) stride: u32,
-    /// the bytes of a vertex the fields take.
     pub(super) size: u32,
     fields: Twelve<Field>,
 }
 
-/// how the attribute arrays lay out a vertex, worked out once for a draw
-/// rather than for every vertex.
 #[derive(Default)]
 pub(super) struct VertexLayout {
     pub(super) loaders: Twelve<LoaderLayout>,
 }
 
-/// the registers a vertex layout is read from, the attribute formats and
-/// the twelve arrays.
 pub(super) const LAYOUT_REGISTERS: std::ops::Range<usize> = REG_ATTRIBUTE_FORMAT_LOW..REG_ATTRIBUTE_LOADER + REG_ATTRIBUTE_LOADER_COUNT * REG_ATTRIBUTE_LOADER_STRIDE;
 
-/// the last draw's vertex layout and the registers it was read from, which
-/// the next draws mostly keep.
 pub(super) struct LayoutCache {
     pub(super) registers: [u32; LAYOUT_REGISTERS.end - LAYOUT_REGISTERS.start],
     pub(super) layout: VertexLayout,
@@ -157,7 +131,6 @@ impl VertexLayout {
         layout
     }
 
-    /// the layout the registers give, in place of the one held.
     pub(super) fn fill(&mut self, registers: &[u32]) {
         let loaders = &mut self.loaders;
         loaders.len = 0;
@@ -168,13 +141,11 @@ impl VertexLayout {
             for slot in 0..loader.component_count.min(12) {
                 let id = ((loader.components >> (slot * 4)) & 0xF) as usize;
                 if id >= 12 {
-                    // padding, aligned to a word, then 4, 8, 12 or 16 bytes.
                     offset = offset.next_multiple_of(4) + (id as u32 - 11) * 4;
                     continue;
                 }
                 let (ty, count) = attribute_format(registers, id as u32);
                 let size = component_size(ty);
-                // each attribute starts aligned to its component size.
                 offset = offset.next_multiple_of(size);
                 fields.push(Field { id, offset, ty, count });
                 offset += size * count;
@@ -186,27 +157,19 @@ impl VertexLayout {
     }
 }
 
-/// fetches one vertex's attributes and lays them out as shader input
 pub(super) fn fetch_vertex<M: GpuMemory>(
     registers: &[u32],
     memory: &mut M,
-    // physical address of the attribute arrays.
     base: u32,
     layout: &VertexLayout,
     fixed: &[Vec4; 16],
     vertex_index: u32,
 ) -> [Vec4; shader::INPUT_REGISTERS] {
-    // components an array does not provide read as (0, 0, 0, 1), a
-    // two-component texture coordinate arrives as (u, v, 0, 1).
     let mut attributes = [[0.0, 0.0, 0.0, 1.0]; 12];
     let mut loaded = [false; 12];
 
-    // twelve fields of sixteen bytes, and their alignment, fit
     let mut bytes = [0u8; 256];
     for loader in &layout.loaders {
-        // base is physical, and a loader's offset can carry it from one
-        // region into another, titles point the base at the start of VRAM and
-        // reach vertex data in FCRAM through the offset.
         let vertex = memory.translate(base + loader.offset + vertex_index * loader.stride);
         let size = loader.size as usize;
         match memory.slice(vertex, size) {
@@ -225,8 +188,6 @@ pub(super) fn fetch_vertex<M: GpuMemory>(
         }
     }
 
-    // attributes flagged as fixed take the value the command list set,
-    // unless an array feeds them after all.
     let fixed_mask = (registers[REG_ATTRIBUTE_FORMAT_HIGH] >> 16) & 0xFFF;
     for (id, attribute) in attributes.iter_mut().enumerate() {
         if !loaded[id] && fixed_mask & (1 << id) != 0 {
@@ -238,8 +199,6 @@ pub(super) fn fetch_vertex<M: GpuMemory>(
     map_inputs(registers, REG_VS_BLOCK, &attributes[..count.min(12)])
 }
 
-/// places attributes in a shader unit's input registers (v0-v15), as the
-/// unit's attribute permutation (in the block at block) assigns them.
 pub(super) fn map_inputs(registers: &[u32], block: usize, attributes: &[Vec4]) -> [Vec4; shader::INPUT_REGISTERS] {
     let map = registers[block + SHADER_INPUT_MAP_LOW] as u64
         | ((registers[block + SHADER_INPUT_MAP_HIGH] as u64) << 32);
@@ -251,23 +210,16 @@ pub(super) fn map_inputs(registers: &[u32], block: usize, attributes: &[Vec4]) -
     input
 }
 
-/// one vertex after shading, clip-space position plus varyings.
 #[derive(Clone, Copy)]
 pub(super) struct Vertex {
     pub(super) clip: Vec4,
     pub(super) color: Vec4,
-    /// texture coordinate sets 0-2, each (u, v).
     pub(super) texcoords: [[f32; 2]; 3],
-    /// the surface's orientation and the vector to the viewer, which
-    /// fragment lighting works from, and coordinate set 0's w last, which a
-    /// projected texture divides u and v by.
     pub(super) quaternion: Vec4,
     pub(super) view: Vec4,
 }
 
 impl Vertex {
-    /// the vertex a fraction t of the way from self to other, which is
-    /// how clipping makes new vertices where an edge crosses a plane.
     fn lerp(&self, other: &Vertex, t: f32) -> Vertex {
         let mix = |a: f32, b: f32| a + (b - a) * t;
         Vertex {
@@ -282,14 +234,10 @@ impl Vertex {
     }
 }
 
-/// where each varying the rasterizer needs lives in the shader's output
-/// registers, as GPUREG_SH_OUTMAP_O* describes it.
 #[derive(Debug, Clone, Copy)]
 struct OutputMap {
-    /// (register, component) for each of x, y, z, w.
     position: [(usize, usize); 4],
     color: [Option<(usize, usize)>; 4],
-    /// (u, v) of texture coordinate sets 0, 1 and 2.
     texcoords: [[Option<(usize, usize)>; 2]; 3],
     quaternion: [Option<(usize, usize)>; 4],
     view: [Option<(usize, usize)>; 3],
@@ -298,8 +246,6 @@ struct OutputMap {
 
 impl Default for OutputMap {
     fn default() -> Self {
-        // the layout picasso/nihstro assign when a shader does not say
-        // otherwise, used only when the registers describe nothing at all.
         OutputMap {
             position: [(0, 0), (0, 1), (0, 2), (0, 3)],
             color: [
@@ -335,7 +281,6 @@ fn read_output_map(registers: &[u32]) -> OutputMap {
     for register in 0..total {
         let word = registers[REG_SHADER_OUTPUT_MAP + register];
         for component in 0..4 {
-            // each byte names the semantic that output component carries.
             let semantic = ((word >> (component * 8)) & 0x1F) as usize;
             let slot = (register, component);
             match semantic {
@@ -361,14 +306,7 @@ fn read_output_map(registers: &[u32]) -> OutputMap {
     map
 }
 
-/// runs the vertex shader over one vertex's inputs and returns the
-/// attributes it outputs, packed as the rest of the pipeline sees them.
-/// a stage's output attributes are the output registers its mask enables, in
-/// order, attribute 2 is the third enabled register, which is not necessarily
-/// o2.
 fn pack_outputs(outputs: &[Vec4; shader::OUTPUT_REGISTERS], mask: u32) -> [Vec4; 16] {
-    // a mask of zero is a stage nobody configured, take the registers as
-    // they are rather than dropping everything.
     if mask & 0xFFFF == 0 {
         return *outputs;
     }
@@ -380,12 +318,8 @@ fn pack_outputs(outputs: &[Vec4; shader::OUTPUT_REGISTERS], mask: u32) -> [Vec4;
     packed
 }
 
-/// picks the rasterizer's varyings out of a vertex's output attributes.
 fn to_vertex(map: &OutputMap, attributes: &[Vec4; 16]) -> Vertex {
     let get = |slot: (usize, usize)| attributes[slot.0][slot.1];
-    // a shader that writes no color means "use white", not "use whatever
-    // happened to be in that register", an untextured draw should come out
-    // lit rather than black, and a textured one unmodulated.
     let color_or = |slot: Option<(usize, usize)>| slot.map_or(1.0, get);
 
     Vertex {
@@ -410,10 +344,6 @@ fn to_vertex(map: &OutputMap, attributes: &[Vec4; 16]) -> Vertex {
     }
 }
 
-/// takes shader inputs through the vertex shader, over threads when there
-/// are enough of them, and the geometry shader when one is enabled,
-/// producing the vertices the rasterizer assembles. order says which input
-/// each vertex comes from when an index buffer repeats them.
 pub(super) fn process_vertices(
     registers: &[u32],
     vertex_shader: &ShaderUnit,
@@ -434,8 +364,6 @@ pub(super) fn process_vertices(
         }
     }
     let shaded = shade(registers, vertex_shader, inputs);
-    // the results in draw order, which repeats vertices an index buffer
-    // names more than once
     let map = read_output_map(registers);
     if registers[REG_GEOSTAGE_CONFIG] & 0x3 == 2 {
         let outputs: Box<dyn Iterator<Item = [Vec4; 16]>> = match order {
@@ -444,7 +372,6 @@ pub(super) fn process_vertices(
         };
         return geometry_stage(registers, geometry_shader, &map, outputs);
     }
-    // each vertex made once, then repeated
     let vertices: Vec<Vertex> = shaded.iter().map(|attributes| to_vertex(&map, attributes)).collect();
     match order {
         Some(order) => order.iter().map(|&i| vertices[i]).collect(),
@@ -452,19 +379,16 @@ pub(super) fn process_vertices(
     }
 }
 
-/// whether a vertex comes out of the vertex shader in perspective, w not 1.
 pub(super) fn in_perspective(registers: &[u32], unit: &ShaderUnit, input: [Vec4; shader::INPUT_REGISTERS]) -> bool {
     to_vertex(&read_output_map(registers), &shade(registers, unit, &[input])[0]).clip[3] != 1.0
 }
 
-/// a draw's vertices, as shader inputs or already through the shaders.
 #[derive(Clone, Copy)]
 pub(super) enum Vertices<'a> {
     Unshaded {
         vertex_shader: &'a ShaderUnit,
         geometry_shader: &'a ShaderUnit,
         inputs: &'a [[Vec4; shader::INPUT_REGISTERS]],
-        /// which input each vertex is, when an index buffer repeats them.
         order: Option<&'a [usize]>,
     },
     Shaded(&'a [Vertex]),
@@ -472,9 +396,7 @@ pub(super) enum Vertices<'a> {
     Fetched {
         vertex_shader: &'a ShaderUnit,
         fetched: &'a host::Fetched,
-        /// the indices, counted from the first vertex fetched.
         order: &'a [u32],
-        /// those as the bytes a GPU reads, and the highest.
         prepared: Option<(&'a Arc<[u8]>, u32)>,
     },
 }
@@ -537,8 +459,6 @@ pub(super) fn fetch_arrays<M: GpuMemory>(
                         let stamp = crate::journal::now();
                         meshes.settle(list);
                         let cached = meshes.arrays.get(&(start, len)).map(|(checked, bytes)| (*checked, bytes.clone()));
-                        // a few spots read again anyway, for a title writing
-                        // meshes without a flush, and a small one whole
                         let trusted = match &cached {
                             Some((checked, bytes)) if fast => meshes.trusted(start, len as u32, *checked, list).filter(|_| {
                                 memory.slice(start, len).is_some_and(|now| match len <= SMALL_BYTES {
@@ -555,8 +475,6 @@ pub(super) fn fetch_arrays<M: GpuMemory>(
                                 }
                                 bytes
                             }
-                            // the same bytes keep the same array, which the GPU
-                            // keeps a copy of
                             Some((_, bytes)) if fast && memory.slice(start, len)? == &bytes[..] => {
                                 meshes.arrays.insert((start, len), ((list, stamp, false), bytes.clone()));
                                 bytes
@@ -588,13 +506,8 @@ pub(super) fn fetch_arrays<M: GpuMemory>(
     Some(host::Fetched { arrays, inputs, first })
 }
 
-/// where the GPU's vertex shader finds each varying, per semantic
-/// component of position, color, texture coordinates 0, 1 and 2, the
-/// quaternion and the view vector, the output register times four plus
-/// the component, the way to_vertex reads them.
 #[cfg(feature = "gles")]
 pub(super) fn output_semantics(registers: &[u32]) -> [u32; 24] {
-    // the same as the draw before's, most of the time
     thread_local! {
         static LAST: std::cell::Cell<([u32; 9], [u32; 24])> = const { std::cell::Cell::new(([u32::MAX; 9], [0; 24])) };
     }
@@ -615,7 +528,6 @@ pub(super) fn output_semantics(registers: &[u32]) -> [u32; 24] {
 fn output_semantics_of(registers: &[u32]) -> [u32; 24] {
     let map = read_output_map(registers);
     let mask = registers[REG_VS_OUTPUT_MASK] & 0xFFFF;
-    // the output register behind each attribute, as pack_outputs packs them
     let mut enabled = [usize::MAX; shader::OUTPUT_REGISTERS];
     for (at, register) in (0..shader::OUTPUT_REGISTERS).filter(|r| mask == 0 || mask & (1 << r) != 0).enumerate() {
         enabled[at] = register;
@@ -646,9 +558,7 @@ fn output_semantics_of(registers: &[u32]) -> [u32; 24] {
     semantics
 }
 
-/// vertices a draw needs before shading them is worth splitting over threads.
 const PARALLEL_VERTICES: usize = 128;
-/// vertices each thread takes at a time, whole batches of the shader's.
 const PARALLEL_CHUNK: usize = 64;
 
 fn shade(registers: &[u32], unit: &ShaderUnit, inputs: &[[Vec4; shader::INPUT_REGISTERS]]) -> Vec<[Vec4; 16]> {
@@ -680,8 +590,6 @@ fn geometry_stage(
     let per_invocation = ((registers[REG_GS_BLOCK + SHADER_INPUT_CONFIG] & 0xF) + 1) as usize;
     let output_mask = registers[REG_GS_BLOCK + SHADER_OUTPUT_MASK];
 
-    // every invocation's inputs, then all of them through the shader in
-    // batches
     let mut pending: Vec<Vec4> = Vec::with_capacity(16);
     let mut invocations = Vec::new();
     for outputs in vertex_outputs {
@@ -692,7 +600,6 @@ fn geometry_stage(
         invocations.push(map_inputs(registers, REG_GS_BLOCK, &pending[..per_invocation]));
         pending.clear();
     }
-    // many primitives go over threads, like many vertices do
     let emitted: Vec<Vec<_>> = if invocations.len() < PARALLEL_VERTICES / 4 {
         shader::run_geometry_many(unit, &invocations)
     } else {
@@ -728,10 +635,6 @@ fn geometry_stage(
     vertices
 }
 
-/// the fixed primitive mode: each vertex's outputs go into the geometry
-/// shader's float uniforms from the one bits 16-23 name on, and the shader
-/// runs, with no inputs, once every vertex count in bits 8-11 has.
-/// Kid Icarus: Uprising draws with it.
 fn fixed_geometry(registers: &[u32], unit: &ShaderUnit, map: &OutputMap, vertex_outputs: impl Iterator<Item = [Vec4; 16]>) -> Vec<Vertex> {
     let config = registers[REG_GS_CONFIG];
     let per_vertex = ((registers[REG_VS_OUTPUT_TOTAL] & 0xF) + 1) as usize;
@@ -782,14 +685,10 @@ pub(super) fn inspect<M: GpuMemory>(registers: &[u32], memory: &mut M, shaded: &
     }
 }
 
-/// screen-space vertex, with every varying pre-divided by w so the
-/// rasterizer only has to interpolate linearly and divide once per pixel.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Screen {
     pub(super) x: f32,
     pub(super) y: f32,
-    /// z/w, which is linear in screen space, the depth map turns it into
-    /// the value the depth buffer holds.
     pub(super) z: f32,
     pub(super) inv_w: f32,
     pub(super) color_over_w: Vec4,
@@ -798,18 +697,10 @@ pub(super) struct Screen {
     pub(super) view_over_w: Vec4,
 }
 
-/// whether the framebuffer is upside down, the window's rows running from
-/// the top of the buffer down: bit 24 of GPUREG_FRAMEBUFFER_DIMENSIONS
-/// clear. titles set it, Star Fox 64 3D clears it for some passes.
 pub(crate) fn upside_down(registers: &[u32]) -> bool {
     registers[REG_FRAMEBUFFER_DIMENSIONS] & (1 << 24) == 0
 }
 
-/// the buffer's real width and height, which the tile addressing uses. it
-/// is often padded past the viewport, and tiling at the viewport's width
-/// instead reads back as the image repeating down the screen. a viewport
-/// reaching past it is cut off there: Art of Balance draws its reflection
-/// 256 wide into a buffer of 240.
 pub(super) fn buffer_size(registers: &[u32]) -> (u32, u32) {
     let dimensions = registers[REG_FRAMEBUFFER_DIMENSIONS];
     ((dimensions & 0x7FF).max(1), ((dimensions >> 12) & 0x3FF) + 1)
@@ -825,9 +716,6 @@ pub(super) fn to_screen(vertex: Vertex, viewport: (f32, f32, f32, f32)) -> Optio
     let ndc_x = vertex.clip[0] * inv_w;
     let ndc_y = vertex.clip[1] * inv_w;
 
-    // window coordinates, y points up, from the bottom of the buffer, the
-    // way the PICA's viewport is defined. it places vertices on a sixteenth
-    // of a pixel.
     let snap = |c: f32| (c * 16.0).round() / 16.0;
     Some(Screen {
         x: snap(vx + (ndc_x * 0.5 + 0.5) * vw),
@@ -841,19 +729,12 @@ pub(super) fn to_screen(vertex: Vertex, viewport: (f32, f32, f32, f32)) -> Optio
     })
 }
 
-/// signed distances to the planes of the volume the PICA draws, w
-/// positive, and -w <= z <= 0, a vertex is inside when all are >= 0.
 const CLIP_PLANES: [fn(&Vertex) -> f32; 3] = [|v| v.clip[3] - 1e-5, |v| -v.clip[2], |v| v.clip[2] + v.clip[3]];
 
-/// whether a vertex is inside the volume the PICA draws.
 fn inside(vertex: &Vertex) -> bool {
     CLIP_PLANES.iter().all(|plane| plane(vertex) >= 0.0)
 }
 
-/// a vertex with z on an end of the range the PICA draws when it misses
-/// one only by rounding. the PICA works positions out in 24-bit floats,
-/// which land on 0 and -w, singles can miss them by a little, and 2D drawn
-/// on the near or far plane, a title's video say, lost triangles to it.
 fn held_in_range(mut vertex: Vertex) -> Vertex {
     let [_, _, z, w] = vertex.clip;
     let z_over_w = z / w;
@@ -865,7 +746,6 @@ fn held_in_range(mut vertex: Vertex) -> Vertex {
     vertex
 }
 
-/// clips a triangle to the volume the PICA draws.
 pub(super) fn clip_triangle(triangle: [Vertex; 3]) -> Vec<Vertex> {
     let triangle = triangle.map(held_in_range);
     let planes = CLIP_PLANES;

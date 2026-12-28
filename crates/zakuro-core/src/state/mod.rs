@@ -1,8 +1,3 @@
-//! saved states, the whole console as it was at a moment, to go back to. a
-//! file holds a header, then the state of everything but memory as
-//! postcard writes it, then each memory, all of them in LZ4. a state is for
-//! the game it was saved from and the version of Zakuro that saved it.
-
 pub(crate) mod arrays;
 
 use std::path::Path;
@@ -21,21 +16,16 @@ use crate::services::fs::SavedFile;
 use crate::services::ServiceState;
 use crate::{GuestMemory, Pacing, System, HISTORY_LENGTH};
 
-/// the open files, by handle.
 type Files = std::collections::HashMap<u32, crate::services::fs::OpenFile>;
 
 const MAGIC: &[u8; 8] = b"ZAKUROST";
-/// what a state holds changes from one version to the next.
-/// +mic1: the microphone service joined the services, so states of the
-/// same crate version from before it are refused rather than misread.
+// bump the suffix whenever what a state holds changes, or old states are misread
 pub(crate) const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+mic1");
 
-/// the most bytes a part takes: a New 3DS's memory, and far more than
-/// everything else of any title.
 const MOST_STATE: usize = 256 << 20;
+const OTHER_LAYOUT: &str = "this save state was made by an older version and cannot be loaded";
 
-/// everything but memory, as it is read back. write_console writes it a
-/// field at a time, in this order.
+// field order is the save-state format: write_console writes the fields in this order
 #[derive(Deserialize)]
 struct Saved {
     cpu: zakuro_cpu::Cpu,
@@ -48,7 +38,6 @@ struct Saved {
     console: Console,
 }
 
-/// the system's own, how far it ran and what it is due to do next.
 #[derive(Serialize, Deserialize)]
 struct Console {
     exited: bool,
@@ -66,13 +55,9 @@ struct Console {
     history_index: u64,
     interpreted_instructions: u64,
     recompiled_instructions: u64,
-    /// what each enhancement overwrote, by its name, so that turning it
-    /// off after loading puts that back too.
     enhancements: Vec<(String, BTreeMap<u32, Overwrote>)>,
 }
 
-/// the ROM images and the RomFS layers the title's files read, in the
-/// order a state names them by.
 pub(crate) type Images = (Vec<Arc<zakuro_fs::RomImage>>, Vec<Arc<zakuro_fs::layered::Layered>>);
 
 pub(crate) fn images(system: &System) -> Images {
@@ -90,18 +75,13 @@ pub(crate) fn images(system: &System) -> Images {
 }
 
 impl System {
-    /// the console as it is, between frames, as a saved state.
     pub fn save_state(&mut self) -> Result<Vec<u8>, String> {
         if self.plays_clip() {
-            // it would hold the clip's console and its copy of the save data
             return Err("a clip is playing".into());
         }
         self.write_state()
     }
 
-    /// save_state, with most of the work left for another thread: memory is
-    /// copied as it is now, 135 MB of an Old 3DS and 266 MB of a New one,
-    /// and what is given packs the copy.
     pub fn save_state_later(&mut self) -> Result<impl FnOnce() -> Vec<u8> + Send + 'static, String> {
         if self.plays_clip() {
             return Err("a clip is playing".into());
@@ -124,15 +104,11 @@ impl System {
         Ok(state_file(self.kernel.program_id, &console, [&phys.fcram, &phys.vram, &phys.dsp_ram, &phys.axi_wram]))
     }
 
-    /// what the host's GPU drew, put in memory.
     pub(crate) fn write_back_gpu(&mut self) {
         let linear_base = self.kernel.linear_base;
         self.gpu.write_back_all(&mut GuestMemory { memory: &mut self.memory, linear_base, writes: 0 });
     }
 
-    /// as write_back_gpu, but where the host's GPU drew, giving back what
-    /// is left to do, for another thread. it gives physical addresses, and
-    /// memory stays as it is.
     pub(crate) fn write_back_gpu_later(&mut self) -> Option<zakuro_gpu::Drawn> {
         let linear_base = self.kernel.linear_base;
         let drawn = self.gpu.write_back_later(&mut GuestMemory { memory: &mut self.memory, linear_base, writes: 0 })?;
@@ -145,15 +121,11 @@ impl System {
         }))
     }
 
-    /// everything but memory, which holds what the host's GPU drew after.
     pub(crate) fn write_console(&mut self) -> Result<Vec<u8>, String> {
-        // what the host's GPU drew comes down first, so that memory holds
-        // all of it
         self.write_back_gpu();
         self.write_console_as_is()
     }
 
-    /// write_console leaving memory and what the host's GPU drew as they are.
     pub(crate) fn write_console_as_is(&mut self) -> Result<Vec<u8>, String> {
         let start = Instant::now();
         let (images, layers) = images(self);
@@ -186,8 +158,6 @@ impl System {
         };
         let listed = start.elapsed();
         let unwritable = |error| format!("the state could not be written, {error}");
-        // room for as much as the last one took, so that it is not copied as
-        // it grows
         let mut state = Vec::with_capacity(self.state_size + self.state_size / 16);
         state = postcard::to_extend(&self.cpu, state).map_err(unwritable)?;
         state = postcard::to_extend(&self.kernel, state).map_err(unwritable)?;
@@ -202,15 +172,13 @@ impl System {
         state = self.memory.write_map(state).map_err(unwritable)?;
         let map = start.elapsed();
         state = postcard::to_extend(&console, state).map_err(unwritable)?;
-        // Download Play's client last, which a state from before it lacks
+        // must stay last: older states end before it
         state = postcard::to_extend(&self.services.dlp_client, state).map_err(unwritable)?;
         self.state_size = state.len();
         self.state_parts = [services - before, listed + (written - services), map - gpu];
         Ok(state)
     }
 
-    /// puts the console back as a saved state had it. nothing changes when
-    /// the state is not one this game and this Zakuro can take.
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
         if self.clip.is_some() {
             return Err("a clip is being recorded or played".into());
@@ -221,8 +189,6 @@ impl System {
         self.read_state(bytes, None)
     }
 
-    /// load_state, for a clip with the save data the state has open moved
-    /// from the folder it was in to another, see crate::clip.
     pub(crate) fn read_state(&mut self, bytes: &[u8], moved: Option<(&Path, &Path)>) -> Result<(), String> {
         self.discard_prediction()?;
         let mut reader = Reader(bytes);
@@ -258,7 +224,6 @@ impl System {
             return Err("the state names a file outside this game's save data".into());
         }
 
-        // all of it read and checked, the console takes it
         self.forget_loops();
         self.forget_points();
         let phys = &mut self.memory.phys;
@@ -268,15 +233,12 @@ impl System {
         self.take_console(saved, files)
     }
 
-    /// what write_console gave, with memory already as it was then.
     pub(crate) fn put_console(&mut self, state: &[u8]) -> Result<(), String> {
         self.forget_loops();
         let (saved, files) = self.read_console(state)?;
         self.take_console(saved, files)
     }
 
-    /// the loops watched start over, their waits count in cycles of the run
-    /// so far.
     pub(crate) fn forget_loops(&mut self) {
         self.idle_interrupted(false);
         self.idle = crate::idle::IdleLoops::new(self.config.skip_idle_loops);
@@ -284,12 +246,15 @@ impl System {
     }
 
     fn read_console(&self, state: &[u8]) -> Result<(Saved, Files), String> {
-        let unreadable = |error| format!("the state could not be read, {error}");
+        let unreadable = |error| {
+            log::warn!("state: {error}");
+            OTHER_LAYOUT.to_string()
+        };
         let (mut saved, rest): (Saved, _) = postcard::take_from_bytes(state).map_err(unreadable)?;
         if !rest.is_empty() {
             let (client, left) = postcard::take_from_bytes(rest).map_err(unreadable)?;
             if !left.is_empty() {
-                return Err("the state could not be read, it has bytes left over".into());
+                return Err(OTHER_LAYOUT.into());
             }
             saved.services.dlp_client = client;
         }
@@ -299,8 +264,6 @@ impl System {
             let file = file.open((&images, &layers)).ok_or("an open file of the state reads from no image of the game's")?;
             files.insert(handle, file);
         }
-        // what take_console could turn down, asked before anything changes,
-        // the GPU's on one of no consequence
         self.memory.check_map(&saved.map)?;
         zakuro_gpu::Gpu::new().load_state(&saved.gpu)?;
         Ok((saved, files))
@@ -314,11 +277,8 @@ impl System {
         self.services = saved.services;
         self.services.fs.user_dir = user_dir;
         self.services.fs.files = files;
-        // the computer's camera on while the state has a camera capturing
         crate::services::cam::capturing(self);
-        // and the microphone while it has a title sampling
         crate::services::mic::sampling(self);
-        // the recompiled code of the modules goes where the state has them
         if let Some(library) = &mut self.recompiled {
             for module in &self.cro.modules {
                 library.place(&module.name, 0, &mut self.memory);
@@ -346,14 +306,10 @@ impl System {
         self.history_index = console.history_index as usize % HISTORY_LENGTH;
         self.interpreted_instructions = console.interpreted_instructions;
         self.recompiled_instructions = console.recompiled_instructions;
-        // an enhancement off now, that was on when the state was saved, puts
-        // back what it overwrote at the next frame
         let mut overwrote: std::collections::HashMap<String, BTreeMap<u32, Overwrote>> = console.enhancements.into_iter().collect();
         for cheat in self.cheats.iter_mut().filter(|cheat| cheat.builtin) {
             cheat.overwrote = overwrote.remove(&cheat.name).unwrap_or_default();
         }
-        // what was about to be shown, and the pace of the pictures in
-        // between, start again
         self.showing = [None, None, None];
         self.pacing = Pacing::default();
         self.prefetch_aborts.clear();
@@ -362,8 +318,6 @@ impl System {
     }
 }
 
-/// a copy of a memory, made by a few threads at once: most of it is the host
-/// making room for the new pages.
 fn copied(memory: &[u8]) -> Vec<u8> {
     const PART: usize = 32 << 20;
     let mut copy = vec![0; memory.len()];
@@ -380,7 +334,6 @@ fn copied(memory: &[u8]) -> Vec<u8> {
     copy
 }
 
-/// a saved state's file, of what write_console gave and the memories.
 pub(crate) fn state_file(program_id: u64, console: &[u8], memories: [&[u8]; 4]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
@@ -394,14 +347,12 @@ pub(crate) fn state_file(program_id: u64, console: &[u8], memories: [&[u8]; 4]) 
     out
 }
 
-/// a part of the file, how long it is in LZ4 and its bytes in LZ4.
 fn section(out: &mut Vec<u8>, bytes: &[u8]) {
     let compressed = lz4_flex::compress_prepend_size(bytes);
     out.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
     out.extend_from_slice(&compressed);
 }
 
-/// reads a state's file from the start on.
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -422,11 +373,9 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
 
-    /// a part, of most bytes at most.
     fn section(&mut self, most: usize) -> Result<Vec<u8>, String> {
         let length = self.u64()?;
         let compressed = self.take(usize::try_from(length).map_err(|_| "a part of the state is too long")?)?;
-        // the size it says it has is made room for before a byte is read
         if compressed.first_chunk().is_none_or(|size| u32::from_le_bytes(*size) as usize > most) {
             return Err("a part of the state is not the size it can have".into());
         }
@@ -435,13 +384,106 @@ impl<'a> Reader<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::kernel::sync::ResetType;
     use crate::memory::{MemoryRegion, MemoryState, Permission};
     use crate::services::tests::system_with_thread;
 
-    /// a console filled as a busy game's, with one entry at most in each
-    /// hash map, so that two runs write the same bytes.
+    pub(crate) fn ones<T: serde::de::DeserializeOwned>() -> T {
+        postcard::take_from_bytes(&[1; 1 << 16]).unwrap().0
+    }
+
+    fn filled() -> crate::System {
+        use crate::kernel::object::KObject;
+        use crate::services::fs::{FileBacking, OpenArchive, OpenFile};
+        let (mut system, _) = system_with_thread();
+        let page = system.memory.phys.allocate(MemoryRegion::Application, 0x2000).unwrap();
+        system.memory.map(0x0800_0000, page.addr, 0x2000, Permission::RW, MemoryState::Private);
+        system.cpu.regs = std::array::from_fn(|i| 100 + i as u32);
+        let kernel = &mut system.kernel;
+        kernel.threads.push(ones());
+        for object in [
+            KObject::Event(ones()),
+            KObject::Mutex(ones()),
+            KObject::Semaphore(ones()),
+            KObject::Timer(ones()),
+            KObject::AddressArbiter(ones()),
+            KObject::SharedMemory(ones()),
+            KObject::ClientSession(ones()),
+            KObject::ClientPort(ones()),
+            KObject::Process,
+            KObject::ResourceLimit,
+        ] {
+            kernel.objects.insert(object);
+        }
+        (kernel.timers, kernel.pulsed) = ones();
+        let s = &mut system.services;
+        (s.srv, s.apt, s.gsp, s.hid, s.ir, s.ir_rst, s.y2r, s.nfc, s.cecd, s.boss, s.cam, s.mic, s.uds, s.dlp, s.unimplemented, s.dlp_client) = ones();
+        s.dsp.fill_first();
+        s.fs.archives.insert(2, OpenArchive { id: 3, ncch_path: ones(), host: None });
+        s.fs.directories = ones();
+        (s.fs.next_archive, s.fs.next_file, s.fs.next_directory, s.fs.priority, s.fs.busy_until) = (4, 5, 6, 7, [8, 9]);
+        s.fs.files.insert(1, OpenFile { path: "exefs:/.code".into(), backing: FileBacking::Memory(vec![1, 2, 3].into()) });
+        system.cro = ones();
+        system.gpu.write_external(0x10, 7);
+        let mut cheat = crate::cheats::Cheat::new("60 FPS", Vec::new(), Vec::new());
+        cheat.builtin = true;
+        cheat.overwrote = ones();
+        system.cheats = vec![cheat];
+        (system.debug_output, system.fatal_errors, system.lcd_force_black) = ones();
+        (system.frames, system.boot_clock, system.next_frame_boundary, system.next_audio_frame, system.next_preempt) = (10, 11, 12, 13, 14);
+        (system.history_index, system.interpreted_instructions, system.recompiled_instructions) = (15, 16, 17);
+        system
+    }
+
+    const RELEASED: [(&str, &str); 2] = [("0.6.1 to 0.8.3", include_str!("released/0.6.1.hex")), ("0.9.0 and later", include_str!("released/0.9.0.hex"))];
+
+    fn released(hex: &str) -> Vec<u8> {
+        let digits: Vec<u8> = hex.bytes().filter(u8::is_ascii_hexdigit).collect();
+        let packed: Vec<u8> = digits.chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect();
+        lz4_flex::decompress_size_prepended(&packed).unwrap()
+    }
+
+    fn state_of(system: &crate::System, console: &[u8]) -> Vec<u8> {
+        let phys = &system.memory.phys;
+        super::state_file(system.kernel.program_id, console, [&phys.fcram, &phys.vram, &phys.dsp_ram, &phys.axi_wram])
+    }
+
+    #[test]
+    fn what_a_state_holds_changes_only_with_its_version() {
+        assert_eq!(super::VERSION, "0.2.32+mic1");
+        let written = filled().write_console_as_is().unwrap();
+        assert!(written == released(RELEASED[1].1), "the layout of a state changed: bump VERSION and keep reading the released ones");
+    }
+
+    #[test]
+    fn states_of_released_versions_load_as_they_were() {
+        for (version, hex) in RELEASED {
+            let console = released(hex);
+            let (mut system, _) = system_with_thread();
+            system.cheats = std::mem::take(&mut filled().cheats);
+            let state = state_of(&system, &console);
+            system.load_state(&state).unwrap_or_else(|error| panic!("{version}: {error}"));
+            assert!(system.write_console_as_is().unwrap().starts_with(&console), "{version} was misread");
+        }
+    }
+
+    #[test]
+    fn a_state_of_another_layout_is_refused_in_plain_words() {
+        let source = filled();
+        let console = released(RELEASED[1].1);
+        let services = postcard::to_allocvec(&source.services).unwrap();
+        let last = postcard::to_allocvec(&source.services.unimplemented).unwrap().len();
+        let at = console.windows(services.len()).position(|window| window == services).unwrap() + services.len() - last;
+        for client in [&source.services.dlp_client, &crate::services::ServiceState::default().dlp_client] {
+            let mut other = console.clone();
+            other.splice(at..at, postcard::to_allocvec(client).unwrap());
+            let (mut system, _) = system_with_thread();
+            let state = state_of(&system, &other);
+            refused(&mut system, &state, super::OTHER_LAYOUT, "another layout");
+        }
+    }
+
     fn busy() -> crate::System {
         use crate::services::fs::{FileBacking, OpenFile};
         let (mut system, _) = system_with_thread();
@@ -469,8 +511,6 @@ mod tests {
         system
     }
 
-    /// what writing the state costs, part by part:
-    /// cargo test --release -p zakuro-core --lib write_bench -- --ignored --nocapture
     #[test]
     #[ignore]
     fn write_bench() {
@@ -515,8 +555,6 @@ mod tests {
         }
     }
 
-    /// what changes after a state is saved goes back to how it was when it
-    /// is loaded, registers, memory, the memory map and the kernel's objects.
     #[test]
     fn a_state_puts_everything_back() {
         let (mut system, _) = system_with_thread();
@@ -544,11 +582,9 @@ mod tests {
         assert_eq!(system.frames, 600);
     }
 
-    /// what runs between asking for a state and packing it is not in it.
     #[test]
     fn a_state_packed_later_is_of_the_moment_it_was_asked_for() {
         let mut system = busy();
-        // across the parts the copy is made in
         for at in (0..system.memory.phys.fcram.len()).step_by(0x10_0001) {
             system.memory.phys.fcram[at] = at as u8 | 1;
         }
@@ -568,13 +604,10 @@ mod tests {
         assert_eq!(system.memory.phys.fcram[0x10_0001], 1);
     }
 
-    /// the copy the game waits for and the packing it does not:
-    /// cargo test --release -p zakuro-core --lib pack_bench -- --ignored --nocapture
     #[test]
     #[ignore]
     fn pack_bench() {
         use std::time::Instant;
-        // a memory like a game's: a third empty, a third repeating, a third noise
         let mut memory = vec![0u8; 135 << 20];
         let third = memory.len() / 3;
         let mut seed = 1u64;
@@ -601,8 +634,6 @@ mod tests {
         assert!(lz4_flex::decompress_size_prepended(&packed).unwrap() == memory);
     }
 
-    /// an enhancement on when a state was saved and off when it is loaded,
-    /// in another session, puts back what it overwrote.
     #[test]
     fn a_state_keeps_what_an_enhancement_overwrote() {
         let (mut system, _) = system_with_thread();
@@ -616,7 +647,6 @@ mod tests {
         crate::cheats::run(&mut system);
         let state = system.save_state().unwrap();
 
-        // Zakuro started again, with the enhancement off
         system.cheats[0].enabled = false;
         system.cheats[0].overwrote.clear();
         system.load_state(&state).unwrap();
@@ -628,8 +658,6 @@ mod tests {
         assert_eq!(byte, [1]);
     }
 
-    /// a state of another game, or not a state at all, is turned down and
-    /// nothing changes.
     #[test]
     fn a_state_of_another_game_is_turned_down() {
         let (mut system, _) = system_with_thread();
@@ -641,8 +669,6 @@ mod tests {
         assert_eq!(system.cpu.regs[0], 5);
     }
 
-    /// a state as 0.8.3 wrote it ends where the console's own ends, with no
-    /// Download Play client after it, and loads with a fresh one.
     #[test]
     fn a_state_from_before_download_play_loads() {
         let (mut system, _) = system_with_thread();
@@ -661,7 +687,6 @@ mod tests {
         assert_eq!(system.cpu.regs[0], 7);
     }
 
-    /// bytes past the last part are a damaged state, not one to take.
     #[test]
     fn a_state_with_bytes_left_over_is_turned_down() {
         let (mut system, _) = system_with_thread();
@@ -676,8 +701,6 @@ mod tests {
         assert!(system.load_state(&long).is_err());
     }
 
-    /// a state of the same crate version from before the microphone is
-    /// turned down by its header, and nothing changes.
     #[test]
     fn a_state_from_before_the_microphone_is_turned_down() {
         let (mut system, _) = system_with_thread();
@@ -699,8 +722,6 @@ mod tests {
         }
     }
 
-    /// what a resume does, a state saved by one console and loaded by one
-    /// built anew, as a new process has it.
     #[test]
     fn a_state_resumes_in_a_fresh_console() {
         use crate::clip::tests::{everything, game};
@@ -744,8 +765,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// every byte of the console is as it was after a state is refused. by
-    /// read_state, the synthetic game never stopping saving.
     fn refused(target: &mut crate::System, state: &[u8], why: &str, what: &str) {
         let before = target.write_state().unwrap();
         let error = target.read_state(state, None).expect_err(what);
@@ -753,8 +772,6 @@ mod tests {
         assert!(target.write_state().unwrap() == before, "{what} changed the console");
     }
 
-    /// cut short or damaged, up to the parts only the memory map and the GPU
-    /// can turn down.
     #[test]
     fn a_damaged_state_changes_nothing() {
         use crate::clip::tests::game;
@@ -805,9 +822,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// size and time of a state of the synthetic machine, with its memory
-    /// nearly empty and with FCRAM that does not compress, not a real game:
-    /// cargo test --release -p zakuro-core --lib resume_bench -- --ignored --nocapture
     #[test]
     #[ignore]
     fn resume_bench() {
@@ -820,7 +834,6 @@ mod tests {
         };
         for noisy in [false, true] {
             if noisy {
-                // all but the pages the game itself runs in
                 let mut x = 0x9E37_79B9_7F4A_7C15u64;
                 let half = system.memory.phys.fcram.len() / 2;
                 for chunk in system.memory.phys.fcram[half..].chunks_exact_mut(8) {
@@ -842,7 +855,6 @@ mod tests {
             }
             let what = if noisy { "half of FCRAM noise" } else { "nearly empty" };
             println!("{what}: {size} bytes; save {}; load {}", spread(saves), spread(loads));
-            // as a resume has it, into a console built anew each time
             let state = system.save_state().unwrap();
             drop(system);
             let loads = (0..5).map(|_| {

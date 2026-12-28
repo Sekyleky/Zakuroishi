@@ -1,7 +1,3 @@
-//! checking recompiled code against the interpreter. both run a function
-//! from the same made up state over their own copy of the title's memory,
-//! and anything that differs afterwards is a bug in one of them.
-
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
@@ -10,19 +6,15 @@ use zakuro_cpu::{Bus, Cpu, Exit};
 use crate::abi::{self, Code, Context, Host, Library};
 
 const PAGE_SIZE: usize = 0x1000;
-/// the return address functions are called with, which nothing maps.
 const RETURN: u32 = 0xFFFF_FFF0;
 const STACK_TOP: u32 = 0x1000_0000;
 const STACK_SIZE: u32 = 0x4_0000;
 const HEAP: u32 = 0x0800_0000;
 const HEAP_SIZE: u32 = 0x4_0000;
 const TLS: u32 = 0x1FF8_2000;
-/// instructions a run may take before it counts as stuck.
 const LIMIT: i32 = 200_000;
 
-/// where the harness loads the module it checks.
 pub const MODULE_BASE: u32 = 0x0A00_0000;
-/// what a module's imports lead to, a function returning zero.
 pub const IMPORT_STUB: u32 = 0x0B00_0000;
 
 #[derive(Clone)]
@@ -74,9 +66,6 @@ impl Memory {
         self.faults = 0;
     }
 
-    /// the first address whose byte differs between two copies.
-    /// the first address whose byte differs between two copies, where two
-    /// NaNs count as the same whatever their bits.
     fn first_difference(&self, other: &Memory) -> Option<u32> {
         self.regions.iter().zip(&other.regions).filter(|(region, _)| region.writable).find_map(|(a, b)| {
             let mut i = 0;
@@ -100,7 +89,6 @@ impl Memory {
     }
 }
 
-/// whether the float of size bytes at offset is a NaN in both a and b.
 fn nans(a: &[u8], b: &[u8], offset: usize, size: usize) -> bool {
     let nan = |bytes: &[u8]| match *bytes.get(offset..offset + size).unwrap_or_default() {
         [_, _, _, _] => f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()).is_nan(),
@@ -110,9 +98,6 @@ fn nans(a: &[u8], b: &[u8], offset: usize, size: usize) -> bool {
     nan(a) && nan(b)
 }
 
-/// whether two sets of VFP registers hold the same values, where two NaNs
-/// count as the same. the compilers on each side are free to pick which NaN
-/// comes out of an operation, and so is the hardware.
 fn same_vfp(a: &[u32; 32], b: &[u32; 32]) -> bool {
     let single = |bits: u32| f32::from_bits(bits).is_nan();
     let double = |r: &[u32; 32], d: usize| f64::from_bits((r[2 * d + 1] as u64) << 32 | r[2 * d] as u64).is_nan();
@@ -128,7 +113,6 @@ impl Bus for Memory {
             self.faults += 1;
             return 0;
         }
-        // SAFETY: a mapped page is PAGE_SIZE bytes of a region's buffer
         unsafe { *page.add((address & 0xFFF) as usize) }
     }
 
@@ -146,7 +130,6 @@ impl Bus for Memory {
             self.faults += 1;
             return;
         }
-        // SAFETY: as in read8
         unsafe { *page.add((address & 0xFFF) as usize) = value }
     }
 
@@ -163,15 +146,11 @@ impl Bus for Memory {
     }
 }
 
-/// one side of a comparison.
 struct Run {
     memory: Memory,
     cpu: Cpu,
     library: *const Library,
-    /// what the interpreter stopped with inside a callback.
     pending: Option<Exit>,
-    /// instructions the interpreter ran on the recompiled side, alone or
-    /// for the code.
     interpreted: u64,
     fallbacks: u64,
 }
@@ -191,12 +170,6 @@ fn stop(exit: Exit) -> Stop {
     }
 }
 
-/// the run a callback belongs to.
-///
-/// # Safety
-///
-/// ctx must be a context set up by recompiled, whose user field points at
-/// a live Run nothing else is using.
 unsafe fn run_of<'a>(ctx: *mut Context) -> &'a mut Run {
     unsafe { &mut *((*ctx).user as *mut Run) }
 }
@@ -246,7 +219,6 @@ unsafe extern "C" fn lookup(ctx: *mut Context, address: u32) -> Option<Code> {
     unsafe { (*run_of(ctx).library).lookup(address) }
 }
 
-/// an svc stops the code, where the interpreter stops too.
 unsafe extern "C" fn svc(ctx: *mut Context, number: u32) {
     unsafe {
         (*ctx).svc = number;
@@ -294,13 +266,6 @@ fn interpreted(run: &mut Run) -> Stop {
     Stop::Limit
 }
 
-/// runs the recompiled code the way a host would, falling back to the
-/// interpreter wherever there is none.
-///
-/// # Safety
-///
-/// run and ctx have to stay valid and unaliased for the whole run, the
-/// callbacks reach run through ctx.
 unsafe fn recompiled(run: *mut Run, ctx: *mut Context) -> Stop {
     unsafe {
         (*ctx).budget = LIMIT;
@@ -342,7 +307,6 @@ unsafe fn recompiled(run: *mut Run, ctx: *mut Context) -> Stop {
     }
 }
 
-/// xorshift, enough to make up states.
 struct Random(u64);
 
 impl Random {
@@ -362,7 +326,6 @@ fn differences(a: &Run, b: &Run, ctx: &Context) -> Vec<String> {
     let mut found = Vec::new();
     let nan = |bits: u32| f32::from_bits(bits).is_nan();
     for i in 0..16 {
-        // a NaN moved out of a VFP register
         if a.cpu.regs[i] != ctx.r[i] && !(nan(a.cpu.regs[i]) && nan(ctx.r[i])) {
             found.push(format!("r{i} {:08X} against {:08X}", a.cpu.regs[i], ctx.r[i]));
         }
@@ -399,8 +362,6 @@ fn differences(a: &Run, b: &Run, ctx: &Context) -> Vec<String> {
     found
 }
 
-/// the title's memory, its segments where it expects them plus a stack, a
-/// heap and thread local storage full of made up data.
 pub fn regions(text: (u32, &[u8]), rodata: (u32, &[u8]), data: (u32, &[u8]), bss: u32) -> Vec<Region> {
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
     let mut heap = vec![0u8; HEAP_SIZE as usize];
@@ -417,15 +378,12 @@ pub fn regions(text: (u32, &[u8]), rodata: (u32, &[u8]), data: (u32, &[u8]), bss
         Region { base: HEAP, bytes: heap, writable: true },
         Region { base: STACK_TOP - STACK_SIZE, bytes: vec![0; STACK_SIZE as usize], writable: true },
         Region { base: TLS, bytes: vec![0; PAGE_SIZE], writable: true },
-        // mov r0, 0 and bx lr
         Region { base: IMPORT_STUB, bytes: [0xE3A0_0000u32, 0xE12F_FF1E].iter().flat_map(|w| w.to_le_bytes()).collect(), writable: false },
     ]
 }
 
 #[derive(Default)]
 pub struct Report {
-    /// instructions run as recompiled code, through the fallback and in
-    /// the interpreter alone.
     pub native: u64,
     pub fallbacks: u64,
     pub interpreted: u64,
@@ -451,8 +409,6 @@ impl Report {
     }
 }
 
-/// runs each function both ways, printing the first few mismatches. the
-/// functions are entries with bit 0 set for Thumb.
 pub fn verify(name: &str, pristine: &Memory, library: &Library, functions: &[u32]) -> Report {
     let fresh =
         || Run { memory: pristine.duplicate(), cpu: Cpu::new(), library, pending: None, interpreted: 0, fallbacks: 0 };
@@ -484,17 +440,13 @@ pub fn verify(name: &str, pristine: &Memory, library: &Library, functions: &[u32
         for register in 0..32 {
             cpu.vfp.regs[register] = ((random.next() % 20_000) as f32 / 100.0 - 100.0).to_bits();
         }
-        // half the runs start on short vectors of some length and stride,
-        // with flush to zero on or off
         if random.next().is_multiple_of(2) {
             let stride = if random.next().is_multiple_of(2) { 3 << 20 } else { 0 };
             let flush = if random.next().is_multiple_of(2) { 1 << 24 } else { 0 };
             cpu.vfp.fpscr = (random.next() % 8) << 16 | stride | flush;
         }
-        // every NaN the default one, as the console starts each thread
         cpu.vfp.fpscr |= 1 << 25;
         #[cfg(target_arch = "aarch64")]
-        // SAFETY: the two bits the code leaves to the cpu, as the engine sets them
         unsafe { std::arch::asm!("msr fpcr, {mode}", mode = in(reg) (cpu.vfp.fpscr & 0x0300_0000) as u64) };
         cpu.cp15.thread_id_ro = TLS;
         a.cpu = cpu.clone();
@@ -530,7 +482,6 @@ pub fn verify(name: &str, pristine: &Memory, library: &Library, functions: &[u32
         let expected = interpreted(&mut a);
         b.interpreted = 0;
         b.fallbacks = 0;
-        // SAFETY: b and ctx live through the run and nothing else touches them
         let got = unsafe { recompiled(&mut b, &mut ctx) };
         report.tested += 1;
         let spent = (LIMIT - ctx.budget) as u64;
@@ -538,7 +489,6 @@ pub fn verify(name: &str, pristine: &Memory, library: &Library, functions: &[u32
         report.fallbacks += b.fallbacks;
         report.interpreted += b.interpreted;
         if functions.len() == 1 {
-            // a single function gets the whole story
             println!("  {name} {function:08X}, interpreter stopped with {expected:?}, recompiled with {got:?}");
             println!(
                 "  recompiled side, {} native, {} fallbacks, {} interpreted alone",

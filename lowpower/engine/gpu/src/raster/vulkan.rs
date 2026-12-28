@@ -15,16 +15,10 @@ pub(crate) struct Caps {
     pub(crate) fragment_stores: bool,
     pub(crate) logic_op: bool,
     pub(crate) clip_control: bool,
-    /// vertices' whole numbers read as floats, which a driver need not do
     pub(crate) scaled: bool,
-    /// images and semaphores GL can take in through file descriptors
     pub(crate) share: bool,
-    /// images in buffers of the display's kernel driver
     pub(crate) planes: bool,
-    /// images in Android's hardware buffers, and semaphores whose signals
-    /// go out and come in as sync files, which GL takes and gives through EGL
     pub(crate) buffers: bool,
-    /// how much memory the driver would give this process
     pub(crate) budget: bool,
 }
 
@@ -38,35 +32,22 @@ pub(crate) struct Device {
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
     pub(crate) caps: Caps,
     pub(crate) name: String,
-    /// the driver's name and version, as it gives them
     pub(crate) driver: String,
-    /// Mali, by ARM's driver or PanVK: it draws in tiles, and a picture's
-    /// copy by compute shader takes it twice what drawing the picture does
     pub(crate) paints: bool,
-    /// the driver takes enough push constants for a draw's constants and its
-    /// vertex program's: Mali keeps those used the most in registers, where
-    /// each read of a buffer is a load, half the time of a vertex
     pub(crate) pushes: bool,
-    /// Turnip, which can't always tell how a hardware buffer is laid out
     #[cfg(target_os = "android")]
     pub(crate) turnip: bool,
-    /// the longest side the driver takes for an image, a framebuffer and
-    /// the viewport
     pub(crate) largest: u32,
     pub(crate) pool: vk::CommandPool,
     pub(crate) push: Option<ash::khr::push_descriptor::Device>,
     pub(crate) dynamic: Option<ash::ext::extended_dynamic_state::Device>,
     pub(crate) memory_fd: Option<ash::khr::external_memory_fd::Device>,
     pub(crate) semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
-    /// our PanVK's, a draw's lowest and highest index, so it reads none of
-    /// them back
     pub(crate) index_range: Option<unsafe extern "system" fn(vk::CommandBuffer, u32, u32)>,
     #[cfg(target_os = "android")]
     pub(crate) hardware_buffers: Option<ash::android::external_memory_android_hardware_buffer::Device>,
-    /// the queue family a hardware buffer's image goes to for GL
     #[cfg(target_os = "android")]
     pub(crate) foreign: u32,
-    /// the device's and the driver's, which GL's must match to share
     pub(crate) uuids: ([u8; 16], [u8; 16]),
 }
 
@@ -75,7 +56,6 @@ pub(crate) struct Buffer {
     memory: vk::DeviceMemory,
     pub(crate) size: u64,
     pub(crate) mapped: *mut u8,
-    /// cached memory the GPU does not see into, nor the other way round.
     incoherent: bool,
 }
 
@@ -85,9 +65,7 @@ pub(crate) struct Image {
     pub(crate) view: vk::ImageView,
     pub(crate) sampled: vk::ImageView,
     pub(crate) stencil: vk::ImageView,
-    /// level 0 as r32ui, for a shadow map's atomics
     pub(crate) atomic: vk::ImageView,
-    /// the image alone as a target, made the first time a copy is drawn into it
     pub(crate) framebuffer: vk::Framebuffer,
     pub(crate) format: vk::Format,
     pub(crate) extent: (u32, u32),
@@ -103,7 +81,6 @@ impl Device {
         let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }.map_err(vk_error("create an instance"))?;
         match Self::on(entry, instance.clone()) {
             Ok(device) => {
-                // adrenotools loads the system's driver when its hook fails
                 let drawing = library_of(device.device.fp_v1_0().cmd_draw as *const std::ffi::c_void);
                 if let Some(library) = custom.filter(|library| std::fs::canonicalize(library).ok() != drawing) {
                     log::error!("the Vulkan driver fell back to the system's: {} draws, not {}, {}", drawing.unwrap_or_default().display(), library.display(), device.driver);
@@ -241,7 +218,6 @@ impl Device {
         let dynamic = caps.dynamic_state.then(|| ash::ext::extended_dynamic_state::Device::new(&instance, &device));
         let memory_fd = (caps.share || caps.planes).then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
         let semaphore_fd = (caps.share || caps.buffers).then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
-        // SAFETY: the driver gives it with this signature
         let index_range = unsafe { (instance.fp_v1_0().get_device_proc_addr)(device.handle(), c"vkCmdSetIndexRangePN".as_ptr()) }
             .map(|set| unsafe { std::mem::transmute::<unsafe extern "system" fn(), unsafe extern "system" fn(vk::CommandBuffer, u32, u32)>(set) });
         #[cfg(target_os = "android")]
@@ -278,7 +254,6 @@ impl Device {
         })
     }
 
-    // D32S8 where the device has no D24S8: reads round it to 24 bits
     pub(crate) fn supports(&self, format: vk::Format, features: vk::FormatFeatureFlags) -> bool {
         unsafe { self.instance.get_physical_device_format_properties(self.physical, format) }.optimal_tiling_features.contains(features)
     }
@@ -291,14 +266,11 @@ impl Device {
         }
     }
 
-    /// a buffer the CPU reads what the GPU wrote from, in cached memory where
-    /// there is some: write-combined or the card's own, reads crawl.
     pub(crate) fn readback(&self, size: u64) -> Result<Buffer, String> {
         let cached = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED;
         self.buffer_in(size, vk::BufferUsageFlags::TRANSFER_DST, cached)
             .or_else(|_| {
-                // cached but not coherent, as Mali has it: what the CPU holds
-                // of it is let go of before each read
+                // not coherent on Mali: invalidate before each read
                 let mut buffer = self.buffer_in(size, vk::BufferUsageFlags::TRANSFER_DST, cached & !vk::MemoryPropertyFlags::HOST_COHERENT)?;
                 buffer.incoherent = true;
                 let range = vk::MappedMemoryRange::default().memory(buffer.memory).size(vk::WHOLE_SIZE);
@@ -324,8 +296,6 @@ impl Device {
         })
     }
 
-    /// what the driver would give this process of the memory images go in,
-    /// in MiB, where it says.
     pub(crate) fn budget_mib(&self) -> Option<u64> {
         if !self.caps.budget {
             return None;
@@ -459,8 +429,6 @@ impl Device {
         }
     }
 
-    /// a colour image for GL, its memory made by `allocate` for the image:
-    /// shared as the handle's kind, or in plain rows with none.
     fn external_image(&self, (width, height): (u32, u32), handle: Option<vk::ExternalMemoryHandleTypeFlags>, allocate: impl FnOnce(vk::Image) -> Result<vk::DeviceMemory, String>) -> Result<Image, String> {
         let format = vk::Format::R8G8B8A8_UNORM;
         let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle.unwrap_or_default());
@@ -503,8 +471,6 @@ impl Device {
         }
     }
 
-    /// a colour image GL takes in through a file descriptor, with the size
-    /// of its memory and the descriptor.
     pub(crate) fn shared_image(&self, extent: (u32, u32)) -> Result<(Image, u64, i32), String> {
         let memory_fd = self.memory_fd.as_ref().ok_or("no external memory")?;
         let handle = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
@@ -528,8 +494,6 @@ impl Device {
         }
     }
 
-    /// a colour image in a buffer of the display's kernel driver, its rows
-    /// `pitch` bytes long. takes the descriptor.
     #[cfg(not(target_os = "android"))]
     pub(crate) fn plane_image(&self, (width, height): (u32, u32), file: std::os::fd::OwnedFd, pitch: u32) -> Result<Image, String> {
         use std::os::fd::{AsRawFd, IntoRawFd};
@@ -548,16 +512,12 @@ impl Device {
             let mut import = vk::ImportMemoryFdInfoKHR::default().handle_type(handle).fd(file.as_raw_fd());
             let info = vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(kind).push_next(&mut import);
             let memory = self.device.allocate_memory(&info, None).map_err(vk_error("take in a display buffer"))?;
-            // Vulkan's from here on
             let _ = file.into_raw_fd();
             Ok(memory)
         })
     }
 
-    /// a colour image in a new hardware buffer, which GL takes in through an
-    /// EGL image. Turnip reads the layout from the buffer's handle, and takes
-    /// one it doesn't know, as Samsung's on Android 17, for compressed tiles:
-    /// there the memory goes under an image of ours in plain rows as long.
+    // driver bug: Turnip misreads unknown buffer handles as compressed tiles, so the memory goes under a linear image
     #[cfg(target_os = "android")]
     pub(crate) fn buffer_image(&self, (width, height): (u32, u32)) -> Result<(Image, HardwareBuffer), String> {
         let loader = self.hardware_buffers.as_ref().ok_or("no hardware buffers")?;
@@ -592,16 +552,12 @@ impl Device {
         Ok((image, buffer))
     }
 
-    /// a semaphore whose signal goes out as a sync file, or which waits for
-    /// one.
     #[cfg(target_os = "android")]
     pub(crate) fn sync_semaphore(&self) -> Result<vk::Semaphore, String> {
         let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
         unsafe { self.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut export), None) }.map_err(vk_error("create a semaphore"))
     }
 
-    /// the sync file of a signal submitted on the semaphore, -1 for one
-    /// already signalled.
     #[cfg(target_os = "android")]
     pub(crate) fn sync_file(&self, semaphore: vk::Semaphore) -> Result<i32, String> {
         let semaphore_fd = self.semaphore_fd.as_ref().ok_or("no external semaphores")?;
@@ -609,8 +565,6 @@ impl Device {
         unsafe { semaphore_fd.get_semaphore_fd(&info) }.map_err(vk_error("export a sync file"))
     }
 
-    /// the next wait on the semaphore waiting for the sync file instead,
-    /// which it takes. -1 is one already signalled.
     #[cfg(target_os = "android")]
     pub(crate) fn wait_for_sync_file(&self, semaphore: vk::Semaphore, fd: i32) -> Result<(), String> {
         let semaphore_fd = self.semaphore_fd.as_ref().ok_or("no external semaphores")?;
@@ -622,7 +576,6 @@ impl Device {
         unsafe { semaphore_fd.import_semaphore_fd(&info) }.map_err(vk_error("take in a sync file"))
     }
 
-    /// a semaphore GL takes in through a file descriptor, and the descriptor.
     pub(crate) fn shared_semaphore(&self) -> Result<(vk::Semaphore, i32), String> {
         let semaphore_fd = self.semaphore_fd.as_ref().ok_or("no external semaphores")?;
         let handle = vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD;
@@ -659,8 +612,6 @@ impl Device {
         image.layout = to;
     }
 
-    /// after a copy into a picture, for the draws that read it: whatever else
-    /// does has a barrier before it.
     pub(crate) fn copied(&self, command: vk::CommandBuffer) {
         let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
         unsafe { self.device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::ALL_COMMANDS, PICTURE_STAGES, vk::DependencyFlags::empty(), &[barrier], &[], &[]) };
@@ -677,8 +628,6 @@ impl Device {
         Ok(self.read_aspects(image, &[(aspect, bytes_per_pixel)])?.remove(0))
     }
 
-    /// the copies of each aspect, one after another, recorded into command;
-    /// the bytes each takes back.
     pub(crate) fn record_read(&self, command: vk::CommandBuffer, image: &mut Image, aspects: &[(vk::ImageAspectFlags, u32)], staging: &Buffer) -> Vec<u64> {
         let (width, height) = image.extent;
         let sizes: Vec<u64> = aspects.iter().map(|&(_, bytes_per_pixel)| (width * height * bytes_per_pixel).next_multiple_of(4) as u64).collect();
@@ -708,7 +657,6 @@ impl Device {
         sizes
     }
 
-    /// what the GPU wrote to a buffer made to be read by the CPU.
     pub(crate) fn seen(&self, staging: &Buffer) {
         if staging.incoherent {
             let range = vk::MappedMemoryRange::default().memory(staging.memory).size(vk::WHOLE_SIZE);
@@ -718,7 +666,6 @@ impl Device {
         }
     }
 
-    /// what record_read left in staging, once the GPU is past it.
     pub(crate) fn unpack(&self, staging: &Buffer, extent: (u32, u32), aspects: &[(vk::ImageAspectFlags, u32)], sizes: &[u64]) -> Vec<Vec<u8>> {
         let mut offset = 0;
         self.seen(staging);
@@ -785,31 +732,21 @@ const FACTORS: [vk::BlendFactor; 15] = [
 
 const EQUATIONS: [vk::BlendOp; 5] = [vk::BlendOp::ADD, vk::BlendOp::SUBTRACT, vk::BlendOp::REVERSE_SUBTRACT, vk::BlendOp::MIN, vk::BlendOp::MAX];
 
-/// the driver takes clip space's depth as GL has it, -w to w
 pub(crate) static GL_DEPTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-/// as Caps::scaled, else the vertex shaders make the numbers whole again
 pub(crate) static SCALED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-/// bytes, unsigned bytes and shorts, by how many
 pub(crate) const SCALED_FORMATS: [[vk::Format; 4]; 3] = [
     [vk::Format::R8_SSCALED, vk::Format::R8G8_SSCALED, vk::Format::R8G8B8_SSCALED, vk::Format::R8G8B8A8_SSCALED],
     [vk::Format::R8_USCALED, vk::Format::R8G8_USCALED, vk::Format::R8G8B8_USCALED, vk::Format::R8G8B8A8_USCALED],
     [vk::Format::R16_SSCALED, vk::Format::R16G16_SSCALED, vk::Format::R16G16B16_SSCALED, vk::Format::R16G16B16A16_SSCALED],
 ];
-/// a constant of a vertex shader's the pipeline gives, the type and count of
-/// the input whose number is in its low byte
 pub(crate) const KIND: u32 = 0xE1A7_0000;
-/// whether the shaders' constants are push constants, as Device::pushes.
 pub(crate) static PUSHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// the push constants: the vertex program's, then from here the draw's.
 pub(crate) const DRAW_AT: u32 = 1664;
 const PUSHED: u32 = 4096;
 
-/// the stages copies run in: compute, or drawn where the GPU draws in tiles.
 pub(crate) const COPIES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(vk::ShaderStageFlags::COMPUTE.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw());
 
-/// the stages that read and write pictures in a pass, vertices made from
-/// nothing the GPU wrote.
 const PICTURE_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
     vk::PipelineStageFlags::FRAGMENT_SHADER.as_raw() | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS.as_raw() | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS.as_raw() | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT.as_raw(),
 );
@@ -849,10 +786,7 @@ impl Device {
         }
     }
 
-    /// two storage images and 128 bytes of push constants, for compute shaders.
     pub(crate) fn compute_layout(&self) -> Result<Layout, String> {
-        // two storage images, or a depth image's depth and stencil read
-        // through a sampler, and a buffer written for an image to copy in
         let types = [vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::STORAGE_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLED_IMAGE, vk::DescriptorType::SAMPLER, vk::DescriptorType::STORAGE_BUFFER];
         let bindings: Vec<_> = (0..).zip(types).map(|(binding, kind)| vk::DescriptorSetLayoutBinding::default().binding(binding).descriptor_type(kind).descriptor_count(1).stage_flags(COPIES)).collect();
         let flags = if self.push.is_some() { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR } else { vk::DescriptorSetLayoutCreateFlags::empty() };
@@ -876,7 +810,6 @@ impl Device {
         unsafe { self.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) }.map(|pipelines| pipelines[0]).map_err(|(_, error)| vk_error("create a compute pipeline")(error))
     }
 
-    /// a triangle over the whole target, no state but the viewport and scissor.
     pub(crate) fn paint_pipeline(&self, layout: &Layout, pass: vk::RenderPass, vertex: vk::ShaderModule, fragment: vk::ShaderModule) -> Result<vk::Pipeline, String> {
         let stages = [(vk::ShaderStageFlags::VERTEX, vertex), (vk::ShaderStageFlags::FRAGMENT, fragment)].map(|(stage, module)| vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main"));
         let input = vk::PipelineVertexInputStateCreateInfo::default();
@@ -929,9 +862,6 @@ impl Device {
             subpass = subpass.depth_stencil_attachment(&depth_reference);
         }
         let subpasses = [subpass];
-        // what came before is waited on by the stages that read it, and what
-        // comes after has its own waits: a GPU that draws in tiles then works
-        // out this pass's vertices while the one before is still being drawn
         let all = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
         let dependencies = [
             vk::SubpassDependency::default().src_subpass(vk::SUBPASS_EXTERNAL).dst_subpass(0).src_stage_mask(vk::PipelineStageFlags::ALL_COMMANDS).dst_stage_mask(PICTURE_STAGES).src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(all),
@@ -1021,8 +951,6 @@ pub(crate) fn triangles_input() -> (Vec<vk::VertexInputBindingDescription>, Vec<
     (bindings, attributes)
 }
 
-/// the shadow map as Vulkan's GLSL has it, with a stand-in for
-/// imageAtomicCompSwap, which naga cannot read: `swapped` puts the atomic in.
 pub(crate) const SHADOW_MAP: &str = "layout(set = 0, binding = 7, r32ui) uniform uimage2D shadow_map;
 uint shadow_swap(ivec2 at, uint old, uint next) {
     imageStore(shadow_map, at, uvec4(next));
@@ -1037,7 +965,6 @@ pub(crate) fn spirv(stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, 
     let run = || -> Result<Vec<u32>, String> {
         let module = glsl::Frontend::default().parse(&glsl::Options::from(stage), source).map_err(|errors| errors.emit_to_string(source))?;
         let info = Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module).map_err(|error| error.emit_to_string(source))?;
-        // names find the stand-in, then go
         let flags = if swaps { spv::WriterFlags::DEBUG } else { spv::WriterFlags::empty() };
         let options = spv::Options { lang_version: (1, 0), flags, force_loop_bounding: false, ..spv::Options::default() };
         let pipeline = spv::PipelineOptions { shader_stage: stage, entry_point: "main".into() };
@@ -1050,7 +977,6 @@ pub(crate) fn spirv(stage: naga::ShaderStage, source: &str) -> Result<Vec<u32>, 
     Ok(relaxed(words, &full.split_whitespace().filter_map(|location| location.parse().ok()).collect::<Vec<_>>()))
 }
 
-/// SPIR-V's instructions: where each starts, its opcode and its words.
 fn instructions(words: &[u32]) -> Vec<(usize, u32, &[u32])> {
     let mut out = Vec::new();
     let mut at = 5;
@@ -1062,7 +988,6 @@ fn instructions(words: &[u32]) -> Vec<(usize, u32, &[u32])> {
     out
 }
 
-/// the constants of KIND made ones the pipeline gives, which naga can't write.
 fn kinds(mut words: Vec<u32>) -> Vec<u32> {
     let list = instructions(&words);
     let found: Vec<(usize, u32, u32)> = list.iter().filter(|(_, op, w)| *op == 43 && w.len() == 4 && w[3] & !0xF == KIND).map(|&(at, _, w)| (at, w[2], w[3] & 0xF)).collect();
@@ -1074,7 +999,6 @@ fn kinds(mut words: Vec<u32>) -> Vec<u32> {
     words
 }
 
-/// the id an OpName gives a name to.
 fn named(words: &[u32], name: &str) -> Option<u32> {
     instructions(words).into_iter().find_map(|(_, op, w)| {
         let bytes: Vec<u8> = w.get(2..)?.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -1082,10 +1006,6 @@ fn named(words: &[u32], name: &str) -> Option<u32> {
     })
 }
 
-/// a fragment shader's colors marked to be worked out at half precision, as
-/// GL's `mediump` has them, which naga leaves out: all but what comes from
-/// the inputs at `full`'s locations and the pixel's place, until a texture
-/// is read with it.
 pub(crate) fn relaxed(words: Vec<u32>, full: &[u32]) -> Vec<u32> {
     use std::collections::{HashMap, HashSet};
     let list = instructions(&words);
@@ -1102,7 +1022,6 @@ pub(crate) fn relaxed(words: Vec<u32>, full: &[u32]) -> Vec<u32> {
         }
     }
     let outputs: Vec<u32> = list.iter().filter(|(_, op, w)| *op == 59 && w[3] == 3 && !builtins.contains(&w[2])).map(|(_, _, w)| w[2]).collect();
-    // a location is an output's as well as an input's
     outputs.iter().for_each(|output| drop(tainted.remove(output)));
     let mut parameters: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut function = 0;
@@ -1113,7 +1032,6 @@ pub(crate) fn relaxed(words: Vec<u32>, full: &[u32]) -> Vec<u32> {
             _ => {}
         }
     }
-    // what a pointer into a variable points into
     let bases: HashMap<u32, u32> = list.iter().filter(|(_, op, _)| matches!(op, 65 | 66)).map(|(_, _, w)| (w[2], w[3])).collect();
     let mut before = usize::MAX;
     while before != tainted.len() {
@@ -1158,11 +1076,8 @@ pub(crate) fn relaxed(words: Vec<u32>, full: &[u32]) -> Vec<u32> {
     out
 }
 
-/// shadow_swap's stand-in body swapped for an atomic compare and exchange on
-/// the shadow map, and the debug names dropped.
 fn swapped(words: Vec<u32>) -> Result<Vec<u32>, String> {
     let list = instructions(&words);
-    // a program that writes no shadows only loses its names
     let Some((function, image)) = named(&words, "shadow_swap").zip(named(&words, "shadow_map")) else {
         let mut out = words[..5].to_vec();
         for &(_, op, w) in &list {
@@ -1210,19 +1125,12 @@ fn swapped(words: Vec<u32>) -> Result<Vec<u32>, String> {
     Ok(out)
 }
 
-/// whether memory ran out for an allocation since the last look.
 pub(crate) static SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// whether a driver chosen did not load or another drew in its place.
 pub(crate) static FELL_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// the driver's folder chosen as the draws went to Vulkan, none for the
-/// system's, over ZAKURO_VULKAN_DRIVER.
 pub(crate) static DRIVER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
 
-/// the system's Vulkan loader, or the driver in the folder chosen or
-/// ZAKURO_VULKAN_DRIVER names, as adrenotools packs them: meta.json naming
-/// the library beside it; and that library.
 fn entry() -> Result<(ash::Entry, Option<std::path::PathBuf>), String> {
     let chosen = match DRIVER.get() {
         Some(driver) => driver.clone(),
@@ -1247,11 +1155,9 @@ fn driver(folder: &std::path::Path) -> Result<(ash::Entry, Option<std::path::Pat
     let library = meta["libraryName"].as_str().ok_or("meta.json names no libraryName")?;
     let get = open_driver(folder, library)?;
     log::info!("Vulkan driver {} {} from {}", meta["name"].as_str().unwrap_or(library), meta["driverVersion"].as_str().unwrap_or(""), folder.display());
-    // SAFETY: the driver's own, which stays loaded
     Ok((unsafe { ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: get }) }, Some(folder.join(library))))
 }
 
-/// the library the function is in.
 fn library_of(function: *const std::ffi::c_void) -> Option<std::path::PathBuf> {
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
     if unsafe { libc::dladdr(function, &mut info) } == 0 || info.dli_fname.is_null() {
@@ -1261,8 +1167,6 @@ fn library_of(function: *const std::ffi::c_void) -> Option<std::path::PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
-/// on Android through libadrenotools where the app carries it, which loads
-/// the driver for a private copy of the system's loader, else as a HAL module.
 #[cfg(target_os = "android")]
 fn open_driver(folder: &std::path::Path, library: &str) -> Result<vk::PFN_vkGetInstanceProcAddr, String> {
     match adrenotools(folder, library) {
@@ -1274,7 +1178,6 @@ fn open_driver(folder: &std::path::Path, library: &str) -> Result<vk::PFN_vkGetI
 
 #[cfg(not(target_os = "android"))]
 fn open_driver(folder: &std::path::Path, library: &str) -> Result<vk::PFN_vkGetInstanceProcAddr, String> {
-    // SAFETY: a driver's initializers are what loading it takes
     let library = unsafe { libloading::Library::new(folder.join(library)) }.map_err(|error| error.to_string())?;
     let get = [&b"vk_icdGetInstanceProcAddr\0"[..], b"vkGetInstanceProcAddr\0"]
         .iter()
@@ -1289,7 +1192,6 @@ fn adrenotools(folder: &std::path::Path, library: &str) -> Result<vk::PFN_vkGetI
     use std::ffi::{c_char, c_void, CString};
     type Open = unsafe extern "C" fn(i32, i32, *const c_char, *const c_char, *const c_char, *const c_char, *const c_char, *mut *mut c_void) -> *mut c_void;
     const CUSTOM: i32 = 1;
-    // SAFETY: libadrenotools and its hooks come with the app
     unsafe {
         let tools = libloading::Library::new("libadrenotools.so").map_err(|error| error.to_string())?;
         let open: Open = *tools.get(b"adrenotools_open_libvulkan\0").map_err(|error| error.to_string())?;
@@ -1309,8 +1211,6 @@ fn adrenotools(folder: &std::path::Path, library: &str) -> Result<vk::PFN_vkGetI
     }
 }
 
-/// a driver built for Android's loader, HMI its hw_module_t, opened as the
-/// loader opens it.
 #[cfg(target_os = "android")]
 fn hal_module(path: &std::path::Path) -> Result<vk::PFN_vkGetInstanceProcAddr, String> {
     use std::ffi::{c_char, c_void};
@@ -1338,7 +1238,6 @@ fn hal_module(path: &std::path::Path) -> Result<vk::PFN_vkGetInstanceProcAddr, S
         create_instance: *const c_void,
         get_instance_proc_addr: Option<vk::PFN_vkGetInstanceProcAddr>,
     }
-    // SAFETY: the module and device as hardware/hwvulkan.h lays them out
     unsafe {
         let library = libloading::Library::new(path).map_err(|error| error.to_string())?;
         let module = *library.get::<*const Module>(b"HMI\0").map_err(|error| error.to_string())?;
@@ -1350,7 +1249,6 @@ fn hal_module(path: &std::path::Path) -> Result<vk::PFN_vkGetInstanceProcAddr, S
     }
 }
 
-/// an Android hardware buffer, let go of when dropped.
 #[cfg(target_os = "android")]
 pub(crate) struct HardwareBuffer(pub(crate) *mut vk::AHardwareBuffer);
 
@@ -1394,8 +1292,6 @@ fn buffer_fns() -> Result<&'static BufferFns, String> {
 #[cfg(target_os = "android")]
 impl HardwareBuffer {
     fn new(width: u32, height: u32, rows: bool) -> Result<HardwareBuffer, String> {
-        // rgba8, sampled and drawn into on the GPU, and now and then read and
-        // written on the CPU for one in plain rows
         let usage = 1 << 8 | 1 << 9 | if rows { 2 | 2 << 4 } else { 0 };
         let desc = BufferDesc { width, height, layers: 1, format: 1, usage, stride: 0, rfu0: 0, rfu1: 0 };
         let mut buffer = std::ptr::null_mut();
@@ -1405,10 +1301,8 @@ impl HardwareBuffer {
         }
     }
 
-    /// the pixels from one row to the next.
     fn stride(&self) -> Result<u32, String> {
         let mut desc = BufferDesc { width: 0, height: 0, layers: 0, format: 0, usage: 0, stride: 0, rfu0: 0, rfu1: 0 };
-        // SAFETY: the buffer is ours, allocated in new
         unsafe { (buffer_fns()?.describe)(self.0, &mut desc) };
         Ok(desc.stride)
     }
@@ -1418,7 +1312,6 @@ impl HardwareBuffer {
 impl Drop for HardwareBuffer {
     fn drop(&mut self) {
         if let Ok(fns) = buffer_fns() {
-            // SAFETY: allocated in new, Vulkan and EGL hold their own references
             unsafe { (fns.release)(self.0) };
         }
     }
@@ -1460,7 +1353,7 @@ mod tests {
     fn a_cleared_image_reads_back_as_cleared() {
         let device = match Device::new() {
             Ok(device) => device,
-            Err(error) => return eprintln!("no Vulkan here, {error}"),
+            Err(error) => return crate::skipped(format_args!("no Vulkan here: {error}")),
         };
         eprintln!("vulkan device {} {:?}", device.name, device.caps);
         let mut image = device.image(vk::Format::R8G8B8A8_UNORM, (400, 240), vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::COLOR_ATTACHMENT).unwrap();

@@ -9,7 +9,7 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.zip.*;
 
-/** In-game saves only. Callers hold Guard across recovery and every save/native operation. */
+/* Callers must hold Guard across recovery and every save or native operation. */
 final class SaveArchive {
     static final int MAX_ENTRIES = 10000, MAX_DEPTH = 32;
     static final long MAX_BYTES = 1024L * 1024 * 1024, MAX_ZIP_BYTES = MAX_BYTES + 16 * 1024 * 1024;
@@ -17,7 +17,7 @@ final class SaveArchive {
     private static final LinkOption[] NOFOLLOW = {LinkOption.NOFOLLOW_LINKS};
 
     static final String IN_USE = "Saves are in use. Exit the game to the library (not just Home), then try again.";
-    // POSIX drops every lock a process holds on a file when any handle to it closes, so never open a second one.
+    // POSIX drops every lock a process holds on a file when any handle to it closes: never open a second one.
     private static final Set<Path> HELD = new HashSet<>();
 
     static final class Guard implements AutoCloseable {
@@ -53,10 +53,9 @@ final class SaveArchive {
         Path parent = parent(filesDir, titleId), user = parent.resolve("user"), previous = parent.resolve("user.previous");
         checkDirectory(user); checkDirectory(previous);
         if (!exists(user) && exists(previous)) Files.move(previous, user);
-        // Unknown staging/retired directories may be the only surviving copy: never sweep them.
+        // never sweep unknown staging/retired directories: they may be the only surviving copy
     }
 
-    /** The symlink calls shareSaves makes; a host that cannot make symlinks stands in for them in the check. */
     interface Links {
         boolean is(Path path);
         Path target(Path link) throws IOException;
@@ -70,16 +69,11 @@ final class SaveArchive {
         public void create(Path link, Path target) throws IOException { Files.createSymbolicLink(link, target); }
     };
 
-    /**
-     * The folder the normal mode saves in for one import. data/user there is a link to savedata/ID/user (every import made
-     * by the app), a real folder (an older or hand-made import), or not there yet (savedata/ID/user). Any other link is refused.
-     */
     private static Path userOf(File filesDir, String titleId, Path data) throws IOException {
         Path saves = parent(filesDir, titleId).resolve("user"), user = data.resolve("user");
         checkDirectory(saves);
         if (links.is(user)) {
             Path target = data.resolve(links.target(user));
-            // the link dangles between the two moves of a restore; recover() ends that
             Path real = exists(saves) ? links.real(user) : links.real(target.getParent()).resolve(target.getFileName());
             if (!real.equals(saves)) throw new IOException("Unsafe save link: " + user);
             return saves;
@@ -89,7 +83,6 @@ final class SaveArchive {
         return user;
     }
 
-    /** An import's data folder, checked to be an ordinary folder below imports/. */
     private static Path dataOf(File filesDir, Path data) throws IOException {
         Path version = links.real(data.getParent());
         if (!version.startsWith(filesDir.toPath().toRealPath().resolve("imports"))) throw new IOException("Unsafe directory: " + version);
@@ -98,14 +91,12 @@ final class SaveArchive {
         return data;
     }
 
-    /** The one answer to "which folder are this game's saves in", for every reader and writer: that of its active import. */
     static Path userDir(File filesDir, String titleId) throws IOException {
         Path saves = parent(filesDir, titleId).resolve("user");
         Path imports = filesDir.toPath().toRealPath().resolve("imports");
         Path pointer = imports.resolve(titleId + ".active"), older = imports.resolve(titleId + ".active.bak");
-        if (exists(older)) pointer = older; // as AtomicFile reads it: an unfinished write left the previous pointer here
+        if (exists(older)) pointer = older;
         checkFile(pointer);
-        // no usable import: nothing but savedata/ can be meant
         if (!exists(pointer) || Files.size(pointer) > 128) return saves;
         String name = new String(Files.readAllBytes(pointer), StandardCharsets.UTF_8);
         if (!name.matches("[0-9a-f-]{36}") || !Files.isDirectory(imports.resolve(name), NOFOLLOW)) return saves;
@@ -114,10 +105,6 @@ final class SaveArchive {
         return userOf(filesDir, titleId, data);
     }
 
-    /**
-     * Before a game starts: gives an import without data/user the link every import gets, so no empty folder hides a save
-     * already in savedata/. Call holding the title's Guard, after recover(). Nothing that exists is touched.
-     */
     static void linkSaves(File filesDir, String titleId, File importData) throws IOException {
         Path saves = parent(filesDir, titleId).resolve("user"), data = dataOf(filesDir, importData.toPath()), user = data.resolve("user");
         if (links.is(user) || exists(user)) return;
@@ -127,7 +114,6 @@ final class SaveArchive {
         links.create(user, saves);
     }
 
-    /** Points a low-performance game's user/ at the folder the normal mode saves in. Same conditions as linkSaves. */
     static void shareSaves(File filesDir, String titleId, File importData, File lowData) throws IOException {
         linkSaves(filesDir, titleId, importData);
         Path shared = userOf(filesDir, titleId, dataOf(filesDir, importData.toPath()));
@@ -140,10 +126,6 @@ final class SaveArchive {
         links.create(link, shared);
     }
 
-    /**
-     * savedata/ID/user while the game saves elsewhere and it holds saves of the game itself (the console's shared data does
-     * not count): what an earlier build of low-performance mode wrote. It is only ever read. Null when there is none.
-     */
     static Path olderCopy(File filesDir, String titleId) throws IOException {
         Path saves = parent(filesDir, titleId).resolve("user");
         if (!Files.isDirectory(saves, NOFOLLOW) || userDir(filesDir, titleId).equals(saves)) return null;
@@ -166,22 +148,16 @@ final class SaveArchive {
         return below(older, relative);
     }
 
-    // ---- low-performance mode runs a game without its update and DLC, on the save the normal mode uses ----
-
     private static final String ADDONS_USED = "addons.used", LOW_STATE = "lowmode.confirmed", COPY_PREFIX = "before-low-";
-    /** The check makes a copy fail here, as a full disk does. */
     static java.util.function.UnaryOperator<OutputStream> copyOutput = out -> out;
 
-    /** Whether an addons folder holds more than Download Play children: an update, DLC, or a .cia that cannot be read. */
     static boolean addonsUsed(File dir) {
         File[] files = dir.listFiles((folder, name) -> name.toLowerCase(Locale.ROOT).endsWith(".cia"));
         if (files == null) return false;
         for (File file : files) if (ciaKind(file) != 0x00040001) return true;
-        // only importing makes this folder, and removing add-ons leaves it: empty means they were here
         return files.length == 0;
     }
 
-    /** The high half of a CIA's title ID, as zakuro-fs's Cia::read finds it; -1 when it cannot be read. */
     private static int ciaKind(File cia) {
         try (RandomAccessFile file = new RandomAccessFile(cia, "r")) {
             file.seek(8);
@@ -197,22 +173,14 @@ final class SaveArchive {
     }
     private static long align(long n) { return (n + 63) & ~63L; }
 
-    /** Before the normal mode starts a game, under its Guard: it has an update or DLC, and it may change the save. */
     static void normalModeStarts(File filesDir, String titleId, boolean addons) throws IOException {
         Path parent = parent(filesDir, titleId);
         if (addons) markAddons(parent);
         if (!"ok".equals(lowState(parent))) return;
-        // a save that cannot be read is asked about again, never a reason for the normal mode not to start
         try { setLowState(parent, "normal " + digest(userDir(filesDir, titleId))); }
         catch (IOException unreadable) { forgetLowConsent(parent); }
     }
 
-    /**
-     * Before low-performance mode starts a game, under its Guard. Null when it may start. Else the save is copied aside (a
-     * ZIP the ordinary restore takes, which nothing rotates or overwrites) and the player has to say yes: pass what this
-     * returns to confirmLowMode. Throws when the copy cannot be made, and then the game must not start.
-     */
-    /** Whether lowModeCheck has to look at the save, for the UI thread: it reads two small marks only. */
     static boolean lowMayAsk(File filesDir, String titleId, boolean addons) throws IOException {
         Path parent = parent(filesDir, titleId);
         return (addons || exists(parent.resolve(ADDONS_USED))) && !"ok".equals(lowState(parent));
@@ -226,13 +194,11 @@ final class SaveArchive {
         String state = lowState(parent);
         if ("ok".equals(state)) return null;
         String save = digest(userDir(filesDir, titleId));
-        // no save to lose, or the normal mode left it as it was
         if (save.equals("none") || ("normal " + save).equals(state)) { setLowState(parent, "ok"); return null; }
         keepCopy(filesDir, titleId, userDir(filesDir, titleId), save);
         return save;
     }
 
-    /** The player's yes, under the Guard. False when the save changed since it was asked about. */
     static boolean confirmLowMode(File filesDir, String titleId, String save) throws IOException {
         if (!digest(userDir(filesDir, titleId)).equals(save)) return false;
         setLowState(parent(filesDir, titleId), "ok");
@@ -254,14 +220,12 @@ final class SaveArchive {
         checkFile(file);
         Files.write(file, state.getBytes(StandardCharsets.UTF_8));
     }
-    /** The save was put there from outside the game: the next low-performance start asks again. */
     private static void forgetLowConsent(Path parent) throws IOException {
         Path file = parent.resolve(LOW_STATE);
         checkFile(file);
         Files.deleteIfExists(file);
     }
 
-    /** SHA-256 over the save's names and bytes, "none" when there is no nonempty file. */
     private static String digest(Path user) throws IOException {
         if (!exists(user)) return "none";
         List<Path> paths = new ArrayList<>();
@@ -283,7 +247,6 @@ final class SaveArchive {
         } catch (java.security.NoSuchAlgorithmException e) { throw new IOException(e); }
     }
 
-    /** One copy per distinct save; complete once it has its name. */
     private static void keepCopy(File filesDir, String titleId, Path user, String save) throws IOException {
         for (Path copy : lowCopies(filesDir, titleId)) if (copy.getFileName().toString().endsWith(end(save))) return;
         writeCopy(filesDir, titleId, user, COPY_PREFIX, System.currentTimeMillis(), save);
@@ -291,7 +254,6 @@ final class SaveArchive {
     private static String end(String save) { return "-" + save.substring(0, 16) + ".zip"; }
     private static void writeCopy(File filesDir, String titleId, Path user, String prefix, long stamp, String save) throws IOException {
         Path parent = parent(filesDir, titleId);
-        // one a kill cut off; no other copy is being written under this Guard
         try (DirectoryStream<Path> old = Files.newDirectoryStream(parent, prefix + "*.part")) {
             for (Path cut : old) Files.delete(cut);
         }
@@ -305,11 +267,10 @@ final class SaveArchive {
             }
             Files.move(part, parent.resolve(String.format(Locale.ROOT, prefix + "%015d", stamp) + end(save)), StandardCopyOption.ATOMIC_MOVE);
             try (FileChannel folder = FileChannel.open(parent, StandardOpenOption.READ)) { folder.force(true); }
-            catch (IOException notOnThisHost) { /* Windows opens no folders; the file itself is synced */ }
+            catch (IOException notOnThisHost) { }
         } finally { Files.deleteIfExists(part); }
     }
 
-    /** The copies made before low-performance mode, newest first. */
     static List<Path> lowCopies(File filesDir, String titleId) throws IOException { return copies(filesDir, titleId, COPY_PREFIX); }
     static Path lowCopy(File filesDir, String titleId, String name) throws IOException { return named(lowCopies(filesDir, titleId), name); }
     private static List<Path> copies(File filesDir, String titleId, String prefix) throws IOException {
@@ -326,15 +287,10 @@ final class SaveArchive {
         throw new IOException("No such copy");
     }
 
-    // ---- automatic copies: the save as it was when a game started, and as it was before a restore replaced it ----
-
     static final String START_PREFIX = "before-start-", RESTORE_PREFIX = "before-restore-";
-    /** ponytail: a bigger save is not copied at game start, it would hold up the launch (low-performance mode copies on the UI thread); copy in the background if one turns up. */
     static long maxStartBytes = 8L << 20;
-    /** With less free space than this, none is made at game start: the game's own save needs what is left. */
     static long minFreeBytes = 256L << 20;
 
-    /** A ZIP the ordinary restore takes, when the save differs from the newest one of its kind; the newest 3 of each kind are kept. */
     private static void autoCopy(File filesDir, String titleId, Path user, String prefix) throws IOException {
         String save = digest(user);
         if (save.equals("none")) return;
@@ -343,20 +299,18 @@ final class SaveArchive {
         if (!old.isEmpty()) {
             String newest = old.get(0).getFileName().toString();
             if (newest.endsWith(end(save))) return;
-            // names sort by time; never go below the newest, even if the clock was set back
+            // names sort by time: never go below the newest, even if the clock was set back
             stamp = Math.max(stamp, Long.parseLong(newest.substring(prefix.length(), prefix.length() + 15)) + 1);
         }
         writeCopy(filesDir, titleId, user, prefix, stamp, save);
         List<Path> all = copies(filesDir, titleId, prefix);
         for (int i = KEEP_BACKUPS; i < all.size(); i++) Files.delete(all.get(i));
     }
-    /** Under the Guard, after recover(), before the game can write. Never fails or delays a launch for long, never touches the save. */
     static void copyAtStart(File filesDir, String titleId) {
         try {
             if (filesDir.getUsableSpace() >= minFreeBytes && lastChange(filesDir, titleId)[1] <= maxStartBytes) autoCopy(filesDir, titleId, userDir(filesDir, titleId), START_PREFIX);
-        } catch (Throwable ignored) { /* a full disk or an unreadable save must not keep the game from starting */ }
+        } catch (Throwable ignored) { }
     }
-    /** Both kinds, newest first within each. */
     static List<Path> autoCopies(File filesDir, String titleId) throws IOException {
         List<Path> found = new ArrayList<>(copies(filesDir, titleId, START_PREFIX));
         found.addAll(copies(filesDir, titleId, RESTORE_PREFIX));
@@ -364,13 +318,11 @@ final class SaveArchive {
     }
     static Path autoCopy(File filesDir, String titleId, String name) throws IOException { return named(autoCopies(filesDir, titleId), name); }
 
-    /** The locks of the games this process has played, held until it ends: each game its own. */
     private static final Map<String, Guard> PLAYING = new HashMap<>();
     static synchronized void hold(File filesDir, String titleId) throws IOException {
         if (!PLAYING.containsKey(titleId)) PLAYING.put(titleId, lock(filesDir, titleId));
     }
 
-    /** When anything in the saves last changed, in milliseconds, and how many bytes they are; zeros without any. Links are not followed. */
     static long[] lastChange(File filesDir, String titleId) throws IOException {
         long[] found = new long[2];
         Path user = userDir(filesDir, titleId);
@@ -394,7 +346,7 @@ final class SaveArchive {
         collect(user, user, paths, totals);
         if (totals[1] == 0) throw new IOException("No nonempty save files");
         try (ZipOutputStream zip = new ZipOutputStream(new FilterOutputStream(out) {
-            @Override public void write(byte[] bytes, int from, int count) throws IOException { out.write(bytes, from, count); } // the inherited one goes byte by byte
+            @Override public void write(byte[] bytes, int from, int count) throws IOException { out.write(bytes, from, count); }
             public void close() throws IOException { flush(); }
         })) {
             zip.putNextEntry(new ZipEntry(MANIFEST)); zip.write(manifest(titleId)); zip.closeEntry();
@@ -422,7 +374,6 @@ final class SaveArchive {
 
     static void restoreZip(File filesDir, String titleId, InputStream in) throws IOException {
         Path parent = parent(filesDir, titleId);
-        // the swap and recover() below only cover savedata/: a game that saves elsewhere would never see the result
         if (!userDir(filesDir, titleId).equals(parent.resolve("user")))
             throw new IOException("This game keeps its saves inside its imported files, where restoring is not safe. Nothing was changed. "
                     + "Export a backup of them, add the game again, then restore.");
@@ -435,23 +386,22 @@ final class SaveArchive {
             List<CentralEntry> entries = centralDirectory(archive);
             Files.createDirectory(staged);
             extract(archive, staged, titleId, entries);
-            // Validation finishes before recovery or any change to the live save/backup.
             recover(filesDir, titleId);
             Path user = parent.resolve("user"), previous = parent.resolve("user.previous");
             Path retired = null;
             boolean movedOld = false, keepRetired = false;
-            // user.previous from a version that made no ZIP copies may be the only copy of that save
+            // user.previous of an old version may be the only copy of that save
             if (exists(previous) && copies(filesDir, titleId, RESTORE_PREFIX).isEmpty()) {
                 try { autoCopy(filesDir, titleId, previous, RESTORE_PREFIX); }
                 catch (IOException uncopied) { keepRetired = true; }
             }
-            // the save about to be replaced must survive any number of later restores, or nothing is replaced
+            // the save about to be replaced must be kept first, or nothing is replaced
             if (exists(user)) {
                 try { autoCopy(filesDir, titleId, user, RESTORE_PREFIX); }
                 catch (IOException e) { throw new IOException("Could not keep a copy of your current saves, so nothing was changed. " + e.getMessage(), e); }
             }
-            forgetLowConsent(parent); // before the swap: a kill in between must still bring the question
-            QuickResume.drop(filesDir, titleId); // it holds the replaced save
+            forgetLowConsent(parent); // must come before the swap: a kill in between must still bring the question
+            QuickResume.drop(filesDir, titleId);
             try {
                 if (exists(previous)) {
                     retired = parent.resolve("user.retired-" + UUID.randomUUID());
@@ -466,12 +416,10 @@ final class SaveArchive {
                 } catch (IOException rollback) { failure.addSuppressed(rollback); }
                 throw failure;
             }
-            // Commit succeeded. A cleanup failure leaves an extra backup, not a failed restore.
             if (retired != null && !keepRetired) cleanup(retired);
         } finally { cleanup(work); }
     }
 
-    /** A file or folder of a game's in-game saves, by its path below user/; refuses paths that leave it or pass a link. */
     static Path saveFile(File filesDir, String titleId, String relative) throws IOException {
         Path user = userDir(filesDir, titleId);
         checkDirectory(user);
@@ -492,7 +440,6 @@ final class SaveArchive {
     private static final int KEEP_BACKUPS = 3;
     private static final String BACKUP_PREFIX = "user.backup-";
 
-    /** The game's backup folders, newest first. Only exact "user.backup-" + 15 digits names count; nothing else there is ours to touch. */
     static List<Path> backups(File filesDir, String titleId) throws IOException {
         List<Path> found = new ArrayList<>();
         try (DirectoryStream<Path> children = Files.newDirectoryStream(parent(filesDir, titleId), BACKUP_PREFIX + "*")) {
@@ -503,7 +450,6 @@ final class SaveArchive {
         return found;
     }
 
-    /** A file or folder inside a backup, by "NAME/path" (NAME = the 15 digits after "user.backup-"); same refusals as saveFile. */
     static Path backupFile(File filesDir, String titleId, String relative) throws IOException {
         int slash = relative.indexOf('/');
         String name = slash < 0 ? relative : relative.substring(0, slash);
@@ -513,15 +459,10 @@ final class SaveArchive {
         return below(root, slash < 0 ? "" : relative.substring(slash + 1));
     }
 
-    /**
-     * Copies the in-game saves to a new user.backup-<millis> folder before an external editor changes them, keeping the
-     * newest 3. Skipped when user is byte-identical to the newest one, so reopening can't rotate good copies out.
-     * user.previous is left alone: recover() and restoreZip() own it.
-     */
     static void backup(File filesDir, String titleId) throws IOException {
         Path parent = parent(filesDir, titleId), user = userDir(filesDir, titleId);
-        forgetLowConsent(parent); // an editor is about to write
-        QuickResume.drop(filesDir, titleId); // it holds the save as it was
+        forgetLowConsent(parent);
+        QuickResume.drop(filesDir, titleId);
         List<Path> paths = new ArrayList<>();
         collect(user, user, paths, new long[2]);
         List<Path> old = backups(filesDir, titleId);
@@ -533,7 +474,7 @@ final class SaveArchive {
                 if (Files.isDirectory(path, NOFOLLOW)) Files.createDirectories(target);
                 else Files.copy(path, target, LinkOption.NOFOLLOW_LINKS);
             }
-            // Names sort by time; never go below the newest, even if the clock was set back.
+            // names sort by time: never go below the newest, even if the clock was set back
             long stamp = System.currentTimeMillis();
             if (!old.isEmpty()) stamp = Math.max(stamp, Long.parseLong(old.get(0).getFileName().toString().substring(BACKUP_PREFIX.length())) + 1);
             Files.move(staged, parent.resolve(String.format(Locale.ROOT, BACKUP_PREFIX + "%015d", stamp)));
@@ -576,7 +517,6 @@ final class SaveArchive {
 
     private static Path parent(File filesDir, String title) throws IOException {
         if (title == null || !title.matches("[0-9A-F]{16}")) throw new IOException("Invalid title ID");
-        // Android's own filesDir goes through symlinks (/data/user/0 -> /data/data); only our folders must not.
         Path root = filesDir.toPath().toRealPath();
         Path saves = root.resolve("savedata"), parent = saves.resolve(title);
         for (Path dir : Arrays.asList(saves, parent)) {
@@ -622,7 +562,6 @@ final class SaveArchive {
         validateParts(name.endsWith("/") ? name.substring(0, name.length() - 1) : name);
     }
 
-    /** The rules every ZIP path from outside passes, saves and mods alike: no empty, "..", absolute, drive or device names. */
     static void validateParts(String bare) throws IOException {
         String[] parts = bare.split("/", -1);
         if (parts.length > MAX_DEPTH + 1) throw new IOException("ZIP path too deep");
@@ -650,7 +589,6 @@ final class SaveArchive {
         String raw, name; long size, crc, offset; int type; boolean skip;
     }
 
-    // ZipInputStream alone accepts missing central directories and hides Unix symlink attributes.
     static List<CentralEntry> entries(Path archive, int maxEntries, long maxEntry, long maxTotal) throws IOException {
         try (RandomAccessFile file = new RandomAccessFile(archive.toFile(), "r")) {
             long length = file.length(), end = -1;
@@ -691,7 +629,6 @@ final class SaveArchive {
                 byte[] name = new byte[nameLength]; file.readFully(name);
                 entry.raw = new String(name, StandardCharsets.UTF_8);
                 if (!Arrays.equals(name, entry.raw.getBytes(StandardCharsets.UTF_8))) throw new IOException("Invalid UTF-8");
-                // Windows PowerShell's Compress-Archive writes backslash separators.
                 entry.name = entry.raw.replace('\\', '/'); entry.type = type;
                 bytes += entry.size;
                 if (bytes > maxTotal) throw new IOException("ZIP too large");
@@ -706,7 +643,6 @@ final class SaveArchive {
     private static List<CentralEntry> centralDirectory(Path archive) throws IOException {
             List<CentralEntry> entries = entries(archive, MAX_ENTRIES, MAX_BYTES, MAX_BYTES);
             Set<String> names = new HashSet<>();
-            // Re-zipping the extracted folder itself adds one wrapper folder; strip it.
             String wrapper = "";
             boolean topManifest = false;
             for (CentralEntry entry : entries) if (entry.name.equals(MANIFEST)) topManifest = true;
@@ -757,7 +693,6 @@ final class SaveArchive {
                     if (output != null) { output.getFD().sync(); if (bytes > 0) meaningful = true; }
                 } finally { if (output != null) output.close(); }
                 if (isManifest) {
-                    // Tolerate Notepad's CRLF if someone opened the manifest.
                     String found = new String(metadata.toByteArray(), StandardCharsets.UTF_8).replace("\r", "");
                     if (!found.equals(new String(manifest(title), StandardCharsets.UTF_8)))
                         throw new IOException("This backup belongs to a different game (or a newer app version). Export from this game first and put your save file into that ZIP.");
@@ -771,7 +706,6 @@ final class SaveArchive {
         }
     }
 
-    /** Copies the open entry to out (null for a folder), never past its listed size, and checks size and checksum. */
     static long inflate(InputStream zip, CentralEntry expected, OutputStream out) throws IOException {
         byte[] buffer = new byte[32768]; CRC32 crc = new CRC32(); long bytes = 0; int n;
         while ((n = zip.read(buffer)) != -1) {
@@ -785,7 +719,7 @@ final class SaveArchive {
     }
 
     private static void cleanup(Path path) {
-        try { deleteTree(path); } catch (IOException ignored) { /* Retain remnants if cleanup cannot finish. */ }
+        try { deleteTree(path); } catch (IOException ignored) { }
     }
     static void deleteTree(Path path) throws IOException {
         if (Files.isDirectory(path, NOFOLLOW)) {

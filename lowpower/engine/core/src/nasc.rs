@@ -1,8 +1,3 @@
-//! NASC, the server a 3DS asks to log in, for the friends server or a game's
-//! own, and that answers with that server's address and a token for it.
-//! Plain HTTP only for now; the address is ZAKURO_NASC, like
-//! http://127.0.0.1:8080/ac.
-
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
@@ -17,7 +12,6 @@ pub struct Answer {
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-";
 
-/// base64 as NASC has it, with . - * where the usual has + / =.
 pub fn encode(data: &[u8]) -> String {
     let mut text = String::new();
     for chunk in data.chunks(3) {
@@ -48,12 +42,10 @@ pub fn decode(text: &str) -> Option<Vec<u8>> {
     Some(data)
 }
 
-/// the form a console sends, its values encoded.
 pub fn form(fields: &[(&str, Vec<u8>)]) -> String {
     fields.iter().map(|(name, value)| format!("{name}={}", encode(value))).collect::<Vec<_>>().join("&")
 }
 
-/// the fields of an answer, decoded.
 pub fn answer(body: &str) -> Answer {
     let mut answer = Answer::default();
     for (name, value) in body.trim().split('&').filter_map(|field| field.split_once('=')) {
@@ -69,7 +61,6 @@ pub fn answer(body: &str) -> Answer {
     answer
 }
 
-/// posts the fields to the server at url and reads its answer.
 pub fn login(url: &str, fields: &[(&str, Vec<u8>)]) -> Result<Answer, String> {
     let rest = url.strip_prefix("http://").ok_or_else(|| format!("{url}: only http:// for now"))?;
     let (host, path) = rest.split_once('/').map_or((rest, "/"), |(host, path)| (host, path));

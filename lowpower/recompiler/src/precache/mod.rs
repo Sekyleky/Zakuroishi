@@ -1,10 +1,3 @@
-//! the shaders a title's models need, worked out from their materials as the
-//! library sets the GPU up for them, NintendoWare's (CGFX) and the SDK's H3D
-//! (BCH), for the engine to build before the game starts, with the lines of
-//! titles' lists of what runs of the games built. what the title's own code
-//! draws, its layouts, text and effects or a pass it sets up itself, is left
-//! to be built as the game needs it, unless a list has it.
-
 mod bch;
 mod cgfx;
 mod lists;
@@ -17,77 +10,74 @@ pub(crate) use lists::raw_key;
 pub use lists::{learn, Files, TITLE_HEADER};
 
 use crate::rom::Title;
-use crate::shaders::{self, Shbin};
+use crate::shaders::{self, Limits, Shbin};
 
 pub const HEADER: &str = "pocket-native precache 1";
 
 const STAGES: [usize; 6] = [0xC0, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8];
 const UNIT_PARAMS: [usize; 3] = [0x83, 0x93, 0x9B];
-/// the coordinates units 2 and 3 read, for configs 0120, 0110, 0111, 0112,
-/// 0121 and 0122.
 const COORDINATES: [u32; 6] = [0, 0x2000, 0x2100, 0x2200, 0x100, 0x200];
-/// the bit that turns each lookup table off: reflection red, green and blue,
-/// distribution 0 and 1 and fresnel.
 const DISABLE: [u32; 6] = [20, 21, 22, 16, 17, 19];
-/// the scene's fog, which the titles set from their own code.
 const FOG_MODES: [u32; 2] = [0, 5];
 const ETC1A4: u32 = 13;
-/// at most this many, the lists' first, then those the most materials share:
-/// a Mali-G31 takes about a third of a second a program the first time.
 const MOST: usize = 2000;
+const LONGEST_NAME: usize = 1024;
 
-/// what a title's files hold.
-#[derive(Default)]
-struct Found {
-    /// textures' formats by name.
+struct Found<'a> {
+    limits: &'a Limits<'a>,
     formats: HashMap<String, u32>,
     cgfx: cgfx::Models,
     bch: bch::Models,
 }
 
-/// writes precache.txt into dir, each line a vertex shader of the list
-/// write_vertex_list made from found, file:entry, and a setup as the
-/// engine's own list keeps them: the title's own list first, then the lines
-/// of the other titles' lists whose shaders this one has too, then what its
-/// models need, the most shared first. how many lines, none for a title with
-/// none of them, which writes nothing.
-pub fn write(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path]) -> std::io::Result<usize> {
-    let mut seen = Found::default();
-    shaders::files(title, &mut |data, source| {
+impl<'a> Found<'a> {
+    fn new(limits: &'a Limits<'a>) -> Found<'a> {
+        Found { limits, formats: HashMap::new(), cgfx: cgfx::Models::default(), bch: bch::Models::default() }
+    }
+}
+
+pub fn write(title: &Title, found: &[Shbin], dir: &Path, lists: &[&Path], limits: &Limits) -> std::io::Result<usize> {
+    let mut seen = Found::new(limits);
+    shaders::files(title, limits, &mut |data, source| {
         if data.starts_with(b"CGFX") {
             cgfx::read(data, source, &mut seen);
         } else if data.starts_with(b"BCH\0") {
             bch::read(data, source, &mut seen);
         }
     });
-    let named: HashSet<Vec<u8>> = title.code().map(|code| code.split(|&byte| byte == 0).map(<[u8]>::to_vec).collect()).unwrap_or_default();
+    let named: HashSet<Vec<u8>> = title.code().map(|code| code.split(|&byte| byte == 0).filter(|piece| could_be_a_name(piece)).map(<[u8]>::to_vec).collect()).unwrap_or_default();
     let mut lines = cgfx::lines(&seen, found, &named);
     bch::lines(&seen, found, &mut lines);
-    lists::add(title, found, dir, lists, &mut lines)?;
+    lists::add(title, found, dir, lists, limits, &mut lines)?;
     unfolded_out(&mut lines);
     let mut lines: Vec<(String, usize)> = lines.into_iter().collect();
     if lines.is_empty() {
         return Ok(0);
     }
-    lines.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    lines.sort_by_cached_key(|(line, rank)| (!writes_shadows(line), std::cmp::Reverse(*rank), line.clone()));
     if lines.len() > MOST {
         println!("{} shaders worked out, the {MOST} the most materials share kept", lines.len());
         lines.truncate(MOST);
     }
-    std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join("precache.txt"), std::iter::once(HEADER).chain(lines.iter().map(|(line, _)| line.as_str())).collect::<Vec<_>>().join("\n") + "\n")?;
     Ok(lines.len())
 }
 
-/// leaves out the whole lines of a program the lists have with its on/off
-/// uniforms, which the engine leaves out too.
+fn could_be_a_name(piece: &[u8]) -> bool {
+    (1..=LONGEST_NAME).contains(&piece.len()) && piece.iter().all(|byte| (b' '..=b'~').contains(byte))
+}
+
+fn writes_shadows(line: &str) -> bool {
+    const FRAGMENT_OPERATION: &str = "100";
+    const SHADOW: u32 = 3;
+    line.split(' ').filter_map(|field| field.split_once('=')).any(|(register, value)| register == FRAGMENT_OPERATION && u32::from_str_radix(value, 16).is_ok_and(|value| value & 3 == SHADOW))
+}
+
 fn unfolded_out(lines: &mut HashMap<String, usize>) {
     let folded: HashSet<String> = lines.keys().filter_map(|line| Some(line.split(' ').next()?.rsplit_once(":s")?.0.to_owned())).collect();
     lines.retain(|line, _| line.split(' ').next().is_none_or(|vertex| !folded.contains(vertex)));
 }
 
-/// the lighting registers for config 0 and 1, the tables' absolutes,
-/// inputs and scales, a light's flags and how many lights.
 fn light_regs(config0: u32, config1: u32, [absolute, inputs, scales]: [u32; 3], light: u32, count: u32) -> BTreeMap<usize, u32> {
     let slots = (0..count).fold(0, |slots, slot| slots | slot << (4 * slot));
     let mut regs = BTreeMap::from([(0x8F, 1), (0x1C2, count - 1), (0x1C3, config0), (0x1C4, config1), (0x1D0, absolute), (0x1D1, inputs), (0x1D2, scales), (0x1D9, slots)]);
@@ -97,8 +87,6 @@ fn light_regs(config0: u32, config1: u32, [absolute, inputs, scales]: [u32; 3], 
     regs
 }
 
-/// a material's GPU commands, words long from at, into regs with their
-/// byte masks.
 fn commands(d: &[u8], at: usize, words: usize, regs: &mut BTreeMap<usize, u32>) -> Option<()> {
     let w = (0..words).map(|k| u32_at(d, at + 4 * k)).collect::<Option<Vec<u32>>>()?;
     let mut j = 0;
@@ -128,7 +116,7 @@ fn u32_at(d: &[u8], at: usize) -> Option<u32> {
 }
 
 fn cstr(d: &[u8], at: usize) -> Option<String> {
-    let end = d.get(at..)?.iter().position(|&byte| byte == 0)?;
+    let end = d.get(at..)?.iter().take(LONGEST_NAME + 1).position(|&byte| byte == 0)?;
     Some(d[at..at + end].iter().map(|&byte| byte as char).collect())
 }
 
@@ -139,11 +127,17 @@ mod tests {
     #[test]
     fn commands_keep_what_their_byte_masks_leave() {
         let mut regs = BTreeMap::from([(0x107, 0x1F00)]);
-        // 0x107's low byte alone, then 0x126 whole
         let words: Vec<u8> = [0x41u32, 0x0001_0107, 0x0300_0000, 0x000F_0126].iter().flat_map(|word| word.to_le_bytes()).collect();
         commands(&words, 0, 4, &mut regs).unwrap();
         assert_eq!(regs[&0x107], 0x1F41);
         assert_eq!(regs[&0x126], 0x0300_0000);
+    }
+
+    #[test]
+    fn a_line_that_writes_shadows_is_told_by_its_fragment_operation() {
+        assert!(writes_shadows("3:1c 2000 c0=1 100=e40103"));
+        assert!(!writes_shadows("3:1c 2000 c0=3 100=e40100 1003=3"));
+        assert!(!writes_shadows("3:1c 2000 c0=3"));
     }
 
     #[test]
@@ -159,7 +153,6 @@ mod tests {
     fn another_game_s_list_counts_where_its_materials_are_ours() {
         assert_eq!(lists::material("2000 c0=e3 c1=4 c2=1 83=6 f8=ff c8=1f d9=3 cc=2"), "c0=e3 c2=1 c8=1f f8=ff");
         let ours: HashSet<String> = ["1 c0=a c8=b", "1 c0=c"].into_iter().map(lists::material).collect();
-        // the same material whatever else the draw set
         assert!(lists::shares_materials(&ours, ["2 83=6 c0=a c8=b 100=1", "1 c0=d", "1 c0=e", "1 c0=f"].into_iter()));
         assert!(!lists::shares_materials(&ours, ["1 c0=d", "1 c0=e", "1 c0=f", "1 c0=a 2=1", "1 c0=g"].into_iter()));
         assert!(lists::shares_materials(&HashSet::new(), ["1 c0=d"].into_iter()));
@@ -178,12 +171,10 @@ mod tests {
     }
 }
 
-/// a run's shaders as a title list, added to what the list had, and what
-/// that came to.
 pub fn learn_into(rom: &Path, recorded: &Path, list: &Path) -> Result<String, String> {
     let title = Title::load(rom).map_err(|e| format!("{}: {e}", rom.display()))?;
-    let found = shaders::find(&title);
-    let (mut lines, unknown) = learn(&|file| shaders::files(&title, file), &found, recorded).map_err(|e| format!("{}: {e}", recorded.display()))?;
+    let found = shaders::find(&title, &Limits::DESKTOP).binaries;
+    let (mut lines, unknown) = learn(&|file| _ = shaders::files(&title, &Limits::DESKTOP, file), &found, recorded).map_err(|e| format!("{}: {e}", recorded.display()))?;
     let learned = lines.len();
     let before = std::fs::read_to_string(list).unwrap_or_default();
     if before.lines().next() == Some(TITLE_HEADER) {

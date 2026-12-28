@@ -10,7 +10,6 @@ test -d "$java"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/classes" "$work/dex" "$work/lib/arm64-v8a"
-# Game files and driver packs remain user supplied.
 "$BUILD_TOOLS_BIN/aapt2" compile --dir "$app/src/main/res" -o "$work/resources.zip"
 "$BUILD_TOOLS_BIN/aapt2" link -o "$work/unsigned.apk" --manifest "$manifest" -I "$ANDROID_JAR" -A "$app/src/main/assets" "$work/resources.zip"
 mapfile -t sources < <(find "$java" -name '*.java' | LC_ALL=C sort)
@@ -42,9 +41,6 @@ cp "/work/$llvm" "$work/assets/$llvm"
 (cd "$work" && zip -q -r -0 unsigned.apk lib)
 "$BUILD_TOOLS_BIN/zipalign" -P 16 -f 4 "$work/unsigned.apk" "$work/aligned.apk"
 umask 077
-# A release build passes its own password (and alias; empty = the keystore's only key) in the environment.
-# Passwords go through env: so they never show in a process list. Unset keeps the local test key.
-# ZAKURO_LINEAGE (release builds) proves the key descends from the old one, so installed apps update in place.
 export ZAKURO_KEYSTORE_PASSWORD=${ZAKURO_KEYSTORE_PASSWORD:-android}
 key_alias=${ZAKURO_KEY_ALIAS-zakuro-android-test}
 if [[ ! -f "$keystore" ]]; then

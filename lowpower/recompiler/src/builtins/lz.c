@@ -14,10 +14,6 @@
    E1A09089 3AFFFFA6 EAFFFFA0 E3560020 E8BD0FF0 C3E00002 D3A00000 E12FFF1E */
 #include "overrides.h"
 
-/* the runtime's LZ10/LZ11 decompressor, (source, source size, destination),
-   0 when it worked, -1 for another kind of data, -2 when the source ran
-   out, -3 when more than 32 bytes of it were left, -4 for a copy from
-   before the destination or past the size */
 RECOMP_OVERRIDE(ADDRESS) {
     uint32_t src = ctx->r[0], left = ctx->r[1], dst = ctx->r[2], start = ctx->r[2];
     uint32_t type = mem_read8(ctx, src);

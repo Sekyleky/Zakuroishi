@@ -1,6 +1,3 @@
-//! NCCH containers (.cxi executables and .cfa archives) and their extended
-//! header.
-
 use crate::ncsd::MEDIA_UNIT;
 use crate::reader::Reader;
 use crate::FsError;
@@ -32,7 +29,6 @@ pub struct NcchHeader {
 
 impl NcchHeader {
     pub const SIZE: usize = 0x200;
-    /// the header proper starts after the 0x100-byte RSA signature.
     pub const HEADER_OFFSET: usize = 0x100;
 
     pub fn detect(data: &[u8]) -> bool {
@@ -69,12 +65,10 @@ impl NcchHeader {
         })
     }
 
-    /// crypto method, 0x00 original, 0x01 7.x, 0x0A Secure3, 0x0B Secure4.
     pub fn crypto_method(&self) -> u8 {
         self.flags[3]
     }
 
-    /// 1 = CTR (Old3DS), 2 = "snake" (New3DS only).
     pub fn platform(&self) -> u8 {
         self.flags[4]
     }
@@ -83,8 +77,6 @@ impl NcchHeader {
         self.flags[5] & 0x02 != 0
     }
 
-    /// true when the partition is stored in the clear, which is the case for
-    /// decrypted dumps. Anything else needs the console's AES key scrambler.
     pub fn is_decrypted(&self) -> bool {
         self.flags[7] & 0x04 != 0
     }
@@ -98,17 +90,10 @@ impl NcchHeader {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Extended header
-// ---------------------------------------------------------------------------
-
-/// where one segment of .code is mapped, straight out of the exheader.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CodeSetInfo {
     pub address: u32,
-    /// size of the mapped region, in pages.
     pub num_pages: u32,
-    /// size of the actual data, in bytes (<= num_pages * 0x1000).
     pub size: u32,
 }
 
@@ -122,8 +107,6 @@ impl CodeSetInfo {
     }
 }
 
-/// how much FCRAM the kernel reserves for the process, from the ARM11 kernel
-/// capability descriptors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MemoryType {
     #[default]
@@ -142,20 +125,13 @@ impl MemoryType {
     }
 }
 
-/// Old3DS system mode, which decides the FCRAM split between the application
-/// and the system. ORAS ships as Prod (64 MiB for the game).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SystemMode {
-    /// 64 MiB application / 32 MiB system / 32 MiB base
     #[default]
     Prod,
-    /// 96 MiB application
     Dev1,
-    /// 80 MiB application
     Dev2,
-    /// 72 MiB application
     Dev3,
-    /// 32 MiB application
     Dev4,
 }
 
@@ -170,7 +146,6 @@ impl SystemMode {
         }
     }
 
-    /// bytes of FCRAM the APPLICATION memory region gets.
     pub fn application_memory(self) -> u32 {
         match self {
             SystemMode::Prod => 64 * 1024 * 1024,
@@ -182,15 +157,11 @@ impl SystemMode {
     }
 }
 
-/// the APPLICATION region's size and the APPMEMTYPE the configuration memory
-/// reports for a New3DS system mode, None for legacy, which leaves the Old3DS
-/// mode in charge.
 pub fn n3ds_application_memory(mode: u8) -> Option<(u32, u32)> {
     match mode {
         0 => None,
         2 => Some((178 * 1024 * 1024, 7)),
         3 => Some((124 * 1024 * 1024, 8)),
-        // 1, and the undefined ones, which the kernel treats as Prod
         _ => Some((124 * 1024 * 1024, 6)),
     }
 }
@@ -198,7 +169,6 @@ pub fn n3ds_application_memory(mode: u8) -> Option<(u32, u32)> {
 #[derive(Debug, Clone)]
 pub struct ExHeader {
     pub title: String,
-    /// when set, ExeFS .code is BLZ-compressed.
     pub compress_code: bool,
     pub sd_application: bool,
     pub remaster_version: u16,
@@ -219,9 +189,7 @@ pub struct ExHeader {
     pub ideal_processor: u8,
     pub affinity_mask: u8,
     pub system_mode: SystemMode,
-    /// New3DS system mode, 0 legacy, 1 = 124 MiB, 2 = 178 MiB, 3 = 124 MiB.
     pub n3ds_system_mode: u8,
-    /// New3DS CPU clock, 0 = 268 MHz, 1 = 804 MHz.
     pub n3ds_cpu_speed: u8,
     pub enable_l2_cache: bool,
     pub resource_limit_category: u8,
@@ -229,15 +197,11 @@ pub struct ExHeader {
 
     pub memory_type: MemoryType,
     pub handle_table_size: u32,
-    /// SVC numbers the title is allowed to call, the eight tables a mask
-    /// descriptor can name reach up to 191.
     pub allowed_svcs: [u32; 6],
 }
 
 impl ExHeader {
-    /// size of the region covered by the NCCH header's exheader hash.
     pub const HASHED_SIZE: usize = 0x400;
-    /// size of the whole exheader region in the file.
     pub const FULL_SIZE: usize = 0x800;
 
     pub fn parse(data: &[u8]) -> Result<ExHeader, FsError> {
@@ -255,7 +219,6 @@ impl ExHeader {
             }
         }
 
-        // ARM11 local system capabilities live at the start of the ACI.
         let flag1 = aci.u8(0x0C)?;
         let flag2 = aci.u8(0x0D)?;
         let flag0 = aci.u8(0x0E)?;
@@ -268,7 +231,6 @@ impl ExHeader {
             }
         }
 
-        // ARM11 kernel capabilities, 28 tagged u32 descriptors at ACI+0x170.
         let mut memory_type = MemoryType::Application;
         let mut handle_table_size = 0x200;
         let mut allowed_svcs = [0u32; 6];
@@ -279,7 +241,6 @@ impl ExHeader {
             }
             let tag = desc >> 20;
             if tag & 0xF80 == 0xF00 {
-                // allowed syscall mask, 24 SVC numbers per descriptor.
                 let index = ((desc >> 24) & 7) as usize * 24;
                 let bits = desc & 0x00FF_FFFF;
                 for bit in 0..24 {
@@ -291,11 +252,8 @@ impl ExHeader {
             } else if tag & 0xFF0 == 0xFE0 {
                 handle_table_size = desc & 0x3FF;
             } else if tag & 0xFF8 == 0xFF0 {
-                // misc parameters, bits 8..11 hold the memory type.
                 memory_type = MemoryType::from_raw((desc >> 8) & 0xF);
             }
-            // the remaining tags describe mapped IO ranges and interrupts,
-            // which an HLE kernel does not need to honour.
         }
 
         Ok(ExHeader {
@@ -328,7 +286,6 @@ impl ExHeader {
         })
     }
 
-    /// total bytes the three code segments occupy once mapped, including BSS.
     pub fn code_span(&self) -> u32 {
         let end = self.data.address + self.data.num_pages * 0x1000 + self.bss_size;
         end.saturating_sub(self.text.address)
@@ -339,9 +296,6 @@ impl ExHeader {
 mod tests {
     use super::*;
 
-    /// a syscall mask descriptor names one of eight tables of 24 calls,
-    /// the last ones past the calls the console has, which a dump can
-    /// carry all the same.
     #[test]
     fn every_syscall_table_a_descriptor_names_is_read() {
         let mut data = vec![0u8; 0x800];
@@ -350,13 +304,10 @@ mod tests {
             *slot = descriptors.get(i).copied().unwrap_or(0xFFFF_FFFF).to_le_bytes();
         }
         let header = ExHeader::parse(&data).unwrap();
-        // call 1 from the first table, 168 and 170 from the last
         assert_eq!(header.allowed_svcs, [1 << 1, 0, 0, 0, 0, 1 << 8 | 1 << 10]);
         assert_eq!(header.handle_table_size, 0x123);
     }
 
-    /// Ultra Moon's flags: L2 cache and 804 MHz in flag 1, the New3DS Prod
-    /// mode in flag 2, Old3DS Dev2 in flag 0.
     #[test]
     fn system_mode_flags_are_read_from_their_own_bytes() {
         let mut data = vec![0u8; 0x800];

@@ -39,8 +39,6 @@ serde = { version = "1.0.229", features = ["derive"] }
 opt-level = 1
 debug = true
 
-# The emulator is unusably slow in a plain debug build; give the hot crates -O2
-# even in dev profile.
 [profile.dev.package.zakuro-cpu]
 opt-level = 3
 [profile.dev.package.zakuro-gpu]

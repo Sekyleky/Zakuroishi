@@ -7,7 +7,6 @@ import android.net.Uri;
 import android.os.*;
 import java.util.concurrent.CancellationException;
 
-/** Keeps the launcher process active during a user-requested native build. */
 public final class BuildService extends Service {
     private static final String CHANNEL = "native-build", CANCEL = "cancel", JOB = "job";
     private static final int NOTICE = 417;
@@ -15,17 +14,16 @@ public final class BuildService extends Service {
     private static volatile long active;
     private static volatile boolean cancelled;
     private static volatile String status;
-    private static BuildService instance; // Main thread only
+    private static BuildService instance;
     private static Boolean result;
     private static int launchers;
-    static Runnable cancelListener; // Main thread only: the visible library redraws its progress line
+    static Runnable cancelListener;
     private long job, lastNotice;
     private PowerManager.WakeLock wake;
 
     static void launcherStarted() { launchers++; }
     static void launcherStopped() { launchers = Math.max(0, launchers - 1); }
 
-    // Called on the main thread before starting the worker.
     static boolean start(Context context) {
         if (active != 0) return false;
         long id; do { id = java.util.UUID.randomUUID().getMostSignificantBits(); } while (id == 0);
@@ -40,12 +38,10 @@ public final class BuildService extends Service {
         }
     }
 
-    /** Whether Cancel was chosen for the build now ending, or the one last ended. */
     static boolean cancelled() { return cancelled; }
 
     static boolean running() { return active != 0; }
     static boolean cancelling() { return active != 0 && cancelled; }
-    /** The notification's Cancel, from inside the app. */
     static void cancel(Context context) {
         context.startService(new Intent(context, BuildService.class).setAction(CANCEL).putExtra(JOB, active));
     }
@@ -71,7 +67,6 @@ public final class BuildService extends Service {
         MAIN.post(() -> {
             if (id == 0 || active != id) return;
             result = success;
-            // A fast failure can arrive before onStartCommand has promoted the service.
             if (instance != null && instance.job == id) instance.complete();
         });
     }
@@ -129,7 +124,6 @@ public final class BuildService extends Service {
             } else if (active == 0) stopSelf(startId);
             return START_NOT_STICKY;
         }
-        // Even an orphaned foreground-service start must promote before stopping.
         getSystemService(NotificationManager.class).createNotificationChannel(
                 new NotificationChannel(CHANNEL, "Native code builds", NotificationManager.IMPORTANCE_LOW));
         job = id; instance = this;

@@ -1,17 +1,8 @@
-//! 3DS result codes.
-//!
-//! a result is a packed 32-bit value, with the level in bits 27-31, the
-//! summary in 21-26, the module in 10-17 and the description in 0-9.
-//!
-//! Userland checks the sign bit for failure, but games also compare against
-//! exact values, so the individual fields have to be right.
-
 use std::fmt;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResultCode(pub u32);
 
-/// result of an HLE operation, either a value or a 3DS error code.
 pub type ResultValue<T> = Result<T, ResultCode>;
 
 pub const RESULT_SUCCESS: ResultCode = ResultCode(0);
@@ -212,109 +203,70 @@ impl fmt::Display for ResultCode {
     }
 }
 
-/// error codes the HLE kernel and services return often enough to be worth
-/// naming.
 pub mod errors {
     use super::*;
 
-    // --- Kernel -----------------------------------------------------------
-    /// 0xD8E007F7
     pub const INVALID_HANDLE: ResultCode =
         ResultCode::new(Level::Permanent, Summary::InvalidArgument, Module::Kernel, 1015);
-    /// 0xD86007F3
     pub const OUT_OF_MEMORY: ResultCode =
         ResultCode::new(Level::Permanent, Summary::OutOfResource, Module::Kernel, 1011);
-    /// 0xD88007FA
     pub const NOT_FOUND: ResultCode =
         ResultCode::new(Level::Permanent, Summary::NotFound, Module::Kernel, 1018);
-    /// 0xD8E00405
     pub const INVALID_ENUM_VALUE: ResultCode =
         ResultCode::new(Level::Permanent, Summary::InvalidArgument, Module::Kernel, 5);
 
-    // --- OS ---------------------------------------------------------------
-    /// 0xE0E01BF5
     pub const INVALID_ADDRESS: ResultCode =
         ResultCode::new(Level::Usage, Summary::InvalidArgument, Module::Os, 1013);
-    /// 0xE0E01BF1
     pub const MISALIGNED_ADDRESS: ResultCode =
         ResultCode::new(Level::Usage, Summary::InvalidArgument, Module::Os, 1009);
-    /// 0xE0E01BF2
     pub const MISALIGNED_SIZE: ResultCode =
         ResultCode::new(Level::Usage, Summary::InvalidArgument, Module::Os, 1010);
-    /// 0xE0E01BEE
     pub const INVALID_COMBINATION: ResultCode =
         ResultCode::new(Level::Usage, Summary::InvalidArgument, Module::Os, 1006);
-    /// 0xE0E01BFD
     pub const OUT_OF_RANGE: ResultCode =
         ResultCode::new(Level::Usage, Summary::InvalidArgument, Module::Os, 1021);
-    /// 0x09401BFE, svcWaitSynchronization timing out is *not* a failure.
     pub const TIMEOUT: ResultCode =
         ResultCode::new(Level::Info, Summary::StatusChanged, Module::Os, 1022);
-    /// 0xC920181A, the other end of a session went away.
     pub const SESSION_CLOSED: ResultCode =
         ResultCode::new(Level::Status, Summary::Canceled, Module::Os, 26);
-    /// 0xE0E0181E
     pub const PORT_NAME_TOO_LONG: ResultCode =
         ResultCode::new(Level::Usage, Summary::InvalidArgument, Module::Os, 30);
 
-    // --- FS ---------------------------------------------------------------
-    /// 0xC8804478
     pub const FS_NOT_FOUND: ResultCode =
         ResultCode::new(Level::Status, Summary::NotFound, Module::Fs, 120);
-    /// 0xC8804470
     pub const FS_FILE_NOT_FOUND: ResultCode =
         ResultCode::new(Level::Status, Summary::NotFound, Module::Fs, 112);
-    /// 0xC8804471, a directory on the way to the file is missing.
     pub const FS_PATH_NOT_FOUND: ResultCode =
         ResultCode::new(Level::Status, Summary::NotFound, Module::Fs, 113);
-    /// 0xC8A04478, what opening extra data that was never created gives.
     pub const FS_NOT_FOUND_INVALID_STATE: ResultCode =
         ResultCode::new(Level::Status, Summary::InvalidState, Module::Fs, 120);
-    /// 0xC8A04554, a save archive that was never formatted.
     pub const FS_NOT_FORMATTED: ResultCode =
         ResultCode::new(Level::Status, Summary::InvalidState, Module::Fs, 340);
-    /// 0xC82044B4
     pub const FS_FILE_ALREADY_EXISTS: ResultCode =
         ResultCode::new(Level::Status, Summary::NothingHappened, Module::Fs, 180);
-    /// 0xC82044B9
     pub const FS_DIRECTORY_ALREADY_EXISTS: ResultCode =
         ResultCode::new(Level::Status, Summary::NothingHappened, Module::Fs, 185);
-    /// 0xC92044F0
     pub const FS_DIRECTORY_NOT_EMPTY: ResultCode =
         ResultCode::new(Level::Status, Summary::Canceled, Module::Fs, 240);
-    /// 0xE0C04702, a file where a directory was expected, or the reverse.
     pub const FS_UNEXPECTED_FILE_OR_DIRECTORY: ResultCode =
         ResultCode::new(Level::Usage, Summary::NotSupported, Module::Fs, 770);
-    /// 0xE0E046BE
     pub const FS_INVALID_PATH: ResultCode =
         ResultCode::new(Level::Usage, Summary::InvalidArgument, Module::Fs, 702);
-    /// 0xC8A0445A
     pub const FS_ARCHIVE_NOT_MOUNTED: ResultCode =
         ResultCode::new(Level::Status, Summary::InvalidState, Module::Fs, 90);
-    /// 0xC82044BE
     pub const FS_ALREADY_EXISTS: ResultCode =
         ResultCode::new(Level::Status, Summary::NothingHappened, Module::Fs, 190);
-    /// 0xC86044D2, no room left for a save
     pub const FS_NO_SPACE: ResultCode =
         ResultCode::new(Level::Status, Summary::OutOfResource, Module::Fs, 210);
-    /// 0xD960442C
     pub const FS_NOT_IMPLEMENTED: ResultCode =
         ResultCode::new(Level::Permanent, Summary::Internal, Module::Fs, 44);
 
-    // --- UDS --------------------------------------------------------------
-    /// 0xC9411002, what nwm::UDS answers on a console whose wireless is
-    /// switched off, and to anything sent to it before it was initialized.
     pub const UDS_WIRELESS_OFF: ResultCode =
         ResultCode::new(Level::Status, Summary::StatusChanged, Module::Uds, 2);
 
-    /// generic "this HLE stub does not exist yet".
     pub const UNIMPLEMENTED: ResultCode =
         ResultCode::new(Level::Permanent, Summary::NotSupported, Module::Common, 1023);
 
-    /// not a real hardware code either, but a deliberately chosen one, "this
-    /// online feature is unavailable" for the network-facing services we have
-    /// not implemented (frd:u, boss:U, http:C, ...). local wireless answers
-    /// with [UDS_WIRELESS_OFF] instead.
     pub const NOT_CONNECTED: ResultCode =
         ResultCode::new(Level::Status, Summary::NotFound, Module::Ac, 12);
 }
@@ -339,8 +291,6 @@ mod tests {
         assert!(!RESULT_SUCCESS.is_error());
     }
 
-    /// games compare against these literals, so a typo in the enum combination
-    /// would be a silent behavior change. Pin every one.
     #[test]
     fn well_known_codes_match_hardware() {
         use errors::*;

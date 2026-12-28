@@ -1,4 +1,3 @@
-//! Java calls only enqueue commands and input. The emulator stays on android_main.
 use android_activity::{AndroidApp, AndroidAppWaker};
 use jni::{
     objects::{JObject, JString},
@@ -12,27 +11,18 @@ pub enum Command {
     Pause,
     Resume,
     Restart,
-    /// Slot 0 is the quick state; 1 to 9 are the numbered slots.
     Save(u8),
     Load(u8),
     Recalibrate,
     Swap,
     Exit,
-    /// local wireless from the pause menu: leave the room, or join or host it again.
     LeaveRoom,
     JoinRoom,
-    /// the cheat file changed from the in-game settings: read it again, as the desktop's Reload cheats.
     ReloadCheats,
-    /// the Cycle layout hotkey: next screen layout for this session, not saved.
     CycleLayout,
-    /// the Screenshot button: both screens as one picture, handed to Game to store.
     Screenshot,
-    /// write resume.state now, see storage::save_resume.
     SaveResume,
-    /// Clips: 0 starts or stops recording, 1 saves the last moments, 2 stops playback, 3 is its next speed,
-    /// 4 starts or stops recording a video, 5 stops saving a clip as one.
     Clip(u8),
-    /// zero is one immediate step; otherwise the quick menu's chosen seconds.
     Rewind(u32),
 }
 use crate::input::VirtualInput;
@@ -44,30 +34,22 @@ struct State {
     second_window: Option<ndk::native_window::NativeWindow>,
     second_changed: bool,
     second_touch: Option<(f32, f32, u32, u32)>,
-    /// where the on-screen console shows the screens; it outlives a session's input, not the session.
     console: Option<[[f32; 3]; 2]>,
     console_changed: bool,
-    /// the quick menu's swipe: how wide the left edge zone is and how far to drag, window pixels; 0 wide is off.
     edge_swipe: (f32, f32),
-    /// the software keyboard's text and the button pressed, once typed.
     keyboard: Option<(String, usize)>,
-    /// the amiibo dump picked in the pause menu, empty to take the one there off.
     amiibo: Option<String>,
-    /// touch_bindings edited in the pause menu, for the running game.
     touch_bindings: Option<TouchBindings>,
-    /// the clip picked to play.
     clip: Option<String>,
-    /// the clip picked to save as a video.
     export: Option<String>,
-    /// the quick menu's normal speed, applied by the running emulation loop.
     speed_limit: Option<u32>,
-    /// changed live settings as JSON, in the order Java sent them.
     live_settings: Vec<String>,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     commands: VecDeque::new(),
     input: VirtualInput {
         buttons: 0,
+        tapped: 0,
         touch: None,
         screen: None,
         sticks: [None; 2],
@@ -128,11 +110,10 @@ pub fn pending() -> Vec<Command> {
         .collect()
 }
 pub fn input() -> VirtualInput {
-    STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .input
-        .clone()
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let input = state.input.clone();
+    state.input.tapped = 0;
+    input
 }
 pub fn clear_input() {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -140,16 +121,12 @@ pub fn clear_input() {
     state.second_touch = None;
 }
 
-/// the places the on-screen console keeps free for the top and bottom screen, see geometry::console.
 pub fn console() -> Option<[[f32; 3]; 2]> {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).console
 }
-/// whether they changed since the last call.
 pub fn console_changed() -> bool {
     std::mem::take(&mut STATE.lock().unwrap_or_else(|e| e.into_inner()).console_changed)
 }
-/// The on-screen console's cut-outs: left, top and width of the top and the bottom screen as shares of the main
-/// window. A width of 0 or less, or anything that is no number, hides the console.
 #[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_Game_nativeConsole(
     _: JNIEnv<'_>,
@@ -175,7 +152,6 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeConsole(
         }
     }
 }
-/// The quick menu's swipe from the left edge, in window pixels. An interface that never calls this has none.
 #[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_Game_nativeEdgeSwipe(_: JNIEnv<'_>, _: JObject<'_>, edge: jfloat, drag: jfloat) {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).edge_swipe = if edge > 0.0 && drag > 0.0 { (edge, drag) } else { (0.0, 0.0) };
@@ -183,7 +159,6 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeEdgeSwipe(_: JNI
 pub fn edge_swipe() -> (f32, f32) {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).edge_swipe
 }
-/// A finger on one of the on-screen console's screens, as a share of the main window; NaN once lifted.
 #[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_Game_nativeConsoleTouch(
     _: JNIEnv<'_>,
@@ -198,7 +173,6 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeConsoleTouch(
     }
 }
 
-/// what the pause menu's room dialog shows, kept current by the runtime (room::status).
 static ROOM_STATUS: Mutex<String> = Mutex::new(String::new());
 pub fn set_room_status(text: String) {
     *ROOM_STATUS.lock().unwrap_or_else(|e| e.into_inner()) = text;
@@ -208,7 +182,6 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeRoomStatus(env: 
     let text = ROOM_STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     env.new_string(text).map_or(std::ptr::null_mut(), |text| text.into_raw())
 }
-/// the software keyboard's answer, once the dialog closed.
 pub fn keyboard_answer() -> Option<(String, usize)> {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).keyboard.take()
 }
@@ -239,7 +212,6 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeAmiibo(mut env: 
 pub fn touch_bindings() -> Option<TouchBindings> {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).touch_bindings.take()
 }
-/// {"96":[x,y],...} as the touch_bindings setting, replacing it at once; anything else is ignored.
 #[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_Game_nativeTouchBindings(mut env: JNIEnv<'_>, _: JObject<'_>, json: JString<'_>) {
     let json: String = env.get_string(&json).map(Into::into).unwrap_or_default();
@@ -250,7 +222,6 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeTouchBindings(mu
 pub fn live_settings() -> Vec<String> {
     std::mem::take(&mut STATE.lock().unwrap_or_else(|e| e.into_inner()).live_settings)
 }
-/// The GameSettings.LIVE keys that changed, for the running game, see Advanced::apply_live.
 #[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_Game_nativeLiveSettings(mut env: JNIEnv<'_>, _: JObject<'_>, json: JString<'_>) {
     let json: String = env.get_string(&json).map(Into::into).unwrap_or_default();
@@ -285,7 +256,6 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeExport(mut env: 
     }
 }
 
-/// Low 4 bits are the command id, the rest is the save-state slot (0 for plain SAVE/LOAD).
 fn decode(command: i32) -> Option<Command> {
     let slot = u8::try_from(command >> 4).ok().filter(|slot| *slot <= 9)?;
     Some(match command & 15 {
@@ -361,12 +331,21 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeTouch(
 ) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     state.input.buttons = mask as u32 & 0xCFFF;
+    state.input.tapped |= state.input.buttons;
     state.input.touch =
         (x.is_finite() && y.is_finite() && (0.0..320.0).contains(&x) && (0.0..240.0).contains(&y))
             .then_some((x as u16, y as u16));
     if let Some(waker) = &state.waker {
         waker.wake();
     }
+}
+static PAD_REMOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn pad_removed() -> bool {
+    PAD_REMOVED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativePadRemoved(_: JNIEnv<'_>, _: JObject<'_>) {
+    PAD_REMOVED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 #[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_Game_nativeStick(
@@ -407,7 +386,6 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeButton(
     }
 }
 
-/// Replacing a surface retains an ANativeWindow reference until android_main consumes it.
 pub fn second_surface() -> Option<Option<ndk::native_window::NativeWindow>> {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if !state.second_changed {

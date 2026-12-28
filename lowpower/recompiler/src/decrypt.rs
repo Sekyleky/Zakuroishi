@@ -1,8 +1,3 @@
-//! a .cia, or an encrypted .3ds/.cci, as a decrypted .3ds, what
-//! tools/cia2cci.py does: original (0x2C) and 7.x (0x25), 9.3 (0x18) and 9.6
-//! (0x1B) crypto, seeded titles refused. a partition an older tool decrypted
-//! and left its crypto flag set only has the flag fixed, and needs no keys.
-
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -16,7 +11,6 @@ const MU: u64 = 0x200;
 const PLAIN: [&[u8]; 4] = [b".code", b"banner", b"icon", b"logo"];
 const CHUNK: u64 = 16 << 20;
 
-/// the console's keys from its aes_keys.txt, by lowercase name.
 pub type Keys = HashMap<String, u128>;
 
 pub fn load_keys(path: &Path) -> Result<Keys, String> {
@@ -29,7 +23,6 @@ pub fn load_keys(path: &Path) -> Result<Keys, String> {
     Ok(pairs.collect())
 }
 
-/// the key the console's scrambler makes of a slot's key X and a key Y.
 fn normal_key(keys: &Keys, slot: u8, key_y: u128) -> Result<Aes128, String> {
     let x = keys.get(&format!("slot0x{slot:02x}keyx"));
     let generator = keys.get("generator");
@@ -40,7 +33,6 @@ fn normal_key(keys: &Keys, slot: u8, key_y: u128) -> Result<Aes128, String> {
     Ok(Aes128::new(&GenericArray::from(((x.rotate_left(2) ^ key_y).wrapping_add(generator)).rotate_left(87).to_be_bytes())))
 }
 
-/// AES-CTR over a partition's section, from a byte offset into it.
 struct Ctr {
     key: Aes128,
     counter: u128,
@@ -61,7 +53,6 @@ impl Ctr {
     }
 }
 
-/// AES-CBC decryption of whole blocks.
 pub fn cbc(key: &Aes128, mut iv: [u8; 16], data: &mut [u8]) {
     let mut blocks: Vec<_> = data.chunks_exact(16).map(GenericArray::clone_from_slice).collect();
     key.decrypt_blocks(&mut blocks);
@@ -74,7 +65,6 @@ pub fn cbc(key: &Aes128, mut iv: [u8; 16], data: &mut [u8]) {
     }
 }
 
-/// where a ticket's or TMD's body starts, past its signature.
 fn body(signed: &[u8]) -> Result<usize, String> {
     match signed.get(..4).map(|kind| u32::from_be_bytes(kind.try_into().unwrap())) {
         Some(0x10000 | 0x10003) => Ok(0x240),
@@ -84,7 +74,6 @@ fn body(signed: &[u8]) -> Result<usize, String> {
     }
 }
 
-/// the ticket's title key, opened with the common key it names.
 pub fn title_key(ticket: &[u8], keys: Option<&Keys>) -> Result<Aes128, String> {
     let at = body(ticket)?;
     let field = |from: usize, to: usize| ticket.get(at + from..at + to).ok_or("the ticket is cut short");
@@ -99,7 +88,6 @@ pub fn title_key(ticket: &[u8], keys: Option<&Keys>) -> Result<Aes128, String> {
     Ok(Aes128::new(&GenericArray::from(key)))
 }
 
-/// a TMD's contents: id, index, type and size.
 pub fn contents(tmd: &[u8]) -> Result<Vec<(u32, u16, u16, u64)>, String> {
     let at = body(tmd)?;
     let count = tmd.get(at + 0x9E..at + 0xA0).map(|bytes| u16::from_be_bytes(bytes.try_into().unwrap())).ok_or("the TMD is cut short")?;
@@ -112,14 +100,12 @@ pub fn contents(tmd: &[u8]) -> Result<Vec<(u32, u16, u16, u64)>, String> {
         .collect()
 }
 
-/// the IV a .cia content's CBC starts from, its index.
 pub fn content_iv(index: u16) -> [u8; 16] {
     let mut iv = [0u8; 16];
     iv[..2].copy_from_slice(&index.to_be_bytes());
     iv
 }
 
-/// what a partition is read from: a file or a content of a .cia.
 pub trait ReadAt {
     fn read_at(&mut self, at: u64, buf: &mut [u8]) -> std::io::Result<()>;
 }
@@ -131,8 +117,6 @@ impl<R: Read + Seek> ReadAt for R {
     }
 }
 
-/// a content encrypted with the title key, read as if it weren't: a block in
-/// CBC needs only the one before it.
 struct Opened<'a> {
     file: &'a mut File,
     base: u64,
@@ -219,7 +203,6 @@ fn decrypt_contents(src: &mut dyn ReadAt, from: u64, dst: &mut (impl Write + See
     Ok(())
 }
 
-/// copies a partition, decrypted, from src at from to dst at to.
 pub fn ncch(src: &mut dyn ReadAt, from: u64, dst: &mut (impl Write + Seek), to: u64, size: u64, keys: Option<&Keys>, needed: bool) -> Result<(), String> {
     let io = |e: std::io::Error| format!("decrypting, {e}");
     let mut header = [0u8; 0x200];
@@ -235,8 +218,6 @@ pub fn ncch(src: &mut dyn ReadAt, from: u64, dst: &mut (impl Write + Seek), to: 
     let romfs = word(&header, 0x1B0) * MU;
     let mut start = [0u8; 8];
     src.read_at(from + if exefs_size > 0 { exefs } else { romfs }, &mut start).map_err(io)?;
-    // older tools decrypted the contents and left the flag set, some only the
-    // game's and not the manual's or the update's, which it can do without
     let name = &start[..start.iter().position(|&b| b == 0).unwrap_or(8)];
     if !(exefs_size > 0 && PLAIN.contains(&name) || exefs_size == 0 && &start[..4] == b"IVFC") {
         match keys {
@@ -250,8 +231,6 @@ pub fn ncch(src: &mut dyn ReadAt, from: u64, dst: &mut (impl Write + Seek), to: 
     dst.seek(SeekFrom::Start(to)).and_then(|_| dst.write_all(&header)).map_err(io)
 }
 
-/// input decrypted into output, a card image keeping its layout and a .cia
-/// made into one.
 pub fn decrypt(input: &Path, output: &Path, keys: Option<&Keys>) -> Result<(), String> {
     let io = |e: std::io::Error| format!("decrypting, {e}");
     if std::fs::canonicalize(input).ok() == std::fs::canonicalize(output).ok() && output.exists() {
@@ -262,8 +241,6 @@ pub fn decrypt(input: &Path, output: &Path, keys: Option<&Keys>) -> Result<(), S
     let mut header = [0u8; 0x200];
     src.read_at(0, &mut header).map_err(io)?;
     if &header[0x100..0x104] == b"NCSD" {
-        // a cartridge image keeps its layout, each partition decrypted where
-        // it is
         let table: Vec<(u64, u64)> = (0..8).map(|i| (word(&header, 0x120 + 8 * i) * MU, word(&header, 0x124 + 8 * i) * MU)).collect();
         let first = table.iter().filter(|(_, size)| *size > 0).map(|(at, _)| *at).min().ok_or("the card image has no partitions")?;
         copy_region(&mut src, 0, &mut dst, 0, first, None).map_err(io)?;
@@ -274,8 +251,6 @@ pub fn decrypt(input: &Path, output: &Path, keys: Option<&Keys>) -> Result<(), S
                 if i == 0 {
                     return Err(format!("the file stops at {} MB, before the game's end at {} MB: it looks cut short, copy or dump it again", length >> 20, (at + size) >> 20));
                 }
-                // a trimmed copy can lose the manual or update at its end,
-                // the game does without them
                 println!("partition {i} isn't all in the file, left out");
                 dst.seek(SeekFrom::Start(0x120 + 8 * i as u64)).and_then(|_| dst.write_all(&[0; 8])).map_err(io)?;
                 continue;
@@ -339,8 +314,6 @@ pub fn decrypt(input: &Path, output: &Path, keys: Option<&Keys>) -> Result<(), S
 mod tests {
     use super::*;
 
-    /// a card trimmed past its game: what's missing at the end is left out,
-    /// a game cut short is named so.
     #[test]
     fn a_trimmed_card_keeps_its_game() {
         let dir = std::env::temp_dir().join(format!("pn-trimmed-{}", std::process::id()));
@@ -362,8 +335,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// FIPS-197's AES-128 example, encrypting through CTR's counter block and
-    /// decrypting through CBC.
     #[test]
     fn ctr_and_cbc_are_aes_as_the_standard_gives_it() {
         let key = Aes128::new(&GenericArray::from(0x000102030405060708090a0b0c0d0e0fu128.to_be_bytes()));
@@ -377,8 +348,6 @@ mod tests {
         assert_eq!(block, 0x00112233445566778899aabbccddeeffu128.to_be_bytes());
     }
 
-    /// the counter for a partition: its id little end first, the section's
-    /// kind, and the block the offset is in.
     #[test]
     fn the_counter_starts_from_the_partition_id_and_kind() {
         let key = Aes128::new(&GenericArray::from([0u8; 16]));

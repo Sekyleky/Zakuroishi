@@ -1,5 +1,3 @@
-//! turning a ROM into a running process.
-
 use zakuro_common::memory_map::*;
 use zakuro_common::ConsoleModel;
 use zakuro_fs::ncch::{CodeSetInfo, ExHeader};
@@ -18,11 +16,8 @@ pub enum LoadError {
     Library(String),
 }
 
-/// the main thread's stack ends where the shared-memory region begins, which
-/// is what the retail kernel does.
 const STACK_TOP: u32 = SHARED_MEMORY_VADDR;
 
-/// the regions the game's SMDH lets it run in, one bit each from Japan's.
 pub fn region_lockout(path: impl AsRef<std::path::Path>) -> Option<u32> {
     let title = Title::load(path).ok()?;
     Some(u32::from_le_bytes(title.exefs_file("icon")?.get(0x2018..0x201C)?.try_into().ok()?))
@@ -45,14 +40,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
         MemoryType::Base => memory::MemoryRegion::Base,
     };
 
-    // a title marked New3DS-only has to run as one, one with a New3DS
-    // system mode runs as one with that mode's memory when the player asks,
-    // and the rest as on an Old 3DS, as their linear heap is where an Old
-    // 3DS has it; a New 3DS is one all the way through
     let n3ds_memory = zakuro_fs::n3ds_application_memory(exheader.n3ds_system_mode);
-    // the New 3DS's own games have their unique ids from 0xF7000, as
-    // Xenoblade Chronicles 3D, whose header still says Old 3DS, or a KTR
-    // product code, as Minecraft's, which panics in an Old 3DS's memory
     let n3ds_only = (0xF7000..0xF8000).contains(&(title.program_id() >> 8 & 0xF_FFFF)) || title.ncch.product_code.starts_with("KTR");
     config.new3ds = title.ncch.platform() == 2 || n3ds_only || config.new3ds && n3ds_memory.is_some();
     if config.new3ds {
@@ -82,7 +70,6 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
 
     system.kernel.heap_top = HEAP_VADDR;
 
-    // the main thread starts at the beginning of .text.
     let entry = exheader.text.address;
     let priority = exheader.main_thread_priority as u32;
     let main = system.kernel.create_thread(
@@ -147,7 +134,6 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     Ok(system)
 }
 
-/// a system with no title, the screens shown for Download Play's page.
 pub fn empty(config: Config) -> System {
     let mut system = System::new(config);
     if system.config.hardware_renderer {
@@ -158,8 +144,6 @@ pub fn empty(config: Config) -> System {
     system
 }
 
-/// the recompiled code for the title, from where the config says or where
-/// 3dsrecomp build installed it, none to interpret it all.
 fn open_library(system: &System, title: &Title) -> Result<Option<(crate::recompiled::Library, std::path::PathBuf)>, LoadError> {
     let Some(path) = system.config.recompiled.clone().or_else(|| installed(system, title)) else { return Ok(None) };
     let path = if path.is_dir() { path.join(recomp_abi::library_name(title.program_id())) } else { path };
@@ -184,14 +168,11 @@ fn open_library(system: &System, title: &Title) -> Result<Option<(crate::recompi
     }
 }
 
-/// where the executable's code is.
 fn exheader_text(title: &Title) -> std::ops::Range<u32> {
     let text = &title.exheader.text;
     text.address..text.address + text.num_pages * PAGE_SIZE
 }
 
-/// the library 3dsrecomp build installed for the title, when the system is
-/// to look for one.
 fn installed(system: &System, title: &Title) -> Option<std::path::PathBuf> {
     if !system.config.find_recompiled {
         return None;
@@ -226,7 +207,6 @@ fn map_special_pages(system: &mut System, app_bytes: u32, app_mem_type: u32) {
     let clock = system.boot_clock;
     memory::config::init_shared_page(system.memory.phys.shared_page_mut(), model, slider, clock);
 
-    // both pages are read-only to the guest and live in AXI WRAM.
     system.memory.map(
         CONFIG_MEM_VADDR,
         AXI_WRAM_PADDR,
@@ -242,7 +222,6 @@ fn map_special_pages(system: &mut System, app_bytes: u32, app_mem_type: u32) {
         MemoryState::Static,
     );
 
-    // VRAM is mapped into every process.
     system.memory.map(
         VRAM_VADDR,
         VRAM_PADDR,
@@ -250,7 +229,6 @@ fn map_special_pages(system: &mut System, app_bytes: u32, app_mem_type: u32) {
         Permission::RW,
         MemoryState::Static,
     );
-    // so is the DSP's memory.
     system.memory.map(
         DSP_RAM_VADDR,
         DSP_RAM_PADDR,
@@ -260,7 +238,6 @@ fn map_special_pages(system: &mut System, app_bytes: u32, app_mem_type: u32) {
     );
 }
 
-/// a part of the game's code, and where in .code it starts.
 pub(crate) struct Segment {
     pub name: &'static str,
     pub info: CodeSetInfo,
@@ -269,9 +246,6 @@ pub(crate) struct Segment {
 }
 
 impl Segment {
-    /// its bytes of a .code that long: .text and .rodata in whole pages, as
-    /// the console maps them, a translation's patch puts its code in the
-    /// padding after .text. .data's stays zero, .bss starts there.
     pub fn bytes(&self, len: usize) -> std::ops::Range<usize> {
         let start = self.start as usize;
         let whole = if self.name == ".data" { self.info.size } else { self.info.num_pages * PAGE_SIZE } as usize;
@@ -288,8 +262,6 @@ pub(crate) fn segments(exheader: &ExHeader) -> [Segment; 3] {
     ]
 }
 
-/// the code mapped as the library was built from it, with the code mods
-/// it carries, whatever the game's folder has on now.
 fn map_code(system: &mut System, title: &Title, mods: Option<(u64, &[u8])>) -> Result<(), LoadError> {
     let mut code = title.code()?;
     let exheader = &title.exheader;
@@ -319,13 +291,9 @@ fn map_code(system: &mut System, title: &Title, mods: Option<(u64, &[u8])>) -> R
             MemoryState::Code,
         );
 
-        // zero the whole mapped region first so the padding between the
-        // segment's real size and its page-aligned size is defined.
         system.memory.zero_physical(block.addr, mapped_size);
 
         let bytes = code.get(segment.bytes(code.len())).ok_or(LoadError::ShortCodeImage)?;
-        // the write has to go to physical memory, .text and .rodata are about
-        // to be visible to the guest without write permission.
         system.memory.write_physical(block.addr, bytes);
 
         log::debug!(
@@ -335,8 +303,6 @@ fn map_code(system: &mut System, title: &Title, mods: Option<(u64, &[u8])>) -> R
         );
     }
 
-    // BSS starts right where .data's bytes end, in the rest of its last page,
-    // and must start zeroed. what does not fit there gets pages of its own.
     let bss_start = exheader.data.address + exheader.data.num_pages * PAGE_SIZE;
     let bss_end = exheader.data.address + exheader.data.size + exheader.bss_size;
     if bss_end > bss_start {
@@ -383,7 +349,6 @@ fn map_stack(system: &mut System, stack_size: u32) {
 mod tests {
     use super::*;
 
-    /// a bare executable partition, mov r0, #0 and bx lr at 0x00100000.
     fn bare_title() -> Vec<u8> {
         let mut image = vec![0u8; 0x1C00];
         let put = |image: &mut Vec<u8>, at: usize, value: u32| image[at..at + 4].copy_from_slice(&value.to_le_bytes());
@@ -403,8 +368,6 @@ mod tests {
         image
     }
 
-    /// a mod's exheader gives its code room past the game's, where it is in
-    /// place before the game starts, and the mod has it run from there.
     #[test]
     fn a_mods_own_code_goes_where_its_exheader_has_room() {
         let dir = std::env::temp_dir().join(format!("zakuro-loader-exheader-{}", std::process::id()));
@@ -429,13 +392,11 @@ mod tests {
         let mut now = [0u8; 4];
         system.memory.read_bytes_quiet(0x0010_3F00, &mut now);
         assert_eq!(now, [1, 2, 3, 4]);
-        // not again once it runs, where the mod keeps its data too
         system.memory.poke_bytes(0x0010_3F00, &[9]);
         system.change_code(false, put).unwrap();
         system.memory.read_bytes_quiet(0x0010_3F00, &mut now);
         assert_eq!(now, [9, 2, 3, 4]);
 
-        // its loader: its own process, then the code's page to write to
         assert!(!system.memory.write_bytes_quiet(0x0010_0000, &[8]));
         let mut call = |number: u32, regs: [u32; 6]| {
             system.cpu.regs[..6].copy_from_slice(&regs);
@@ -451,7 +412,6 @@ mod tests {
         assert_ne!(call(0x70, [process, 0xFFFF_F000, 0xFFFF_F000, 0x2000, 6, 7]).0, 0);
         assert!(system.memory.write_bytes_quiet(0x0010_0000, &[8]));
 
-        // another game's, and one that can't be, change nothing
         let mut other = exheader.clone();
         other[0x201] = 1;
         let mut far = exheader.clone();
@@ -462,8 +422,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// the code is mapped with the code mods the library carries, the
-    /// bytes its translation read.
     #[test]
     fn the_code_is_mapped_with_the_mods_the_library_was_built_with() {
         let dir = std::env::temp_dir().join(format!("zakuro-loader-mods-{}", std::process::id()));
@@ -485,6 +443,7 @@ mod tests {
             .status()
             .is_ok_and(|status| status.success());
         if !built {
+            assert!(std::env::var_os("ZAKURO_TESTS_SKIP_NOTHING").is_none(), "no C compiler here");
             eprintln!("no C compiler to build a library with, the code mods went unchecked");
             return;
         }

@@ -1,6 +1,3 @@
-//! The hash the console's id is made with. Upstream's file also holds the
-//! frames of local wireless, which is not in this build, see wireless.
-
 pub fn sha1(data: &[u8]) -> [u8; 20] {
     let mut state = [0x6745_2301u32, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
     for block in padded(data, true).chunks(64) {
@@ -30,7 +27,6 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
     out
 }
 
-/// a message padded to whole blocks, its length in bits last.
 fn padded(data: &[u8], big_endian: bool) -> Vec<u8> {
     let mut out = data.to_vec();
     out.push(0x80);

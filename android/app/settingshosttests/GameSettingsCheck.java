@@ -4,7 +4,6 @@ import java.io.File;
 import java.nio.file.Files;
 import java.util.*;
 
-/** Pure host checks: no Android runtime or test framework required. */
 public final class GameSettingsCheck {
     private static void require(boolean value) { if (!value) throw new AssertionError(); }
     private static Set<String> keysOf() { Set<String> keys=new HashSet<>(); for(GameSettings.Setting s:GameSettings.ALL) keys.add(s.key); return keys; }
@@ -40,7 +39,6 @@ public final class GameSettingsCheck {
         return set;
     }
     public static void main(String[] args) throws Exception {
-        // rows that only matter under another choice, each rule both ways; values are never touched
         Map<String,Object> shown=new HashMap<>(); shown.put("layout","custom"); shown.put("background","custom"); shown.put("picture_effect","scanlines");
         Map<String,Object> hidden=new HashMap<>(); hidden.put("layout","stacked"); hidden.put("background","black"); hidden.put("picture_effect","none"); hidden.put("effect_strength",70f);
         for(String key:new String[]{"top_x","top_y","top_size","bottom_x","bottom_y","bottom_size","background_hex"}) require(GameSettings.visible(key,shown) && !GameSettings.visible(key,hidden));
@@ -48,7 +46,6 @@ public final class GameSettingsCheck {
         require(!GameSettings.visible("custom_shader",hidden) && !GameSettings.visible("custom_shader",Collections.singletonMap("picture_effect","sharpen")));
         shown.put("picture_effect","custom"); require(GameSettings.visible("custom_shader",shown) && GameSettings.visible("effect_strength",shown));
         require(GameSettings.visible("layout",hidden) && GameSettings.visible("filter",hidden) && GameSettings.visible("unknown",hidden));
-        // the in-game save button names a restart only while the draft needs one
         GameSettings played = GameSettings.from(Map.of(), "0004000000175E00"), edited = played.copy();
         require("Save".equals(GameSettings.saveLabel(played, edited)));
         edited.values.put("volume", .5f); require("Save".equals(GameSettings.saveLabel(played, edited)));
@@ -56,12 +53,11 @@ public final class GameSettingsCheck {
         edited.values.put("anisotropy", 4); require("Save & restart".equals(GameSettings.saveLabel(played, edited)));
         edited.values.put("anisotropy", before); require("Save".equals(GameSettings.saveLabel(played, edited)));
         require("Save & restart".equals(GameSettings.saveLabel(null, edited)));
-        // a rebound button applies live, clearing the last one too; the right stick's use still restarts
         GameSettings bound = GameSettings.from(Map.of(), "0004000000175E00"), rebound = bound.copy();
         rebound.controllerBindings.put("96", "b"); rebound.values.put("deadzone", .3f);
         require("Save".equals(GameSettings.saveLabel(bound, rebound)));
         require(bound.liveChanges(rebound).contains("\"controller_bindings\":{\"96\":\"b\"}") && bound.liveChanges(rebound).contains("\"deadzone\":0.3"));
-        require(rebound.liveChanges(bound).contains("\"controller_bindings\":{}")); // back again: the empty map clears it
+        require(rebound.liveChanges(bound).contains("\"controller_bindings\":{}"));
         rebound.values.put("right_stick", "cursor"); require("Save & restart".equals(GameSettings.saveLabel(bound, rebound)));
         require(Arrays.equals(GameSettings.hexRgb("#203040"), new int[]{32, 48, 64}) && GameSettings.rgbHex(32, 48, 64).equals("#203040"));
         require(GameSettings.rgbHex(255, 0, 171).equals("#FF00AB") && Arrays.equals(GameSettings.hexRgb("#ff00ab"), new int[]{255, 0, 171}));
@@ -76,7 +72,7 @@ public final class GameSettingsCheck {
         require(spv.list().length == 26 && new File(spv, "s0.spv").length() == 2 && !new File(lsfg, "spv.old").exists());
         try { LosslessImport.replace(lsfg, shaderSet(lsfg, 25, 3)); throw new AssertionError("a short set was accepted"); } catch (java.io.IOException expected) {}
         require(spv.list().length == 26 && new File(spv, "s0.spv").length() == 2);
-        require(spv.renameTo(new File(lsfg, "spv.old"))); LosslessImport.clean(appFiles); // a crash between the two renames
+        require(spv.renameTo(new File(lsfg, "spv.old"))); LosslessImport.clean(appFiles);
         require(spv.list().length == 26 && new File(spv, "s0.spv").length() == 2);
         String id = "0004000000123400";
         Map<String,Object> prefs = new HashMap<>();
@@ -114,7 +110,6 @@ public final class GameSettingsCheck {
         Map<String,Object> scaled = new HashMap<>(); scaled.put(id + ".resolution", 5);
         require(GameSettings.from(scaled, id).resolution == 5);
         scaled.put(id + ".resolution", 9); require(GameSettings.from(scaled, id).resolution == GameSettings.MAX_RESOLUTION);
-        // 0 is 0.5x, below it is 1x as settings.rs reads the extra
         scaled.put(id + ".resolution", 0); require(GameSettings.from(scaled, id).resolution == 0 && GameSettings.resolutionName(0).equals("0.5×"));
         scaled.put(id + ".resolution", -2); require(GameSettings.from(scaled, id).resolution == 1 && GameSettings.resolutionName(3).equals("3×"));
         require(original.values.get("shader_mode").equals("auto") && original.values.get("shader_execution").equals("compiled"));
@@ -141,12 +136,12 @@ public final class GameSettingsCheck {
         require(capture.event(97, false) == null && capture.event(96, false) == null);
         require(capture.current().equals("97") && capture.event(96, true) == null);
         Set<Integer> drain = capture.held();
-        require(drain.equals(Set.of(97))); // cancellation drains this release before navigation resumes
+        require(drain.equals(Set.of(97)));
         drain.remove(97); require(drain.isEmpty());
-        require(capture.event(97, true).equals("97")); // one button only: the first pressed
+        require(capture.event(97, true).equals("97"));
         capture = new ButtonChord.Capture();
         require(capture.event(96, false) == null && capture.event(96, false) == null && capture.event(96, true).equals("96"));
-        require(capture.event(96, true) == null); // an unmatched release never completes a capture
+        require(capture.event(96, true) == null);
         hotkey.controllerBindings.put("96+97", "quick_save");
         require(hotkey.json().contains("\"96+97\":\"quick_save\""));
         GameSettings.Setting speedLimit = null;
@@ -154,7 +149,6 @@ public final class GameSettingsCheck {
         require(speedLimit != null && speedLimit.group.equals("Performance") && speedLimit.initial.equals(100));
         require(speedLimit.normalize(-1).equals(0) && speedLimit.normalize(999).equals(400));
         require(speedLimit.normalize(0).equals(0) && speedLimit.normalize(400).equals(400));
-        // room text: up to 64 characters kept, longer or not text falls back to empty, quotes survive the JSON
         for (GameSettings.Setting setting : GameSettings.ALL) if (setting.key.equals("room_password")) {
             String most = "x".repeat(64);
             require(setting.normalize(most).equals(most) && setting.normalize(most + "x").equals("") && setting.normalize(5).equals(""));
@@ -168,10 +162,8 @@ public final class GameSettingsCheck {
         require(original.controllerBindings.isEmpty());
         require(original.number("volume")==1f && original.resolution==3 && !original.textures && original.enhancements.isEmpty());
         require(prefs.size()==3);
-        // Allocate without android.jar's intentionally throwing framework constructor.
         java.lang.reflect.Field field=sun.misc.Unsafe.class.getDeclaredField("theUnsafe"); field.setAccessible(true);
         HostContext context=(HostContext)((sun.misc.Unsafe)field.get(null)).allocateInstance(HostContext.class);
-        // new features: everything off, rows that only matter when on hide, touch buttons round-trip
         Map<String,Object> kept = persisted; GameSettings fresh = GameSettings.from(new HashMap<>(), "0004000000123400");
         require(!fresh.flag("rewind") && "off".equals(fresh.values.get("texture_upscale")) && "off".equals(fresh.values.get("ambient_occlusion")) && fresh.number("anisotropy") == 1 && fresh.number("field_of_view") == 100 && fresh.touchBindings.isEmpty());
         for (String key : new String[]{"inset_corner", "inset_size", "inset_opacity", "occlusion_strength", "rewind_seconds"}) require(!GameSettings.visible(key, fresh.values));
@@ -182,16 +174,13 @@ public final class GameSettingsCheck {
         GameSettings touched = GameSettings.from(persisted, "0004000000123400");
         require(touched.touchBindings.equals(Collections.singletonMap("96", Arrays.asList(319, 0))) && touched.json().contains("\"touch_bindings\":{\"96\":[319,0]}"));
         require(SettingsTransfer.parse(SettingsTransfer.toMap(Collections.singletonList(touched)), key -> GameSettings.from(new HashMap<>(), key)).get("0004000000123400").touchBindings.equals(touched.touchBindings));
-        // an import of All games and a game: the game keeps its own value although it is what All games had before
         persisted = new HashMap<>();
         GameSettings shared = GameSettings.from(new HashMap<>(), GameSettings.DEFAULTS), own = GameSettings.from(new HashMap<>(), "0004000000123400");
-        shared.values.put("volume", 0.5f); // own stays at 1, the initial
+        shared.values.put("volume", 0.5f);
         require(SettingsTransfer.save(context, SettingsTransfer.toMap(Arrays.asList(shared, own))) == 1);
         require(GameSettings.from(persisted, GameSettings.DEFAULTS).number("volume") == 0.5f && GameSettings.from(persisted, "0004000000123400").number("volume") == 1f);
         require(GameSettings.from(persisted, "0004000000123500").number("volume") == 0.5f);
-        // an older file has no All games: that stays as it is
         require(SettingsTransfer.save(context, SettingsTransfer.toMap(Collections.singletonList(own))) == 1 && GameSettings.from(persisted, GameSettings.DEFAULTS).number("volume") == 0.5f);
-        // room settings stay on this device: not exported, and ignored in older files without refusing them
         GameSettings roomy = GameSettings.from(new HashMap<>(), "0004000000123400");
         roomy.values.put("room_password", "secret"); roomy.values.put("room_mode", "host");
         require(!SettingsTransfer.toMap(Collections.singletonList(roomy)).toString().contains("room_"));
@@ -200,23 +189,23 @@ public final class GameSettingsCheck {
         oldAdvanced.put("room_mode", "join"); oldAdvanced.put("room_address", "192.0.2.1:24873");
         GameSettings read = SettingsTransfer.parse(older, key -> GameSettings.from(new HashMap<>(), key)).get("0004000000123400");
         require("off".equals(read.values.get("room_mode")) && "".equals(read.values.get("room_address")));
-        // what the question before leaving promises
         long most = GameLaunch.MOST_KEPT_SAVES;
         require(GameLaunch.leaving(true, most, false, "lost").startsWith("Your spot is kept") && GameLaunch.leaving(true, most + 1, false, "lost").equals("lost") && GameLaunch.leaving(false, 0, false, "lost").equals("lost"));
         require(GameLaunch.leaving(true, most, true, "lost").contains("Your spot is kept") && GameLaunch.leaving(true, most + 1, true, "lost").contains("can damage") && GameLaunch.leaving(false, 0, true, "lost").contains("can damage"));
-        // resume: offered only when the state is newer than everything in the game's saves; hidden in low-performance mode
         File root = Files.createTempDirectory("resume").toFile(), saves = new File(root, "user"), save = new File(saves, "savedata/main"), state = new File(root, "resume.state");
         save.getParentFile().mkdirs(); Files.write(save.toPath(), new byte[1]);
         require(!GameLaunch.newer(state, saves.toPath()));
         Files.write(state.toPath(), new byte[1]); state.setLastModified(2_000_000_000_000L);
         for (File f : new File[]{save, save.getParentFile(), saves}) f.setLastModified(1_900_000_000_000L);
-        require(GameLaunch.newer(state, saves.toPath()) && !GameLaunch.newer(state, new File(root, "none").toPath())); // no save folder: the saves were deleted
+        require(GameLaunch.newer(state, saves.toPath()) && !GameLaunch.newer(state, new File(root, "none").toPath()));
         save.setLastModified(2_000_000_000_000L); require(!GameLaunch.newer(state, saves.toPath()));
         save.setLastModified(2_100_000_000_000L); require(!GameLaunch.newer(state, saves.toPath()));
         save.delete(); save.getParentFile().delete(); saves.delete(); state.delete(); root.delete();
         require(fresh.number("resume_keep") == 3 && !GameSettings.visible("resume_keep", Collections.singletonMap("low_power", true)));
         require(!fresh.flag("resume_state") && !GameSettings.visible("resume_state", fresh.values) && !GameSettings.visible("resume_keep", fresh.values));
         require(GameSettings.visible("ambient_occlusion", fresh.values) && GameSettings.visible("field_of_view", fresh.values));
+        for (String key : new String[]{"follow_screen", "prepare_from_game", "share_vertex_code", "exact_ahead"}) require(!fresh.flag(key) && GameSettings.visible(key, fresh.values));
+        require(GameSettings.LIVE.contains("follow_screen") && Collections.disjoint(GameSettings.LIVE, Arrays.asList("prepare_from_game", "share_vertex_code", "exact_ahead")));
         for (String key : new String[]{"stereo", "slider_3d", "stereo_swap"}) require(GameSettings.visible(key, fresh.values) && !GameSettings.visible(key, Collections.singletonMap("low_power", true)));
         Map<String,Object> eyes = new HashMap<>(); eyes.put("stereo", "side_by_side"); eyes.put("slider_3d", 0f);
         require(GameSettings.stereoDepth(eyes, false) && eyes.get("slider_3d").equals(.5f));
@@ -229,7 +218,6 @@ public final class GameSettingsCheck {
                 "room_mode", "room_address", "room_nickname", "room_name", "room_password"}) {
             Map<String,Object> on = new HashMap<>(onValues); on.put("layout", "inset"); on.put("rewind", true); on.put("low_power", false);
             require(GameSettings.visible(key, on)); on.put("low_power", true); require(!GameSettings.visible(key, on)); }
-        // "dual_display" was a switch: true is On, false a choice only where one is stored now, and the engine still gets true/false
         { String game = "0004000000123400", key = ".advanced.dual_display"; Map<String,Object> stored = new HashMap<>();
             java.util.function.Supplier<Object> second = () -> GameSettings.from(stored, game).values.get("dual_display");
             require(second.get().equals("auto"));
@@ -240,19 +228,63 @@ public final class GameSettingsCheck {
             for (String choice : new String[]{"auto", "on", "off"}) { two.values.put("dual_display", choice);
                 require(two.flag("dual_display") == choice.equals("on"));
                 require(two.json(true, false).contains("\"dual_display\":" + !choice.equals("off")) && two.json().contains("\"dual_display\":\"" + choice + "\"")); }
-            // an old settings file: true is On, false was only the default
             for (boolean on : new boolean[]{true, false}) {
                 Map<String,Object> file = SettingsTransfer.toMap(Collections.singletonList(two));
                 @SuppressWarnings("unchecked") Map<String,Object> advanced = (Map<String,Object>) ((Map<String,Map<String,Object>>) file.get("games")).get(game).get("advanced");
                 advanced.put("dual_display", on);
                 require(SettingsTransfer.parse(file, one -> GameSettings.from(new HashMap<>(), one)).get(game).values.get("dual_display").equals(on ? "on" : "auto"));
             } }
-        // low-performance mode shows only what it reads: every other row of the page and the resolution and HD pack
         { Map<String,Object> low = new HashMap<>(fresh.values); low.put("low_power", true);
-            for (GameSettings.Setting setting : GameSettings.ALL) require(GameSettings.visible(setting.key, low) == Arrays.asList("low_power", "custom_driver", "orientation", "dual_display").contains(setting.key));
+            List<String> without = Arrays.asList("low_power", "orientation", "dual_display", "prepare_from_game");
+            List<String> with = new ArrayList<>(without);
+            with.addAll(Arrays.asList("touch_controls", "console_style", "touch_auto_hide", "show_pause_button", "show_fps", "show_clock", "show_battery", "speed_limit", "mute"));
+            for (GameSettings.Setting setting : GameSettings.ALL) {
+                require(GameSettings.visible(setting.key, low, false) == without.contains(setting.key));
+                require(GameSettings.visible(setting.key, low, true) == with.contains(setting.key));
+                require(GameSettings.visible(setting.key, low) == GameSettings.visible(setting.key, low, LowPowerUi.present()));
+            }
+            require(Arrays.stream(GameSettings.ALL).map(setting -> setting.key).collect(java.util.stream.Collectors.toSet()).containsAll(with));
             require(!GameSettings.visible("resolution", low) && !GameSettings.visible("texture_packs", low)); }
+        { String one = "0004000000175E00", clock = ".advanced.show_clock", mode = ".advanced.low_power";
+            Map<String,Object> saved = new HashMap<>();
+            require(GameSettings.from(saved, one).flag("show_clock") && GameSettings.from(saved, GameSettings.DEFAULTS).flag("show_clock"));
+            saved.put(one + mode, true);
+            GameSettings low = GameSettings.from(saved, one);
+            require(!low.flag("show_clock") && GameSettings.from(saved, GameSettings.DEFAULTS).flag("show_clock"));
+            require(!low.changed(Arrays.stream(GameSettings.ALL).filter(setting -> setting.key.equals("show_clock")).findFirst().get()));
+            saved.put(one + clock, true); require(GameSettings.from(saved, one).flag("show_clock"));
+            saved.clear(); saved.put(GameSettings.DEFAULTS + mode, true);
+            require(!GameSettings.from(saved, one).flag("show_clock") && !GameSettings.from(saved, GameSettings.DEFAULTS).flag("show_clock"));
+            saved.put(GameSettings.DEFAULTS + clock, true); require(GameSettings.from(saved, one).flag("show_clock"));
+            saved.clear();
+            GameSettings turned = GameSettings.from(saved, one);
+            turned.values.put("low_power", true); turned.followClockDefault(); require(!turned.flag("show_clock"));
+            turned.values.put("low_power", false); turned.followClockDefault(); require(turned.flag("show_clock")); }
+        { GameSettings chosen = GameSettings.from(new HashMap<>(), "0004000000175E00");
+            chosen.values.put("custom_driver", true); require(chosen.loadsCustomDriver());
+            chosen.values.put("low_power", true); require(!chosen.loadsCustomDriver()); }
+        { String one = "0004000000175E00", clock = one + ".advanced.show_clock";
+            persisted = new HashMap<>(); persisted.put(clock, false);
+            GameSettings low = GameSettings.load(context, one); low.values.put("low_power", true); low.save(context);
+            require(Boolean.FALSE.equals(persisted.get(clock)));
+            GameSettings.load(context, one).save(context);
+            GameSettings back = GameSettings.load(context, one); back.values.put("low_power", false); back.save(context);
+            require(!GameSettings.load(context, one).flag("show_clock"));
+            persisted = new HashMap<>();
+            GameSettings both = GameSettings.load(context, one); both.values.put("show_clock", false); both.values.put("low_power", true); both.save(context);
+            require(Boolean.FALSE.equals(persisted.get(clock)));
+            persisted = new HashMap<>();
+            GameSettings untouched = GameSettings.load(context, one); untouched.values.put("low_power", true); untouched.save(context);
+            require(!persisted.containsKey(clock));
+            persisted.put(clock, false);
+            GameSettings reset = GameSettings.load(context, one); reset.values.put("low_power", true); reset.useDefaults(); reset.save(context);
+            require(!persisted.containsKey(clock));
+            persisted = new HashMap<>();
+            GameSettings on = GameSettings.load(context, one); on.values.put("low_power", true); on.followClockDefault(); on.values.put("show_clock", true); on.save(context);
+            GameSettings normal = GameSettings.load(context, one); normal.values.put("low_power", false); normal.save(context);
+            GameSettings again = GameSettings.load(context, one); again.values.put("low_power", true); again.save(context);
+            require(GameSettings.load(context, one).flag("show_clock")); }
         persisted = kept;
-        // clips: only files with the 20-byte first line are listed; length, rename and delete take the picture along
         File clips = Files.createTempDirectory("clips").toFile();
         Files.write(new File(clips, "one.clip").toPath(), "ZKCLIP 1 0000002520\nstate".getBytes("US-ASCII"));
         Files.write(new File(clips, "cut.clip").toPath(), "ZKCLIP 1 0000000000\n".getBytes("US-ASCII"));
@@ -286,7 +318,6 @@ public final class GameSettingsCheck {
             require(setting.normalize("invalid").equals(setting.initial));
         original.save(context);
         require(persisted.get(id+".resolution").equals(3) && persisted.get(id+".textures").equals(false));
-        // diff-only: a value equal to the inherited one is not stored
         require(persisted.get(id+".name").equals("Existing title") && !persisted.containsKey(id+".advanced.volume"));
         require(!persisted.containsKey(id+".advanced.aot") && !persisted.containsKey(id+".advanced.controller_bindings"));
         cancelled.save(context);
@@ -295,14 +326,13 @@ public final class GameSettingsCheck {
         GameSettings roundtrip=GameSettings.from(persisted,id);
         require(roundtrip.controllerBindings.get("96").equals("b"));
         require(roundtrip.json().contains("\"controller_bindings\":{\"96\":\"b\"}"));
-        Map<String,Object> hotkeys=new HashMap<>(persisted); // every hotkey target survives a reload, an unknown one is dropped
+        Map<String,Object> hotkeys=new HashMap<>(persisted);
         hotkeys.put(id+".advanced.controller_bindings",new HashSet<>(Arrays.asList("1=quick_save","2=quick_load","3=swap_screens","4=screenshot","5=pause_menu","6=teleport","96+97=quick_save","97+96=quick_load")));
         require(GameSettings.from(hotkeys,id).controllerBindings.keySet().equals(new HashSet<>(Arrays.asList("1","2","3","4","5","96+97"))));
         commitOK=false;
         try { original.save(context); throw new AssertionError("Failed commit accepted"); }
         catch(IllegalStateException expected) {}
         commitOK=true;
-        // All games: inherit, override, reset, migration
         String D=GameSettings.DEFAULTS, other="0004000000BEEF00";
         persisted=new HashMap<>();
         GameSettings all=GameSettings.load(context,D);
@@ -317,10 +347,9 @@ public final class GameSettingsCheck {
         GameSettings.Setting cap=null; for(GameSettings.Setting s:GameSettings.ALL) if(s.key.equals("frame_cap")) cap=s;
         game=GameSettings.load(context,other); require(game.values.get("frame_cap").equals(60) && game.changed(cap));
         all=GameSettings.load(context,D); all.values.put("layout","top_only"); all.save(context);
-        require(GameSettings.load(context,other).values.get("layout").equals("top_only")); // defaults still reach the game
+        require(GameSettings.load(context,other).values.get("layout").equals("top_only"));
         game.useDefaults(); require(game.values.get("frame_cap").equals(30) && !game.changed(cap)); game.save(context);
         require(!persisted.containsKey(other+".advanced.frame_cap"));
-        // Build on device reads the stored settings: an unsaved Low-performance switch is stored before the build starts
         for (boolean on : new boolean[]{true, false}) {
             GameSettings draft=GameSettings.load(context,other); draft.values.put("low_power",on);
             boolean[] built={false};
@@ -331,16 +360,13 @@ public final class GameSettingsCheck {
         try { GameSettings.load(context,other).saveThen(context,() -> { throw new AssertionError("Built without saving"); }); throw new AssertionError("Failed commit accepted"); }
         catch(IllegalStateException expected) {}
         commitOK=true;
-        // presets: one-shot edits of the draft, matched back by value
         require(GameSettings.SIMPLE.size()==12 && keysOf().containsAll(GameSettings.SIMPLE));
         GameSettings tuned=game.copy();
         for(int i=0;i<GameSettings.PRESETS.length;i++) { tuned.preset(i); require(tuned.preset(true)==i && tuned.preset(false)==i); }
         tuned.preset(0); require(tuned.resolution==1 && !tuned.textures && tuned.values.get("frame_cap").equals(30));
         tuned.textures=true; require(tuned.preset(true)==-1 && tuned.preset(false)==0);
         tuned.values.put("interpolate",true); require(tuned.preset(false)==-1);
-        // custom_driver stays per game
         all.values.put("custom_driver",true); all.save(context); require(!GameSettings.load(context,other).flag("custom_driver"));
-        // migration: old saves wrote every value; ones equal to their initial are dropped once, real choices stay
         persisted=new HashMap<>();
         persisted.put(other+".resolution",1); persisted.put(other+".advanced.volume",1f); persisted.put(other+".advanced.frame_cap",30);
         persisted.put(other+".advanced.controller_bindings",new HashSet<String>()); persisted.put(other+".name","Kept"); persisted.put(other+".textures",true);
@@ -350,7 +376,7 @@ public final class GameSettingsCheck {
         require(persisted.get(other+".advanced.frame_cap").equals(30) && persisted.get(other+".name").equals("Kept") && persisted.containsKey(other+".textures"));
         require(persisted.get(D+".advanced.frame_cap").equals(60) && migrated.values.get("frame_cap").equals(30));
         persisted.put(other+".advanced.volume",1f); GameSettings.load(context,other);
-        require(persisted.containsKey(other+".advanced.volume")); // runs once only
+        require(persisted.containsKey(other+".advanced.volume"));
         persisted=new HashMap<>(prefs);
         prefs.put(id + ".advanced.volume",Float.NaN);
         prefs.put(id + ".advanced.deadzone",99f);
@@ -364,7 +390,6 @@ public final class GameSettingsCheck {
         String json=bounded.json();
         require(json.contains("\"aot\":true") && json.contains("\"frame_cap\":60"));
         require(json.contains("Quoted \\\"name\\\"\\u000a"));
-        // ROM-only import: no title.so, so native always gets the interpreter
         require(bounded.flag("aot") && bounded.json(false).contains("\"aot\":false") && bounded.json(true).contains("\"aot\":true"));
         Set<String> groups=new HashSet<>(Arrays.asList(GameSettings.GROUPS));
         Set<String> keys=new HashSet<>();
@@ -379,7 +404,7 @@ public final class GameSettingsCheck {
         require(!GameSettings.hasNativeCode(version) && !GameSettings.hasNativeCode(null));
         File code=new File(version,"code/title.so"); require(code.getParentFile().mkdirs() && code.createNewFile());
         require(GameSettings.hasNativeCode(version)); code.delete(); code.getParentFile().delete();
-        require(original.textures==false); // Presence never changes a saved opt-out.
+        require(original.textures==false);
         pack.delete(); pack.getParentFile().delete(); pack.getParentFile().getParentFile().delete();
         new File(version,"data").delete(); version.delete();
         try { GameSettings.from(prefs,"../bad"); throw new AssertionError(); }

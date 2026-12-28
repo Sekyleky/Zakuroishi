@@ -1,15 +1,8 @@
-//! the GLSL the renderer builds its programs from: the fixed sources
-//! for transfers, copies and presenting, and the vertex and fragment
-//! sources generated from a draw's state.
-
 use super::*;
 
 pub(super) const FRAGMENT_SOURCE: &str = include_str!("../../../shaders/raster.frag");
 
-/// the alpha test's compare as raster.frag has it, and as Adreno's compiler
-/// takes it: it fails to link the switch where it folds to a constant
-/// function with a discard after it. Only Adreno gets the second, so other
-/// GPUs keep the programs they have cached.
+// driver bug: Adreno fails to link the switch when it folds to a constant with a discard after it
 pub(super) const SWITCH_COMPARE: &str = "    switch (function) {
         case 0u: return false;
         case 1u: return true;
@@ -123,8 +116,6 @@ void main() {
 }
 "#;
 
-/// the transfer of one pixel to one without the loop, which Mali-G52 runs
-/// in well under half the time.
 pub(super) const TRANSFER_ONE_SOURCE: &str = r#"#version 310 es
 precision highp float;
 precision highp int;
@@ -175,9 +166,34 @@ void main() {
 }
 "#;
 
-/// a surface's pixels from another's drawn over the same memory in another
-/// format or layout, through the bytes memory would hold, as a write back
-/// and an upload would make them.
+pub(super) fn drawn_transfer_source() -> String {
+    let conversions = TRANSFER_ONE_SOURCE.find("uint expand").zip(TRANSFER_ONE_SOURCE.find("void main")).map_or("", |(start, end)| &TRANSFER_ONE_SOURCE[start..end]);
+    format!(
+        r#"#version 310 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D source;
+uniform int input_height;
+uniform int output_height;
+uniform int flip;
+uniform int input_format;
+uniform int output_format;
+uniform int source_row;
+uniform int source_column;
+uniform int target_row;
+uniform int source_height;
+layout(location = 0) out vec4 color;
+
+{conversions}void main() {{
+    ivec2 at = ivec2(int(gl_FragCoord.x), output_height - 1 - target_row - int(gl_FragCoord.y));
+    int y = flip != 0 ? input_height - 1 - at.y : at.y;
+    vec4 texel = texelFetch(source, ivec2(source_column + at.x, source_height - 1 - (source_row + y)), 0);
+    color = vec4(quantize(quantize(uvec4(round(texel * 255.0)), input_format), output_format)) / 255.0;
+}}
+"#
+    )
+}
+
 pub(super) const REINTERPRET_SOURCE: &str = r#"#version 310 es
 precision highp float;
 precision highp int;
@@ -412,10 +428,6 @@ pub(super) fn vertex_es(source: &str) -> Result<String, String> {
     Ok(rewritten)
 }
 
-/// the generic fragment program's constants, which draws whatever the
-/// combination through uniforms.
-/// the registers fragment_constants reads, which the manifest keeps whole,
-/// so a later build works its own constants out from them.
 pub(super) fn key_registers() -> impl Iterator<Item = usize> {
     STAGE_REGISTERS
         .into_iter()
@@ -425,10 +437,6 @@ pub(super) fn key_registers() -> impl Iterator<Item = usize> {
         .chain(crate::lighting::SHAPE_REGISTERS)
 }
 
-/// a draw's fragment program as its constants and its lighting's shape,
-/// from its registers, the units enabled, those with their alpha apart and
-/// those reading a drawing in place, how its depth goes, and its lighting
-/// as the uniform block packs it.
 pub(super) fn fragment_constants(r: &[u32], enabled: u32, split: u32, sources: [bool; 3], depth_flags: u32, writes_depth: bool, lighting: Option<&[u32]>) -> ([u32; FRAGMENT_CONSTANTS], Vec<u32>) {
     let mut constants = [0u32; FRAGMENT_CONSTANTS];
     for (i, base) in STAGE_REGISTERS.into_iter().enumerate() {
@@ -437,7 +445,6 @@ pub(super) fn fragment_constants(r: &[u32], enabled: u32, split: u32, sources: [
         constants[12 + i] = r[base + 2] & 0x000F_000F;
         constants[18 + i] = r[base + 4] & 0x0003_0003;
     }
-    // the buffer updates, and the fog's mode and which way its depth runs
     constants[24] = r[REG_UPDATE_BUFFER] & 0x1_FF07;
     constants[25] = ((r[REG_TEXTURE_CONFIG] & !7) | enabled) & 0x2707 | split << 24;
     for (unit, base) in TEXTURE_UNIT_BASES.into_iter().enumerate() {
@@ -445,11 +452,8 @@ pub(super) fn fragment_constants(r: &[u32], enabled: u32, split: u32, sources: [
         let unbordered = enabled & 1 << unit != 0 && (config >> 8) & 3 != 1 && (config >> 12) & 3 != 1;
         constants[25] |= (sources[unit] as u32) << (16 + unit) | (unbordered as u32) << (20 + unit);
     }
-    // unit 0 projected, which divides its coordinates by set 0's w
     constants[25] |= (enabled & 1 != 0 && r[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 3) as u32 * PROJECTED;
-    // or a cube map, its faces picked by set 0's s, t and w
     constants[25] |= (enabled & 1 != 0 && r[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 1) as u32 * CUBE;
-    // or a shadow map
     constants[25] |= (enabled & 1 != 0 && r[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 2) as u32 * SHADOW;
     constants[26] = lighting.is_some() as u32;
     constants[27] = r[REG_ALPHA_TEST] & 0x71 | unused_outputs(r) | (r[REG_COLOR_OPERATION] & 3 == 3) as u32 * SHADOW_WRITE;
@@ -606,11 +610,6 @@ pub(super) fn lighting_source(shape: &[u32]) -> String {
     out
 }
 
-/// a vertex program multiplying as the host does rather than working out the
-/// PICA's 0 times infinity = 0 for every product, a third of what the Mali
-/// spent on a battle. what makes infinities, reciprocals, roots, logarithms
-/// and powers, is held at the largest finite float instead, so 0 times one
-/// of them still comes to 0.
 pub(super) fn plain_multiplies(source: &str) -> String {
     const LARGEST: &str = "-3.4028235e38, 3.4028235e38";
     source
@@ -622,9 +621,6 @@ pub(super) fn plain_multiplies(source: &str) -> String {
         .replace("vec4(exp2(a.x));", &format!("vec4(clamp(exp2(a.x), {LARGEST}));"))
 }
 
-/// the six combiner stages of one combination as straight code, each
-/// reading only what it uses: Mali's compiler on the R36S builds a program
-/// in three quarters of the time it takes over the generic stages' switches.
 pub(super) fn combiner_source(constants: &[u32; FRAGMENT_CONSTANTS]) -> String {
     let input = |source: u32, stage: usize| match source {
         0 => "primary".to_owned(),
@@ -657,7 +653,6 @@ pub(super) fn combiner_source(constants: &[u32; FRAGMENT_CONSTANTS]) -> String {
         6 => format!("{v}.b"),
         _ => format!("1.0 - {v}.b"),
     };
-    // how many inputs an operation reads, and it on them
     let inputs = |op: u32| match op {
         0 => 1,
         4 | 8 | 9 => 3,
@@ -724,8 +719,6 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
     if writes_depth {
         out.push_str("#define WRITES_DEPTH\n");
     }
-    // what the program can't reach, left out before the driver reads it:
-    // folding a constant away still costs the driver as much as the code
     let unit = |n: u32| dynamic || config & 1 << n != 0;
     for (name, on) in [
         ("DYNAMIC", dynamic),
@@ -774,9 +767,6 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
         }
     }
     if crate::fast_with(crate::speedup::HALF) {
-        // in fast mode the colors at half precision, which the GPU works
-        // twice as fast as full, what places texels, depth and lights kept
-        // full
         for (from, to) in [
             ("precision highp float;\nprecision highp int;\nprecision highp sampler2D;", "precision mediump float;\nprecision highp int;\nprecision mediump sampler2D;"),
             ("in vec4 in_texcoords01", "in highp vec4 in_texcoords01"),
@@ -796,9 +786,6 @@ pub(super) fn fragment_source(constants: &[u32; FRAGMENT_CONSTANTS], writes_dept
     if ADRENO.load(std::sync::atomic::Ordering::Relaxed) {
         out = out.replace(SWITCH_COMPARE, ADRENO_COMPARE);
     }
-    // ZAKURO_UNROLLED_STAND_INS: the generic program with the six stages
-    // written out as before the loop, for telling whether the loop is what
-    // a driver draws wrong
     static UNROLLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *UNROLLED.get_or_init(|| crate::switch("ZAKURO_UNROLLED_STAND_INS", "the generic program's stages written out")) {
         out = out.replace("    if (DYNAMIC != 0u) {\n        // the generic program, which reads every stage's registers", "    if (false) {\n        // the generic program, which reads every stage's registers");
@@ -901,8 +888,6 @@ void main() {
 use super::super::vulkan;
 
 #[cfg(feature = "vulkan")]
-/// bytes and shorts, read as parts of one, whole again: the kind is the
-/// type and how many, as the pipeline's key has them
 const WHOLE: &str = "vec4 whole(vec4 raw, uint kind) {
     if (kind >= 48u) {
         return raw;
@@ -921,13 +906,10 @@ pub(super) fn vulkan_glsl(gl: &str) -> String {
     let pushes = vulkan::PUSHES.load(std::sync::atomic::Ordering::Relaxed);
     let mut out = String::with_capacity(gl.len() + 1024);
     out += "#version 450\n";
-    // lit ones stay at full: on Mali what they convert between the two costs
-    // them a sixth more than full
     if gl.contains("precision mediump float;") && gl.contains("const uint LIGHTING = 0u;") && gl.contains("const uint DYNAMIC = 0u;") {
         let full = |line: &str| line.split_once("layout(location = ")?.1.split_once(") in highp ").map(|(location, _)| location.to_owned());
         out += &format!("// half but for {}\n", gl.lines().filter_map(full).collect::<Vec<_>>().join(" "));
     }
-    // naga drops calls after a return in the same block and then fails them
     let gl = gl.replace("shadow_write(uint(color.g));\n    return;", "shadow_write(uint(color.g));\n    if (gl_FragCoord.x >= 0.0) {\n        return;\n    }");
     let gl = if vulkan::GL_DEPTH.load(std::sync::atomic::Ordering::Relaxed) { gl } else { gl.replace("-2.0 * position.z - position.w, position.w)", "-position.z, position.w)").replace("(depth * 2.0 - 1.0) * position.w, position.w)", "depth * position.w, position.w)") };
     let raw = !vulkan::SCALED.load(std::sync::atomic::Ordering::Relaxed);
@@ -950,7 +932,6 @@ pub(super) fn vulkan_glsl(gl: &str) -> String {
             continue;
         }
         if !line.contains("layout(") {
-            // most lines: only the precisions and the shadow swap to change
             if line.contains("p ") || line.contains("imageAtomicCompSwap(") {
                 out += &line.replace("imageAtomicCompSwap(shadow_map, ", "shadow_swap(").replace("highp ", "").replace("mediump ", "").replace("lowp ", "");
             } else {

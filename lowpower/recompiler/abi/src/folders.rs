@@ -1,24 +1,3 @@
-//! where Pocket Native keeps what in its folder, on a card, in the kit's
-//! output or in the Android app's storage, split by how long each lives: an
-//! update replaces engine/ and games/ whole and leaves the games' ROMs and
-//! everything playing made alone.
-//!
-//! ```text
-//! <root>/engine/                      the program, run, migrate, power, 3ds, titles/, the licences
-//! <root>/games/<id>/                  a game's build: title.so, title.hints, vertex/, sysdata/, name.txt, icon.png, banner.*
-//! <root>/games/download-play/<id>/    Download Play's children, built the same
-//! <root>/roms/<id>.3ds                the game decrypted and trimmed, a child's too
-//! <root>/saves/<id>/                  its saves, settings, log.txt, shaders.txt: never written by a build
-//! <root>/mods/<id>/<mod>/
-//! <root>/cheats/<id>.txt              as Citra and Azahar keep them
-//! <root>/textures/<id>/               a texture pack
-//! <root>/amiibo/, filters/, config/
-//! ```
-//!
-//! scripts/device/run.sh, the kit's scripts and the Android app keep the
-//! same names. The engine's scripts go without .sh, which BananaOS's shelf
-//! and the ports lists take for games: run.sh is engine/run.
-
 use std::path::{Path, PathBuf};
 
 pub const ENGINE: &str = "engine";
@@ -31,29 +10,21 @@ pub const TEXTURES: &str = "textures";
 pub const AMIIBO: &str = "amiibo";
 pub const FILTERS: &str = "filters";
 pub const CONFIG: &str = "config";
-/// Download Play's folder among the games, its children built in it.
 pub const DOWNLOAD_PLAY: &str = "download-play";
-/// the folder the kit puts together in its output folder, the root.
 pub const FOLDER: &str = "Pocket Native";
 
-/// a title Download Play hands out.
 pub fn is_child(id: &str) -> bool {
     id.starts_with("00040001")
 }
 
-/// a handheld's launcher for a game, or for Download Play: the engine
-/// beside it, or in the Pocket Native folder beside it where only the
-/// launchers were moved up, as ArkOS lists them.
 pub fn launcher(id: &str) -> String {
     format!("#!/bin/bash\nd=\"$(dirname \"$0\")\"; [ -f \"$d/{ENGINE}/run\" ] || d=\"$d/{FOLDER}\"\nexec \"$d/{ENGINE}/run\" {id}\n")
 }
 
-/// a title id as the folders and files go by it.
 pub fn id(program_id: u64) -> String {
     format!("{program_id:016X}")
 }
 
-/// the folder everything is in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Folders {
     root: PathBuf,
@@ -64,7 +35,6 @@ impl Folders {
         Folders { root: root.into() }
     }
 
-    /// ZAKURO_ROOT, which engine/run and the Android app give the engine.
     pub fn from_env() -> Option<Folders> {
         std::env::var_os("ZAKURO_ROOT").filter(|root| !root.is_empty()).map(Folders::new)
     }
@@ -85,8 +55,6 @@ impl Folders {
         self.games().join(DOWNLOAD_PLAY)
     }
 
-    /// a game's build, a child's in Download Play's folder, and Download
-    /// Play's own folder for its name.
     pub fn game(&self, id: &str) -> PathBuf {
         if id == DOWNLOAD_PLAY {
             self.download_play()

@@ -1,5 +1,3 @@
-//! supervisor call dispatch.
-
 use zakuro_common::memory_map::*;
 use zakuro_common::result::errors;
 use zakuro_common::VAddr;
@@ -11,7 +9,6 @@ use super::thread::{nanos_to_ticks, ThreadStatus, WaitResult, WaitSyscall, THREA
 use crate::memory::{MemoryState, Permission};
 use crate::System;
 
-// MemOp, as libctru defines it.
 const MEMOP_FREE: u32 = 1;
 const MEMOP_RESERVE: u32 = 2;
 const MEMOP_ALLOC: u32 = 3;
@@ -21,7 +18,6 @@ const MEMOP_PROTECT: u32 = 6;
 const MEMOP_OP_MASK: u32 = 0xFF;
 const MEMOP_LINEAR_FLAG: u32 = 0x1_0000;
 
-/// reports a handle a syscall could not resolve.
 fn invalid_handle(system: &mut System, handle: u32, what: &str) -> u32 {
     log::warn!(
         "{what}: handle 0x{handle:X} does not exist (called from 0x{:08X})",
@@ -30,15 +26,10 @@ fn invalid_handle(system: &mut System, handle: u32, what: &str) -> u32 {
     errors::INVALID_HANDLE.0
 }
 
-/// whether recompiled code can have an svc run in place, from inside the
-/// code. the ones that map memory, start or end threads or the process,
-/// reach services, which load code, or that nothing implements stop the
-/// code, and the step runs them.
 pub fn in_place(number: u32) -> bool {
     matches!(number, 0x02 | 0x0A..=0x0C | 0x11 | 0x13..=0x1D | 0x21..=0x25 | 0x27..=0x2B | 0x35 | 0x37..=0x3A | 0x3D | 0x52..=0x56)
 }
 
-/// runs one supervisor call, the other cores told when it changed a thread.
 pub fn dispatch(system: &mut System, number: u32) {
     if !crate::dual::any_active() {
         return run(system, number);
@@ -75,7 +66,7 @@ fn run(system: &mut System, number: u32) {
         0x0A => sleep_thread(system),
         0x0B => get_thread_priority(system),
         0x0C => set_thread_priority(system),
-        0x11 => system.cpu.regs[0] = system.kernel.core as u32, // GetCurrentProcessorNumber
+        0x11 => system.cpu.regs[0] = system.kernel.core as u32,
         0x13 => create_mutex(system),
         0x14 => release_mutex(system),
         0x15 => create_semaphore(system),
@@ -108,13 +99,9 @@ fn run(system: &mut System, number: u32) {
         0x38 => get_resource_limit(system),
         0x39 => get_resource_limit_limit_values(system),
         0x3A => get_resource_limit_current_values(system),
-        // GetThreadContext, a stub on the console too
         0x3B => system.cpu.regs[0] = 0xF8C0_07F4,
         0x3C => svc_break(system),
         0x3D => output_debug_string(system),
-        // cache maintenance, InvalidateProcessDataCache, Store and Flush.
-        // memory is coherent for us, but a store or flush says the title's
-        // CPU wrote there, which the GPU may have read before
         0x52..=0x54 => {
             let (addr, len) = (system.cpu.regs[1], system.cpu.regs[2]);
             match number {
@@ -143,12 +130,6 @@ fn run(system: &mut System, number: u32) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Memory
-// ---------------------------------------------------------------------------
-
-/// svcControlMemory, r0 = operation, r1 = addr0, r2 = addr1, r3 = size,
-/// r4 = permission. Returns the mapped address in r1.
 fn control_memory(system: &mut System) {
     let operation = system.cpu.regs[0];
     let addr0 = system.cpu.regs[1];
@@ -175,10 +156,7 @@ fn control_memory(system: &mut System) {
                 system.cpu.regs[0] = errors::OUT_OF_MEMORY.0;
                 return;
             };
-            // the whole point of the linear heap is that the guest can derive
-            // a physical address from a virtual one, so the mapping offset
-            // must match exactly. the kernel hands out pages zeroed, freed
-            // ones too
+            // guests derive physical addresses from virtual ones: this offset must match exactly
             let vaddr = system.kernel.linear_base + (block.addr - FCRAM_PADDR);
             system.memory.zero_physical(block.addr, block.size);
             system.memory.map(
@@ -223,7 +201,6 @@ fn control_memory(system: &mut System) {
         }
         MEMOP_FREE => {
             if let Some(mapping) = system.memory.mapping_at(addr0).copied() {
-                // the pages from addr0 on, not from the mapping's start
                 let offset = addr0 - mapping.base;
                 system.memory.phys.free(crate::memory::PhysicalBlock {
                     addr: mapping.paddr + offset,
@@ -235,7 +212,6 @@ fn control_memory(system: &mut System) {
             system.cpu.regs[1] = addr0;
         }
         MEMOP_MAP => {
-            // mirror the pages backing addr1 at addr0.
             if let Some(mapping) = system.memory.mapping_at(addr1).copied() {
                 let offset = addr1 - mapping.base;
                 system.memory.map(
@@ -258,7 +234,6 @@ fn control_memory(system: &mut System) {
             system.cpu.regs[1] = addr0;
         }
         MEMOP_PROTECT | MEMOP_RESERVE => {
-            // nothing enforces permissions yet, so these are accepted as-is.
             system.cpu.regs[0] = 0;
             system.cpu.regs[1] = addr0;
         }
@@ -269,7 +244,6 @@ fn control_memory(system: &mut System) {
     }
 }
 
-/// svcQueryMemory, r2 = address.
 fn query_memory(system: &mut System) {
     let addr = system.cpu.regs[2];
     let info = system.memory.query(addr);
@@ -281,14 +255,10 @@ fn query_memory(system: &mut System) {
     system.cpu.regs[5] = 0;
 }
 
-/// svcCreateMemoryBlock, r0 = other permission, r1 = address, r2 = size,
-/// r3 = own permission. Returns the handle in r1.
 fn create_memory_block(system: &mut System) {
     let addr = system.cpu.regs[1];
     let size = system.cpu.regs[2];
 
-    // an address of zero asks the kernel to take the pages from the BASE
-    // region instead of the caller's address space.
     let paddr = if addr == 0 {
         match system
             .memory
@@ -329,8 +299,6 @@ fn create_memory_block(system: &mut System) {
     system.cpu.regs[1] = handle;
 }
 
-/// svcMapMemoryBlock, r0 = handle, r1 = address, r2 = own permission,
-/// r3 = other permission.
 fn map_memory_block(system: &mut System) {
     let handle = system.cpu.regs[0];
     let addr = system.cpu.regs[1];
@@ -348,14 +316,8 @@ fn map_memory_block(system: &mut System) {
     let (paddr, size) = (block.paddr, block.size);
     let font = system.services.apt.shared_font.filter(|_| block.name == "SharedFont").map(|(at, _)| at);
     let addr = if addr == 0 && font.is_some() {
-        // the font at its linear address, where APT relocated it: its glyph
-        // sheets are textures, which the GPU reaches by that address's
-        // physical one, and anywhere else Kid Icarus drew its text as boxes
         font.unwrap_or_default()
     } else if addr == 0 {
-        // let the kernel choose, the first place in the shared memory region
-        // the whole block fits, a big one mapped over the next block along
-        // would hide it
         let pages = size.div_ceil(PAGE_SIZE);
         let free = |at: u32| (0..pages).all(|page| system.memory.mapping_at(at + page * PAGE_SIZE).is_none());
         let mut candidate = SHARED_MEMORY_VADDR;
@@ -379,16 +341,12 @@ fn map_memory_block(system: &mut System) {
         String::new()
     };
 
-    // the services that publish a shared block need to know where the guest
-    // put it, because that is where they write their state each frame.
     match name.as_str() {
         "GSP" => system.services.gsp.shared_memory_address = addr,
         "HID" => {
             system.services.hid.shared_memory_address = addr;
             system.services.hid.shared_memory_paddr = paddr;
         }
-        // a font's internal pointers are absolute, so they only mean
-        // anything once the guest has chosen where the block lives.
         "SharedFont" => crate::services::shared_font::relocate(&mut system.memory, addr, paddr),
         _ => {}
     }
@@ -403,8 +361,6 @@ fn unmap_memory_block(system: &mut System) {
     if let Some(object) = system.kernel.resolve(handle) {
         if let Some(KObject::SharedMemory(block)) = system.kernel.objects.get(object) {
             let size = block.size;
-            // no more interrupts posted there, one posted to it unmapped spun
-            // forever: Dragon Quest VII
             if block.name == "GSP" && system.services.gsp.shared_memory_address == addr {
                 system.services.gsp.shared_memory_address = 0;
             }
@@ -414,12 +370,6 @@ fn unmap_memory_block(system: &mut System) {
     system.cpu.regs[0] = 0;
 }
 
-// ---------------------------------------------------------------------------
-// Threads
-// ---------------------------------------------------------------------------
-
-/// svcCreateThread, r0 = priority, r1 = entry, r2 = argument,
-/// r3 = stack top, r4 = processor id. Returns the handle in r1.
 fn create_thread(system: &mut System) {
     let priority = system.cpu.regs[0];
     let entry = system.cpu.regs[1];
@@ -435,8 +385,6 @@ fn create_thread(system: &mut System) {
         priority,
         processor_id,
     );
-    // the new thread's TLS page has to exist before it runs, and its entry
-    // starts empty when an ended thread had it
     system.map_tls_page(id);
     let tls = system.kernel.thread(id).tls;
     system.memory.write_bytes(tls, &[0; zakuro_common::memory_map::TLS_ENTRY_SIZE as usize]);
@@ -466,22 +414,15 @@ fn exit_process(system: &mut System) {
     system.exited = true;
 }
 
-/// how long a yielding thread steps aside when others are ready, about a
-/// scheduler time slice.
 const YIELD_TICKS: u64 = 20_000;
 
-/// svcSleepThread, r0:r1 = nanoseconds as a signed 64-bit value.
 fn sleep_thread(system: &mut System) {
     let nanos = (system.cpu.regs[0] as u64) | ((system.cpu.regs[1] as u64) << 32);
     let tick = system.cpu.cycles;
-    // a negative time returns at once on the console, without yielding
     if (nanos as i64) < 0 {
         system.cpu.regs[0] = 0;
         return;
     }
-    // a zero sleep is a yield, and while other threads are ready the
-    // kernel runs them for a while even when their priority is lower,
-    // titles polling a worker thread that way would spin forever otherwise
     let ticks = if nanos != 0 {
         nanos_to_ticks(nanos)
     } else if system.kernel.others_ready() {
@@ -541,11 +482,6 @@ fn resolve_thread(system: &mut System, handle: u32) -> Option<super::thread::Thr
     }
 }
 
-// ---------------------------------------------------------------------------
-// Synchronisation
-// ---------------------------------------------------------------------------
-
-/// svcCreateMutex, r1 = initially locked. Returns the handle in r1.
 fn create_mutex(system: &mut System) {
     let initially_locked = system.cpu.regs[1] != 0;
     let mut mutex = sync::Mutex::new("Mutex");
@@ -570,7 +506,6 @@ fn release_mutex(system: &mut System) {
     };
     let current = system.kernel.current_thread;
     if let Some(KObject::Mutex(mutex)) = system.kernel.objects.get_mut(object) {
-        // only the thread holding it can let it go
         if mutex.owner.is_none() || mutex.owner != current {
             system.cpu.regs[0] = NOT_MUTEX_OWNER;
             return;
@@ -578,7 +513,6 @@ fn release_mutex(system: &mut System) {
         mutex.lock_count = mutex.lock_count.saturating_sub(1);
         if mutex.lock_count == 0 {
             mutex.owner = None;
-            // nobody waiting, nobody to wake or to have lent a priority
             if system.kernel.waited_on(object, current) {
                 system.kernel.reschedule_pending = true;
                 system.kernel.priorities_stale = true;
@@ -590,7 +524,6 @@ fn release_mutex(system: &mut System) {
     }
 }
 
-/// svcCreateSemaphore, r1 = initial count, r2 = maximum count.
 fn create_semaphore(system: &mut System) {
     let initial = system.cpu.regs[1] as i32;
     let max = system.cpu.regs[2] as i32;
@@ -610,7 +543,6 @@ fn create_semaphore(system: &mut System) {
     system.cpu.regs[1] = handle;
 }
 
-/// svcReleaseSemaphore, r1 = handle, r2 = release count.
 fn release_semaphore(system: &mut System) {
     let handle = system.cpu.regs[1];
     let count = system.cpu.regs[2] as i32;
@@ -629,7 +561,6 @@ fn release_semaphore(system: &mut System) {
     }
 }
 
-/// svcCreateEvent, r1 = reset type. Returns the handle in r1.
 fn create_event(system: &mut System) {
     let reset_type = ResetType::from_raw(system.cpu.regs[1]);
     let (_, handle) = system.kernel.create_event(reset_type, "Event");
@@ -659,7 +590,6 @@ fn clear_event(system: &mut System) {
     }
 }
 
-/// svcCreateTimer, r1 = reset type.
 fn create_timer(system: &mut System) {
     let reset_type = ResetType::from_raw(system.cpu.regs[1]);
     let object = system.kernel.objects.insert(KObject::Timer(sync::Timer {
@@ -680,8 +610,6 @@ fn create_timer(system: &mut System) {
     system.cpu.regs[1] = handle;
 }
 
-/// svcSetTimer, r0 = handle, r2:r3 = initial delay, r1:r4 = interval, both
-/// in nanoseconds, a negative one taken as zero.
 fn set_timer(system: &mut System) {
     let handle = system.cpu.regs[0];
     let nanos = |low: u32, high: u32| ((low as u64) | ((high as u64) << 32)) as i64;
@@ -741,8 +669,6 @@ fn create_address_arbiter(system: &mut System) {
     system.cpu.regs[1] = handle;
 }
 
-/// svcArbitrateAddress, r0 = handle, r1 = address, r2 = type, r3 = value,
-/// r4:r5 = timeout in nanoseconds, a negative one waiting for good.
 fn arbitrate_address(system: &mut System) {
     let handle = system.cpu.regs[0];
     let address = system.cpu.regs[1];
@@ -766,17 +692,11 @@ fn arbitrate_address(system: &mut System) {
     );
 
     if kind == ArbitrationType::Signal {
-        // wake up to value threads parked on this address, a negative value
-        // means all of them. the console wakes the highest priority first,
-        // the one waiting longest among equals
         let count = if value < 0 { usize::MAX } else { value as usize };
         let mut to_wake = Vec::new();
         let kernel = &mut system.kernel;
         let threads = &kernel.threads;
         if let Some(KObject::AddressArbiter(arbiter)) = kernel.objects.get_mut(object) {
-            // a thread whose wait timed out, or that ended since, left its
-            // entry behind, it goes without counting, a dead thread must
-            // never run again
             arbiter.waiters.retain(|&(thread, addr)| {
                 let parked = &threads[thread as usize];
                 parked.status == ThreadStatus::WaitArbiter && parked.wait_address == Some(addr)
@@ -789,9 +709,6 @@ fn arbitrate_address(system: &mut System) {
                 to_wake.push(arbiter.waiters.remove(next).0);
             }
         }
-        // a signal that wakes nobody costs a thread of priority 50 or lower
-        // this long on the console, which keeps one spinning on it from
-        // starving the others
         if to_wake.is_empty() && system.kernel.current().is_some_and(|thread| thread.priority >= 50) {
             system.cpu.cycles += IDLE_SIGNAL_COST;
         }
@@ -805,8 +722,6 @@ fn arbitrate_address(system: &mut System) {
         return;
     }
 
-    // the waiting forms compare the word at address against value and only
-    // sleep when it is smaller.
     let current = system.memory.read32(address) as i32;
     if current >= value {
         return;
@@ -819,9 +734,6 @@ fn arbitrate_address(system: &mut System) {
         return;
     };
     if let Some(KObject::AddressArbiter(arbiter)) = system.kernel.objects.get_mut(object) {
-        // a thread waits on one address at a time, the entry a wait of its
-        // that timed out left behind goes, else a title that waits with
-        // timeouts in a loop grows the list without end
         arbiter.waiters.retain(|&(thread, _)| thread != thread_id);
         arbiter.waiters.push((thread_id, address));
     }
@@ -842,7 +754,6 @@ fn arbitrate_address(system: &mut System) {
     system.kernel.reschedule_pending = true;
 }
 
-/// svcWaitSynchronization1, r0 = handle, r2:r3 = timeout in nanoseconds.
 fn wait_synchronization1(system: &mut System) {
     let handle = system.cpu.regs[0];
     system.kernel.catch_up_timers(system.cpu.cycles);
@@ -874,12 +785,9 @@ fn wait_synchronization1(system: &mut System) {
     let tick = system.cpu.cycles;
     let ticks = (signed_timeout > 0).then(|| nanos_to_ticks(timeout));
     system.kernel.begin_wait(vec![object], false, ticks, tick);
-    // the result registers are filled in when the wait completes.
     system.kernel.thread_mut(thread_id).wait_syscall = Some(WaitSyscall::WaitSynchronization1);
 }
 
-/// svcWaitSynchronizationN, r0 = timeout low, r1 = handle array, r2 = count,
-/// r3 = wait-for-all, r4 = timeout high.
 fn wait_synchronization_n(system: &mut System) {
     system.kernel.catch_up_timers(system.cpu.cycles);
     let handles_ptr = system.cpu.regs[1];
@@ -933,10 +841,6 @@ fn wait_synchronization_n(system: &mut System) {
     system.kernel.thread_mut(thread_id).wait_syscall = Some(WaitSyscall::WaitSynchronizationN);
 }
 
-// ---------------------------------------------------------------------------
-// Handles, ports and services
-// ---------------------------------------------------------------------------
-
 fn close_handle(system: &mut System) {
     let handle = system.cpu.regs[0];
     system
@@ -966,7 +870,6 @@ fn duplicate_handle(system: &mut System) {
     }
 }
 
-/// svcConnectToPort, r1 = pointer to the port name.
 fn connect_to_port(system: &mut System) {
     let name_ptr = system.cpu.regs[1];
     let name = system.memory.read_cstring(name_ptr, 12);
@@ -984,7 +887,6 @@ fn connect_to_port(system: &mut System) {
     system.cpu.regs[1] = handle;
 }
 
-/// svcSendSyncRequest, r0 = session handle.
 fn send_sync_request(system: &mut System) {
     let handle = system.cpu.regs[0];
     let Some(object) = system.kernel.resolve(handle) else {
@@ -1013,66 +915,41 @@ fn send_sync_request(system: &mut System) {
 
     system.cpu.regs[0] = 0;
     crate::services::handle_request(system, target);
-    // on the console a service runs in a process of its own and the thread
-    // waits for its reply, while the threads below it run. Star Fox 64 3D
-    // marks a job running once the more urgent thread doing it is made,
-    // which has to be waiting on its first request by then, or the job is
-    // done before it is marked and stays running forever. With none ready
-    // the reply is there at once: an idle core waits for the GPU to finish
-    // everything it was given, on every request
     if system.kernel.current().is_some_and(|thread| thread.status == ThreadStatus::Running) && system.kernel.others_ready() {
         let tick = system.cpu.cycles;
         system.kernel.sleep_current(REQUEST_TICKS, tick);
     }
 }
 
-/// how long a request to a service keeps the thread waiting, what Citra
-/// measured for one to GSP on a New 3DS.
 pub(crate) const REQUEST_TICKS: u64 = nanos_to_ticks(39_000);
-
-// ---------------------------------------------------------------------------
-// Information
-// ---------------------------------------------------------------------------
 
 fn get_system_tick(system: &mut System) {
     let tick = system.cpu.cycles.max(system.kernel.clock_floor);
     system.cpu.regs[0] = tick as u32;
     system.cpu.regs[1] = (tick >> 32) as u32;
-    // the call itself takes this long on the console, two in a row read
-    // ticks this far apart. a title spinning on the clock until a frame's
-    // time is up would otherwise spin many times longer
     let now = system.cpu.cycles;
     system.cpu.cycles += tick_cost(&mut system.kernel.spins[crate::dual::core() as usize], now);
 }
 
-/// ticks between two svcGetSystemTick calls in a row on the console.
 pub(crate) const SYSTEM_TICK_COST: u64 = 150;
 
-/// reads this close in a row, the code doing little but read the clock, take
-/// longer each, for the code's wait to be over in fewer of them.
 const SPIN_GAP: u64 = 4096;
 const SPINNING: u32 = 32;
 const SPIN_COST: u64 = 2048;
 
-/// the ticks a clock read at now takes, given the core's last read and how
-/// many came that close in a row, which it moves on.
 pub(crate) fn tick_cost(spin: &mut (u64, u32), now: u64) -> u64 {
     *spin = (now, if now.saturating_sub(spin.0) < SPIN_GAP { spin.1.saturating_add(1) } else { 0 });
     if spin.1 >= SPINNING { SPIN_COST } else { SYSTEM_TICK_COST }
 }
 
-/// ticks an arbiter signal that wakes nobody takes on the console.
 const IDLE_SIGNAL_COST: u64 = 1614;
 
-/// what releasing a mutex another thread holds gives.
 const NOT_MUTEX_OWNER: u32 = 0xD8E0_041F;
 
-/// svcGetSystemInfo, r1 = type, r2 = parameter.
 fn get_system_info(system: &mut System) {
     let kind = system.cpu.regs[1];
     let param = system.cpu.regs[2];
     let value: u64 = match (kind, param) {
-        // memory usage of each FCRAM region.
         (0, 0) => system
             .memory
             .phys
@@ -1086,7 +963,6 @@ fn get_system_info(system: &mut System) {
             .phys
             .region_used(crate::memory::MemoryRegion::Base) as u64,
         (2, 0) => system.kernel.live_thread_count() as u64,
-        // kernel version.
         (26, _) => 0,
         _ => {
             log::debug!("svcGetSystemInfo({kind}, {param}) is not implemented");
@@ -1098,10 +974,6 @@ fn get_system_info(system: &mut System) {
     system.cpu.regs[2] = (value >> 32) as u32;
 }
 
-/// svcGetProcessInfo, r1 = process handle, r2 = type.
-/// svcGetHandleInfo, r1 = a handle, r2 = what of it: 0 the tick a process
-/// began at, the title's where its clock starts, 1 how many hold it, 2 and
-/// 0x32107 nothing, as on the console.
 fn get_handle_info(system: &mut System) {
     let (handle, kind) = (system.cpu.regs[1], system.cpu.regs[2]);
     let Some(object) = system.kernel.resolve(handle) else {
@@ -1124,13 +996,10 @@ fn get_handle_info(system: &mut System) {
 fn get_process_info(system: &mut System) {
     let kind = system.cpu.regs[2];
     let value: u64 = match kind {
-        // total memory the process has committed.
         2 => system
             .memory
             .phys
             .region_used(system.kernel.memory_region) as u64,
-        // what turns a linear heap address into a physical one, titles
-        // work out the addresses the GPU jumps to with it
         20 => 0x2000_0000u32.wrapping_sub(system.kernel.linear_base) as u64,
         _ => 0,
     };
@@ -1139,8 +1008,6 @@ fn get_process_info(system: &mut System) {
     system.cpu.regs[2] = (value >> 32) as u32;
 }
 
-/// svcOpenProcess, r1 = a process's id, its handle there after. the title is
-/// the only one, mods with code of their own ask for it.
 fn open_process(system: &mut System) {
     if system.cpu.regs[1] != system.kernel.process_id {
         system.cpu.regs[0] = errors::INVALID_HANDLE.0;
@@ -1152,9 +1019,6 @@ fn open_process(system: &mut System) {
     system.cpu.regs[1] = handle;
 }
 
-/// svcControlProcessMemory, r0 = process, r1 = addr0, r2 = addr1, r3 = size,
-/// r4 = operation, r5 = permission. only the one that changes what may be
-/// done with pages, which mods have their own code run and write with.
 fn control_process_memory(system: &mut System) {
     let [_, addr, _, size, operation, permission] = std::array::from_fn(|index| system.cpu.regs[index]);
     let permission = Permission::from_bits_truncate(permission & 0x7);
@@ -1189,7 +1053,6 @@ fn get_resource_limit(system: &mut System) {
     system.cpu.regs[1] = handle;
 }
 
-/// resource limit names, as svcGetResourceLimitLimitValues indexes them.
 const RESOURCE_PRIORITY: u32 = 0;
 const RESOURCE_COMMIT: u32 = 1;
 const RESOURCE_THREAD: u32 = 2;
@@ -1245,10 +1108,6 @@ fn get_resource_limit_current_values(system: &mut System) {
     resource_limit_values(system, true);
 }
 
-// ---------------------------------------------------------------------------
-// Debug
-// ---------------------------------------------------------------------------
-
 fn svc_break(system: &mut System) {
     let reason = system.cpu.regs[0];
     let kind = match reason {
@@ -1274,7 +1133,6 @@ fn svc_break(system: &mut System) {
     system.broke = true;
 }
 
-/// svcOutputDebugString, r0 = pointer, r1 = length.
 fn output_debug_string(system: &mut System) {
     let ptr = system.cpu.regs[0];
     let len = system.cpu.regs[1].min(0x1000) as usize;
@@ -1287,22 +1145,18 @@ fn output_debug_string(system: &mut System) {
     system.cpu.regs[0] = 0;
 }
 
-/// exposed so the syscall layer can consume a signal it already checked.
 impl super::Kernel {
     pub fn acquire_public(&mut self, object: ObjectId, waiter: super::thread::ThreadId) {
         self.acquire(object, waiter)
     }
 }
 
-/// the address a thread returns to when its entry point falls off the end.
 pub const THREAD_EXIT_ADDRESS: VAddr = THREAD_EXIT_MAGIC;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// two reads of the clock in a row are as far apart as on the console,
-    /// so a title spinning on it until a frame is over spins no longer.
     #[test]
     fn reading_the_clock_takes_time() {
         let mut system = System::new(crate::Config::default());
@@ -1314,8 +1168,6 @@ mod tests {
         assert_eq!(read() - first, SYSTEM_TICK_COST);
     }
 
-    /// the title's own process began where its clock starts, and a kind
-    /// the console doesn't know is refused.
     #[test]
     fn handle_info_of_the_process() {
         let mut system = System::new(crate::Config::default());
@@ -1328,8 +1180,6 @@ mod tests {
         assert_eq!(ask(3).0, errors::INVALID_ENUM_VALUE.0);
     }
 
-    /// the second core catching up behind the first reads the first's
-    /// time, never one before what the first already read.
     #[test]
     fn the_second_core_never_reads_the_clock_behind_the_first() {
         let mut system = System::new(crate::Config::default());
@@ -1339,8 +1189,6 @@ mod tests {
         assert_eq!(system.cpu.regs[0] as u64 | (system.cpu.regs[1] as u64) << 32, 5000);
     }
 
-    /// memory comes back zeroed after it was freed, and freeing the second
-    /// half of a block frees that half.
     #[test]
     fn freed_memory_comes_back_zeroed() {
         let mut system = System::new(crate::Config::default());

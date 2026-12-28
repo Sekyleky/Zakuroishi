@@ -1,5 +1,3 @@
-//! cargo run -p zakuro-core --example boot -- <rom> [frames]
-
 use std::collections::BTreeSet;
 
 use zakuro_core::services::hid::{parse_input_script, scripted_input, InputState, PadState};
@@ -16,26 +14,17 @@ fn main() {
     let frames: u64 = args.next().and_then(|a| a.parse().ok()).unwrap_or(60);
 
     let config = Config {
-        // ZAKURO_NEW3DS=1 runs the title on a New 3DS.
         new3ds: std::env::var("ZAKURO_NEW3DS").is_ok_and(|v| v == "1"),
         language: std::env::var("ZAKURO_LANGUAGE")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(zakuro_core::services::cfg::LANGUAGE_ENGLISH),
-        // ZAKURO_RECOMPILED=path runs the code 3dsrecomp built for the title.
         recompiled: std::env::var("ZAKURO_RECOMPILED").ok().map(Into::into),
-        // ZAKURO_RASTERIZER=hardware draws on the host GPU.
         hardware_renderer: std::env::var("ZAKURO_RASTERIZER").is_ok_and(|v| v == "hardware"),
-        // ZAKURO_RESOLUTION=3 draws at three times the console's resolution,
-        // in quarters, 1.5 too.
         resolution: std::env::var("ZAKURO_RESOLUTION").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
-        // ZAKURO_CLOCK=milliseconds since 1900 starts the clock there, so that
-        // runs repeat exactly.
         clock: std::env::var("ZAKURO_CLOCK").ok().and_then(|v| v.parse().ok()),
         ..Config::default()
     };
-    // ZAKURO_REPLAY=file plays back what ZAKURO_RECORD wrote down in the
-    // frontend, from the same clock
     let mut replay = std::env::var_os("ZAKURO_REPLAY").map(|file| {
         zakuro_core::replay::Replay::open(std::path::Path::new(&file)).unwrap_or_else(|error| {
             eprintln!("could not read {}: {error}", file.to_string_lossy());
@@ -60,51 +49,30 @@ fn main() {
 
     println!("--- booting for {frames} frames ---");
     let start = std::time::Instant::now();
-    // how long each frame took, which shows the stutter an average hides
-    // skips that many frames of each one drawn, as a frontend behind does,
-    // ZAKURO_SKIP=3.
     let skip: Option<u64> = std::env::var("ZAKURO_SKIP").ok().and_then(|n| n.parse().ok());
     let mut frame_times = Vec::with_capacity(frames as usize);
     let mut outcome = FrameOutcome::Completed;
     let mut executed = 0u64;
 
-    // headless runs otherwise never press a button, so a title parked on an
-    // intro or "press start" screen, which is most titles, most of the time,
-    // would sit there for the entire run no matter how many frames are given.
     let mash_buttons = std::env::var("ZAKURO_MASH_BUTTONS").is_ok();
 
-    // a scripted alternative for reaching a specific screen reproducibly,
-    // ZAKURO_INPUT=300:A,420:DOWN+A holds each listed button from that
-    // frame for a few frames, 500:@160x180 touches the bottom screen.
     let script = std::env::var("ZAKURO_INPUT")
         .map(|spec| parse_input_script(&spec))
         .unwrap_or_default();
-    // frames to save the screens at, besides the last one,
-    // ZAKURO_DUMP_AT=900,1200.
     let dump_at: BTreeSet<u64> = std::env::var("ZAKURO_DUMP_AT")
         .map(|spec| spec.split(',').filter_map(|f| f.trim().parse().ok()).collect())
         .unwrap_or_default();
 
-    // verbose logs from one frame onwards only, so a trace of a late screen
-    // is not buried under everything before it, ZAKURO_LOG_FROM=1000 with
-    // RUST_LOG=info,zakuro_gpu=trace.
     let log_from: Option<u64> = std::env::var("ZAKURO_LOG_FROM").ok().and_then(|f| f.parse().ok());
     if log_from.is_some() {
         log::set_max_level(log::LevelFilter::Info);
     }
 
-    // everything the console played, written to a WAV at the end,
-    // ZAKURO_WAV=/tmp/zakuro.wav.
     let wav = std::env::var("ZAKURO_WAV").ok();
     let mut audio: Vec<[i16; 2]> = Vec::new();
 
-    // reads both screens after every frame the way a window showing them
-    // does, for timing a run like one, ZAKURO_PRESENT=1, or ZAKURO_PRESENT=
-    // direct for one whose presenter shares the renderer's device.
     let present = std::env::var("ZAKURO_PRESENT").is_ok();
 
-    // what gets typed when a title opens the software keyboard,
-    // ZAKURO_KEYBOARD=Link.
     let typed = std::env::var("ZAKURO_KEYBOARD").unwrap_or_else(|_| "Zakuro".to_owned());
 
     let profile_from: Option<u64> = std::env::var("ZAKURO_PROFILE_FROM").ok().and_then(|f| f.parse().ok());
@@ -122,14 +90,9 @@ fn main() {
             system.set_input(scripted_input(&script, frame));
         } else if mash_buttons {
             let pressed = frame % 40 < 4;
-            // some first-boot prompts (language/EULA screens) wait for a
-            // touchscreen tap rather than a button, so tap the bottom screen's
-            // center in the same window the buttons are held.
             let tap = (frame / 40) as u16;
             let x = 40 + (tap % 5) * 60;
             let y = 30 + ((tap / 5) % 6) * 35;
-            // cycle through every button, one at a time, so a screen that
-            // wants a specific one is not missed.
             const BUTTONS: [PadState; 8] = [
                 PadState::A,
                 PadState::B,
@@ -157,7 +120,6 @@ fn main() {
             eprintln!("PROGRESS {frame} {}", system.status_line());
         }
         executed = frame + 1;
-        // when a new unmapped page is touched, which frame it was
         if system.memory.fault_summary().len() != faults {
             println!("frame {executed}: touched an unmapped page");
         }
@@ -174,8 +136,6 @@ fn main() {
         if std::env::var_os("ZAKURO_SLOW_FRAMES").is_some() && frame_start.elapsed().as_millis() > 200 {
             println!("slow frame {executed}: {:.0} ms", frame_start.elapsed().as_secs_f64() * 1000.0);
         }
-        // taken every frame as a frontend does, a full buffer would be
-        // shifted along on every audio frame
         let played = system.take_audio();
         if wav.is_some() {
             audio.extend(played);
@@ -184,8 +144,6 @@ fn main() {
             for (screen, name) in SCREENS {
                 save_screen(&mut system, screen, &temp(&format!("zakuro-{name}-{executed}.ppm")));
             }
-            // ZAKURO_DUMP_MEM_AT=1 saves the ZAKURO_DUMP_MEM ranges with the
-            // screens too, to watch memory change from frame to frame
             if std::env::var("ZAKURO_DUMP_MEM_AT").is_ok() {
                 for (addr, len) in std::env::var("ZAKURO_DUMP_MEM").iter().flat_map(|spec| {
                     spec.split(';')
@@ -215,8 +173,6 @@ fn main() {
     }
     println!("\n--- result ---");
     println!("outcome:       {outcome:?} after {executed} frames in {elapsed:.2?}");
-    // ZAKURO_SLOW=25 lists the frames that took longer than 25 ms, to see
-    // when a stutter happens
     if let Some(limit) = std::env::var("ZAKURO_SLOW").ok().and_then(|ms| ms.parse::<f64>().ok()) {
         let slow: Vec<String> = frame_times
             .iter()
@@ -355,8 +311,6 @@ fn main() {
         );
     }
 
-    // save what the screens hold, so there is something to look at as well as
-    // read.
     for (screen, name) in SCREENS {
         let path = temp(&format!("zakuro-{name}.ppm"));
         let distinct = save_screen(&mut system, screen, &path);
@@ -409,7 +363,6 @@ const SCREENS: [(zakuro_common::Screen, &str); 2] = [
     (zakuro_common::Screen::Bottom, "bottom"),
 ];
 
-/// writes a screen out as a PPM and returns the distinct colors on it.
 fn save_screen(
     system: &mut zakuro_core::System,
     screen: zakuro_common::Screen,
@@ -429,12 +382,10 @@ fn save_screen(
         .collect()
 }
 
-/// a file in the system's temporary directory, /tmp on Linux.
 fn temp(name: &str) -> String {
     std::env::temp_dir().join(name).display().to_string()
 }
 
-/// a 16-bit stereo WAV at the DSP's rate.
 fn write_wav(path: &str, samples: &[[i16; 2]]) -> std::io::Result<()> {
     let rate = zakuro_core::AUDIO_SAMPLE_RATE.round() as u32;
     let data = (samples.len() * 4) as u32;

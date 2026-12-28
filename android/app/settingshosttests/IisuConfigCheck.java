@@ -3,7 +3,6 @@ package io.github.zakuro.android;
 import java.nio.charset.StandardCharsets;
 import org.json.*;
 
-/** Run on Android's JSON implementation with app_process; no app data is touched. */
 public final class IisuConfigCheck {
     private static void require(boolean ok) { if(!ok) throw new AssertionError(); }
     public static void main(String[] args) throws Exception {

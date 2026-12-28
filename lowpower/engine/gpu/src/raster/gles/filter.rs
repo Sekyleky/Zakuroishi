@@ -1,23 +1,15 @@
-//! filters over the screens, a chain of passes as RetroArch runs them: each
-//! reads the ones before and draws the next picture, the last over the
-//! screen's area. Every picture in between has its top row first.
-
 use super::*;
 use crate::preset::{Format, Preset, Scale, Wrap};
 use std::collections::VecDeque;
 
-/// a picture a pass can read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum From {
-    /// the screen that many pictures ago.
     Screen(usize),
     Pass(usize),
-    /// a pass's the picture before.
     Feedback(usize),
     Lookup(usize),
 }
 
-/// what a uniform is given.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Given {
     Picture(From),
@@ -32,8 +24,6 @@ enum Given {
 
 struct Built {
     program: glow::Program,
-    /// the corners for whichever names a file has for them and the places
-    /// in the picture, the same, and the attributes left, colors, all white.
     array: glow::VertexArray,
     white: Vec<u32>,
     uniforms: Vec<(glow::UniformLocation, u32, Given)>,
@@ -44,12 +34,9 @@ pub(super) struct Filter {
     built: Vec<Built>,
     lookups: Vec<(glow::Texture, [i32; 2])>,
     buffer: glow::Buffer,
-    /// how many pictures back any pass reads the screen, whether one reads
-    /// a pass's last, and whether one reads the screen's pixels by number.
     back: usize,
     feeds_back: bool,
     by_pixel: bool,
-    /// the driver can have a texture black outside it.
     borders: bool,
 }
 
@@ -62,14 +49,11 @@ struct Target {
     mipmap: bool,
 }
 
-/// the pictures a filter keeps: each screen upright, the newest first, and
-/// the passes' of each place a screen is drawn in, with the ones before.
 #[derive(Default)]
 pub(super) struct Pictures {
     screens: [VecDeque<Target>; 2],
     passes: [[Vec<Option<Target>>; 2]; 4],
     frames: u32,
-    /// PRESENT_SOURCE with the top row first.
     turned: Option<glow::Program>,
 }
 
@@ -100,7 +84,6 @@ unsafe fn free(gl: &glow::Context, target: Target) {
     gl.delete_framebuffer(target.framebuffer);
 }
 
-/// how the texture bound is read.
 unsafe fn read_as(gl: &glow::Context, linear: bool, wrap: Wrap, mipmap: bool, borders: bool) {
     let (near, far) = match (linear, mipmap) {
         (true, true) => (glow::LINEAR_MIPMAP_LINEAR, glow::LINEAR),
@@ -119,16 +102,13 @@ unsafe fn read_as(gl: &glow::Context, linear: bool, wrap: Wrap, mipmap: bool, bo
     }
 }
 
-/// a name with the number in or after it taken out, 0 without one.
 fn numbered(name: &str) -> (String, usize) {
     let digits: String = name.chars().filter(char::is_ascii_digit).collect();
     (name.chars().filter(|c| !c.is_ascii_digit()).collect(), digits.parse().unwrap_or(0))
 }
 
-/// what a pass's uniform of a name is given, none for one nobody sets.
 fn given(preset: &Preset, pass: usize, name: &str) -> Option<Given> {
     let source = if pass == 0 { From::Screen(0) } else { From::Pass(pass - 1) };
-    // a pass by its number, the screen for the one before the first
     let pass_at = |index: Option<usize>| index.filter(|&index| index < preset.passes.len()).map(From::Pass);
     let aliased = |alias: &str| preset.passes.iter().position(|pass| !alias.is_empty() && pass.alias == alias);
     let lookup = |name: &str| preset.lookups.iter().position(|lookup| lookup.name == name).map(From::Lookup);
@@ -155,7 +135,6 @@ fn given(preset: &Preset, pass: usize, name: &str) -> Option<Given> {
                 _ => aliased(name).map(From::Pass).or_else(|| aliased(name.strip_suffix("Feedback")?).map(From::Feedback)),
             }
         };
-        // OriginalHistorySize1 as well as a lookup's or an alias's NameSize
         let (base, number) = numbered(name);
         let sized = match base.as_str() {
             "OriginalHistorySize" => Some(From::Screen(number)),
@@ -202,7 +181,6 @@ impl Filter {
         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &corners, glow::STATIC_DRAW);
         let preset = self.preset.clone();
         for (index, pass) in preset.passes.iter().enumerate() {
-            // the first way's error says more than the last's
             let mut error = None;
             let program = pass.stages.iter().find_map(|[vertex, fragment]| link(gl, vertex, fragment).map_err(|said| error.get_or_insert(said).len()).ok());
             let program = program.ok_or_else(|| format!("pass {index}: {}", error.unwrap_or_default()))?;
@@ -254,8 +232,6 @@ impl Filter {
         Ok(())
     }
 
-    /// a screen of size over an area of the panel, in clip where it has one.
-    /// slot tells the places the screens are drawn in apart.
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw(&self, gl: &glow::Context, pictures: &mut Pictures, slot: usize, size: [i32; 2], area: [i32; 4], clip: Option<[i32; 4]>, solid: f32, smooth: bool, panel: Option<glow::Framebuffer>) -> Result<(), String> {
         let top = slot.is_multiple_of(2);
@@ -272,7 +248,6 @@ impl Filter {
                 targets.resize(count, None);
             }
         }
-        // each pass's size, the last one's the area's
         let mut sizes = Vec::with_capacity(count);
         for pass in &self.preset.passes {
             let from = sizes.last().copied().unwrap_or(size);
@@ -332,8 +307,6 @@ impl Filter {
                         gl.active_texture(glow::TEXTURE0 + unit);
                         gl.bind_sampler(unit, None);
                         gl.bind_texture(glow::TEXTURE_2D, found);
-                        // as the pass that reads the picture next says, which
-                        // the others go by too
                         let reader = match from {
                             From::Screen(_) => Some(0),
                             From::Pass(pass) | From::Feedback(pass) => Some((pass + 1).min(count - 1)),
@@ -348,7 +321,6 @@ impl Filter {
                     Given::Size(from) => set_size(gl, place, *kind, sized(from)),
                     Given::OutputSize => set_size(gl, place, *kind, sizes[index]),
                     Given::ViewportSize => set_size(gl, place, *kind, [area[2], area[3]]),
-                    // the corners out of 0 to 1, the panel's bottom row first
                     Given::Matrix => {
                         let down = if last { -2.0 } else { 2.0 };
                         gl.uniform_matrix_4_f32_slice(place, false, &[2.0, 0.0, 0.0, 0.0, 0.0, down, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, -down / 2.0, 0.0, 1.0]);
@@ -381,7 +353,6 @@ impl Filter {
     }
 }
 
-/// a size as its uniform takes it, with one over each after in a vec4.
 unsafe fn set_size(gl: &glow::Context, place: Option<&glow::UniformLocation>, kind: u32, [w, h]: [i32; 2]) {
     let (w, h) = (w as f32, h as f32);
     match kind {
@@ -402,7 +373,6 @@ unsafe fn set_number(gl: &glow::Context, place: Option<&glow::UniformLocation>, 
 }
 
 impl Panel {
-    /// the filter asked for, built when it changed, whether there is one.
     pub(super) unsafe fn prepare_filter(&mut self, gl: &glow::Context, wanted: Option<(String, Arc<Preset>)>) -> bool {
         if self.filter.as_ref().map(|(name, _)| name) != wanted.as_ref().map(|(name, _)| name) {
             if let Some((_, Some(old))) = self.filter.take() {
@@ -421,11 +391,8 @@ impl Panel {
         matches!(self.filter, Some((_, Some(_))))
     }
 
-    /// where a screen's picture goes for the filter to read, in place of the
-    /// oldest it keeps, and the size it goes there in.
     pub(super) unsafe fn screen_for_filter(&mut self, gl: &glow::Context, top: bool, drawn: [i32; 2]) -> Result<(glow::Framebuffer, [i32; 2]), String> {
         let Some((_, Some(filter))) = &self.filter else { return Err("no filter".into()) };
-        // as many pixels as drawn, unless the filter counts them
         let size = if filter.by_pixel { screen_size(top) } else { drawn };
         let mipmap = filter.preset.passes[0].mipmap;
         let screens = &mut self.pictures.screens[!top as usize];
@@ -443,7 +410,6 @@ impl Panel {
 }
 
 impl Panel {
-    /// the filter over the areas the screen given to it last is shown in.
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn filter_over(&mut self, gl: &glow::Context, top: bool, areas: [Option<[i32; 4]>; 2], height: i32, solid: f32, smooth: bool, framebuffer: Option<glow::Framebuffer>) -> Result<(), String> {
         let Some((_, Some(filter))) = &self.filter else { return Ok(()) };
@@ -457,7 +423,6 @@ impl Panel {
 }
 
 impl Pictures {
-    /// the program that draws a screen upright with its top row first.
     pub(super) unsafe fn turned(&mut self, gl: &glow::Context) -> Result<glow::Program, String> {
         if self.turned.is_none() {
             let source = PRESENT_SOURCE.replace("float(area.y + area.w) - gl_FragCoord.y", "gl_FragCoord.y - float(area.y)");
@@ -467,7 +432,6 @@ impl Pictures {
     }
 }
 
-/// a screen's size on the console.
 pub(super) fn screen_size(top: bool) -> [i32; 2] {
     if top { [400, 240] } else { [320, 240] }
 }
@@ -479,12 +443,10 @@ mod tests {
 
     const VIEW: [i32; 2] = [800, 480];
 
-    /// a screen of 4x2 blocks, every color its own.
     fn card() -> Vec<u8> {
         (0..240).flat_map(|y| (0..400).flat_map(move |x| [(x / 100 * 60 + 40) as u8, (y / 120 * 150 + 50) as u8, 90, 255])).collect()
     }
 
-    /// what a filter makes of the card after some frames, top row first.
     pub(super) unsafe fn filtered(gl: &glow::Context, preset: Preset, frames: usize) -> Result<Vec<u8>, String> {
         while gl.get_error() != glow::NO_ERROR {}
         let filter = Filter::new(gl, Arc::new(preset))?;

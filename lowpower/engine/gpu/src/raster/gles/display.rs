@@ -1,9 +1,8 @@
-//! getting pictures onto the panels: KMS and GBM, EGL and its windows,
-//! the layout of the screens, the overlay and presenting.
-
 use super::*;
 use super::filter;
+use std::collections::VecDeque;
 use std::ffi::{c_char, CStr, OsStr};
+use zakuro_common::display_lock::{Held, HeldPictures, RefreshClock};
 
 type SdlGetError = unsafe extern "C" fn() -> *const c_char;
 
@@ -103,18 +102,12 @@ pub(super) struct DrmEventContext {
     pub(super) page_flip_handler: Option<FlipHandler>,
 }
 
-/// the panel's refresh count and the time of it, in microseconds of the
-/// monotonic clock, at the last flip.
 pub(super) static FLIPPED_AT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub(super) static FLIPPED_TIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// the flips that happened since the last were asked for, 1 for the panel's
-/// and 2 for the bottom panel's on a handheld with two.
 pub(super) static FLIPS_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub(super) extern "C" fn flipped(_fd: i32, sequence: u32, seconds: u32, microseconds: u32, data: *mut c_void) {
-    // the bottom panel refreshes a little apart from the top one, whose
-    // refreshes the pacing goes by
     if data as usize == 2 {
         FLIPS_SEEN.fetch_or(2, std::sync::atomic::Ordering::Relaxed);
         return;
@@ -124,7 +117,6 @@ pub(super) extern "C" fn flipped(_fd: i32, sequence: u32, seconds: u32, microsec
     FLIPS_SEEN.fetch_or(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// a connector's name as the kernel gives it in /sys/class/drm, DSI-1.
 pub(super) fn connector_name(kind: u32, number: u32) -> String {
     let kind = match kind {
         1 => "VGA",
@@ -140,45 +132,25 @@ pub(super) fn connector_name(kind: u32, number: u32) -> String {
     format!("{kind}-{number}")
 }
 
-/// a native window made by the program around the engine, an Android
-/// activity's, that the screens go to in place of the panel, null for none.
 pub(super) static WINDOW: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-/// whether the window is both of a dual-screen handheld's panels stacked,
-/// as GammaOS's DualStack gives an app them, its top half on the top panel
-/// and its bottom half on the bottom one.
 pub(super) static STACKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// says the window set_window gives is two panels stacked, before the
-/// renderer starts: it is never turned as a portrait panel would be, and the
-/// menu goes on the top half.
 pub fn set_stacked(stacked: bool) {
     STACKED.store(stacked, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// whether the window is two panels stacked.
 pub fn stacked() -> bool {
     STACKED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// a second native window, on a second display, that one of the screens
-/// goes to by itself, null for none, and the one the GL thread has a
-/// surface on, which set_second_window waits to see go before its window
-/// may go away.
 pub(super) static SECOND_WINDOW: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 pub(super) static SECOND_IN_USE: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-/// whether the second window shows the top screen rather than the bottom.
 pub(super) static SECOND_SHOWS_TOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// whether the second window's screen is stretched over all of it.
 pub(super) static SECOND_STRETCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// how much of the top screen's width is cut off each side, f32 bits, 0
-/// for none.
 pub(super) static TOP_CROP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// how the screens are drawn where a layout overlaps them: how solid the top
-/// one and the bottom one are, 1 for not see-through, and an area each is
-/// drawn in again, smaller, beside the big one.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Look {
     pub solid: [f32; 2],
@@ -197,8 +169,6 @@ pub fn set_look(look: Look) {
     *LOOK.lock().unwrap() = look;
 }
 
-/// the filter over the screens and a name for it, none for none, and the
-/// name of one that didn't build.
 static FILTER: std::sync::Mutex<Option<(String, Arc<crate::preset::Preset>)>> = std::sync::Mutex::new(None);
 static FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -206,7 +176,6 @@ pub fn set_filter(filter: Option<(String, Arc<crate::preset::Preset>)>) {
     *FILTER.lock().unwrap() = filter;
 }
 
-/// notes whether a filter could be used, for the log and filter_failed.
 pub fn set_filter_failed(name: &str, error: Option<&str>) {
     if let Some(error) = error {
         log::warn!("filter {name}: {error}");
@@ -214,19 +183,14 @@ pub fn set_filter_failed(name: &str, error: Option<&str>) {
     *FAILED.lock().unwrap() = error.map(|_| name.to_owned());
 }
 
-/// whether the filter of that name was tried and can't be used.
 pub fn filter_failed(name: &str) -> bool {
     FAILED.lock().unwrap().as_deref() == Some(name)
 }
 
-/// cuts that much of the top screen's width off each side, 0.1 for the 4:3
-/// middle of its 5:3, the area it is shown in the part that is left.
 pub fn set_top_crop(each_side: f32) {
     TOP_CROP.store(each_side.clamp(0.0, 0.45).to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// a screen's area in the framebuffer widened for the crop, and the part of
-/// it that shows, the area as given, from the bottom left as GL counts it.
 pub(super) fn cropped(area: [i32; 4], top: bool, height: i32) -> ([i32; 4], Option<[i32; 4]>) {
     let each_side = f32::from_bits(TOP_CROP.load(std::sync::atomic::Ordering::Relaxed));
     if !top || each_side <= 0.0 {
@@ -236,16 +200,10 @@ pub(super) fn cropped(area: [i32; 4], top: bool, height: i32) -> ([i32; 4], Opti
     ([area[0] - (width - area[2]) / 2, area[1], width, area[3]], Some([area[0], height - area[1] - area[3], area[2], area[3]]))
 }
 
-/// whether the second window's screen fills all of it, out of shape, rather
-/// than keeping its shape with bars.
 pub fn set_second_stretched(stretched: bool) {
     SECOND_STRETCHED.store(stretched, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// hands the renderer a second window, on a second display, for one of the
-/// screens by itself, or takes it back with null. Taking it back waits, a
-/// half second at most, for the GL thread to stop drawing into it, after
-/// which the caller may let the window go.
 pub fn set_second_window(window: *mut c_void) {
     SECOND_WINDOW.store(window, std::sync::atomic::Ordering::Release);
     if window.is_null() {
@@ -256,26 +214,16 @@ pub fn set_second_window(window: *mut c_void) {
     }
 }
 
-/// whether there is a second window for a screen to go to.
 pub fn second_window() -> bool {
     !SECOND_WINDOW.load(std::sync::atomic::Ordering::Acquire).is_null()
 }
 
-/// which screen the second window shows, the top one or the bottom one.
 pub fn set_second_shows_top(top: bool) {
     SECOND_SHOWS_TOP.store(top, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// the window the panel's surface is on, which set_window waits to see go
-/// before its window may go away.
 pub(super) static WINDOW_IN_USE: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-/// hands the renderer a native window to show the screens in, an
-/// ANativeWindow on Android, before the title is loaded, or a new one when
-/// the activity got its window back. Null takes it back while the app is
-/// away: that waits, a half second at most, for the GL thread to let go of
-/// it, which it does at its next present, after which the caller may let the
-/// window go.
 pub fn set_window(window: *mut c_void) {
     WINDOW.store(window, std::sync::atomic::Ordering::Release);
     if window.is_null() {
@@ -286,10 +234,6 @@ pub fn set_window(window: *mut c_void) {
     }
 }
 
-/// the panel's surface onto the window set_window gave last: the old one let
-/// go, the context current on no surface while there is no window, and a new
-/// surface made for a new window. False when that failed.
-/// SAFETY: on the GL thread, the window valid until set_window takes it back
 pub(super) unsafe fn follow_window(egl: &Egl, wanted: *mut c_void) -> bool {
     let old = egl.surface();
     if !old.is_null() {
@@ -300,6 +244,7 @@ pub(super) unsafe fn follow_window(egl: &Egl, wanted: *mut c_void) -> bool {
         egl.egl.DestroySurface(egl.display, old);
         egl.surface.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
         WINDOW_IN_USE.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+        screen_times().leave_gap();
         log::info!("the window went");
     }
     if wanted.is_null() {
@@ -317,25 +262,14 @@ pub(super) unsafe fn follow_window(egl: &Egl, wanted: *mut c_void) -> bool {
     true
 }
 
-/// the panel's refresh period, and how long before its refresh the last
-/// picture was handed over, in nanoseconds, 0 when not known.
 pub(super) static PANEL_PERIOD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// the panel's "panel orientation" property, how the kernel says it is
-/// mounted: 2 its left side up, 3 its right side up, as on handhelds whose
-/// panel is portrait under a mainline kernel, as ROCKNIX's are. -1 unknown.
 pub(super) static PANEL_ORIENTATION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 pub(super) static PANEL_SLACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// the display's refresh rate, its highest where it can change, in
-/// thousandths of a hertz, 0 while not known.
 static REFRESH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// the frame rate the display was asked for, in thousandths of a hertz, 0
-/// for none.
 static FRAME_RATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// the display's refresh rate, as KMS's mode, the Wayland window's display
-/// or the app says it, its highest where it can change.
 pub fn refresh_rate() -> Option<f64> {
     let rate = REFRESH.load(std::sync::atomic::Ordering::Relaxed);
     (rate > 0).then(|| rate as f64 / 1000.0)
@@ -345,8 +279,6 @@ pub fn set_refresh_rate(rate: f64) {
     REFRESH.store((rate * 1000.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// asks the display for so many refreshes a second, 0 for whatever it
-/// likes, which an app's window takes up.
 pub fn ask_frame_rate(rate: f64) {
     FRAME_RATE.store((rate * 1000.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
 }
@@ -355,32 +287,275 @@ pub fn asked_frame_rate() -> f64 {
     FRAME_RATE.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0
 }
 
-/// the panel's refresh period, and how long before its refresh the last
-/// picture was handed over, when one was since the last call.
-pub fn panel_timing() -> Option<(std::time::Duration, Option<std::time::Duration>)> {
+static FOLLOWS_COMPOSITOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn panel_timing(follow_compositor: bool) -> Option<(std::time::Duration, Option<std::time::Duration>)> {
+    FOLLOWS_COMPOSITOR.store(follow_compositor, std::sync::atomic::Ordering::Relaxed);
     let period = PANEL_PERIOD.load(std::sync::atomic::Ordering::Relaxed);
     let slack = PANEL_SLACK.swap(0, std::sync::atomic::Ordering::Relaxed);
     (period > 0).then(|| (std::time::Duration::from_nanos(period), (slack > 0).then(|| std::time::Duration::from_nanos(slack))))
 }
 
+const NEAR_60_HZ_NANOS: std::ops::Range<i64> = 1_000_000_000 / 62..1_000_000_000 / 58;
+
+fn period_and_slack(deadline: i64, interval: i64, now: i64) -> Option<(u64, u64)> {
+    NEAR_60_HZ_NANOS.contains(&interval).then(|| (interval as u64, (deadline - now - 1).rem_euclid(interval) as u64 + 1))
+}
+
+type GetCompositorTiming = unsafe extern "system" fn(egl::types::EGLDisplay, egl::types::EGLSurface, i32, *const i32, *mut i64) -> u32;
+type GetNextFrameId = unsafe extern "system" fn(egl::types::EGLDisplay, egl::types::EGLSurface, *mut u64) -> u32;
+type GetFrameTimestamps = unsafe extern "system" fn(egl::types::EGLDisplay, egl::types::EGLSurface, u64, i32, *const i32, *mut i64) -> u32;
+
+struct TimestampCalls {
+    compositor_timing: GetCompositorTiming,
+    next_frame_id: GetNextFrameId,
+    frame_timestamps: GetFrameTimestamps,
+}
+
+unsafe fn timestamp_calls(egl: &Egl) -> Option<&'static TimestampCalls> {
+    static CALLS: std::sync::OnceLock<Option<TimestampCalls>> = std::sync::OnceLock::new();
+    let find = |name: &CStr| Some(egl.egl.GetProcAddress(name.as_ptr()) as *const c_void).filter(|address| !address.is_null());
+    CALLS
+        .get_or_init(|| {
+            Some(TimestampCalls {
+                compositor_timing: std::mem::transmute::<*const c_void, GetCompositorTiming>(find(c"eglGetCompositorTimingANDROID")?),
+                next_frame_id: std::mem::transmute::<*const c_void, GetNextFrameId>(find(c"eglGetNextFrameIdANDROID")?),
+                frame_timestamps: std::mem::transmute::<*const c_void, GetFrameTimestamps>(find(c"eglGetFrameTimestampsANDROID")?),
+            })
+        })
+        .as_ref()
+}
+
+unsafe fn compositor_deadline_and_interval(egl: &Egl) -> Option<[i64; 2]> {
+    const TIMESTAMPS: i32 = 0x3430;
+    const COMPOSITE_DEADLINE: i32 = 0x3431;
+    const COMPOSITE_INTERVAL: i32 = 0x3432;
+    let calls = timestamp_calls(egl)?;
+    let mut values = [0; 2];
+    if (calls.compositor_timing)(egl.display, egl.surface(), 2, [COMPOSITE_DEADLINE, COMPOSITE_INTERVAL].as_ptr(), values.as_mut_ptr()) == 0 {
+        egl.egl.SurfaceAttrib(egl.display, egl.surface(), TIMESTAMPS, 1);
+        return None;
+    }
+    Some(values)
+}
+
+unsafe fn next_frame_id(egl: &Egl) -> Option<u64> {
+    let calls = timestamp_calls(egl)?;
+    let mut frame = 0;
+    ((calls.next_frame_id)(egl.display, egl.surface(), &mut frame) != 0).then_some(frame)
+}
+
+unsafe fn shown_at(egl: &Egl, frame: u64) -> ShownAt {
+    const DISPLAY_PRESENT_TIME: i32 = 0x343A;
+    const TIMESTAMP_PENDING: i64 = -2;
+    let Some(calls) = timestamp_calls(egl) else { return ShownAt::Never };
+    let mut time = 0;
+    match (calls.frame_timestamps)(egl.display, egl.surface(), frame, 1, &DISPLAY_PRESENT_TIME, &mut time) {
+        0 => ShownAt::Never,
+        _ if time == TIMESTAMP_PENDING => ShownAt::Pending,
+        _ if time > 0 => ShownAt::Time(time as u64),
+        _ => ShownAt::Never,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ShownAt {
+    Pending,
+    Never,
+    Time(u64),
+}
+
+struct QueuedPresent {
+    frame: u64,
+    id: u32,
+    wanted: u32,
+}
+
+#[derive(Default)]
+struct ScreenTimes {
+    clock: RefreshClock,
+    held: HeldPictures,
+    queued: VecDeque<QueuedPresent>,
+    next_id: u32,
+}
+
+impl ScreenTimes {
+    const REMEMBERED_BY_ANDROID: usize = 8;
+    const MORE_THAN_ANY_STALL: u32 = 1000;
+
+    fn queued(&mut self, frame: u64, last_one_wanted: u32) {
+        if let Some(last) = self.queued.back_mut() {
+            last.wanted = last_one_wanted;
+        }
+        self.queued.push_back(QueuedPresent { frame, id: self.next_id, wanted: 1 });
+        self.next_id = self.next_id.wrapping_add(1);
+    }
+
+    fn leave_gap(&mut self) {
+        self.queued.clear();
+        self.next_id = self.next_id.wrapping_add(Self::MORE_THAN_ANY_STALL);
+    }
+
+    fn read(&mut self, shown_at: impl Fn(u64) -> ShownAt) {
+        while self.queued.len() > 1 {
+            let Some(present) = self.queued.front() else { return };
+            match shown_at(present.frame) {
+                ShownAt::Pending if self.queued.len() <= Self::REMEMBERED_BY_ANDROID => return,
+                ShownAt::Pending | ShownAt::Never => {}
+                ShownAt::Time(at) => {
+                    self.clock.shown(at);
+                    if let Some(hz) = self.clock.hz() {
+                        self.held.shown(present.id, at, hz, present.wanted);
+                    }
+                }
+            }
+            self.queued.pop_front();
+        }
+    }
+}
+
+static SCREEN_TIMES: std::sync::LazyLock<std::sync::Mutex<ScreenTimes>> = std::sync::LazyLock::new(Default::default);
+
+fn screen_times() -> std::sync::MutexGuard<'static, ScreenTimes> {
+    SCREEN_TIMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub fn panel_hz() -> Option<f64> {
+    screen_times().clock.hz()
+}
+
+pub fn take_held() -> Held {
+    screen_times().held.take()
+}
+
+static PRESENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_presents(presents: u32) {
+    PRESENTS.store(presents, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn presents() -> u32 {
+    PRESENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn screen_holds_the_game() -> bool {
+    presents() > 0 && PANEL_PERIOD.load(std::sync::atomic::Ordering::Relaxed) == 0
+}
+
+pub fn swaps_for(presents: u32, timing: Option<crate::Timing>) -> u32 {
+    let pictures_a_tick = timing.map_or(1.0, |timing| (1.0 / timing.step).round().max(1.0)) as u32;
+    (presents / pictures_a_tick).max(1)
+}
+
+pub(super) fn held_swaps(timing: Option<crate::Timing>) -> Option<u32> {
+    screen_holds_the_game().then(|| swaps_for(presents(), timing))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Hold {
+    pub(super) ticks_since_last: u32,
+    pub(super) swaps: Option<u32>,
+}
+
+#[derive(Default)]
+pub(super) struct PanelHold {
+    ended: std::time::Duration,
+    since: Option<std::time::Instant>,
+}
+
+impl PanelHold {
+    pub(super) fn begin(&mut self, now: std::time::Instant) {
+        self.since = Some(now);
+    }
+
+    pub(super) fn end(&mut self, now: std::time::Instant) {
+        self.ended = self.until(now);
+        self.since = None;
+    }
+
+    fn until(&self, now: std::time::Instant) -> std::time::Duration {
+        self.ended + self.since.map_or(std::time::Duration::ZERO, |since| now.saturating_duration_since(since))
+    }
+}
+
+static PANEL_HOLD: std::sync::Mutex<PanelHold> = std::sync::Mutex::new(PanelHold { ended: std::time::Duration::ZERO, since: None });
+
+pub(super) fn panel_hold() -> std::sync::MutexGuard<'static, PanelHold> {
+    PANEL_HOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub fn held_by_panel() -> std::time::Duration {
+    panel_hold().until(std::time::Instant::now())
+}
+
+static UNFINISHED: (std::sync::Mutex<u32>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+fn unfinished() -> std::sync::MutexGuard<'static, u32> {
+    UNFINISHED.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(super) fn begin_showing() {
+    *unfinished() += 1;
+}
+
+pub(super) fn finish_showing() {
+    let mut left = unfinished();
+    *left = left.saturating_sub(1);
+    UNFINISHED.1.notify_all();
+}
+
+pub fn wait_until_shown() {
+    const A_WINDOW_THAT_TAKES_NOTHING: std::time::Duration = std::time::Duration::from_millis(250);
+    drop(UNFINISHED.1.wait_timeout_while(unfinished(), A_WINDOW_THAT_TAKES_NOTHING, |left| *left > 0));
+}
+
+unsafe fn swap_window(egl: &Egl, last_one_wanted: u32) -> Result<(), String> {
+    let frame = if presents() > 0 { next_frame_id(egl) } else { None };
+    if egl.egl.SwapBuffers(egl.display, egl.surface()) == 0 {
+        return Err("could not swap the panel's buffers".into());
+    }
+    let mut screen = screen_times();
+    match frame {
+        Some(frame) => screen.queued(frame, last_one_wanted),
+        None => screen.leave_gap(),
+    }
+    screen.read(|frame| shown_at(egl, frame));
+    Ok(())
+}
+
+unsafe fn time_against_compositor(egl: &Egl) {
+    let follows = FOLLOWS_COMPOSITOR.load(std::sync::atomic::Ordering::Relaxed);
+    let timing = follows.then(|| compositor_deadline_and_interval(egl)).flatten();
+    if follows {
+        let only_mode_hz = refresh_rate().filter(|&hz| hz < 62.0);
+        if let Some(hz) = timing.filter(|[_, interval]| *interval > 0).map(|[_, interval]| 1e9 / interval as f64).or(only_mode_hz) {
+            screen_times().clock.nominal(hz);
+        }
+    }
+    let followed = timing.filter(|_| presents() == 1);
+    let (interval, slack) = followed.and_then(|[deadline, interval]| period_and_slack(deadline, interval, monotonic_micros() as i64 * 1000)).unwrap_or((0, 0));
+    let period = if interval > 0 { panel_hz().map_or(interval, |hz| (1e9 / hz) as u64) } else { 0 };
+    PANEL_SLACK.store(slack, std::sync::atomic::Ordering::Relaxed);
+    let before = PANEL_PERIOD.swap(period, std::sync::atomic::Ordering::Relaxed);
+    if before == 0 && period > 0 {
+        log::info!("following the screen at {:.2} Hz, {:.1} ms before it takes a picture", 1e9 / period as f64, slack as f64 / 1e6);
+    } else if before > 0 && period == 0 {
+        log::info!("following the screen no more, compositor timing {timing:?}");
+    }
+}
+
 pub(super) fn monotonic_micros() -> u64 {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: clock_gettime only writes the timespec it is given
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
     now.tv_sec as u64 * 1_000_000 + now.tv_nsec as u64 / 1000
 }
 
 pub(super) const GBM_FORMAT_XRGB8888: u32 = 0x3432_5258;
 
-/// whether this is BananaOS, the RG DS's light Linux, which its port
-/// launcher says with /run/banana and BANANA_TOP.
 fn banana_os() -> bool {
     std::path::Path::new("/run/banana").is_dir() || std::env::var_os("BANANA_TOP").is_some()
 }
 
-/// BananaOS's port launcher turns the bottom panel's backlight off for a
-/// port, and leaves /run/banana/panel-off for it to go off again after a
-/// wake-up: both panels are lit and the marker cleared.
 fn light_panels() {
     match std::fs::remove_file("/run/banana/panel-off") {
         Ok(()) => log::info!("BananaOS: cleared /run/banana/panel-off"),
@@ -395,7 +570,6 @@ fn light_panels() {
     }
 }
 
-/// the panel, driven through KMS from a GBM surface the context draws into.
 pub(super) struct Kms {
     pub(super) drm: libloading::Library,
     pub(super) gbm: libloading::Library,
@@ -405,22 +579,13 @@ pub(super) struct Kms {
     pub(super) crtc: u32,
     pub(super) connector: u32,
     pub(super) mode: DrmModeInfo,
-    /// the CRTC, connector and mode of a dual-screen handheld's bottom
-    /// panel, the same size as the top one, which shows the bottom half of a
-    /// surface twice the panel's height, the top panel its top half.
     pub(super) second: Option<(u32, u32, DrmModeInfo)>,
     pub(super) shown: Option<(*mut c_void, u32)>,
     pub(super) pending: Option<(*mut c_void, u32)>,
     pub(super) set: bool,
-    /// how many pictures stayed up for 1, 2, 3 and 4 or more panel
-    /// refreshes, logged every few seconds: at an even frame rate they all
-    /// stay up as long.
     pub(super) held: [u32; 4],
     pub(super) held_since: std::time::Instant,
     pub(super) last_flip: u32,
-    /// when the flip still queued was asked for, in microseconds of the
-    /// monotonic clock, and the time from asking to flipping summed and
-    /// counted since the last log.
     pub(super) asked: u64,
     pub(super) slack: (u64, u32),
 }
@@ -437,8 +602,6 @@ macro_rules! call {
 }
 
 impl Kms {
-    /// SAFETY: plain libdrm and GBM calls on the descriptor and device this
-    /// opens, with the structs they return read before they are freed
     pub(super) unsafe fn open() -> Result<Kms, String> {
         let drm = open(&["libdrm.so.2", "libdrm.so"]).map_err(|why| format!("could not load libdrm, {why}"))?;
         let gbm = open(&["libgbm.so.1", "libgbm.so"]).map_err(|why| format!("could not load libgbm, {why}"))?;
@@ -467,16 +630,12 @@ impl Kms {
             if c.connection == 1 && c.count_modes > 0 {
                 let modes = std::slice::from_raw_parts(c.modes, c.count_modes as usize);
                 let preferred = *modes.iter().find(|mode| mode.kind & (1 << 3) != 0).unwrap_or(&modes[0]);
-                // its own rate, or the one of its size nearest 60 Hz (ROCKNIX
-                // gives the R36S 80 Hz first)
                 let off = |mode: &&DrmModeInfo| (mode.clock as f64 * 1000.0 / (mode.htotal as f64 * mode.vtotal as f64) - 60.0).abs();
                 let mode = *modes
                     .iter()
                     .filter(|mode| (mode.hdisplay, mode.vdisplay) == (preferred.hdisplay, preferred.vdisplay))
                     .min_by(|a, b| off(a).total_cmp(&off(b)))
                     .unwrap_or(&preferred);
-                // the CRTC it is on, and those it may be on, from its
-                // encoder, or its first when it has none yet
                 let (mut crtc, mut possible) = (0, 0);
                 let encoder_id = if c.encoder_id == 0 && c.count_encoders > 0 { *c.encoders } else { c.encoder_id };
                 let encoder = call!(drm, "drmModeGetEncoder", fn(i32, u32) -> *mut DrmModeEncoder, fd, encoder_id);
@@ -485,8 +644,6 @@ impl Kms {
                     possible = (*encoder).possible_crtcs;
                     call!(drm, "drmModeFreeEncoder", fn(*mut DrmModeEncoder) -> (), encoder);
                 }
-                // BananaOS leaves the encoder unset until a mode is: any of
-                // them may drive it
                 if banana {
                     for e in 0..c.count_encoders.max(0) as usize {
                         let encoder = call!(drm, "drmModeGetEncoder", fn(i32, u32) -> *mut DrmModeEncoder, fd, *c.encoders.add(e));
@@ -505,11 +662,8 @@ impl Kms {
         if panels.is_empty() {
             return Err("no connected display".into());
         }
-        // the panel the top screen goes on: ZAKURO_KMS_TOP=DSI-1 names it,
-        // DSI-2 on the RG DS under ROCKNIX, else the first connected
         let top = std::env::var("ZAKURO_KMS_TOP").or_else(|_| std::env::var("BANANA_TOP")).unwrap_or_else(|_| "DSI-2".into());
         let (connector, name, mode, crtc, possible) = panels.remove(panels.iter().position(|panel| panel.1 == top).unwrap_or(0));
-        // how the kernel says the panel is mounted
         let properties = call!(drm, "drmModeObjectGetProperties", fn(i32, u32, u32) -> *mut DrmModeObjectProperties, fd, connector, 0xC0C0_C0C0);
         if !properties.is_null() {
             let found = &*properties;
@@ -527,13 +681,10 @@ impl Kms {
             }
             call!(drm, "drmModeFreeObjectProperties", fn(*mut DrmModeObjectProperties) -> (), properties);
         }
-        // another panel the same size is the bottom one, both shown as one
-        // picture stacked, unless ZAKURO_KMS_SINGLE=1 keeps to one
         let bottom = panels
             .into_iter()
             .find(|panel| (panel.2.hdisplay, panel.2.vdisplay) == (mode.hdisplay, mode.vdisplay))
             .filter(|_| std::env::var_os("ZAKURO_KMS_SINGLE").is_none());
-        // a CRTC each, the one it is on unless the other panel has it
         let mut used = Vec::new();
         let mut pick = |crtc: u32, possible: u32| {
             let free = |crtc: &u32| !used.contains(crtc);
@@ -546,7 +697,6 @@ impl Kms {
             picked
         };
         let crtc = pick(crtc, possible);
-        // each panel in its own mode, the same under ROCKNIX
         let second = bottom.map(|(connector, bottom_name, bottom_mode, crtc, possible)| {
             let hz = |mode: &DrmModeInfo| mode.clock as f64 * 1000.0 / (mode.htotal as f64 * mode.vtotal as f64);
             log::info!("two panels, {name} on top and {bottom_name} under it at {:.3} Hz", hz(&bottom_mode));
@@ -557,10 +707,6 @@ impl Kms {
         if banana && second.is_some() {
             light_panels();
         }
-        // sway lets go of the panels a moment after it stopped, as under
-        // ROCKNIX, and a modeset before then fails. only busy is worth
-        // waiting out: ArkOS's kernel keeps the call to root, where the
-        // panel is already ours as the first to open it
         let master = symbol(&drm, "drmSetMaster");
         if !master.is_null() {
             let master: extern "C" fn(i32) -> i32 = std::mem::transmute(master);
@@ -569,9 +715,6 @@ impl Kms {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
-        // a desktop that keeps the panel while a port runs, nuubOS's labwc,
-        // leaves its Wayland session to draw in: only a master may
-        // authenticate, so the call is turned away when we aren't one
         let auth = symbol(&drm, "drmAuthMagic");
         if !auth.is_null() && wayland(std::env::var_os("ZAKURO_WAYLAND").as_deref(), wayland_session()) == Wayland::WhenHeld {
             let auth: extern "C" fn(i32, u32) -> i32 = std::mem::transmute(auth);
@@ -601,20 +744,15 @@ impl Kms {
         Ok(Kms { drm, gbm, fd, device, surface, crtc, connector, mode, second, shown: None, pending: None, set: false, held: [0; 4], held_since: std::time::Instant::now(), last_flip: 0, asked: 0, slack: (0, 0) })
     }
 
-    /// the size of the picture, both panels' when there are two.
     pub(super) fn size(&self) -> (i32, i32) {
         (self.mode.hdisplay as i32, self.mode.vdisplay as i32 * (1 + self.second.is_some() as i32))
     }
 
-    /// waits for the flip queued last to happen, then lets go of the
-    /// buffer it replaced.
     pub(super) fn settle(&mut self) -> Result<(), String> {
         let Some(pending) = self.pending.take() else { return Ok(()) };
-        // SAFETY: as in open, on the descriptor and buffers this holds
         unsafe {
             let mut context = DrmEventContext { version: 2, vblank_handler: None, page_flip_handler: Some(flipped) };
             let mut poll = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
-            // both panels' flips, when there are two
             let wanted = if self.second.is_some() { 3 } else { 1 };
             let until = std::time::Instant::now() + std::time::Duration::from_millis(100);
             while FLIPS_SEEN.load(std::sync::atomic::Ordering::Relaxed) & wanted != wanted {
@@ -651,11 +789,6 @@ impl Kms {
         Ok(())
     }
 
-    /// queues what the context just swapped to for the panel's next
-    /// vertical blank, waiting only for a flip still queued from before.
-    /// a picture goes up no sooner than as many refreshes after the last as
-    /// the game's frames between them, two at most, so none flashes by for
-    /// one refresh and a game behind is never held up further.
     pub(super) fn flip(&mut self, frames: u32) -> Result<(), String> {
         self.settle()?;
         let period = PANEL_PERIOD.load(std::sync::atomic::Ordering::Relaxed) / 1000;
@@ -668,7 +801,6 @@ impl Kms {
                 paced = true;
             }
         }
-        // SAFETY: as in open, the buffer object is the surface's front one
         unsafe {
             let bo = call!(self.gbm, "gbm_surface_lock_front_buffer", fn(*mut c_void) -> *mut c_void, self.surface);
             if bo.is_null() {
@@ -715,7 +847,6 @@ impl Kms {
                 if result != 0 {
                     return Err(format!("could not set the display mode, {result}"));
                 }
-                // the bottom panel shows the picture's bottom half
                 if let Some((crtc, mut connector, mut mode)) = self.second {
                     let result = call!(
                         self.drm,
@@ -737,11 +868,8 @@ impl Kms {
                 self.set = true;
                 self.shown = Some((bo, fb));
             } else if call!(self.drm, "drmModePageFlip", fn(i32, u32, u32, u32, *mut c_void) -> i32, self.fd, self.crtc, fb, 1, std::ptr::without_provenance_mut(1)) == 0 {
-                // a held picture says nothing of how early pictures come
                 self.asked = if paced { 0 } else { monotonic_micros() };
                 self.pending = Some((bo, fb));
-                // the bottom panel flips to the same picture; were it still
-                // busy, it is set there now, as the buffer it shows goes
                 if let Some((crtc, mut connector, mut mode)) = self.second {
                     if call!(self.drm, "drmModePageFlip", fn(i32, u32, u32, u32, *mut c_void) -> i32, self.fd, crtc, fb, 1, std::ptr::without_provenance_mut(2)) != 0 {
                         let flip = std::io::Error::last_os_error();
@@ -758,8 +886,6 @@ impl Kms {
                             1,
                             &mut mode
                         );
-                        // a panel that never takes a flip leaves this the
-                        // only way on, and dark, the log says why
                         static FAILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                         let failed = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                         if failed == 1 || failed.is_multiple_of(600) {
@@ -777,13 +903,8 @@ impl Kms {
     }
 }
 
-/// the size the frontend lays the screens out in, the panel's shape with
-/// its long side across, 480 tall or 640 wide: 640x480 on a 4:3 panel,
-/// 853x480 on a 16:9 one, 640x640 on a square one. A window that turns
-/// with the phone changes it. Width and height packed, 0 until set.
 pub(super) static LAYOUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// whether a panel has been laid out yet, layout_size a stand-in before.
 pub fn laid_out() -> bool {
     LAYOUT.load(std::sync::atomic::Ordering::Relaxed) != 0
 }
@@ -795,11 +916,8 @@ pub fn layout_size() -> (u32, u32) {
     }
 }
 
-/// the panel's pixels to one of the layout's, f32 bits.
 pub(super) static LAYOUT_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// how many of the panel's pixels one of the layout's is, for scaling the
-/// screens by whole pixels.
 pub fn layout_scale() -> f32 {
     match LAYOUT_SCALE.load(std::sync::atomic::Ordering::Relaxed) {
         0 => 1.0,
@@ -807,13 +925,10 @@ pub fn layout_scale() -> f32 {
     }
 }
 
-/// lays the screens out for a panel this size, as it is seen once turned.
 pub(super) fn set_layout(panel: (i32, i32)) {
     let (width, height) = layout_for(panel);
     LAYOUT.store((width as u64) << 32 | height as u64, std::sync::atomic::Ordering::Relaxed);
     LAYOUT_SCALE.store((panel.0 as f32 / width as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
-    // a panel wider than 5:3 may widen, the programs the start prepares
-    // from the game's list made able to as well
     if width * 3 > height * 5 {
         crate::shader::glsl::WIDE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -828,8 +943,6 @@ pub(super) fn layout_for((width, height): (i32, i32)) -> (i32, i32) {
     }
 }
 
-/// the size ZAKURO_PANEL_SHOT's panel stands in at, 640x480 unless
-/// ZAKURO_PANEL_SIZE=1920x1080 says, for a look at a bigger screen.
 pub(super) fn offscreen_size() -> (i32, i32) {
     static SIZE: std::sync::OnceLock<(i32, i32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
@@ -838,8 +951,6 @@ pub(super) fn offscreen_size() -> (i32, i32) {
     })
 }
 
-/// the panel's size and the way its picture is turned, none on a landscape
-/// panel.
 pub(super) fn panel_shape(output: &Output) -> ((i32, i32), Option<i32>) {
     let size = match output {
         Output::Kms(kms) => kms.size(),
@@ -848,7 +959,6 @@ pub(super) fn panel_shape(output: &Output) -> ((i32, i32), Option<i32>) {
         Output::Wayland(window) => window.size,
         Output::Offscreen(_) => offscreen_size(),
     };
-    // a window turns with the device itself
     let turn = match output {
         Output::Kms(_) | Output::Fbdev(_) => panel_turn(size.0, size.1),
         Output::Window(_) | Output::Wayland(_) | Output::Offscreen(_) => None,
@@ -856,8 +966,6 @@ pub(super) fn panel_shape(output: &Output) -> ((i32, i32), Option<i32>) {
     (size, turn)
 }
 
-/// the layout scaled to fit what it is drawn into and centred, the menu
-/// made for 640x480 in the middle of it.
 #[derive(Clone, Copy)]
 pub(super) struct Fit {
     pub(super) scale: f32,
@@ -871,7 +979,6 @@ impl Fit {
         Fit { scale, left: (into_width as f32 - width as f32 * scale) / 2.0, top: (into_height as f32 - height as f32 * scale) / 2.0 }
     }
 
-    /// the same, from a point of the layout on.
     pub(super) fn inset(self, x: i32, y: i32) -> Fit {
         Fit { left: self.left + x as f32 * self.scale, top: self.top + y as f32 * self.scale, ..self }
     }
@@ -884,7 +991,6 @@ impl Fit {
         (self.top + y as f32 * self.scale).round() as i32
     }
 
-    /// left, top, width and height.
     pub(super) fn area(self, [left, top, width, height]: [i32; 4]) -> [i32; 4] {
         let (x, y) = (self.x(left), self.y(top));
         [x, y, self.x(left + width) - x, self.y(top + height) - y]
@@ -893,16 +999,11 @@ impl Fit {
 
 pub(super) enum Part {
     Cursor { x: i32, y: i32 },
-    /// a screen's buffer, the top one's version and the present's time when
-    /// it is interpolated.
     Surface { texture: glow::Texture, screen: [i32; 4], area: [i32; 4], smooth: bool, top: bool, picture: Option<(u64, crate::Timing)>, mid: Option<glow::Texture> },
     Pixels { index: usize, pixels: Vec<u8>, width: u32, height: u32, area: [i32; 4], smooth: bool },
     Overlay(Arc<crate::Overlay>),
 }
 
-/// draws a user interface over the screens, its textures made the first time
-/// they come and kept by their id, in space's size from where fit starts.
-/// SAFETY: on the GL thread, with the panel's framebuffer bound
 pub(super) unsafe fn draw_overlay(gl: &glow::Context, panel: &mut Panel, overlay: &crate::Overlay, height: i32, fit: Fit, space: (i32, i32)) -> Result<(), String> {
     let (program, array) = match panel.overlay {
         Some(made) => made,
@@ -959,8 +1060,6 @@ pub(super) unsafe fn draw_overlay(gl: &glow::Context, panel: &mut Panel, overlay
     gl.active_texture(glow::TEXTURE0);
     gl.bind_sampler(0, None);
     gl.enable(glow::BLEND);
-    // the game's last draw may have subtracted or taken the least: black
-    // menu text after Digimon's intro
     gl.blend_equation(glow::FUNC_ADD);
     gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
     gl.enable(glow::SCISSOR_TEST);
@@ -973,9 +1072,6 @@ pub(super) unsafe fn draw_overlay(gl: &glow::Context, panel: &mut Panel, overlay
         if mesh.indices.is_empty() {
             continue;
         }
-        // through the draws' rings rather than a buffer made each frame, a
-        // new one for Panfrost to map and unmap: the clock cost an RG DS's
-        // GL thread 4%
         let bytes = std::slice::from_raw_parts(mesh.vertices.as_ptr().cast::<u8>(), std::mem::size_of_val(mesh.vertices.as_slice()));
         let index_bytes = std::slice::from_raw_parts(mesh.indices.as_ptr().cast::<u8>(), std::mem::size_of_val(mesh.indices.as_slice()));
         let (at, index_at) = super::local(|local| Ok::<_, String>((local.inputs.push_aligned(gl, glow::ARRAY_BUFFER, bytes, 4)?, local.indices.push_aligned(gl, glow::ELEMENT_ARRAY_BUFFER, index_bytes, 4)?)))?;
@@ -990,8 +1086,6 @@ pub(super) unsafe fn draw_overlay(gl: &glow::Context, panel: &mut Panel, overlay
     Ok(())
 }
 
-/// a landscape canvas the screens are laid out in and drawn into, which is
-/// turned a quarter onto a portrait panel and fitted with black bars.
 #[derive(Clone, Copy)]
 pub(super) struct Canvas {
     pub(super) texture: glow::Texture,
@@ -999,14 +1093,49 @@ pub(super) struct Canvas {
     pub(super) program: glow::Program,
     pub(super) width: i32,
     pub(super) height: i32,
+    pub(super) kept: bool,
 }
 
-/// which way to turn the canvas onto the panel, 0 clockwise, 1 counter, 2 a half turn
-/// clockwise, none when the panel is landscape. ZAKURO_PANEL_ROTATE=0 turns
-/// nothing, 90 turns clockwise, 270 counter clockwise, and unset turns
-/// clockwise on a portrait panel.
+unsafe fn canvas_of(gl: &glow::Context, panel: &mut Panel, (width, height): (i32, i32)) -> Result<Canvas, String> {
+    if let Some(canvas) = panel.canvas {
+        if (canvas.width, canvas.height) == (width, height) {
+            return Ok(canvas);
+        }
+        gl.delete_framebuffer(canvas.framebuffer);
+        gl.delete_texture(canvas.texture);
+        gl.delete_program(canvas.program);
+    }
+    let texture = gl.create_texture()?;
+    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+    gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, width, height);
+    let framebuffer = gl.create_framebuffer()?;
+    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+    gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
+    let program = link(gl, PACK_VERTEX_SOURCE, ROTATE_SOURCE)?;
+    let made = Canvas { texture, framebuffer, program, width, height, kept: false };
+    panel.canvas = Some(made);
+    log::info!("drawing a {width}x{height} picture before it goes to the panel");
+    Ok(made)
+}
+
+unsafe fn put_up(gl: &glow::Context, canvas: Canvas, onto: Option<glow::Framebuffer>) {
+    let Canvas { width, height, .. } = canvas;
+    gl.disable(glow::SCISSOR_TEST);
+    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(canvas.framebuffer));
+    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, onto);
+    gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+    gl.bind_framebuffer(glow::FRAMEBUFFER, onto);
+}
+
+unsafe fn put_up_and_swap(gl: &glow::Context, egl: &Egl, canvas: Canvas, swaps: u32) -> Result<(), String> {
+    for _ in 0..swaps {
+        put_up(gl, canvas, None);
+        swap_window(egl, 1)?;
+    }
+    Ok(())
+}
+
 pub(super) fn panel_turn(width: i32, height: i32) -> Option<i32> {
-    // two landscape panels stacked are taller than wide, and are not turned
     if stacked() {
         return None;
     }
@@ -1017,7 +1146,6 @@ pub(super) fn panel_turn(width: i32, height: i32) -> Option<i32> {
         Some("90") => Some(0),
         Some("270") => Some(1),
         Some("180") => Some(2),
-        // as wlroots turns a panel with its left or right side up, or upside down
         _ => match PANEL_ORIENTATION.load(std::sync::atomic::Ordering::Relaxed) {
             1 => Some(2),
             2 => Some(1),
@@ -1027,21 +1155,16 @@ pub(super) fn panel_turn(width: i32, height: i32) -> Option<i32> {
     }
 }
 
-/// the surface on the second window set_second_window gave, made, remade
-/// or let go as the window came, changed or went, and its size.
 pub(super) fn second_surface(panel: &mut Panel) -> Option<(egl::types::EGLSurface, (i32, i32))> {
     let wanted = SECOND_WINDOW.load(std::sync::atomic::Ordering::Acquire);
     let egl = panel.egl;
     if panel.second.is_some_and(|(_, window, _)| window != wanted) {
         let (surface, ..) = panel.second.take().unwrap();
-        // SAFETY: a surface this made on the display, not current
         unsafe { egl.egl.DestroySurface(egl.display, surface) };
         SECOND_IN_USE.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
         log::info!("the second window went");
     }
     if panel.second.is_none() && !wanted.is_null() {
-        // SAFETY: a window set_second_window keeps valid until it takes it
-        // back, on the display and config the panel's context has
         unsafe {
             let surface = egl.egl.CreateWindowSurface(egl.display, egl.config, wanted as glutin_egl_sys::EGLNativeWindowType, std::ptr::null());
             if surface.is_null() {
@@ -1051,7 +1174,6 @@ pub(super) fn second_surface(panel: &mut Panel) -> Option<(egl::types::EGLSurfac
             let (mut width, mut height) = (0, 0);
             egl.egl.QuerySurface(egl.display, surface, egl::WIDTH as i32, &mut width);
             egl.egl.QuerySurface(egl.display, surface, egl::HEIGHT as i32, &mut height);
-            // the panel's swap waits for its refresh already, this one need not
             egl.egl.MakeCurrent(egl.display, surface, surface, egl.context);
             egl.egl.SwapInterval(egl.display, 0);
             egl.egl.MakeCurrent(egl.display, egl.surface(), egl.surface(), egl.context);
@@ -1063,8 +1185,6 @@ pub(super) fn second_surface(panel: &mut Panel) -> Option<(egl::types::EGLSurfac
     panel.second.map(|(surface, _, size)| (surface, size))
 }
 
-/// draws the second window's screen filling it, with the cursor over it,
-/// swaps it, and makes the panel's surface current again.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn draw_second(
     gl: &glow::Context,
@@ -1080,7 +1200,6 @@ pub(super) unsafe fn draw_second(
     if egl.egl.MakeCurrent(egl.display, surface, surface, egl.context) == 0 {
         return Err(format!("could not make the second window current, 0x{:X}", egl.egl.GetError()));
     }
-    // the screen's own size is the layout here, its area all of it
     let mut layout = parts
         .iter()
         .find_map(|part| match part {
@@ -1090,8 +1209,6 @@ pub(super) unsafe fn draw_second(
         .unwrap_or((320, 240));
     let mut parts = parts;
     if SECOND_STRETCHED.load(std::sync::atomic::Ordering::Relaxed) {
-        // stretched, the window's own size is the layout, the screen all of
-        // it and the cursor moved along
         let (across, down) = (width as f32 / layout.0 as f32, height as f32 / layout.1 as f32);
         for part in &mut parts {
             match part {
@@ -1125,8 +1242,6 @@ pub(super) unsafe fn draw_second(
     Ok(())
 }
 
-/// draws each part into the framebuffer bound, height pixels high, the
-/// layout fitted into it as fit says.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn draw_parts(
     gl: &glow::Context,
@@ -1143,7 +1258,6 @@ pub(super) unsafe fn draw_parts(
             let wanted = FILTER.lock().unwrap().clone();
             let filtered = panel.prepare_filter(gl, wanted);
             gl.bind_vertex_array(panel.empty);
-            // the bigger screen under the smaller where they overlap
             let mut parts = parts;
             let size = |part: &Part| match part {
                 Part::Surface { area, .. } | Part::Pixels { area, .. } => area[2] * area[3],
@@ -1229,9 +1343,6 @@ pub(super) unsafe fn draw_parts(
                         continue;
                     }
                     Part::Overlay(overlay) => {
-                        // the menu in the middle, or on the top panel of two
-                        // stacked, or at the top of a portrait window, over the
-                        // screens and clear of the controls under them
                         let down = if stacked() || layout.1 > layout.0 { 0 } else { (layout.1 - 480) / 2 };
                         draw_overlay(gl, panel, &overlay, height, fit.inset((layout.0 - 640) / 2, down), (640, 480))?;
                         continue;
@@ -1283,8 +1394,6 @@ pub(super) unsafe fn draw_parts(
     Ok(())
 }
 
-/// a screen's picture with the present program over an area of what is bound,
-/// its bottom row first.
 unsafe fn present_one(gl: &glow::Context, program: glow::Program, texture: glow::Texture, area: [i32; 4], screen: [i32; 4], upright: i32, linear: Option<glow::Sampler>) {
     gl.use_program(Some(program));
     gl.viewport(area[0], area[1], area[2], area[3]);
@@ -1297,7 +1406,6 @@ unsafe fn present_one(gl: &glow::Context, program: glow::Program, texture: glow:
     gl.draw_arrays(glow::TRIANGLES, 0, 3);
 }
 
-/// what is drawn next over what is there, that much of it, all of it at 1.
 pub(super) unsafe fn see_through(gl: &glow::Context, solid: f32) {
     if solid < 1.0 {
         gl.enable(glow::BLEND);
@@ -1307,7 +1415,43 @@ pub(super) unsafe fn see_through(gl: &glow::Context, solid: f32) {
     }
 }
 
-pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), String> {
+unsafe fn window_is_ready(panel: &mut Panel) -> bool {
+    let Output::Window(size) = &mut panel.output else { return true };
+    let wanted = WINDOW.load(std::sync::atomic::Ordering::Acquire);
+    if (wanted != WINDOW_IN_USE.load(std::sync::atomic::Ordering::Acquire) && !follow_window(panel.egl, wanted)) || wanted.is_null() {
+        return false;
+    }
+    let (mut width, mut height) = (0, 0);
+    panel.egl.egl.QuerySurface(panel.egl.display, panel.egl.surface(), egl::WIDTH as i32, &mut width);
+    panel.egl.egl.QuerySurface(panel.egl.display, panel.egl.surface(), egl::HEIGHT as i32, &mut height);
+    if width > 0 && height > 0 && (width, height) != *size {
+        log::info!("the window is {width}x{height} now");
+        *size = (width, height);
+        set_layout(*size);
+    }
+    true
+}
+
+pub(super) fn show_again(gl: GlRef, swaps: u32) -> Result<(), String> {
+    disturb();
+    PANEL.with(|panel| {
+        let mut panel = panel.borrow_mut();
+        let Some(panel) = panel.as_mut() else { return Ok(()) };
+        unsafe {
+            if !window_is_ready(panel) {
+                return Ok(());
+            }
+            let (size, _) = panel_shape(&panel.output);
+            if let Some(canvas) = panel.canvas.filter(|canvas| canvas.kept && (canvas.width, canvas.height) == size) {
+                put_up_and_swap(&gl, panel.egl, canvas, swaps)?;
+                time_against_compositor(panel.egl);
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn show(gl: GlRef, parts: Vec<Part>, hold: Hold, flip_after: u32) -> Result<(), String> {
     disturb();
     PANEL.with(|panel| {
         let mut panel = panel.borrow_mut();
@@ -1320,8 +1464,6 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                 program
             }
         };
-        // SAFETY: on the GL thread, the window surface is current and every
-        // texture read is the size the uniforms say
         unsafe {
             let empty = match panel.empty {
                 Some(empty) => empty,
@@ -1331,22 +1473,8 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                     empty
                 }
             };
-            if let Output::Window(_) = panel.output {
-                // the app away, or back with a new window
-                let wanted = WINDOW.load(std::sync::atomic::Ordering::Acquire);
-                if (wanted != WINDOW_IN_USE.load(std::sync::atomic::Ordering::Acquire) && !follow_window(panel.egl, wanted)) || wanted.is_null() {
-                    return Ok(());
-                }
-            }
-            if let Output::Window(size) = &mut panel.output {
-                let (mut width, mut height) = (0, 0);
-                panel.egl.egl.QuerySurface(panel.egl.display, panel.egl.surface(), egl::WIDTH as i32, &mut width);
-                panel.egl.egl.QuerySurface(panel.egl.display, panel.egl.surface(), egl::HEIGHT as i32, &mut height);
-                if width > 0 && height > 0 && (width, height) != *size {
-                    log::info!("the window is {width}x{height} now");
-                    *size = (width, height);
-                    set_layout(*size);
-                }
+            if !window_is_ready(panel) {
+                return Ok(());
             }
             if let Output::Wayland(window) = &mut panel.output {
                 window.pump_events();
@@ -1365,30 +1493,21 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                 Output::Offscreen(framebuffer) => Some(*framebuffer),
                 _ => None,
             };
-            // a portrait panel under a landscape layout: everything is drawn
-            // into a canvas the panel's size on its side, which is turned
-            // onto the panel at the end
-            let (width, height, framebuffer) = match turn {
-                Some(turn) => {
-                    let (canvas_width, canvas_height) = if turn == 2 { (panel_width, panel_height) } else { (panel_height, panel_width) };
-                    let canvas = match panel.canvas {
-                        Some(canvas) if (canvas.width, canvas.height) == (canvas_width, canvas_height) => canvas,
-                        _ => {
-                            let texture = gl.create_texture()?;
-                            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                            gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, canvas_width, canvas_height);
-                            let framebuffer = gl.create_framebuffer()?;
-                            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
-                            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
-                            let program = link(&gl, PACK_VERTEX_SOURCE, ROTATE_SOURCE)?;
-                            let made = Canvas { texture, framebuffer, program, width: canvas_width, height: canvas_height };
-                            panel.canvas = Some(made);
-                            log::info!("drawing a {canvas_width}x{canvas_height} picture turned onto the {panel_width}x{panel_height} panel");
-                            made
-                        }
-                    };
-                    (canvas_width, canvas_height, Some(canvas.framebuffer))
-                }
+            let held_swaps = hold.swaps.filter(|_| matches!(panel.output, Output::Window(_)));
+            let drawn_first = match turn {
+                Some(turn) if turn != 2 => Some((panel_height, panel_width)),
+                Some(_) => Some((panel_width, panel_height)),
+                None => held_swaps.map(|_| (panel_width, panel_height)),
+            };
+            let canvas = match drawn_first {
+                Some(size) => Some(canvas_of(&gl, panel, size)?),
+                None => None,
+            };
+            if let Some(canvas) = &mut panel.canvas {
+                canvas.kept = held_swaps.is_some();
+            }
+            let (width, height, framebuffer) = match canvas {
+                Some(canvas) => (canvas.width, canvas.height, Some(canvas.framebuffer)),
                 None => (panel_width, panel_height, panel_framebuffer),
             };
             let layout = layout_size();
@@ -1420,8 +1539,6 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
             gl.active_texture(glow::TEXTURE0);
             gl.bind_sampler(0, None);
             gl.uniform_1_i32(gl.get_uniform_location(program, "source").as_ref(), 0);
-            // the screen the second window shows, and the cursor when that is
-            // the bottom one, go there; the rest to the panel
             let second = second_surface(panel);
             let (parts, second_parts): (Vec<Part>, Vec<Part>) = match second {
                 Some(_) => {
@@ -1430,7 +1547,6 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                         Part::Surface { top: is_top, .. } => *is_top != top,
                         Part::Pixels { index, .. } => (*index == 0) != top,
                         Part::Cursor { .. } => top,
-                        // one over the bottom screen goes where it is
                         Part::Overlay(overlay) => !overlay.bottom || top,
                     })
                 }
@@ -1438,7 +1554,6 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
             };
             draw_parts(&gl, panel, program, linear, framebuffer, height, fit, layout, parts)?;
             if let Output::Offscreen(_) = panel.output {
-                // - for the panel without its pictures, timings not slowed by reading them
                 if let Some(path) = std::env::var_os("ZAKURO_PANEL_SHOT").filter(|path| path != "-") {
                     let mut data = vec![0u8; (width * height * 4) as usize];
                     gl.read_pixels(0, 0, width, height, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut data)));
@@ -1446,7 +1561,6 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                     for row in data.chunks(width as usize * 4).rev() {
                         ppm.extend(row.chunks(4).flat_map(|pixel| &pixel[..3]));
                     }
-                    // a % in the name numbers each picture rather than keeping the last
                     static SHOTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     let shot = SHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let from: u32 = std::env::var("ZAKURO_PANEL_SHOT_FROM").ok().and_then(|from| from.parse().ok()).unwrap_or(0);
@@ -1456,7 +1570,6 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                         let _ = std::fs::write(path, ppm);
                     }
                 }
-                // held up by the GPU's last picture, as a flip queued behind it would hold a panel
                 thread_local! { static SHOWN: std::cell::Cell<Option<glow::Fence>> = const { std::cell::Cell::new(None) }; }
                 if let Some(old) = SHOWN.replace(gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0).ok()) {
                     gl.client_wait_sync(old, glow::SYNC_FLUSH_COMMANDS_BIT, 1_000_000_000);
@@ -1472,7 +1585,6 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                 gl.color_mask(true, true, true, true);
                 gl.clear_color(0.0, 0.0, 0.0, 1.0);
                 gl.clear(glow::COLOR_BUFFER_BIT);
-                // the canvas on its side, fitted to the panel and centred
                 let (turned_width, turned_height) = if turn == 2 { (canvas.width as f32, canvas.height as f32) } else { (canvas.height as f32, canvas.width as f32) };
                 let scale = (panel_width as f32 / turned_width).min(panel_height as f32 / turned_height);
                 let (rect_width, rect_height) = (turned_width * scale, turned_height * scale);
@@ -1487,23 +1599,26 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                 gl.bind_texture(glow::TEXTURE_2D, Some(canvas.texture));
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
             }
-            if panel.egl.egl.SwapBuffers(panel.egl.display, panel.egl.surface()) == 0 {
-                return Err("could not swap the panel's buffers".into());
+            match (&panel.output, held_swaps, canvas) {
+                (_, Some(swaps), Some(canvas)) => put_up_and_swap(&gl, panel.egl, canvas, swaps)?,
+                (Output::Window(_), ..) => swap_window(panel.egl, hold.ticks_since_last)?,
+                _ if panel.egl.egl.SwapBuffers(panel.egl.display, panel.egl.surface()) == 0 => return Err("could not swap the panel's buffers".into()),
+                _ => {}
+            }
+            if let Output::Window(_) = panel.output {
+                time_against_compositor(panel.egl);
             }
             if let Some((surface, size)) = second {
                 draw_second(&gl, panel, program, linear, empty, surface, size, second_parts)?;
             }
         }
         match &mut panel.output {
-            Output::Kms(kms) => kms.flip(frames),
+            Output::Kms(kms) => kms.flip(flip_after),
             Output::Fbdev(_) | Output::Window(_) | Output::Wayland(_) | Output::Offscreen(_) => Ok(()),
         }
     })
 }
 
-/// what a desktop's keyboard did in the window while the frontend's
-/// software keyboard is up: text, Backspace, Enter, Ctrl+Enter and Escape.
-/// Ctrl+V or Shift+Insert comes as the clipboard's text.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Typed {
     Text(String),
@@ -1518,30 +1633,24 @@ static PASTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 static CLIPBOARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TYPED: std::sync::Mutex<Vec<Typed>> = std::sync::Mutex::new(Vec::new());
 
-/// while on, what the window's keyboard types is kept for typed, else let go.
 pub fn set_typing(on: bool) {
     if TYPING.swap(on, std::sync::atomic::Ordering::Relaxed) && !on {
         TYPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 }
 
-/// what was typed since the last call.
 pub fn typed() -> Vec<Typed> {
     std::mem::take(&mut *TYPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
-/// whether the screens are in a desktop's window, which has a clipboard.
 pub fn clipboard() -> bool {
     CLIPBOARD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// the clipboard's text, typed once the window next goes up.
 pub fn paste() {
     PASTING.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// SDL2's keyboard events, SDL_KEYDOWN to SDL_TEXTEDITING_EXT and those
-/// after, and an event's size.
 const KEYBOARD_EVENTS: (u32, u32) = (0x300, 0x3FF);
 const EVENT: usize = 56;
 
@@ -1552,8 +1661,6 @@ enum KeyEvent {
     Other,
 }
 
-/// an SDL2 keyboard event, an SDL_Event's bytes: SDL_TEXTINPUT's text, and
-/// SDL_KEYDOWN's key and modifiers.
 fn key_event(event: &[u8; EVENT]) -> KeyEvent {
     let word = |at: usize| u32::from_ne_bytes([event[at], event[at + 1], event[at + 2], event[at + 3]]);
     match word(0) {
@@ -1598,7 +1705,6 @@ pub(super) struct WaylandWindow {
 impl WaylandWindow {
     fn pump_events(&mut self) {
         let (mut width, mut height) = (0, 0);
-        // SAFETY: the SDL window and function pointers remain alive together.
         unsafe {
             (self.pump_events)();
             (self.get_window_size)(self.window, &mut width, &mut height);
@@ -1609,20 +1715,16 @@ impl WaylandWindow {
         self.keyboard();
     }
 
-    /// the keyboard's events into TYPED while the frontend types, the
-    /// clipboard's text for a paste; let go of otherwise.
     fn keyboard(&mut self) {
         let (from, to) = KEYBOARD_EVENTS;
         if !TYPING.load(std::sync::atomic::Ordering::Relaxed) {
             PASTING.store(false, std::sync::atomic::Ordering::Relaxed);
-            // SAFETY: SDL is up while the window is
             unsafe { (self.flush_events)(from, to) };
             return;
         }
         let mut typed = Vec::new();
         let mut events = [[0u64; EVENT / 8]; 16];
         loop {
-            // SAFETY: room for 16 events, SDL_GETEVENT taking them from the queue
             let got = unsafe { (self.peep_events)(events.as_mut_ptr(), events.len() as i32, 2, from, to) };
             for event in &events[..got.max(0) as usize] {
                 let mut bytes = [0u8; EVENT];
@@ -1648,7 +1750,6 @@ impl WaylandWindow {
     }
 
     fn clipboard_text(&self) -> Option<String> {
-        // SAFETY: SDL gives text of its own or null, which SDL_free takes back
         unsafe {
             let text = (self.get_clipboard_text)();
             if text.is_null() {
@@ -1663,7 +1764,6 @@ impl WaylandWindow {
 
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
-        // SAFETY: these are the SDL objects created for this window.
         unsafe {
             if !self.context.is_null() {
                 (self.delete_context)(self.context);
@@ -1676,17 +1776,10 @@ impl Drop for WaylandWindow {
     }
 }
 
-/// where the panel's picture goes: the handheld's screen, or for working on
-/// a computer without one an image of its size, which ZAKURO_PANEL_SHOT=file
-/// saves each time, numbered in place of a % in the name.
 pub(super) enum Output {
     Kms(Box<Kms>),
-    /// the framebuffer device's size, the window a Mali driver built for
-    /// it takes, kept where EGL was given it.
     Fbdev(Box<[u16; 2]>),
-    /// a window set_window was given, its size.
     Window((i32, i32)),
-    /// a fullscreen Wayland window made through SDL2.
     Wayland(Box<WaylandWindow>),
     Offscreen(glow::Framebuffer),
 }
@@ -1697,18 +1790,12 @@ pub(super) struct Panel {
     pub(super) program: Option<glow::Program>,
     pub(super) textures: [Option<(glow::Texture, u32, u32)>; 2],
     pub(super) empty: Option<glow::VertexArray>,
-    /// linear filtering for the screen drawn smooth.
     pub(super) linear: Option<glow::Sampler>,
-    /// the overlay's program, vertex array and buffers, and its textures.
     pub(super) overlay: Option<(glow::Program, glow::VertexArray)>,
     pub(super) overlay_textures: HashMap<u64, (glow::Texture, [u32; 2])>,
     pub(super) between: Between,
-    /// the landscape canvas a portrait panel's picture is drawn into first.
     pub(super) canvas: Option<Canvas>,
-    /// the surface on the second window, the window and its size.
     pub(super) second: Option<(egl::types::EGLSurface, *mut c_void, (i32, i32))>,
-    /// the filter over the screens by its name, none where it doesn't build,
-    /// and the pictures it keeps.
     pub(super) filter: Option<(String, Option<filter::Filter>)>,
     pub(super) pictures: filter::Pictures,
 }
@@ -1723,21 +1810,14 @@ pub(super) struct Egl {
     pub(super) display: egl::types::EGLDisplay,
     pub(super) config: egl::types::EGLConfig,
     pub(super) context: egl::types::EGLContext,
-    /// the panel's surface, which an activity's window going and coming
-    /// back changes.
     pub(super) surface: std::sync::atomic::AtomicPtr<c_void>,
 }
 
-// SAFETY: EGL's entry points can be called from any thread, and the handles
-// here are only read once made
 unsafe impl Send for Egl {}
 unsafe impl Sync for Egl {}
 
-/// glDrawRangeElementsBaseVertex, which glow does not wrap, as the loader
-/// found it.
 pub(super) static DRAW_RANGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// glFramebufferParameteri, which glow does not wrap either.
 pub(super) static FRAMEBUFFER_PARAMETER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(super) fn remember(name: &str, address: *const c_void) -> *const c_void {
@@ -1755,16 +1835,12 @@ pub(super) fn remember(name: &str, address: *const c_void) -> *const c_void {
 
 pub(super) fn symbol(library: &libloading::Library, name: &str) -> *const c_void {
     let Ok(name) = CString::new(name) else { return std::ptr::null() };
-    // SAFETY: the symbol is only read as an address
     unsafe { library.get::<*const c_void>(name.as_bytes_with_nul()).map_or(std::ptr::null(), |symbol| *symbol) }
 }
 
-/// the first of the names that loads, else why the first did not.
 pub(super) fn open(names: &[&str]) -> Result<libloading::Library, String> {
     let mut first = None;
     for name in names {
-        // SAFETY: loading the system's EGL and GLES libraries runs their
-        // initializers, which is what using them takes
         match unsafe { libloading::Library::new(name) } {
             Ok(library) => return Ok(library),
             Err(why) => _ = first.get_or_insert(why.to_string()),
@@ -1773,8 +1849,6 @@ pub(super) fn open(names: &[&str]) -> Result<libloading::Library, String> {
     Err(first.unwrap_or_default())
 }
 
-/// the EGL, GBM and Mali libraries this process loaded, and whether it can
-/// use the Mali device, for telling why EGL would not start.
 pub(super) fn drawing_libraries() -> String {
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
     let mut found: Vec<&str> = maps
@@ -1787,7 +1861,6 @@ pub(super) fn drawing_libraries() -> String {
         .collect();
     found.sort_unstable();
     found.dedup();
-    // SAFETY: access only looks the path up
     let mali = unsafe { libc::access(c"/dev/mali0".as_ptr(), libc::R_OK | libc::W_OK) } == 0;
     format!("loaded {}, /dev/mali0 {}", found.join(" "), if mali { "usable" } else { "not usable" })
 }
@@ -1798,8 +1871,6 @@ pub(super) fn gbm_display(loaded: &egl::Egl) -> Option<egl::types::EGLDisplay> {
     if create.is_null() {
         return None;
     }
-    // SAFETY: gbm_create_device takes a DRM file descriptor and returns a
-    // device the process keeps for as long as it draws, so neither is closed
     unsafe {
         let create: extern "C" fn(i32) -> *mut c_void = std::mem::transmute(create);
         let found = ["/dev/dri/card0", "/dev/dri/renderD128"].iter().find_map(|path| {
@@ -1832,8 +1903,6 @@ impl Egl {
         let library = open(&["libEGL.so.1", "libEGL.so"]).map_err(|why| format!("could not load libEGL, {why}"))?;
         let gles = open(&["libGLESv2.so.2", "libGLESv2.so"]).ok();
         let loaded = egl::Egl::load_with(|name| symbol(&library, name));
-        // SAFETY: plain EGL calls with attribute lists that end in NONE and
-        // live as long as each call
         unsafe {
             let mut display = loaded.GetDisplay(egl::DEFAULT_DISPLAY);
             let (mut major, mut minor) = (0, 0);
@@ -1889,15 +1958,9 @@ impl Egl {
         }
     }
 
-    /// a context drawing into a GBM surface on the panel, for showing the
-    /// screens through KMS.
     pub(super) fn new_kms() -> Result<(Egl, glow::Context, Kms), String> {
-        // SAFETY: as in new, and the window is the GBM surface Kms made
         unsafe {
             let kms = Kms::open()?;
-            // the Mali driver is GBM, EGL and GLES in one library, and its GBM
-            // device only works with its own EGL; dArkOS points libEGL.so.1
-            // at glvnd and Mesa instead
             let together = !symbol(&kms.gbm, "eglGetDisplay").is_null();
             let (egl_names, gles_names): (&[&str], &[&str]) = match together {
                 true => (&["libgbm.so.1", "libgbm.so"], &["libgbm.so.1", "libgbm.so"]),
@@ -1907,10 +1970,7 @@ impl Egl {
             let gles = open(gles_names).ok();
             let loaded = egl::Egl::load_with(|name| symbol(&library, name));
             let (mut major, mut minor) = (0, 0);
-            // the platform call first: the Mali blob's legacy eglGetDisplay
-            // returns no display for a GBM device (g29p1 on the RG52 Mini), or
-            // takes it for an X11 one where it is built for X11 too (ROCKNIX
-            // on the R36S) and crashes
+            // driver bug: the Mali blob crashes or fails in legacy eglGetDisplay for GBM, so the platform call goes first
             const EGL_PLATFORM_GBM_KHR: u32 = 0x31D7;
             let platform = ["eglGetPlatformDisplay", "eglGetPlatformDisplayEXT"]
                 .iter()
@@ -1949,11 +2009,7 @@ impl Egl {
         }
     }
 
-    /// screens through the framebuffer device, for a Mali driver built for
-    /// it rather than for GBM, as on Allwinner's H700 under Knulli.
     pub(super) fn new_fbdev() -> Result<(Egl, glow::Context, Box<[u16; 2]>), String> {
-        // SAFETY: FBIOGET_VSCREENINFO fills the 160 bytes of the screen's
-        // fb_var_screeninfo, its size first, and the EGL calls are as in new
         unsafe {
             let fd = libc::open(c"/dev/fb0".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
             if fd < 0 {
@@ -1992,10 +2048,7 @@ impl Egl {
             if loaded.ChooseConfig(display, attributes.as_ptr(), &mut config, 1, &mut count) == 0 || count == 0 {
                 return Err("no EGL config for /dev/fb0".into());
             }
-            // the driver flips on the framebuffer, at the next refresh. A
-            // PowerVR driver such as the TrimUI Smart Pro's takes no window
-            // for the screen and faults on the size Mali's takes, so
-            // ZAKURO_FBDEV_NULL_WINDOW gives it none
+            // PowerVR takes no window and faults on the size Mali takes
             let native = if std::env::var_os("ZAKURO_FBDEV_NULL_WINDOW").is_some() {
                 std::ptr::null_mut::<c_void>() as glutin_egl_sys::EGLNativeWindowType
             } else {
@@ -2006,10 +2059,7 @@ impl Egl {
         }
     }
 
-    /// a context drawing into a native window set_window was given, and the
-    /// window's size.
     pub(super) fn new_window(window: *mut c_void) -> Result<(Egl, glow::Context, (i32, i32)), String> {
-        // SAFETY: as in new, and the window stays valid as set_window asks
         unsafe {
             let library = open(&["libEGL.so.1", "libEGL.so"]).map_err(|why| format!("could not load libEGL, {why}"))?;
             let gles = open(&["libGLESv2.so.2", "libGLESv2.so"]).ok();
@@ -2042,8 +2092,6 @@ impl Egl {
             if loaded.ChooseConfig(display, attributes.as_ptr(), configs.as_mut_ptr(), 64, &mut count) == 0 || count <= 0 {
                 return Err("no EGL config for the window".into());
             }
-            // the first config with exactly eight bits a channel and no alpha,
-            // which the window's buffers take without a conversion
             let exact = configs[..count as usize].iter().copied().find(|&config| {
                 let size = |attribute: u32| {
                     let mut value = 0;
@@ -2064,7 +2112,6 @@ impl Egl {
         }
     }
 
-    /// a context drawing in a fullscreen Wayland window managed by SDL2.
     pub(super) fn new_wayland() -> Result<(Egl, glow::Context, WaylandWindow), String> {
         const SDL_INIT_VIDEO: u32 = 0x0000_0020;
         const SDL_GL_CONTEXT_MAJOR_VERSION: i32 = 17;
@@ -2165,12 +2212,10 @@ impl Egl {
                 window.size = (width, height);
                 window.layout_size = (width, height);
             }
-            // the refresh rate of the display the window is on, the desktop's
             let (display_index, desktop_mode) = (symbol(&window._sdl, "SDL_GetWindowDisplayIndex"), symbol(&window._sdl, "SDL_GetDesktopDisplayMode"));
             if !display_index.is_null() && !desktop_mode.is_null() {
                 let display_index = std::mem::transmute::<*const c_void, unsafe extern "C" fn(*mut c_void) -> i32>(display_index);
                 let desktop_mode = std::mem::transmute::<*const c_void, unsafe extern "C" fn(i32, *mut [i32; 6]) -> i32>(desktop_mode);
-                // SDL_DisplayMode: format, w, h, refresh_rate, driverdata
                 let mut mode = [0i32; 6];
                 let index = display_index(window.window);
                 if index >= 0 && desktop_mode(index, &mut mode) == 0 && mode[3] > 0 {
@@ -2225,8 +2270,6 @@ impl Egl {
         }
     }
 
-    /// an OpenGL ES 3.1 context drawing to a window, swapping its buffers
-    /// interval refreshes apart.
     pub(super) unsafe fn on_window(
         (library, gles): (libloading::Library, Option<libloading::Library>),
         loaded: egl::Egl,
@@ -2242,8 +2285,6 @@ impl Egl {
         }
         let mut surface = loaded.CreateWindowSurface(display, config, window, std::ptr::null());
         let mut error = if surface.is_null() { loaded.GetError() } else { 0 };
-        // a framebuffer driver that takes no window for the screen, as
-        // PowerVR's does, refuses the size Mali's takes
         if surface.is_null() && error == egl::BAD_NATIVE_WINDOW as i32 && !window.is_null() {
             surface = loaded.CreateWindowSurface(display, config, std::ptr::null_mut(), std::ptr::null());
             error = if surface.is_null() { loaded.GetError() } else { 0 };
@@ -2266,11 +2307,7 @@ impl Egl {
         Ok((Egl { libraries: (library, gles), egl: loaded, display, config, context, surface: std::sync::atomic::AtomicPtr::new(surface as *mut c_void) }, gl))
     }
 
-    /// a context sharing this one's objects, made current on the calling
-    /// thread with no surface, or a small pbuffer where EGL wants one.
     pub(super) fn shared_context(&self) -> Option<glow::Context> {
-        // SAFETY: plain EGL calls with attribute lists that end in NONE and
-        // live as long as each call
         unsafe {
             let attributes = [egl::CONTEXT_CLIENT_VERSION as i32, 3, egl::CONTEXT_MINOR_VERSION as i32, 1, egl::NONE as i32];
             let context = self.egl.CreateContext(self.display, self.config, self.context, attributes.as_ptr());
@@ -2335,7 +2372,6 @@ impl Egl {
     }
 }
 
-/// what KMS says when a desktop holds the panel.
 const HELD: &str = "a desktop holds the panel";
 
 #[derive(Debug, PartialEq)]
@@ -2345,9 +2381,6 @@ enum Wayland {
     Never,
 }
 
-/// when the screens go to a Wayland window: ZAKURO_WAYLAND=1 rather than
-/// the panel, 0 never, unset when a desktop holds the panel and a Wayland
-/// session is there.
 fn wayland(force: Option<&OsStr>, session: bool) -> Wayland {
     match force {
         Some(value) if value == OsStr::new("0") => Wayland::Never,
@@ -2366,6 +2399,124 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_wait_overlaps_a_hold_only_while_both_last() {
+        let ms = std::time::Duration::from_millis;
+        let start = std::time::Instant::now();
+        let mut hold = PanelHold::default();
+        hold.begin(start + ms(5));
+        assert_eq!(hold.until(start + ms(8)) - hold.until(start), ms(3), "still held");
+        hold.end(start + ms(12));
+        assert_eq!(hold.until(start + ms(20)), ms(7));
+        hold.begin(start + ms(30));
+        assert_eq!(hold.until(start + ms(31)) - hold.until(start + ms(20)), ms(1));
+    }
+
+    #[test]
+    fn only_a_60_hz_compositor_is_followed() {
+        assert_eq!(period_and_slack(20_000_000, 16_603_000, 12_000_000), Some((16_603_000, 8_000_000)));
+        assert_eq!(period_and_slack(20_000_000, 16_603_000, 20_000_000), Some((16_603_000, 16_603_000)));
+        assert_eq!(period_and_slack(20_000_000, 16_603_000, 21_000_000), Some((16_603_000, 15_603_000)));
+        assert_eq!(period_and_slack(60_000_000, 16_603_000, 20_000_000), Some((16_603_000, 6_794_000)));
+        for other in [-1, 0, 6_944_444, 8_333_333, 11_111_111, 20_000_000, 33_333_333] {
+            assert_eq!(period_and_slack(20_000_000, other, 12_000_000), None, "{other}");
+        }
+    }
+
+    const HZ_120: f64 = 120.0;
+
+    fn times_at_120_hz() -> ScreenTimes {
+        let mut times = ScreenTimes::default();
+        times.clock.nominal(HZ_120);
+        times
+    }
+
+    fn at_refresh(refresh: u64) -> ShownAt {
+        ShownAt::Time((refresh as f64 * 1e9 / HZ_120) as u64)
+    }
+
+    #[test]
+    fn presents_are_counted_once_their_times_come() {
+        let mut times = times_at_120_hz();
+        for frame in 1..=6 {
+            times.queued(frame, 1);
+        }
+        times.read(|frame| if frame <= 3 { at_refresh(frame) } else { ShownAt::Pending });
+        assert_eq!(times.held.take(), Held { shown: 3, repeated: 0, dropped: 0 });
+        times.read(|frame| at_refresh(frame + 1));
+        assert_eq!(times.held.take(), Held { shown: 2, repeated: 1, dropped: 0 }, "the newest waits, what it should last is not known yet");
+    }
+
+    #[test]
+    fn a_picture_may_last_as_long_as_its_ticks() {
+        let mut times = times_at_120_hz();
+        for frame in 1..=20 {
+            times.queued(frame, 2);
+        }
+        times.read(|frame| at_refresh(frame * 2));
+        assert_eq!(times.held.take(), Held { shown: 19, repeated: 0, dropped: 0 });
+    }
+
+    #[test]
+    fn a_pause_and_lost_times_count_as_nothing() {
+        let mut times = times_at_120_hz();
+        times.queued(1, 1);
+        times.queued(2, 1);
+        times.read(at_refresh);
+        times.leave_gap();
+        times.queued(30, 1);
+        times.queued(31, 1);
+        times.read(at_refresh);
+        assert_eq!(times.held.take(), Held { shown: 2, repeated: 0, dropped: 0 });
+        let mut silent = times_at_120_hz();
+        for frame in 0..100 {
+            silent.queued(frame, 1);
+            silent.read(|_| ShownAt::Pending);
+        }
+        assert!(silent.queued.len() <= ScreenTimes::REMEMBERED_BY_ANDROID);
+        silent.read(|_| ShownAt::Never);
+        assert_eq!((silent.queued.len(), silent.held.take()), (1, Held::default()));
+    }
+
+    #[test]
+    fn pictures_between_replace_the_repeated_swaps() {
+        let step = |step| Some(crate::Timing { at: 0.0, step });
+        assert_eq!([None, step(1.0), step(2.0), step(0.5)].map(|timing| swaps_for(2, timing)), [2, 2, 2, 1]);
+        assert_eq!([None, step(1.0), step(0.5)].map(|timing| swaps_for(1, timing)), [1; 3]);
+    }
+
+    #[test]
+    fn a_kept_picture_goes_up_again_unchanged() {
+        let gles = Gles::new().unwrap();
+        let gl = gles.gl;
+        let colors = gles.worker.run(move || unsafe {
+            let target = |width, height| {
+                let texture = gl.create_texture().unwrap();
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, width, height);
+                let framebuffer = gl.create_framebuffer().unwrap();
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+                gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
+                (texture, framebuffer)
+            };
+            let (texture, framebuffer) = target(8, 4);
+            gl.clear_color(0.2, 0.4, 0.6, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            let program = link(&gl, PACK_VERTEX_SOURCE, ROTATE_SOURCE).unwrap();
+            let canvas = Canvas { texture, framebuffer, program, width: 8, height: 4, kept: true };
+            [(); 2].map(|()| {
+                let (_, screen) = target(8, 4);
+                put_up(&gl, canvas, Some(screen));
+                let mut pixels = vec![0u8; 8 * 4 * 4];
+                gl.read_pixels(0, 0, 8, 4, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
+                pixels
+            })
+        });
+        for pixels in colors {
+            assert!(pixels.chunks(4).all(|pixel| pixel == [51, 102, 153, 255]));
+        }
+    }
+
+    #[test]
     fn wayland_is_selected_only_for_wayland_sessions_or_explicitly() {
         assert_eq!(wayland(None, true), Wayland::WhenHeld);
         assert_eq!(wayland(None, false), Wayland::Never);
@@ -2373,8 +2524,6 @@ mod tests {
         assert_eq!(wayland(Some(OsStr::new("0")), true), Wayland::Never);
     }
 
-    /// SDL2's keyboard events as typed: text, Backspace, Enter, Ctrl+Enter,
-    /// Escape, and Ctrl+V and Shift+Insert for the clipboard.
     #[test]
     fn sdl_keys_come_as_typed() {
         let text = |text: &str| {

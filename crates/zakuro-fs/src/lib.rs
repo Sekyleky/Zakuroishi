@@ -1,7 +1,3 @@
-//! ROM container parsing, NCSD cartridge images, CIA archives, NCCH
-//! partitions, ExeFS, RomFS and the BLZ compression the CTR SDK applies to
-//! .code.
-
 pub mod cia;
 pub mod dlp;
 pub mod exefs;
@@ -83,11 +79,8 @@ pub enum FsError {
     PatchMismatch,
 }
 
-/// whether the storage is asked for large ROM reads and for the recompiled
-/// code before they are touched, the app's read_ahead setting.
 pub static READ_AHEAD: AtomicBool = AtomicBool::new(false);
 
-/// a memory-mapped ROM file. Games are up to 4 GiB, so nothing is read eagerly.
 pub struct RomImage {
     path: PathBuf,
     map: Mmap,
@@ -103,7 +96,6 @@ impl RomImage {
     pub fn open(path: impl AsRef<Path>) -> Result<RomImage, FsError> {
         let path = path.as_ref().to_path_buf();
         let file = std::fs::File::open(&path)?;
-        // SAFETY: the ROM is a regular file we only ever read.
         let map = unsafe { Mmap::map(&file)? };
         Ok(RomImage { path, map })
     }
@@ -120,9 +112,6 @@ impl RomImage {
         self.map.len()
     }
 
-    /// with READ_AHEAD on, has the system read a large range in one go rather
-    /// than fault by fault as a copy reaches it. advice only, the bytes read
-    /// are the same without it.
     pub fn will_need(&self, offset: usize, len: usize) {
         #[cfg(unix)]
         if len >= 64 << 10 && READ_AHEAD.load(std::sync::atomic::Ordering::Relaxed) {
@@ -137,25 +126,18 @@ impl RomImage {
     }
 }
 
-/// a loaded title, the executable NCCH of a cartridge, with its headers parsed
-/// and its filesystems located.
 pub struct Title {
     image: Arc<RomImage>,
-    /// offset of the CXI inside the image.
     ncch_offset: u64,
     pub ncch: NcchHeader,
     pub exheader: ExHeader,
     pub exefs: ExeFs,
     exefs_offset: u64,
     pub romfs: Option<RomFs>,
-    /// the RomFS with mods over it, when there are any.
     pub layered: Option<std::sync::Arc<layered::Layered>>,
-    /// the update installed for it, whose code and exheader it runs.
     update: Option<Box<Update>>,
 }
 
-/// a game's update, the code, exheader and data that take the place of the
-/// game's own, from the update's CIA.
 pub struct Update {
     pub title: Title,
     pub title_id: u64,
@@ -182,13 +164,10 @@ impl Update {
     }
 }
 
-/// downloadable content, from its CIA, contents of data a game opens by
-/// their index, each an NCCH with a RomFS.
 pub struct Dlc {
     image: Arc<RomImage>,
     pub title_id: u64,
     pub version: u16,
-    /// every content its TMD lists, those the file holds with a place.
     pub contents: Vec<Content>,
 }
 
@@ -212,9 +191,6 @@ impl Dlc {
         self.image.clone()
     }
 
-    /// where the RomFS of the content of an index lies in the file, the
-    /// window a game reads it through, none when the file leaves the content
-    /// out or it has no RomFS it can read.
     pub fn romfs(&self, index: u16) -> Option<(u64, u64)> {
         let offset = self.contents.iter().find(|content| content.index == index)?.offset?;
         let data = self.image.data();
@@ -252,7 +228,6 @@ impl Title {
         Title::from_image(image, ncch_offset)
     }
 
-    /// the title whose NCCH is at ncch_offset in image.
     fn from_image(image: Arc<RomImage>, ncch_offset: u64) -> Result<Title, FsError> {
         let data = image.data();
         let start = usize::try_from(ncch_offset).map_err(|_| FsError::NoExecutablePartition)?;
@@ -301,8 +276,6 @@ impl Title {
         }
         let exefs_offset = (start + exefs_start) as u64;
 
-        // a game reads its data from the RomFS, without one that reads it
-        // stops on its first file
         let romfs = if ncch.has_romfs() {
             let fs = RomFs::parse(data, ncch_offset + ncch.romfs_offset)
                 .map_err(|error| FsError::UnreadableRomFs(error.to_string()))?;
@@ -324,8 +297,6 @@ impl Title {
         })
     }
 
-    /// runs the update's code and exheader from now on, and has its RomFS
-    /// for the game to open besides its own.
     pub fn attach_update(&mut self, update: Update) {
         self.exheader = update.title.exheader.clone();
         self.update = Some(Box::new(update));
@@ -339,13 +310,10 @@ impl Title {
         self.update.as_deref_mut()
     }
 
-    /// the image the title is read from, to read it elsewhere.
     pub fn shared_image(&self) -> Arc<RomImage> {
         self.image.clone()
     }
 
-    /// the exheader's bytes that describe the program, the update's when
-    /// there is one.
     pub fn exheader_bytes(&self) -> &[u8] {
         if let Some(update) = &self.update {
             return update.title.exheader_bytes();
@@ -354,8 +322,6 @@ impl Title {
         &self.image.data()[start..start + ExHeader::HASHED_SIZE]
     }
 
-    /// lays the mods in dirs over the RomFS, in turn. what it changed, when it changed
-    /// anything.
     pub fn lay_mods(&mut self, dirs: &[std::path::PathBuf]) -> Result<Option<layered::Changes>, FsError> {
         let Some(romfs) = &self.romfs else {
             return Ok(None);
@@ -374,7 +340,6 @@ impl Title {
         self.ncch_offset
     }
 
-    /// raw bytes of an ExeFS entry, from the update when it has it.
     pub fn exefs_file(&self, name: &str) -> Option<&[u8]> {
         if let Some(file) = self.update.as_ref().and_then(|update| update.title.exefs_file(name)) {
             return Some(file);
@@ -385,8 +350,6 @@ impl Title {
         self.image.data().get(start..end)
     }
 
-    /// the executable image, decompressed if the exheader says it is BLZ'd,
-    /// the update's when there is one.
     pub fn code(&self) -> Result<Vec<u8>, FsError> {
         if let Some(update) = &self.update {
             return update.title.code();
@@ -399,7 +362,6 @@ impl Title {
         }
     }
 
-    /// reads len bytes at offset from a RomFS file.
     pub fn read_romfs(&self, file: &romfs::FileEntry, offset: u64, len: usize) -> Option<&[u8]> {
         let fs = self.romfs.as_ref()?;
         if offset >= file.data_size {
@@ -415,7 +377,6 @@ impl Title {
         self.ncch.program_id
     }
 
-    /// human-readable one-liner for the log banner.
     pub fn describe(&self) -> String {
         format!(
             "{} [{}] title={:016X} v{}",
@@ -467,8 +428,6 @@ mod addon_tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// a game runs its update's code and exheader, and has the update's
-    /// RomFS besides its own.
     #[test]
     fn a_game_runs_its_updates_code() {
         let game = write("update", "game.cxi", &ncch(GAME, Some(&[1; 8]), &[("a.bin", b"game")]));
@@ -488,8 +447,6 @@ mod addon_tests {
         std::fs::remove_file(update).unwrap();
     }
 
-    /// DLC lists every content its TMD has, and the RomFS of each it holds
-    /// reads by its index.
     #[test]
     fn dlc_contents_open_by_their_index() {
         let first = ncch(DLC, None, &[("quests/1.bin", b"one")]);

@@ -1,8 +1,3 @@
-//! mods in mods/<title id>/, a folder each: its romfs folder laid over
-//! the game's, its code.bin, code.ips or code.bps put in the code. A file
-//! named off in a mod's folder turns it off. a mod's files put
-//! straight into mods/<title id>/ are one more, applied first.
-
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -13,19 +8,16 @@ pub struct Mod {
     pub name: String,
     pub path: PathBuf,
     pub on: bool,
-    /// it has a code.bin, code.ips or code.bps, which goes in the game's code.
     pub code: bool,
 }
 
 pub struct Mods {
-    /// where the game's mods go, as the menu shows it.
     pub folder: String,
     pub list: Vec<Mod>,
     program_id: u64,
 }
 
 impl Mods {
-    /// the title's mods, in name order.
     pub fn load(folders: &Folders, program_id: u64) -> Mods {
         let folder = &folders.mods(&folders::id(program_id));
         let list: Vec<Mod> = dirs(folder)
@@ -37,7 +29,6 @@ impl Mods {
         Mods { folder: folder.to_string_lossy().into_owned(), list, program_id }
     }
 
-    /// the romfs folders of the mods that are on, in order.
     pub fn romfs(&self) -> Vec<PathBuf> {
         self.list.iter().filter(|m| m.on).filter_map(|m| child(&root(&m.path, self.program_id)?, "romfs")).filter(|path| path.is_dir()).collect()
     }
@@ -59,7 +50,6 @@ impl Mods {
 
 static MODS: Mutex<Mods> = Mutex::new(Mods { folder: String::new(), list: Vec::new(), program_id: 0 });
 
-/// the game's mods, for the menu.
 pub fn lock() -> MutexGuard<'static, Mods> {
     MODS.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -99,8 +89,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(top.root());
     }
 
-    /// Import mod folder puts romfs/ and code.ips straight into the title's
-    /// mods folder.
     #[test]
     fn a_mod_put_straight_into_the_titles_folder_is_used() {
         const ID: u64 = 0x0004_0000_0005_5E00;

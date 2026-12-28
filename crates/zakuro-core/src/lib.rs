@@ -1,6 +1,3 @@
-//! the emulated console, CPU, memory, HLE kernel, HLE services and GPU, and
-//! the loop that drives them.
-
 pub mod camera;
 pub mod clip;
 pub mod rewind;
@@ -40,69 +37,32 @@ use memory::{Memory, MemoryState, Permission};
 use services::hid::InputState;
 use services::ServiceState;
 
-/// console settings the frontend can change.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub model: ConsoleModel,
     pub new3ds: bool,
-    /// 0 = Japan, 1 = USA, 2 = Europe.
     pub region: u8,
     pub language: u8,
     pub slider_3d: f32,
-    /// a library 3dsrecomp built for the title, or a directory holding one
-    /// named after its title id.
     pub recompiled: Option<std::path::PathBuf>,
-    /// Refuse startup when an explicitly requested native library cannot be used.
     pub require_recompiled: bool,
-    /// recompiled code linked into the program, which comes before a
-    /// library.
     pub linked: Option<recompiled::Linked>,
-    /// with no library given, run the one 3dsrecomp build installed for the
-    /// title, if it did.
     pub find_recompiled: bool,
-    /// where saves and dumped system files live, the working directory
-    /// when there is none.
     pub data_dir: Option<std::path::PathBuf>,
-    /// draw on the host's GPU through Vulkan, when there is one that can.
     pub hardware_renderer: bool,
-    /// draw the pictures of the texture pack in the title's mods folder in
-    /// place of its textures, which takes the host's GPU.
     pub texture_packs: bool,
-    /// the title's update, an update's CIA, whose code and data it runs.
     pub update: Option<std::path::PathBuf>,
-    /// the title's downloadable content, DLC CIAs.
     pub dlc: Vec<std::path::PathBuf>,
-    /// the enhancements turned on, by name, for each title by its id.
     pub enhancements: std::collections::BTreeMap<u64, Vec<String>>,
-    /// how many times the console's resolution the host's GPU draws at.
     pub resolution: u32,
-    /// the Vulkan presenter's device, to draw on and show the screens
-    /// straight from, when it can.
     pub device: Option<std::sync::Arc<zakuro_gpu::SharedDevice>>,
-    /// the time the console's clock starts at, in milliseconds since 1900,
-    /// the host's when none, a fixed one makes runs repeat exactly.
     pub clock: Option<u64>,
-    /// draw a picture in between each two of a title that draws one every
-    /// other refresh, see System::pace, when the host's GPU draws the 3D
-    /// and shows the screens straight from its device.
     pub interpolate: bool,
-    /// the console owner's name, up to ten characters, which titles show
-    /// and local wireless tells others.
     pub username: String,
-    /// the number that tells this console apart from others over local
-    /// wireless, the configuration's block 0x00090000.
     pub console_id: u64,
-    /// the game's Download Play child decrypted, which a host sends its
-    /// guests. the one on a card is encrypted.
     pub dlp_child: Option<std::path::PathBuf>,
-    /// what a Download Play child runs with, the host's address and the
-    /// passphrase of its network, APT:GetWirelessRebootInfo's answer.
     pub wireless_reboot: Option<[u8; 16]>,
-    /// the interpreter skips to the next event past loops that change
-    /// nothing, see idle.
     pub skip_idle_loops: bool,
-    /// a request to a service puts its thread to sleep even when no other
-    /// thread is ready to run, as before. off, the reply is there at once.
     pub request_wait_idle: bool,
 }
 
@@ -138,45 +98,28 @@ impl Default for Config {
     }
 }
 
-/// how a frame of emulation ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameOutcome {
-    /// a full frame's worth of cycles ran.
     Completed,
-    /// the title called svcExitProcess.
     Exited,
-    /// the title called svcBreak, or hit an instruction we do not have.
     Faulted,
 }
 
-/// a screen's picture as RGBA, and its width and height.
 pub type Screen = (std::sync::Arc<Vec<u8>>, u32, u32);
 
-/// frame interpolation's count of the refreshes, see System::pace.
 #[derive(Default)]
 struct Pacing {
     refreshes: u64,
-    /// the refresh the top screen got its last new picture at, and that
-    /// picture.
     new_at: u64,
     last: Option<zakuro_gpu::ScreenRef>,
-    /// how the draws of the frame before it matched the frame before that.
     matches: Option<zakuro_gpu::Matches>,
-    /// the screens show the pictures in between at this refresh, and the
-    /// title's own at the next.
     between: bool,
-    /// the refreshes that showed pictures in between so far.
     shown: u64,
-    /// new pictures at the title's every other refresh the draws did not
-    /// match smoothly, and new pictures at any other gap.
     rough: u64,
     off_beat: u64,
-    /// the top screen's picture last put up, and whether it was the one in
-    /// between.
     put_up: Option<(zakuro_gpu::ScreenRef, bool)>,
 }
 
-/// whether `now` differs from the picture put up before it, remembering it.
 fn is_new<T: PartialEq>(last: &mut Option<T>, now: T) -> bool {
     let new = last.as_ref() != Some(&now);
     if new {
@@ -193,112 +136,64 @@ pub struct System {
     pub gpu: Gpu,
     pub renderer: Box<dyn Renderer>,
     pub title: Option<Title>,
-    /// the title's downloadable content.
     pub dlc: Vec<zakuro_fs::Dlc>,
-    /// the title's cheats, from its file in the data folder.
     pub cheats: Vec<cheats::Cheat>,
     pub config: Config,
-    /// each screen's last framebuffer bytes read from memory and the picture
-    /// made of them at the GPU's scale: a screen the CPU draws (a menu below)
-    /// mostly keeps its picture, and turning and growing it again every frame
-    /// costs far more than comparing.
     grown: [Option<(Vec<u8>, ColorFormat, Screen)>; 3],
 
     pub exited: bool,
     pub broke: bool,
-    /// everything the title wrote with svcOutputDebugString.
     pub debug_output: String,
     pub unimplemented_svcs: BTreeSet<u32>,
     pub services_seen: BTreeSet<String>,
     pub lcd_force_black: bool,
-    /// the scaled picture each screen had at the last presentation, which
-    /// goes up at the next, once the GPU had a frame's time to draw it.
     showing: [Option<zakuro_gpu::ScreenRef>; 3],
-    /// frame interpolation's count of the refreshes.
     pacing: Pacing,
-    /// the dynamic module loader's state.
     pub cro: cro::CroManager,
-    /// what the cameras see, from the frontend.
     pub camera: Option<Box<dyn camera::Camera>>,
-    /// what the microphone hears, from the frontend.
     pub microphone: Option<Box<dyn microphone::Microphone>>,
-    /// the room local wireless goes through, none with wireless off.
     pub room: Option<room::Link>,
-    /// errors the title reported through err:f, newest last.
     pub fatal_errors: Vec<String>,
-    /// undefined instructions we have seen, so the log stays readable.
     undefined_seen: BTreeMap<u32, u32>,
-    /// branches into unmapped memory, keyed by target.
     pub prefetch_aborts: BTreeMap<u32, u32>,
-    /// the last few instruction addresses, so a fault can say how it got there.
     history: [u32; HISTORY_LENGTH],
     history_index: usize,
-    /// how long the last state written was, and what its services, files and
-    /// memory map took to write, see state.
     state_size: usize,
     state_parts: [std::time::Duration; 3],
-    /// frames completed since boot.
     pub frames: u64,
-    /// the console's clock at boot, in milliseconds since 1900.
     pub(crate) boot_clock: u64,
-    /// cycle count at which the next end-of-frame work is due.
     next_frame_boundary: u64,
     guest_refresh_rate: u32,
-    /// the clip being recorded or played.
     clip: Option<Box<clip::Session>>,
-    /// the points to go back to, see rewind.
     rewind: Option<Box<rewind::Rewind>>,
-    /// whether the game wrote to its save data just now, see rewind::Saving.
     save_window: rewind::Saving,
     prediction: Option<Box<run_ahead::Prediction>>,
     prediction_aborted: bool,
-    /// cycle count at which the DSP next finishes an audio frame.
     next_audio_frame: u64,
-    /// cycle count at which the scheduler is next forced to run.
     next_preempt: u64,
 
-    /// sampling profiler, counts how often each thread was found at each PC.
     pub profile: Option<BTreeMap<(ThreadId, u32), u64>>,
-    /// steps since the profiler last looked.
     profile_skip: u32,
 
-    /// loops that change nothing, which the interpreter skips past.
     pub idle: idle::IdleLoops,
-    /// loops in recompiled code polling the clock, see spin.
     pub spin: spin::SpinLoops,
 
-    /// code recompiled ahead of time, which runs instead of the interpreter
-    /// wherever it has something.
     pub recompiled: Option<recompiled::Library>,
-    /// where the title ran in the interpreter despite the library.
     pub hints: Option<hints::Hints>,
-    /// instructions the interpreter ran for want of recompiled code, and
-    /// the ones recompiled code ran, to see how much the library covers.
     pub interpreted_instructions: u64,
     pub recompiled_instructions: u64,
 }
 
-/// cycles in one frame of the screens, which refresh at 268111856 / 4481136,
-/// about 59.83 Hz and not 60. a title that keeps time by frames runs that
-/// much ahead of its sound otherwise, a rhythm game's notes drift off the
-/// music over a song.
 pub const CYCLES_PER_FRAME: u64 = 4_481_136;
 
-/// cycles in one audio frame, 160 samples, each exactly 8192 cycles long
-/// (the DSP's 32728 Hz is the CPU clock divided by 8192).
 pub const CYCLES_PER_AUDIO_FRAME: u64 = 160 * 8192;
-/// samples the DSP plays each second, one every 8192 cycles.
 pub const AUDIO_SAMPLE_RATE: f64 = kernel::thread::CPU_CLOCK_HZ as f64 / 8192.0;
 
-/// how often the scheduler is forced to run even if no thread yields.
 pub const PREEMPT_INTERVAL: u64 = 8192;
 
-/// how many instruction addresses are kept for fault reports.
 const HISTORY_LENGTH: usize = 64;
-// the svcs recompiled code answers itself go in the history from its trail
 const _: () = assert!(HISTORY_LENGTH <= recomp_abi::TRAIL);
 
-/// what one call to [System::step] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepOutcome {
     Ran,
@@ -306,13 +201,8 @@ pub enum StepOutcome {
     Faulted,
 }
 
-/// top-screen pictures the game has handed over, a swap each: a 30 fps game
-/// sets one every second refresh, so this is its own frame rate.
-// ponytail: a global counter, one emulated console per process
 pub static GAME_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// distinct pictures the left eye's top screen put up, the pictures in between
-/// included: a game at 30 fps shows 60 with frame interpolation.
 pub static DISTINCT_PICTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl System {
@@ -378,10 +268,6 @@ impl System {
         }
     }
 
-    // -- process setup ------------------------------------------------------
-
-    /// maps the page holding a thread's TLS block, if it is not mapped yet,
-    /// and clears the block, which a thread that ended may have used.
     pub fn map_tls_page(&mut self, thread: ThreadId) {
         let tls = self.kernel.thread(thread).tls;
         let page = tls & !PAGE_MASK;
@@ -404,13 +290,10 @@ impl System {
             Permission::RW,
             MemoryState::Locked,
         );
-        // TLS must start zeroed, the IPC command buffer lives in it.
+        // TLS must start zeroed
         self.memory.zero_physical(block.addr, PAGE_SIZE);
     }
 
-    // -- the run loop -------------------------------------------------------
-
-    /// Sets the nominal guest LCD refresh rate, keeping the CPU and DSP clocks fixed.
     pub fn set_guest_refresh_rate(&mut self, hz: u32) {
         let hz = if hz == 120 { 120 } else { 60 };
         if self.guest_refresh_rate != hz {
@@ -427,10 +310,7 @@ impl System {
         CYCLES_PER_FRAME * 60 / u64::from(self.guest_refresh_rate)
     }
 
-    /// runs one frame's worth of emulation.
     pub fn run_frame(&mut self) -> FrameOutcome {
-        // HID samples its inputs on its own, whether or not anyone pressed
-        // anything
         let input = self.services.hid.input;
         self.idle_interrupted(false);
         services::hid::update(self, input);
@@ -438,9 +318,6 @@ impl System {
         if let Some(library) = &mut self.recompiled {
             library.guard_mods(&self.memory);
         }
-        // run up to the boundary step() would end the frame at, and end it
-        // here, once, instead of again when the next frame's first step
-        // finds the boundary passed
         let deadline = self.next_frame_boundary;
         while self.cpu.cycles < deadline {
             match self.step(Some(deadline)) {
@@ -454,8 +331,6 @@ impl System {
         FrameOutcome::Completed
     }
 
-    /// advances the machine by one instruction, doing whatever scheduling is
-    /// due first.
     pub fn step(&mut self, deadline: Option<u64>) -> StepOutcome {
         if self.exited {
             return StepOutcome::Exited;
@@ -464,8 +339,6 @@ impl System {
             return StepOutcome::Faulted;
         }
 
-        // fire the end-of-frame work on schedule even when a tool is stepping,
-        // or a title waiting on vertical blank would never be woken.
         if self.cpu.cycles >= self.next_frame_boundary {
             self.next_frame_boundary = self.cpu.cycles + self.guest_frame_cycles();
             self.end_frame();
@@ -480,10 +353,7 @@ impl System {
         }
 
         if self.kernel.current_thread.is_none() {
-            // everything is blocked.
             let mut limit = deadline.unwrap_or(self.next_frame_boundary).min(self.next_frame_boundary);
-            // an audio thread waits on the DSP's interrupt, which only fires
-            // at an audio frame boundary, skipping past one would lose it.
             if self.services.dsp.running {
                 limit = limit.min(self.next_audio_frame);
             }
@@ -495,7 +365,6 @@ impl System {
             return StepOutcome::Ran;
         }
 
-        // a thread whose entry point returned branches to this address.
         if self.cpu.regs[15] == THREAD_EXIT_MAGIC {
             if let Some(id) = self.kernel.current_thread {
                 self.kernel.end_thread(id);
@@ -503,8 +372,6 @@ impl System {
             return StepOutcome::Ran;
         }
 
-        // a branch through an uninitialized function pointer lands on the null
-        // page, whose zero words decode as harmless no-ops.
         let pc = self.cpu.regs[15];
         if !self.memory.is_executable(pc) {
             let count = self.prefetch_aborts.entry(pc).or_insert(0);
@@ -536,8 +403,6 @@ impl System {
                     self.cpu.regs[14]
                 ));
             }
-            // stop the thread rather than the machine, the rest of the title
-            // may still make progress, and the report says what happened.
             if let Some(id) = self.kernel.current_thread {
                 self.kernel.end_thread(id);
             }
@@ -552,19 +417,14 @@ impl System {
                 exit
             }
             None => {
-                // a thread polling in a loop that changes nothing waits for
-                // the next event, as it would on a console spinning freely
                 if let Some(until) = self.idle.due(self.cpu.cycles).then(|| self.idle_until(deadline)).flatten() {
                     self.cpu.cycles = until;
                     self.kernel.reschedule_pending = true;
                     return StepOutcome::Ran;
                 }
                 self.interpreted_instructions += 1;
-                // past the start of the step when the code ran svcs in place
                 let (pc, thumb) = (self.cpu.regs[15], self.cpu.cpsr.thumb);
                 if let (Some(hints), Some(library)) = (&mut self.hints, &self.recompiled) {
-                    // looked up only where code the library lacks could start,
-                    // as a lookup an instruction is a lot
                     if !hints.interpreting() && !library.has_code(pc | thumb as u32) {
                         hints.interpreted(pc, thumb);
                     }
@@ -596,8 +456,6 @@ impl System {
                     log::error!("undefined instruction 0x{opcode:08X} at 0x{pc:08X}");
                     log::error!("{:?}", self.cpu);
                 }
-                // skip it and keep going, one bad decode should not end the
-                // session while the CPU is still being filled in.
                 let step = if self.cpu.cpsr.thumb { 2 } else { 4 };
                 self.cpu.regs[15] = pc.wrapping_add(step);
             }
@@ -625,9 +483,6 @@ impl System {
         }
     }
 
-    /// runs recompiled code from the pc up to the next thing the scheduler
-    /// has to look at, when the library has code there. what it returns
-    /// stands in for what one interpreted step would.
     fn run_recompiled(&mut self, deadline: Option<u64>) -> Option<Option<Exit>> {
         let library = self.recompiled.as_ref()?;
         if !library.has_code(self.cpu.regs[15] | self.cpu.cpsr.thumb as u32) {
@@ -636,8 +491,6 @@ impl System {
         let Some((budget, event, limit)) = self.recompiled_budget(deadline) else {
             return Some(None);
         };
-        // the library stays out of the system while its code runs, so that
-        // an svc the code runs in place gets the system to itself
         let library = self.recompiled.take()?;
         self.sync_gpu_for_cpu();
         let (ran, stop, event) = library.run(self, budget, deadline, event, limit);
@@ -648,8 +501,6 @@ impl System {
             self.kernel.reschedule_pending = true;
         }
         if (ran == 0 && matches!(stop, recompiled::Stop::Left)) || matches!(stop, recompiled::Stop::Declined) {
-            // not enough budget left for a whole block, at the start or
-            // after an svc the code ran in place, whose step this is now
             if let Some(hints) = &mut self.hints {
                 hints.library_declined();
             }
@@ -662,15 +513,8 @@ impl System {
         })
     }
 
-    /// how many cycles recompiled code can run from here before the
-    /// scheduler has to look, the tick of the next thing a thread waits for,
-    /// and the cycle count the budget runs out at, which only the kernel and
-    /// the boundaries move. none when that is due already, which has the
-    /// scheduler look first.
     fn recompiled_budget(&mut self, deadline: Option<u64>) -> Option<(u64, Option<u64>, u64)> {
         let mut limit = self.next_frame_boundary.min(self.next_audio_frame);
-        // a thread or a timer due wants the scheduler at its tick, a run
-        // that reached it has it look first
         let event = self.kernel.next_event();
         if let Some(tick) = event {
             if tick <= self.cpu.cycles {
@@ -679,9 +523,6 @@ impl System {
             }
             limit = limit.min(tick);
         }
-        // a stop for the scheduler unwinds every guest call the code is in,
-        // which the host then enters again one at a time. it only changes
-        // anything when another thread can run
         if self.kernel.others_runnable() {
             limit = limit.min(self.next_preempt);
         }
@@ -691,15 +532,6 @@ impl System {
         Some((limit.saturating_sub(self.cpu.cycles).max(1), event, limit))
     }
 
-    /// runs an svc that recompiled code made, from inside the code, and
-    /// lets the code go on after it, for as long as the result says, when
-    /// the next step would only run that code on. it does what the rest of
-    /// this step and the start of the next would do, in the same order, and
-    /// gives none wherever they do more, end a frame or switch threads say,
-    /// which the code stops for, leaving the rest to the steps. the code
-    /// then charges what follows to the budget as the functions it is in cut
-    /// it, where a stop has it entered again through the function an entry
-    /// names, whose blocks can be cut otherwise.
     pub(crate) fn svc_in_place(
         &mut self,
         number: u32,
@@ -709,7 +541,6 @@ impl System {
     ) -> Option<(u64, Option<u64>, u64)> {
         let thread = self.kernel.current_thread;
         let resume = (self.cpu.regs[15], self.cpu.cpsr.thumb);
-        // what the step does once the code stopped at the svc
         self.memory.clear_gpu_sync();
         if event.is_some_and(|tick| self.cpu.cycles >= tick) {
             self.kernel.reschedule_pending = true;
@@ -718,7 +549,6 @@ impl System {
         self.idle_interrupted(true);
         kernel::svc::dispatch(self, number);
         self.preempt();
-        // and what the next one does before it runs code
         let cycles = self.cpu.cycles;
         if self.exited || self.broke || deadline.is_some_and(|deadline| cycles >= deadline) {
             return None;
@@ -729,7 +559,6 @@ impl System {
         if self.kernel.reschedule_pending || self.kernel.current_thread.is_none() {
             self.reschedule();
         }
-        // the same thread, still after the svc, which is code the library has
         let (pc, thumb) = (self.cpu.regs[15], self.cpu.cpsr.thumb);
         if self.kernel.current_thread != thread || (pc, thumb) != resume || !self.memory.is_executable(pc) || !library.has_code(pc | thumb as u32)
         {
@@ -741,13 +570,6 @@ impl System {
         Some(budget)
     }
 
-    /// GetSystemTick from recompiled code, where svc_in_place would do no
-    /// more than read the clock, see plain_in_place. limit is what
-    /// recompiled_budget last gave, which still holds because only the
-    /// kernel moves it, and nothing but the code ran since. it does what
-    /// svc_in_place would, in the same order, leaving the registers to the
-    /// caller, and gives the budget the code goes on with. none, having done
-    /// nothing, for svc_in_place to run it.
     pub(crate) fn tick_in_place(
         &mut self,
         cycles: u64,
@@ -770,16 +592,11 @@ impl System {
         Some(limit.saturating_sub(after).max(1))
     }
 
-    /// what tick_in_place did for count ticks that recompiled code read
-    /// itself at at, one after another with nothing in between, the last at
-    /// tick last, see recomp_abi::Context.
     pub(crate) fn ticks_in_place(&mut self, at: u32, count: u32, last: u64) {
         self.cpu.cycles = last;
         self.ran_recompiled();
-        // the last one moves the next idle check furthest
         self.idle_interrupted(true);
         self.cpu.cycles = last + kernel::svc::SYSTEM_TICK_COST;
-        // the history holds the last HISTORY_LENGTH of them at most
         let count = count as usize;
         let noted = count.min(HISTORY_LENGTH);
         self.history_index = (self.history_index + count - noted) % HISTORY_LENGTH;
@@ -788,19 +605,11 @@ impl System {
         }
     }
 
-    /// what tick_in_place, wait_in_place and release_in_place did for the
-    /// svcs recompiled code answered itself, done of them, the last at tick
-    /// last and the clock left at after it, the addresses after the last
-    /// of them in trail, see recomp_abi::Context. what they did to the
-    /// kernel is the caller's.
     pub(crate) fn answered_in_place(&mut self, trail: &[u32; recomp_abi::TRAIL], done: u32, last: u64, after: u64) {
         self.cpu.cycles = last;
         self.ran_recompiled();
-        // the last one moves the next idle check furthest
         self.idle_interrupted(true);
         self.cpu.cycles = after;
-        // the history holds the last HISTORY_LENGTH of them at most, which
-        // the trail has
         let done = done as usize;
         let noted = done.min(HISTORY_LENGTH);
         self.history_index = (self.history_index + done - noted) % HISTORY_LENGTH;
@@ -809,11 +618,6 @@ impl System {
         }
     }
 
-    /// what a GetSystemTick that recompiled code reads itself has to end
-    /// before, see recomp_abi::Context: the first thing plain_in_place has
-    /// tick_in_place leave for the step at, or the preempt, which it passes
-    /// itself when the pass is quiet, none when plain_in_place fails
-    /// whatever the tick, which only the step and svcs change.
     pub(crate) fn tick_due(&self, event: Option<u64>, deadline: Option<u64>) -> Option<u64> {
         let plain = !self.exited
             && !self.broke
@@ -825,10 +629,6 @@ impl System {
         plain.then(|| [event, deadline].into_iter().flatten().fold(first, u64::min))
     }
 
-    /// WaitSynchronizationN from recompiled code, regs its r0 to r4, the
-    /// way tick_in_place reads the clock, when the wait is satisfied right
-    /// away and so changes no thread, which keeps limit. the budget and the
-    /// index the wait gives.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn wait_in_place(
         &mut self,
@@ -865,11 +665,6 @@ impl System {
         Some((limit.saturating_sub(cycles).max(1), index))
     }
 
-    /// ReleaseMutex from recompiled code on handle, its r0, the way
-    /// tick_in_place reads the clock, when the mutex stays held, or the pass
-    /// that freeing it has due would change nothing, see
-    /// Kernel::quiet_release, which keeps limit. the budget the code goes on
-    /// with.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn release_in_place(
         &mut self,
@@ -892,7 +687,6 @@ impl System {
             mutex.lock_count = mutex.lock_count.saturating_sub(1);
             if frees {
                 mutex.owner = None;
-                // what the pass says, with the current thread kept
                 self.kernel.all_blocked = false;
             }
         }
@@ -901,12 +695,6 @@ impl System {
         Some(limit.saturating_sub(cycles).max(1))
     }
 
-    /// whether svc_in_place, for an svc that changes no thread and leaves
-    /// the clock at after, would do nothing around it but note at and pass
-    /// the preempt quietly, see preempt_in_place: the event, the deadline
-    /// and the frame and audio boundaries all ahead of after, the preempt
-    /// too or its pass one that changes nothing, nothing pending for the
-    /// scheduler, and code at at, the pc with bit 0 set for Thumb.
     fn plain_in_place(&self, after: u64, at: u32, event: Option<u64>, deadline: Option<u64>, library: &recompiled::Library) -> bool {
         let ahead = |tick: u64| after < tick;
         !self.exited
@@ -924,12 +712,6 @@ impl System {
             && library.has_code(at)
     }
 
-    /// what preempt and the pass it has due do after an svc that leaves the
-    /// clock at after, when plain_in_place found that pass quiet: the next
-    /// preempt from after, all_blocked as the pass leaves it. a thread
-    /// alone spinning on the clock and a mutex comes to one every 8192
-    /// cycles, which no longer stops it for a whole pass. none while the
-    /// preempt is ahead.
     fn preempt_in_place(&mut self, after: u64) {
         if after >= self.next_preempt {
             self.next_preempt = after + PREEMPT_INTERVAL;
@@ -937,27 +719,20 @@ impl System {
         }
     }
 
-    /// what note does without a profile, for at, the pc with bit 0 set for
-    /// Thumb.
     fn note_plain(&mut self, at: u32) {
         self.history[self.history_index] = at;
         self.history_index = (self.history_index + 1) % HISTORY_LENGTH;
     }
 
-    /// the scheduling pass a step makes first when it is due.
     fn reschedule(&mut self) {
         self.kernel.reschedule_pending = false;
         let tick = self.cpu.cycles;
         if self.kernel.schedule(&mut self.cpu, tick) {
             self.idle_interrupted(true);
         }
-        // a thread released here that keeps the core gets its result
-        // too, before it runs on, not over whatever it does next
         self.apply_wait_result();
     }
 
-    /// notes where a step runs the guest from, for fault reports and the
-    /// profiler.
     fn note(&mut self, pc: u32) {
         self.history[self.history_index] = pc | self.cpu.cpsr.thumb as u32;
         self.history_index = (self.history_index + 1) % HISTORY_LENGTH;
@@ -966,7 +741,6 @@ impl System {
         }
     }
 
-    /// what a step does after recompiled code ran.
     fn ran_recompiled(&mut self) {
         self.idle_outrun();
         if let Some(hints) = &mut self.hints {
@@ -974,8 +748,6 @@ impl System {
         }
     }
 
-    /// gives the scheduler a chance on a regular cadence, so that a thread
-    /// which never makes a syscall cannot monopolise the core.
     fn preempt(&mut self) {
         if self.cpu.cycles >= self.next_preempt {
             self.next_preempt = self.cpu.cycles + PREEMPT_INTERVAL;
@@ -983,17 +755,13 @@ impl System {
         }
     }
 
-    /// has a read of the CPU from where the GPU drew bring that down first,
-    /// until clear_gpu_sync.
     fn sync_gpu_for_cpu(&mut self) {
         let gpu = &mut self.gpu as *mut Gpu as *mut ();
         let linear_base = self.kernel.linear_base;
-        // SAFETY: the GPU stays where it is, and nothing but the CPU's reads
-        // and writes follow the pointer until the sync is cleared
+        // SAFETY: the GPU stays where it is, and nothing but the CPU's reads and writes follow the pointer until the sync is cleared
         unsafe { self.memory.set_gpu_sync(memory::GpuSync { gpu, linear_base, sync: sync_for_cpu, sync_write: sync_for_cpu_write }) };
     }
 
-    /// the instruction addresses executed most recently, oldest first.
     pub fn recent_instructions(&self) -> Vec<u32> {
         let mut out = Vec::with_capacity(HISTORY_LENGTH);
         for offset in 0..HISTORY_LENGTH {
@@ -1005,12 +773,10 @@ impl System {
         out
     }
 
-    /// starts collecting PC samples.
     pub fn enable_profiler(&mut self) {
         self.profile = Some(BTreeMap::new());
     }
 
-    /// the hottest sampled locations, most frequent first.
     pub fn hot_spots(&self, count: usize) -> Vec<(String, u32, u64)> {
         let Some(profile) = &self.profile else {
             return Vec::new();
@@ -1022,7 +788,6 @@ impl System {
         entries
     }
 
-    /// how many samples found each thread running, most first.
     pub fn profiled_threads(&self) -> Vec<(String, u64)> {
         let Some(profile) = &self.profile else {
             return Vec::new();
@@ -1041,8 +806,6 @@ impl System {
     }
 
     fn sample(&mut self) {
-        // one step in so many, a prime so it does not beat in step with a
-        // loop, keeps a profile from slowing the run down
         self.profile_skip = self.profile_skip.wrapping_add(1);
         if !self.profile_skip.is_multiple_of(61) {
             return;
@@ -1056,7 +819,6 @@ impl System {
         }
     }
 
-    /// writes back the result registers of a syscall that had blocked.
     fn apply_wait_result(&mut self) {
         let Some(id) = self.kernel.current_thread else {
             return;
@@ -1087,7 +849,6 @@ impl System {
         }
     }
 
-    /// everything that happens between frames, vertical blank, input, clock.
     fn end_frame(&mut self) {
         self.idle_interrupted(false);
         self.frames += 1;
@@ -1111,12 +872,9 @@ impl System {
             }
         }
 
-        // refresh the kernel's shared page so the guest's clock advances.
         let tick = self.cpu.cycles;
         memory::config::update_datetime(self.memory.phys.shared_page_mut(), self.boot_clock, tick);
 
-        // gather the timers again, without the ones closed since. they fire
-        // when the scheduler gets to their tick
         self.kernel.timers.clear();
         for (id, object) in self.kernel.objects.iter() {
             if let kernel::object::KObject::Timer(_) = object {
@@ -1126,27 +884,17 @@ impl System {
 
         self.renderer.end_frame();
 
-        // pick up any buffer swap the game queued directly in GSP shared
-        // memory before the LCDs latch whatever is currently configured.
         services::gsp::refresh(self);
         if self.gpu.interpolates() {
             self.pace();
         }
 
-        // both LCDs finish scanning out, in that order.
         services::gsp::signal_interrupt(self, services::gsp::InterruptId::Pdc0);
         services::gsp::signal_interrupt(self, services::gsp::InterruptId::Pdc1);
         self.gpu.refresh_done();
 
     }
 
-    /// frame interpolation at a refresh. while a title sets a new picture
-    /// every other refresh, the GPU draws the picture in between along with
-    /// each, from the frame before's draws and this one's, see zakuro_gpu's
-    /// interpolation. it goes up at the refresh the title set the picture
-    /// at, and the title's own at the next, a refresh late, so the two take
-    /// a refresh each. a title at the full rate, or slower, shows its own
-    /// at once, and draws nothing in between.
     fn pace(&mut self) {
         let pacing = &mut self.pacing;
         pacing.refreshes += 1;
@@ -1155,8 +903,6 @@ impl System {
         let pacing = &mut self.pacing;
         if top.is_none() || top == pacing.last {
             if pacing.refreshes - pacing.new_at > 2 {
-                // the title slowed down or stopped, the pictures in between
-                // of its next frame would be shown too late
                 self.gpu.set_twins(false);
             }
             return;
@@ -1171,48 +917,32 @@ impl System {
         pacing.shown += pacing.between as u64;
         pacing.rough += (gap == 2 && !pacing.between) as u64;
         pacing.off_beat += (gap != 2) as u64;
-        // the next frame is drawn in between too while the title keeps to
-        // every other refresh
         self.gpu.set_twins(gap == 2);
     }
 
-    /// draws a picture in between each two of the title's own from now on,
-    /// when it draws one every other refresh, see pace, or stops. it says
-    /// whether it does, it takes the host's GPU showing the screens.
     pub fn set_interpolation(&mut self, on: bool) -> bool {
         self.pacing = Pacing::default();
         self.gpu.set_interpolation(on)
     }
 
-    /// how the draws of the last frame matched the frame before's, for frame
-    /// interpolation.
     pub fn interpolation_matches(&self) -> Option<zakuro_gpu::Matches> {
         self.pacing.matches
     }
 
-    /// the refreshes that showed pictures in between, new pictures at the
-    /// every other refresh that were not smooth, and new pictures at any
-    /// other gap, since interpolation went on.
     pub fn interpolation_counts(&self) -> (u64, u64, u64) {
         (self.pacing.shown, self.pacing.rough, self.pacing.off_beat)
     }
 
-    /// whether the screens show the pictures in between at this refresh.
     pub fn shows_between(&self) -> bool {
         self.pacing.between
     }
 
-    /// the DSP finishing an audio frame, it plays its voices one frame on and
-    /// interrupts the title, whose sound library does one update per interrupt.
     fn audio_frame(&mut self) {
         self.idle_interrupted(false);
-        // the whole opening froze until this ran every 4.9 ms. goddamn audio timing
         if self.services.dsp.running {
             services::dsp::advance(self);
             services::dsp::signal_semaphore(self);
         }
-        // the devices that report at a rate a title sets, which this is
-        // fine enough for
         services::ir_rst::tick(self);
         services::ir::tick(self);
         services::cam::tick(self);
@@ -1221,28 +951,21 @@ impl System {
         services::dlp::tick(self);
     }
 
-    /// the stereo samples the console played since the last call, at
-    /// AUDIO_SAMPLE_RATE.
     pub fn take_audio(&mut self) -> Vec<[i16; 2]> {
-        // room for as much again, so the next frame does not grow from nothing
         let output = &mut self.services.dsp.output;
         let length = output.len();
         std::mem::replace(output, Vec::with_capacity(length))
     }
 
-    /// take_audio into a buffer the caller keeps, whose room is used next.
     pub fn swap_audio(&mut self, out: &mut Vec<[i16; 2]>) {
         out.clear();
         std::mem::swap(out, &mut self.services.dsp.output);
     }
 
-    /// what the software keyboard asks for, while a title waits on it.
     pub fn keyboard_request(&self) -> Option<&services::keyboard::Request> {
         services::keyboard::request(self)
     }
 
-    /// closes the software keyboard with the text typed and the button
-    /// pressed, zero being the leftmost and the last one confirming.
     pub fn answer_keyboard(&mut self, text: &str, button: usize) {
         if !self.clip_takes_answer(text, button) {
             return;
@@ -1250,13 +973,9 @@ impl System {
         services::keyboard::answer(self, text, button);
     }
 
-    /// what the buttons, circle pad and touch screen are doing, which HID
-    /// reports from the next frame on.
     pub fn set_input(&mut self, input: InputState) {
         self.services.hid.input = input;
     }
-
-    // -- GPU plumbing -------------------------------------------------------
 
     pub fn gpu_read_register(&mut self, offset: u32) -> u32 {
         self.gpu.read_external(offset)
@@ -1298,8 +1017,6 @@ impl System {
             .process_command_list(&mut guest, self.renderer.as_mut(), paddr, size);
     }
 
-    /// makes guest memory hold what the host GPU drew over a range, before
-    /// something other than a draw reads or writes it.
     pub fn sync_gpu(&mut self, addr: u32, len: u32) {
         let linear_base = self.kernel.linear_base;
         let mut guest = GuestMemory {
@@ -1310,10 +1027,6 @@ impl System {
         self.gpu.sync_memory(&mut guest, addr, len);
     }
 
-    /// writes what a service hands the title, a file it read among them,
-    /// over guest memory, after what the host GPU drew there. on the console
-    /// the drawing was in memory long before, and the title can have put
-    /// the buffer where one it was done drawing to was.
     pub fn write_from_service(&mut self, addr: u32, data: &[u8]) {
         if !data.is_empty() {
             self.sync_gpu(addr, data.len() as u32);
@@ -1373,8 +1086,6 @@ impl System {
             .texture_copy(&mut guest, input, output, size, input_gap, output_gap);
     }
 
-    /// the nine words gsp::ImportDisplayCaptureInfo returns, the addresses
-    /// virtual, as the title gave them.
     pub fn display_capture_info(&mut self) -> [u32; 9] {
         self.gpu.right_eye_captured();
         let top = self.gpu.framebuffers[0];
@@ -1393,16 +1104,10 @@ impl System {
         ]
     }
 
-    /// a screen as RGBA at the resolution the host's GPU draws at, and its
-    /// width and height. a picture the GPU did not draw, or the CPU changed
-    /// since, is the console's own grown to it, so the size stays the same
-    /// from frame to frame.
     pub fn read_screen_scaled(&mut self, screen: zakuro_common::Screen) -> Screen {
         self.read_scaled(screen, false)
     }
 
-    /// the top screen's picture for the right eye, as read_screen_scaled
-    /// gives the left one's, when the title draws in 3D.
     pub fn read_right_eye_scaled(&mut self) -> Option<Screen> {
         self.draws_in_3d().then(|| self.read_scaled(zakuro_common::Screen::Top, true))
     }
@@ -1426,33 +1131,20 @@ impl System {
         picture
     }
 
-    /// whether the title draws the top screen in 3D, a picture for each
-    /// eye. its format asks for the screen's two buffers, the second for
-    /// the right eye, which the console's GSP turns the 3D on for only
-    /// with bit 5 set and bit 6 clear.
     pub fn draws_in_3d(&self) -> bool {
         let config = self.gpu.framebuffers[0];
         config.format & 0x60 == 0x20 && config.address_right() != 0
     }
 
-    /// moves the 3D slider, which titles read every frame to decide whether
-    /// and how deep to draw in 3D, 0 down and 1 all the way up.
     pub fn set_slider_3d(&mut self, value: f32) {
         self.config.slider_3d = value;
         memory::config::set_slider_3d(self.memory.phys.shared_page_mut(), value);
     }
 
-    /// where a screen's picture is on the host's GPU, for a presenter sharing
-    /// its device to draw straight from, none when the GPU does not show the
-    /// screens itself or did not draw what the screen shows, read_screen_scaled
-    /// has that. the presenter's work runs after the GPU draws the picture, so
-    /// the newest goes up.
     pub fn gpu_screen(&mut self, screen: zakuro_common::Screen) -> Option<zakuro_gpu::GpuScreen> {
         self.gpu_picture(screen, false)
     }
 
-    /// the top screen's picture for the right eye on the host's GPU, as
-    /// gpu_screen gives the left one's, when the title draws in 3D.
     pub fn gpu_right_eye(&mut self) -> Option<zakuro_gpu::GpuScreen> {
         if !self.draws_in_3d() {
             return None;
@@ -1465,7 +1157,6 @@ impl System {
             return None;
         }
         let now = self.screen_ref(screen, right)?;
-        // frame interpolation's picture in between, where the screen has one
         let between = if self.pacing.between { self.gpu.between_image(now) } else { None };
         let used_between = between.is_some();
         let image = between.or_else(|| self.gpu.screen_image(now))?;
@@ -1475,18 +1166,12 @@ impl System {
         Some(image)
     }
 
-    /// a screen's picture as the GPU showing the screens has it, or the
-    /// picture in between it and the one before, see pace, for saving it.
-    /// it waits for the GPU.
     pub fn upright_screen(&mut self, screen: zakuro_common::Screen, between: bool) -> Option<Screen> {
         let now = self.screen_ref(screen, false)?;
         let (image, scale2) = self.gpu.upright_picture(now, between)?;
         Some((image, screen.width() * scale2 / 2, screen.height() * scale2 / 2))
     }
 
-    /// both screens for a video, at most twice the console's size when the
-    /// GPU drew them, without waiting for it: what it gives was taken a few
-    /// calls before, with the time that call gave. film_end is due after it.
     pub fn film(&mut self, at: u64) -> Option<(u64, [Screen; 2])> {
         let screens = [zakuro_common::Screen::Top, zakuro_common::Screen::Bottom].map(|screen| {
             let image = self.screen_ref(screen, false).and_then(|now| self.gpu.screen_image(now));
@@ -1495,8 +1180,6 @@ impl System {
         self.gpu.film(at, screens)
     }
 
-    /// the picture the host's GPU drew scaled for a screen, when it is still
-    /// what the screen shows.
     fn scaled_screen(&mut self, screen: zakuro_common::Screen, right: bool) -> Option<Screen> {
         let (width, height) = (screen.width(), screen.height());
         let index = match screen {
@@ -1508,8 +1191,6 @@ impl System {
             self.showing[index] = None;
             return None;
         };
-        // what the screen had a presentation ago goes up now, always that
-        // one, so each picture stays up as long as the title kept it
         let show = if self.speculating() { now } else { self.showing[index].replace(now).unwrap_or(now) };
         let (image, scale2) = self.gpu.scaled_picture(show).or_else(|| self.gpu.scaled_picture(now))?;
         if index == 0 && is_new(&mut self.pacing.put_up, (now, false)) {
@@ -1518,8 +1199,6 @@ impl System {
         Some((image, width * scale2 / 2, height * scale2 / 2))
     }
 
-    /// the picture the host's GPU drew for a screen, when it is still what
-    /// the screen shows, the top one's for the right eye when right.
     fn screen_ref(&mut self, screen: zakuro_common::Screen, right: bool) -> Option<zakuro_gpu::ScreenRef> {
         let (width, height) = (screen.width(), screen.height());
         let index = match screen {
@@ -1530,15 +1209,10 @@ impl System {
         let address = if right { config.address_right() } else { config.address_left() };
         let format = config.color_format();
         let bpp = format.bytes_per_pixel() as u32;
-        // plain buffers a row per screen column, as display transfers leave
-        // them, rows can be longer than the screen
         let stride = if config.stride == 0 { height * bpp } else { config.stride };
         if self.lcd_force_black || address == 0 || !stride.is_multiple_of(bpp) || stride < height * bpp {
             return None;
         }
-        // no sync first, that would wait for the GPU to finish the picture.
-        // compared where it lies, a copy of both screens every frame costs
-        // more than the comparing
         let base = services::gsp::physical_to_virtual(self, address);
         let len = width * stride;
         let mut guest = GuestMemory { linear_base: self.kernel.linear_base, memory: &mut self.memory, writes: 0 };
@@ -1550,12 +1224,10 @@ impl System {
         self.gpu.scaled_screen(base, (height, width), stride / bpp, format, &bytes)
     }
 
-    /// reads one screen into a straight RGBA8 buffer for presentation.
     pub fn read_screen(&mut self, screen: zakuro_common::Screen) -> Vec<u8> {
         self.read_screen_at(screen, false)
     }
 
-    /// the same, the top screen's picture for the right eye when right.
     fn read_screen_at(&mut self, screen: zakuro_common::Screen, right: bool) -> Vec<u8> {
         let (width, height) = (screen.width(), screen.height());
         let mut out = vec![0u8; (width * height * 4) as usize];
@@ -1564,8 +1236,6 @@ impl System {
         out
     }
 
-    /// the bytes of memory a screen shows, how far apart its columns are and
-    /// their format. no bytes while the screen is dark.
     fn screen_source(&mut self, screen: zakuro_common::Screen, right: bool) -> (Vec<u8>, usize, ColorFormat) {
         let index = match screen {
             zakuro_common::Screen::Top => 0,
@@ -1591,9 +1261,6 @@ impl System {
         (source, stride as usize, format)
     }
 
-    /// a one-line summary for the window title and the log.
-    /// instructions interpreted, and all that ran, since the console started.
-    /// the fallbacks ran inside recompiled code, which counted them.
     pub fn instruction_counts(&self) -> (u64, u64) {
         let fallbacks = self.recompiled.as_ref().map_or(0, |library| library.fallbacks());
         (self.interpreted_instructions + fallbacks, self.interpreted_instructions + self.recompiled_instructions)
@@ -1620,12 +1287,7 @@ impl System {
     }
 }
 
-/// the physical address of an address translate made, in the linear heap or
-/// VRAM.
 fn physical(linear_base: u32, addr: u32) -> Option<u32> {
-    // the linear heap and VRAM are physical memory in order, so what
-    // translate made of a physical address leads back to it. VRAM first,
-    // from the old linear heap's base a New 3DS's heap size reaches it
     if (VRAM_VADDR..VRAM_VADDR + VRAM_SIZE).contains(&addr) {
         Some(VRAM_PADDR + (addr - VRAM_VADDR))
     } else if addr >= linear_base && addr - linear_base < FCRAM_SIZE_NEW3DS {
@@ -1635,11 +1297,9 @@ fn physical(linear_base: u32, addr: u32) -> Option<u32> {
     }
 }
 
-/// adapter letting the GPU reach guest memory by physical address.
 struct GuestMemory<'a> {
     memory: &'a mut Memory,
     linear_base: u32,
-    /// the writes through it so far, see GpuMemory::writes.
     writes: u64,
 }
 
@@ -1648,7 +1308,6 @@ impl GuestMemory<'_> {
         physical(self.linear_base, addr)
     }
 
-    /// the bytes at addr in the host's memory, where they sit together.
     fn host(&mut self, addr: u32, len: usize) -> Option<&mut [u8]> {
         let physical = self.physical(addr)?;
         self.memory.phys.host_slice_mut(physical, u32::try_from(len).ok()?)
@@ -1670,8 +1329,6 @@ impl GpuMemory for GuestMemory<'_> {
     }
 
     fn read_u32(&mut self, addr: u32) -> u32 {
-        // not as the CPU reads, which could have the GPU write back from
-        // inside itself
         self.memory.peek32(addr)
     }
 
@@ -1701,7 +1358,6 @@ impl GpuMemory for GuestMemory<'_> {
 
     fn watch(&mut self, addr: u32, len: u32) -> Option<u64> {
         let physical = self.physical(addr)?;
-        // in one piece, as host hands it out
         self.memory.phys.host_slice_mut(physical, len)?;
         Some(self.memory.watch_physical(physical, len))
     }
@@ -1721,13 +1377,6 @@ impl GpuMemory for GuestMemory<'_> {
     }
 }
 
-/// writes back what the GPU drew over a range, for a read of the CPU
-/// waiting on it.
-///
-/// # Safety
-///
-/// gpu has to be the system's GPU, which nothing else holds while the CPU
-/// runs.
 unsafe fn sync_for_cpu(gpu: *mut (), linear_base: u32, memory: &mut Memory, addr: u32, len: u32) {
     log::debug!(
         target: "zakuro_core::memory",
@@ -1738,12 +1387,6 @@ unsafe fn sync_for_cpu(gpu: *mut (), linear_base: u32, memory: &mut Memory, addr
     gpu.sync_depth(&mut GuestMemory { memory, linear_base, writes: 0 }, addr, len);
 }
 
-/// writes back what the GPU drew over a range, for a write of the CPU
-/// landing over it.
-///
-/// # Safety
-///
-/// as sync_for_cpu.
 unsafe fn sync_for_cpu_write(gpu: *mut (), linear_base: u32, memory: &mut Memory, addr: u32, len: u32) {
     log::debug!(
         target: "zakuro_core::memory",
@@ -1755,7 +1398,6 @@ unsafe fn sync_for_cpu_write(gpu: *mut (), linear_base: u32, memory: &mut Memory
 }
 
 impl Drop for System {
-    /// what the interpreter ran lasts past the run.
     fn drop(&mut self) {
         if let Some(hints) = &mut self.hints {
             hints.save();
@@ -1763,9 +1405,6 @@ impl Drop for System {
     }
 }
 
-/// turns a framebuffer upright into RGBA: it is column-major in memory,
-/// stride bytes from one column to the next, and the panel scans bottom to top.
-/// pixels past the end of source are left as they are.
 fn upright(out: &mut [u8], source: &[u8], stride: usize, format: ColorFormat, width: u32, height: u32) {
     fn turn<const BPP: usize>(out: &mut [u8], source: &[u8], stride: usize, (width, height): (usize, usize), decode: impl Fn(&[u8]) -> [u8; 4]) {
         let out = &mut out.as_chunks_mut::<4>().0[..width * height];
@@ -1778,7 +1417,6 @@ fn upright(out: &mut [u8], source: &[u8], stride: usize, format: ColorFormat, wi
         }
     }
     let size = (width as usize, height as usize);
-    // each format its own loop, so the match leaves the pixels
     match format {
         ColorFormat::Rgba8 => turn::<4>(out, source, stride, size, |p| ColorFormat::Rgba8.decode(p)),
         ColorFormat::Rgb8 => turn::<3>(out, source, stride, size, |p| ColorFormat::Rgb8.decode(p)),
@@ -1788,8 +1426,6 @@ fn upright(out: &mut [u8], source: &[u8], stride: usize, format: ColorFormat, wi
     }
 }
 
-/// an RGBA picture of a given width grown by a whole factor, each pixel
-/// repeated.
 fn grow(pixels: &[u8], width: u32, scale: u32) -> Vec<u8> {
     let (width, scale) = (width as usize, scale as usize);
     let mut out = vec![0u8; pixels.len() * scale * scale];
@@ -1813,7 +1449,6 @@ mod tests {
     use kernel::thread::ThreadStatus;
     use zakuro_cpu::Bus;
 
-    /// against a pixel at a time, then timed.
     #[test]
     #[ignore]
     fn grow_speed() {
@@ -1849,7 +1484,6 @@ mod tests {
         }
     }
 
-    /// a system whose bottom screen shows an RGB8 picture in VRAM.
     fn bottom_screen_in_vram() -> System {
         let mut system = System::new(Config::default());
         system.memory.map(zakuro_common::memory_map::VRAM_VADDR, 0x1800_0000, 0x60000, Permission::READ | Permission::WRITE, MemoryState::Static);
@@ -1870,7 +1504,6 @@ mod tests {
         system.memory.write_bytes(zakuro_common::memory_map::VRAM_VADDR + 5000, &[1, 2, 3]);
         let written = system.read_screen_scaled(Bottom);
         assert!(*written.0 != *first.0 && *written.0 == system.read_screen(Bottom));
-        // the same bytes read as another format are another picture
         system.gpu.framebuffers[1].format = 2;
         let other = system.read_screen_scaled(Bottom);
         assert!(*other.0 != *written.0 && *other.0 == system.read_screen(Bottom));
@@ -1878,7 +1511,6 @@ mod tests {
         assert!(system.read_screen_scaled(Bottom).0.iter().all(|&b| b == 0));
     }
 
-    /// cargo test --release -p zakuro-core --lib screen_copy_speed -- --ignored --nocapture
     #[test]
     #[ignore]
     fn screen_copy_speed() {
@@ -1891,14 +1523,12 @@ mod tests {
         }
         let mut system = bottom_screen_in_vram();
         let last = system.read_screen(Bottom);
-        // what every frame of a still screen did: turn it upright, then compare
         let before = each(|| {
             black_box(system.read_screen(Bottom) == *black_box(&last));
         });
         let after = each(|| {
             black_box(system.read_screen_scaled(Bottom));
         });
-        // a changing screen costs what it did, plus comparing and keeping
         let mut n = 0u8;
         let changing = each(|| {
             n = n.wrapping_add(1);
@@ -1908,8 +1538,6 @@ mod tests {
         eprintln!("still screen: {before:.3} ms before, {after:.3} ms after; changing screen {changing:.3} ms after");
     }
 
-    /// the screen turned upright against a pixel at a time, then timed:
-    /// cargo test --release -p zakuro-core --lib upright_speed -- --ignored --nocapture
     #[test]
     #[ignore]
     fn upright_speed() {
@@ -1917,7 +1545,6 @@ mod tests {
         for raw in 0..5 {
             let format = ColorFormat::from_raw(raw);
             let bpp = format.bytes_per_pixel();
-            // lines longer than the screen, shorter than it, and data cut short
             for (stride, len) in [(height * bpp, height * bpp * width), (256 * bpp, 256 * bpp * width - 7), (200 * bpp, 200 * bpp * width)] {
                 let source: Vec<u8> = (0..len as u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
                 let plain = |format: ColorFormat| {
@@ -1981,9 +1608,7 @@ mod tests {
             shown.iter().filter(|now| is_new(&mut last, **now)).count()
         };
         assert_eq!(count(&[(1, false), (1, false)]), 1);
-        // the picture in between, then the title's own, of one id
         assert_eq!(count(&[(1, true), (1, false)]), 2);
-        // a between asked for but none drawn shows the own picture both times
         assert_eq!(count(&[(1, false), (1, false), (2, false)]), 2);
     }
 
@@ -1995,9 +1620,6 @@ mod tests {
         }
     }
 
-    /// a holder that took a mutex twice, through svcCreateMutex locked and
-    /// svcWaitSynchronization1, and a waiter blocked on it, with the holder
-    /// back on the core.
     fn holder_and_waiter(system: &mut System) -> (ThreadId, ThreadId, u32) {
         let holder = system.kernel.create_thread("holder", 0x0010_0000, 0x1000_0000, 0, 0x30, 0);
         let waiter = system.kernel.create_thread("waiter", 0x0010_0000, 0x0FF0_0000, 0, 0x30, 0);
@@ -2027,8 +1649,6 @@ mod tests {
         (holder, waiter, handle)
     }
 
-    /// the holder ended with the mutex all given back, and the waiter gets it
-    /// once at the next schedule.
     fn waiter_gets_it(system: &mut System, (holder, waiter, handle): (ThreadId, ThreadId, u32)) {
         assert_eq!(system.kernel.thread(holder).status, ThreadStatus::Dead);
         assert_eq!(mutex_state(system, handle), (None, 0));
@@ -2066,14 +1686,10 @@ mod tests {
         waiter_gets_it(&mut system, threads);
     }
 
-    /// one thread at the entry create_thread gives, its code a branch to
-    /// itself, current and running.
     fn one_spinning_thread(system: &mut System) -> ThreadId {
         one_thread_running(system, &[0xEAFF_FFFE])
     }
 
-    /// one thread running code at 0x00100000, current, with its stack and
-    /// r0 in the same page, the stack at 0x00100F00 and r0 at 0x00100800.
     pub(crate) fn one_thread_running(system: &mut System, code: &[u32]) -> ThreadId {
         use memory::{MemoryState, Permission};
         let block = system.memory.phys.allocate(memory::MemoryRegion::Application, 0x1000).unwrap();
@@ -2089,295 +1705,245 @@ mod tests {
         id
     }
 
-    /// a loop of svcs, the tick, taking a mutex, the tick again while it
-    /// holds it, letting it go and a sleep, the way titles poll a clock, at
-    /// 0x00100000. r9 counts the rounds.
     const POLLING: [u32; 15] = [
-        0xEF00_0028, // svc 0x28, the tick in r0 and r1
-        0xE289_9001, // add r9, r9, #1
-        0xE3E0_0000, // mvn r0, #0
-        0xE3E0_4000, // mvn r4, #0, no timeout
-        0xE1A0_1008, // mov r1, r8, where the mutex's handle is
-        0xE3A0_2001, // mov r2, #1
-        0xE3A0_3000, // mov r3, #0
-        0xEF00_0025, // svc 0x25, waiting for the mutex
-        0xEF00_0028, // svc 0x28
-        0xE1A0_0005, // mov r0, r5
-        0xEF00_0014, // svc 0x14, releasing the mutex in r5
-        0xE1A0_0006, // mov r0, r6
-        0xE3A0_1000, // mov r1, #0
-        0xEF00_000A, // svc 0x0A, sleeping for r6 nanoseconds
-        0xEAFF_FFF0, // b 0x00100000
+        0xEF00_0028,
+        0xE289_9001,
+        0xE3E0_0000,
+        0xE3E0_4000,
+        0xE1A0_1008,
+        0xE3A0_2001,
+        0xE3A0_3000,
+        0xEF00_0025,
+        0xEF00_0028,
+        0xE1A0_0005,
+        0xEF00_0014,
+        0xE1A0_0006,
+        0xE3A0_1000,
+        0xEF00_000A,
+        0xEAFF_FFF0,
     ];
 
-    /// a loop that only reads the tick, adding up what it reads, so that
-    /// every read shows in the end, at 0x00100040. r9 counts the rounds.
     const TICKING: [u32; 4] = [
-        0xEF00_0028, // svc 0x28
-        0xE289_9001, // add r9, r9, #1
-        0xE087_7000, // add r7, r7, r0
-        0xEAFF_FFFB, // b 0x00100040
+        0xEF00_0028,
+        0xE289_9001,
+        0xE087_7000,
+        0xEAFF_FFFB,
     ];
 
-    /// a loop that takes the mutex twice, reads the tick, adding it up as
-    /// TICKING does, and lets the mutex go twice, never sleeping, at
-    /// 0x00100060. r9 counts the rounds.
     const LOCKING: [u32; 17] = [
-        0xE289_9001, // add r9, r9, #1
-        0xE3E0_0000, // mvn r0, #0
-        0xE3E0_4000, // mvn r4, #0
-        0xE1A0_1008, // mov r1, r8
-        0xE3A0_2001, // mov r2, #1
-        0xE3A0_3000, // mov r3, #0
-        0xEF00_0025, // svc 0x25
-        0xE3E0_0000, // mvn r0, #0
-        0xE1A0_1008, // mov r1, r8
-        0xEF00_0025, // svc 0x25, taking it again
-        0xEF00_0028, // svc 0x28
-        0xE087_7000, // add r7, r7, r0
-        0xE1A0_0005, // mov r0, r5
-        0xEF00_0014, // svc 0x14, still held
-        0xE1A0_0005, // mov r0, r5
-        0xEF00_0014, // svc 0x14, free
-        0xEAFF_FFEE, // b 0x00100060
+        0xE289_9001,
+        0xE3E0_0000,
+        0xE3E0_4000,
+        0xE1A0_1008,
+        0xE3A0_2001,
+        0xE3A0_3000,
+        0xEF00_0025,
+        0xE3E0_0000,
+        0xE1A0_1008,
+        0xEF00_0025,
+        0xEF00_0028,
+        0xE087_7000,
+        0xE1A0_0005,
+        0xEF00_0014,
+        0xE1A0_0005,
+        0xEF00_0014,
+        0xEAFF_FFEE,
     ];
 
-    /// a loop that takes the mutex twice, lets it go once, sleeps for r6
-    /// nanoseconds still holding it and lets it go again, at 0x00100100. r9
-    /// counts the rounds.
     const HOLDING: [u32; 18] = [
-        0xE289_9001, // add r9, r9, #1
-        0xE3E0_0000, // mvn r0, #0
-        0xE3E0_4000, // mvn r4, #0
-        0xE1A0_1008, // mov r1, r8
-        0xE3A0_2001, // mov r2, #1
-        0xE3A0_3000, // mov r3, #0
-        0xEF00_0025, // svc 0x25
-        0xE3E0_0000, // mvn r0, #0
-        0xE1A0_1008, // mov r1, r8
-        0xEF00_0025, // svc 0x25, taking it again
-        0xE1A0_0005, // mov r0, r5
-        0xEF00_0014, // svc 0x14, still held
-        0xE1A0_0006, // mov r0, r6
-        0xE3A0_1000, // mov r1, #0
-        0xEF00_000A, // svc 0x0A, sleeping with it
-        0xE1A0_0005, // mov r0, r5
-        0xEF00_0014, // svc 0x14, free
-        0xEAFF_FFED, // b 0x00100100
+        0xE289_9001,
+        0xE3E0_0000,
+        0xE3E0_4000,
+        0xE1A0_1008,
+        0xE3A0_2001,
+        0xE3A0_3000,
+        0xEF00_0025,
+        0xE3E0_0000,
+        0xE1A0_1008,
+        0xEF00_0025,
+        0xE1A0_0005,
+        0xEF00_0014,
+        0xE1A0_0006,
+        0xE3A0_1000,
+        0xEF00_000A,
+        0xE1A0_0005,
+        0xEF00_0014,
+        0xEAFF_FFED,
     ];
 
-    /// a loop that sets a one-shot timer r6 nanoseconds ahead and reads the
-    /// tick twice, adding it up, at 0x00100180. r9 counts the rounds.
     const TIMING: [u32; 12] = [
-        0xE1A0_000A, // mov r0, r10, the timer's handle
-        0xE3A0_1000, // mov r1, #0, no interval
-        0xE1A0_2006, // mov r2, r6, the delay
-        0xE3A0_3000, // mov r3, #0
-        0xE3A0_4000, // mov r4, #0
-        0xEF00_001B, // svc 0x1B, setting the timer
-        0xEF00_0028, // svc 0x28
-        0xE087_7000, // add r7, r7, r0
-        0xEF00_0028, // svc 0x28
-        0xE087_7000, // add r7, r7, r0
-        0xE289_9001, // add r9, r9, #1
-        0xEAFF_FFF3, // b 0x00100180
+        0xE1A0_000A,
+        0xE3A0_1000,
+        0xE1A0_2006,
+        0xE3A0_3000,
+        0xE3A0_4000,
+        0xEF00_001B,
+        0xEF00_0028,
+        0xE087_7000,
+        0xEF00_0028,
+        0xE087_7000,
+        0xE289_9001,
+        0xEAFF_FFF3,
     ];
 
-    /// a loop that waits on that timer, at 0x00100200. r9 counts the rounds.
     const WAITING: [u32; 6] = [
-        0xE1A0_000A, // mov r0, r10
-        0xE3E0_2000, // mvn r2, #0, no timeout
-        0xE3E0_3000, // mvn r3, #0
-        0xEF00_0024, // svc 0x24
-        0xE289_9001, // add r9, r9, #1
-        0xEAFF_FFF9, // b 0x00100200
+        0xE1A0_000A,
+        0xE3E0_2000,
+        0xE3E0_3000,
+        0xEF00_0024,
+        0xE289_9001,
+        0xEAFF_FFF9,
     ];
 
-    /// a loop that takes the mutex twice and lets it go twice, each time at
-    /// the same svc, reading the tick in between, the way a title's lock
-    /// and unlock functions take a mutex again inside, at 0x00100280. r12
-    /// counts how many times it holds it, r9 the rounds.
     const NESTING: [u32; 17] = [
-        0xE289_9001, // add r9, r9, #1
-        0xE3E0_0000, // mvn r0, #0
-        0xE3E0_4000, // mvn r4, #0
-        0xE1A0_1008, // mov r1, r8
-        0xE3A0_2001, // mov r2, #1
-        0xE3A0_3000, // mov r3, #0
-        0xEF00_0025, // svc 0x25
-        0xE28C_C001, // add r12, r12, #1
-        0xE35C_0002, // cmp r12, #2
-        0xBAFF_FFF6, // blt 0x00100284, taking it again
-        0xEF00_0028, // svc 0x28
-        0xE087_7000, // add r7, r7, r0
-        0xE1A0_0005, // mov r0, r5
-        0xEF00_0014, // svc 0x14
-        0xE25C_C001, // subs r12, r12, #1
-        0x1AFF_FFFB, // bne 0x001002B0, letting it go again
-        0xEAFF_FFEE, // b 0x00100280
+        0xE289_9001,
+        0xE3E0_0000,
+        0xE3E0_4000,
+        0xE1A0_1008,
+        0xE3A0_2001,
+        0xE3A0_3000,
+        0xEF00_0025,
+        0xE28C_C001,
+        0xE35C_0002,
+        0xBAFF_FFF6,
+        0xEF00_0028,
+        0xE087_7000,
+        0xE1A0_0005,
+        0xEF00_0014,
+        0xE25C_C001,
+        0x1AFF_FFFB,
+        0xEAFF_FFEE,
     ];
 
-    /// a loop that waits for a time the way a title's scheduler waits for
-    /// its next task, at 0x00100300: it reads the clock until it reaches
-    /// the target where r11 points, taking and letting go of the mutex and
-    /// leaving the tick it read in the fourth word each turn, which the next
-    /// turn writes over, then sets the next target r6 after the tick it got
-    /// there at and counts the times in r9. its turns go the same way until
-    /// the target, which the run skips to.
     const SCHEDULING: [u32; 23] = [
-        0xEF00_0028, // svc 0x28
-        0xE1A0_7000, // mov r7, r0
-        0xE59B_2000, // ldr r2, [r11], the target
-        0xE59B_3004, // ldr r3, [r11, #4]
-        0xE050_2002, // subs r2, r0, r2
-        0xE0D1_3003, // sbcs r3, r1, r3
-        0x2A00_0009, // bhs 0x00100344, there
-        0xE3E0_0000, // mvn r0, #0
-        0xE3E0_4000, // mvn r4, #0
-        0xE1A0_1008, // mov r1, r8
-        0xE3A0_2001, // mov r2, #1
-        0xE3A0_3000, // mov r3, #0
-        0xEF00_0025, // svc 0x25
-        0xE1A0_0005, // mov r0, r5
-        0xEF00_0014, // svc 0x14
-        0xE58B_700C, // str r7, [r11, #12]
-        0xEAFF_FFEE, // b 0x00100300
-        0xE090_2006, // adds r2, r0, r6
-        0xE2A1_3000, // adc r3, r1, #0
-        0xE58B_2000, // str r2, [r11]
-        0xE58B_3004, // str r3, [r11, #4]
-        0xE289_9001, // add r9, r9, #1
-        0xEAFF_FFE8, // b 0x00100300
+        0xEF00_0028,
+        0xE1A0_7000,
+        0xE59B_2000,
+        0xE59B_3004,
+        0xE050_2002,
+        0xE0D1_3003,
+        0x2A00_0009,
+        0xE3E0_0000,
+        0xE3E0_4000,
+        0xE1A0_1008,
+        0xE3A0_2001,
+        0xE3A0_3000,
+        0xEF00_0025,
+        0xE1A0_0005,
+        0xEF00_0014,
+        0xE58B_700C,
+        0xEAFF_FFEE,
+        0xE090_2006,
+        0xE2A1_3000,
+        0xE58B_2000,
+        0xE58B_3004,
+        0xE289_9001,
+        0xEAFF_FFE8,
     ];
 
-    /// a thread that sleeps r6 nanoseconds and then has the first thread's
-    /// SCHEDULING reach its target sooner, 0x5000 cycles after the tick it
-    /// woke at, at 0x00100380, the way a title has its scheduler run a task
-    /// another thread readied.
     const POSTING: [u32; 10] = [
-        0xE1A0_0006, // mov r0, r6
-        0xE3A0_1000, // mov r1, #0
-        0xEF00_000A, // svc 0x0A
-        0xEF00_0028, // svc 0x28
-        0xE59F_300C, // ldr r3, [pc, #12], TARGETS_AT
-        0xE280_2A05, // add r2, r0, #0x5000
-        0xE583_2000, // str r2, [r3]
-        0xE583_1004, // str r1, [r3, #4]
-        0xEAFF_FFF6, // b 0x00100380
+        0xE1A0_0006,
+        0xE3A0_1000,
+        0xEF00_000A,
+        0xEF00_0028,
+        0xE59F_300C,
+        0xE280_2A05,
+        0xE583_2000,
+        0xE583_1004,
+        0xEAFF_FFF6,
         TARGETS_AT,
     ];
 
-    /// SCHEDULING with its waiting in a block of its own, at 0x00100400:
-    /// each turn that waits on leaves the block that would move the target
-    /// in the middle, which the code charges whole as it starts it, so the
-    /// code's turns take longer than the instructions they run.
     const LEAVING: [u32; 21] = [
-        0xEF00_0028, // svc 0x28
-        0xE59B_2000, // ldr r2, [r11]
-        0xE59B_3004, // ldr r3, [r11, #4]
-        0xE050_2002, // subs r2, r0, r2
-        0xE0D1_3003, // sbcs r3, r1, r3
-        0x3A00_0005, // bcc 0x00100430, waiting on
-        0xE090_2006, // adds r2, r0, r6
-        0xE2A1_3000, // adc r3, r1, #0
-        0xE58B_2000, // str r2, [r11]
-        0xE58B_3004, // str r3, [r11, #4]
-        0xE289_9001, // add r9, r9, #1
-        0xEAFF_FFF3, // b 0x00100400
-        0xE3E0_0000, // mvn r0, #0
-        0xE3E0_4000, // mvn r4, #0
-        0xE1A0_1008, // mov r1, r8
-        0xE3A0_2001, // mov r2, #1
-        0xE3A0_3000, // mov r3, #0
-        0xEF00_0025, // svc 0x25
-        0xE1A0_0005, // mov r0, r5
-        0xEF00_0014, // svc 0x14
-        0xEAFF_FFEA, // b 0x00100400
+        0xEF00_0028,
+        0xE59B_2000,
+        0xE59B_3004,
+        0xE050_2002,
+        0xE0D1_3003,
+        0x3A00_0005,
+        0xE090_2006,
+        0xE2A1_3000,
+        0xE58B_2000,
+        0xE58B_3004,
+        0xE289_9001,
+        0xEAFF_FFF3,
+        0xE3E0_0000,
+        0xE3E0_4000,
+        0xE1A0_1008,
+        0xE3A0_2001,
+        0xE3A0_3000,
+        0xEF00_0025,
+        0xE1A0_0005,
+        0xEF00_0014,
+        0xEAFF_FFEA,
     ];
 
-    /// SCHEDULING reading the clock twice a turn through a function of its
-    /// own, at 0x00100480, as titles read it through one: the two reads
-    /// make the same svc, with the same sp and lr, the place each comes
-    /// back to on the stack.
     const TWICE: [u32; 24] = [
-        0xEB00_001E, // bl 0x00100500, the clock
-        0xE1A0_7000, // mov r7, r0
-        0xEB00_001C, // bl 0x00100500, again
-        0xE59B_2000, // ldr r2, [r11]
-        0xE59B_3004, // ldr r3, [r11, #4]
-        0xE050_2002, // subs r2, r0, r2
-        0xE0D1_3003, // sbcs r3, r1, r3
-        0x2A00_0009, // bhs 0x001004C8, there
-        0xE3E0_0000, // mvn r0, #0
-        0xE3E0_4000, // mvn r4, #0
-        0xE1A0_1008, // mov r1, r8
-        0xE3A0_2001, // mov r2, #1
-        0xE3A0_3000, // mov r3, #0
-        0xEF00_0025, // svc 0x25
-        0xE1A0_0005, // mov r0, r5
-        0xEF00_0014, // svc 0x14
-        0xE58B_700C, // str r7, [r11, #12]
-        0xEAFF_FFED, // b 0x00100480
-        0xE090_2006, // adds r2, r0, r6
-        0xE2A1_3000, // adc r3, r1, #0
-        0xE58B_2000, // str r2, [r11]
-        0xE58B_3004, // str r3, [r11, #4]
-        0xE289_9001, // add r9, r9, #1
-        0xEAFF_FFE7, // b 0x00100480
+        0xEB00_001E,
+        0xE1A0_7000,
+        0xEB00_001C,
+        0xE59B_2000,
+        0xE59B_3004,
+        0xE050_2002,
+        0xE0D1_3003,
+        0x2A00_0009,
+        0xE3E0_0000,
+        0xE3E0_4000,
+        0xE1A0_1008,
+        0xE3A0_2001,
+        0xE3A0_3000,
+        0xEF00_0025,
+        0xE1A0_0005,
+        0xEF00_0014,
+        0xE58B_700C,
+        0xEAFF_FFED,
+        0xE090_2006,
+        0xE2A1_3000,
+        0xE58B_2000,
+        0xE58B_3004,
+        0xE289_9001,
+        0xEAFF_FFE7,
     ];
 
-    /// the function TWICE reads the clock through, at 0x00100500, which
-    /// calls the one making the svc.
     const TICKER: [u32; 6] = [
-        0xE52D_E004, // str lr, [sp, #-4]!
-        0xEB00_0001, // bl 0x00100510
-        0xE49D_F004, // ldr pc, [sp], #4
-        0xE1A0_0000, // nop
-        0xEF00_0028, // svc 0x28
-        0xE12F_FF1E, // bx lr
+        0xE52D_E004,
+        0xEB00_0001,
+        0xE49D_F004,
+        0xE1A0_0000,
+        0xEF00_0028,
+        0xE12F_FF1E,
     ];
 
-    /// SCHEDULING without the mutex, at 0x00100540, its next target set from
-    /// the tick the turn before left in the fourth word: the turn it goes
-    /// another way at reads what the turns before it wrote, which skipping
-    /// them has to leave.
     const SETTLING: [u32; 15] = [
-        0xEF00_0028, // svc 0x28
-        0xE59B_2000, // ldr r2, [r11], the target
-        0xE59B_3004, // ldr r3, [r11, #4]
-        0xE050_2002, // subs r2, r0, r2
-        0xE0D1_3003, // sbcs r3, r1, r3
-        0x2A00_0001, // bhs 0x00100560, there
-        0xE58B_000C, // str r0, [r11, #12]
-        0xEAFF_FFF7, // b 0x00100540
-        0xE59B_200C, // ldr r2, [r11, #12], the tick the turn before read
-        0xE092_2006, // adds r2, r2, r6
-        0xE2A1_3000, // adc r3, r1, #0
-        0xE58B_2000, // str r2, [r11]
-        0xE58B_3004, // str r3, [r11, #4]
-        0xE289_9001, // add r9, r9, #1
-        0xEAFF_FFF0, // b 0x00100540
+        0xEF00_0028,
+        0xE59B_2000,
+        0xE59B_3004,
+        0xE050_2002,
+        0xE0D1_3003,
+        0x2A00_0001,
+        0xE58B_000C,
+        0xEAFF_FFF7,
+        0xE59B_200C,
+        0xE092_2006,
+        0xE2A1_3000,
+        0xE58B_2000,
+        0xE58B_3004,
+        0xE289_9001,
+        0xEAFF_FFF0,
     ];
 
-    /// a loop that reads the clock and counts its turns in the third word
-    /// where r11 points, at 0x001003C0, leaving nothing of it in registers:
-    /// every turn changes memory, and none is skipped.
     const TALLYING: [u32; 6] = [
-        0xEF00_0028, // svc 0x28
-        0xE59B_2008, // ldr r2, [r11, #8]
-        0xE282_2001, // add r2, r2, #1
-        0xE58B_2008, // str r2, [r11, #8]
-        0xE3A0_2000, // mov r2, #0
-        0xEAFF_FFF9, // b 0x001003C0
+        0xEF00_0028,
+        0xE59B_2008,
+        0xE282_2001,
+        0xE58B_2008,
+        0xE3A0_2000,
+        0xEAFF_FFF9,
     ];
 
-    /// where the threads find the mutex's handle.
     const MUTEX_HANDLE_AT: u32 = 0x0010_0800;
-    /// where SCHEDULING's targets are, a pair of words for each thread.
     const TARGETS_AT: u32 = 0x0010_0880;
 
-    /// the blocks of the loops above the way 3dsrecomp cuts code, each
-    /// with its length, the svc it ends with and where it goes on.
     fn block(at: u32) -> Option<(i32, Option<u32>, u32)> {
         Some(match at {
             0x0010_0000 => (1, Some(0x28), 0x0010_0004),
@@ -2408,7 +1974,6 @@ mod tests {
             0x0010_0210 => (2, None, 0x0010_0200),
             0x0010_0280 => (1, None, 0x0010_0284),
             0x0010_0284 => (6, Some(0x25), 0x0010_029C),
-            // where the two branches go is the code's to say
             0x0010_029C => (3, None, 0x0010_02A8),
             0x0010_02A8 => (1, Some(0x28), 0x0010_02AC),
             0x0010_02AC => (1, None, 0x0010_02B0),
@@ -2416,7 +1981,6 @@ mod tests {
             0x0010_02B8 => (2, None, 0x0010_02C0),
             0x0010_02C0 => (1, None, 0x0010_0280),
             0x0010_0300 => (1, Some(0x28), 0x0010_0304),
-            // where the branch goes is the code's to say
             0x0010_0304 => (6, None, 0x0010_031C),
             0x0010_031C => (6, Some(0x25), 0x0010_0334),
             0x0010_0334 => (2, Some(0x14), 0x0010_033C),
@@ -2428,12 +1992,10 @@ mod tests {
             0x0010_03C0 => (1, Some(0x28), 0x0010_03C4),
             0x0010_03C4 => (5, None, 0x0010_03C0),
             0x0010_0400 => (1, Some(0x28), 0x0010_0404),
-            // charged whole, where it goes the code's to say
             0x0010_0404 => (11, None, 0x0010_0400),
             0x0010_0430 => (6, Some(0x25), 0x0010_0448),
             0x0010_0448 => (2, Some(0x14), 0x0010_0450),
             0x0010_0450 => (1, None, 0x0010_0400),
-            // calls, and returns, which go where lr and the stack say
             0x0010_0480 => (1, None, 0x0010_0500),
             0x0010_0484 => (2, None, 0x0010_0500),
             0x0010_048C => (5, None, 0x0010_04A0),
@@ -2446,7 +2008,6 @@ mod tests {
             0x0010_0510 => (1, Some(0x28), 0x0010_0514),
             0x0010_0514 => (1, None, 0),
             0x0010_0540 => (1, Some(0x28), 0x0010_0544),
-            // where the branch goes is the code's to say
             0x0010_0544 => (5, None, 0x0010_0558),
             0x0010_0558 => (2, None, 0x0010_0540),
             0x0010_0560 => (7, None, 0x0010_0540),
@@ -2454,14 +2015,10 @@ mod tests {
         })
     }
 
-    /// the ticks the code below read itself.
     static TICKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    /// the waits and releases the code below answered itself.
     static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    /// the word at address, where the page tables reach it directly, as
-    /// recomp_held_at reads it.
     unsafe fn word_at(ctx: *mut recomp_abi::Context, address: u32) -> Option<u32> {
         unsafe {
             let page = *(*ctx).read_pages.add(address as usize >> 12);
@@ -2470,8 +2027,6 @@ mod tests {
         }
     }
 
-    /// writes the word at address as code does, through the page the
-    /// context has for it or the host's callback.
     unsafe fn set_word(ctx: *mut recomp_abi::Context, address: u32, value: u32) {
         unsafe {
             let page = *(*ctx).write_pages.add(address as usize >> 12);
@@ -2486,8 +2041,6 @@ mod tests {
         }
     }
 
-    /// the flags of a - b, as cmp and subs set them, and whether a < b
-    /// signed, which lt takes.
     unsafe fn subtract_flags(ctx: *mut recomp_abi::Context, a: u32, b: u32) -> bool {
         unsafe {
             let (result, borrow) = a.overflowing_sub(b);
@@ -2500,7 +2053,6 @@ mod tests {
         }
     }
 
-    /// what ANSWERED leaves of an svc the code answered itself at at.
     unsafe fn answered(ctx: *mut recomp_abi::Context, at: u32) {
         unsafe {
             (*ctx).tick_last = (*ctx).tick_end - (*ctx).budget as i64 as u64;
@@ -2509,11 +2061,6 @@ mod tests {
         }
     }
 
-    /// the loops above as 3dsrecomp writes code, each block charged to
-    /// the budget as it starts. their svcs run in place, reading the clock
-    /// themselves where the host lets them, or leave for the step, as in
-    /// code made for version 4 of the interface. they never return, only
-    /// stop.
     unsafe extern "C" fn polling<const IN_PLACE: bool>(ctx: *mut recomp_abi::Context) -> u32 {
         unsafe {
             let mut at = (*ctx).r[15];
@@ -2574,7 +2121,6 @@ mod tests {
                         let r = &mut (*ctx).r;
                         (r[0], r[4], r[1], r[2], r[3]) = (u32::MAX, u32::MAX, r[8], 1, 0);
                     }
-                    // add r12, r12, #1, cmp r12, #2, blt
                     0x0010_029C => {
                         (*ctx).r[12] = (*ctx).r[12].wrapping_add(1);
                         let less = subtract_flags(ctx, (*ctx).r[12], 2);
@@ -2584,7 +2130,6 @@ mod tests {
                     }
                     0x0010_02AC => (*ctx).r[7] = (*ctx).r[7].wrapping_add((*ctx).r[0]),
                     0x0010_02B0 => (*ctx).r[0] = (*ctx).r[5],
-                    // subs r12, r12, #1, bne
                     0x0010_02B8 => {
                         let held = (*ctx).r[12];
                         subtract_flags(ctx, held, 1);
@@ -2593,8 +2138,6 @@ mod tests {
                             next = 0x0010_02B0;
                         }
                     }
-                    // mov r7, r0; ldr r2, [r11]; ldr r3, [r11, #4];
-                    // subs r2, r0, r2; sbcs r3, r1, r3; bhs
                     0x0010_0304 => {
                         let r = &mut (*ctx).r;
                         r[7] = r[0];
@@ -2617,16 +2160,12 @@ mod tests {
                         (r[0], r[4], r[1], r[2], r[3]) = (u32::MAX, u32::MAX, r[8], 1, 0);
                     }
                     0x0010_0334 => (*ctx).r[0] = (*ctx).r[5],
-                    // the store left to the interpreter, as code leaves an
-                    // instruction it has no C for
                     0x0010_033C => {
                         ((*(*ctx).host).interpret)(ctx, 0x0010_033C, SCHEDULING[15]);
                         if (*ctx).exit != 0 {
                             return recomp_abi::STOPPED;
                         }
                     }
-                    // the next target, adds then adc, the first half of it
-                    // stored by the interpreter, and counted
                     0x0010_0344 => {
                         let r = &mut (*ctx).r;
                         let (low, step) = (r[0], r[6]);
@@ -2727,22 +2266,18 @@ mod tests {
                         set_word(ctx, at, sum);
                         set_word(ctx, at + 4, above);
                     }
-                    // str lr, [sp, #-4]!; bl
                     0x0010_0500 => {
                         let sp = (*ctx).r[13] - 4;
                         set_word(ctx, sp, (*ctx).r[14]);
                         (*ctx).r[13] = sp;
                         (*ctx).r[14] = 0x0010_0508;
                     }
-                    // ldr pc, [sp], #4
                     0x0010_0508 => {
                         let sp = (*ctx).r[13];
                         next = word_at(ctx, sp).unwrap();
                         (*ctx).r[13] = sp + 4;
                     }
                     0x0010_0514 => next = (*ctx).r[14],
-                    // ldr r2, [r11]; ldr r3, [r11, #4]; subs r2, r0, r2;
-                    // sbcs r3, r1, r3; bhs
                     0x0010_0544 => {
                         let r = &mut (*ctx).r;
                         let (low, high) = (word_at(ctx, r[11]).unwrap(), word_at(ctx, r[11] + 4).unwrap());
@@ -2759,7 +2294,6 @@ mod tests {
                         }
                     }
                     0x0010_0558 => set_word(ctx, (*ctx).r[11] + 12, (*ctx).r[0]),
-                    // the next target from the tick the turn before left
                     0x0010_0560 => {
                         let r = &mut (*ctx).r;
                         let (low, step) = (word_at(ctx, r[11] + 12).unwrap(), r[6]);
@@ -2789,9 +2323,6 @@ mod tests {
                         (*ctx).exit = recomp_abi::EXIT_SVC;
                         return recomp_abi::STOPPED;
                     }
-                    // the tick read, the mutex lent taken and let go of,
-                    // where the host lets the code, as SVC_TICK, SVC_WAIT
-                    // and SVC_RELEASE do
                     let held = (*ctx).budget > (*ctx).held_floor;
                     if number == 0x28 && (*ctx).tick_at == next && (*ctx).budget > (*ctx).tick_floor {
                         let tick = (*ctx).tick_end - (*ctx).budget as i64 as u64;
@@ -2829,13 +2360,8 @@ mod tests {
         }
     }
 
-    /// threads on the loops above as recompiled code, sharing a mutex, each
-    /// with where it starts, the nanoseconds it sleeps each time round and
-    /// its priority, and a timer nobody waits on firing every so many
-    /// nanoseconds, if any.
     fn polling_system(in_place: bool, threads: &[(u32, u32, u32)], timer: Option<u32>) -> System {
         use memory::{MemoryState, Permission};
-        // the clock the host has would set the two apart
         let mut system = System::new(Config { clock: Some(0), ..Config::default() });
         let block = system.memory.phys.allocate(memory::MemoryRegion::Application, 0x1000).unwrap();
         system.memory.map(0x0010_0000, block.addr, 0x1000, Permission::RW | Permission::EXECUTE, MemoryState::Code);
@@ -2849,14 +2375,13 @@ mod tests {
         let mutex = system.cpu.regs[1];
         system.memory.write32(MUTEX_HANDLE_AT, mutex);
         if let Some(interval) = timer {
-            system.cpu.regs[1] = 1; // sticky
+            system.cpu.regs[1] = 1;
             kernel::svc::dispatch(&mut system, 0x1A);
             let regs = &mut system.cpu.regs;
             (regs[0], regs[2], regs[3], regs[1], regs[4]) = (regs[1], interval, 0, interval, 0);
             kernel::svc::dispatch(&mut system, 0x1B);
         }
-        // the one TIMING sets and WAITING waits on
-        system.cpu.regs[1] = 0; // one-shot
+        system.cpu.regs[1] = 0;
         kernel::svc::dispatch(&mut system, 0x1A);
         let set = system.cpu.regs[1];
         for (index, &(entry, sleep, priority)) in threads.iter().enumerate() {
@@ -2884,17 +2409,11 @@ mod tests {
         ];
         let entries: &'static [recomp_abi::Entry] = Box::leak(Box::from(addresses.map(|address| recomp_abi::Entry { address, code })));
         let abi = if in_place { recomp_abi::ABI } else { recomp_abi::OLDEST_ABI };
-        // SAFETY: a table that lives on, of code working on a context as
-        // 3dsrecomp's does
         let linked = unsafe { recompiled::Linked::new(0, abi, entries.as_ptr().cast(), entries.len() as u32, std::ptr::null(), 0) };
         system.recompiled = Some(recompiled::Library::linked(&linked).unwrap());
         system
     }
 
-    /// runs the threads six frames as code that leaves for the step at each
-    /// svc and as code that runs them in place, which has to leave the
-    /// machine the same: how many svcs ran in place, the cycles of turns of
-    /// loops skipped, and the most rounds a thread went.
     fn the_same_both_ways(threads: &[(u32, u32, u32)], timer: Option<u32>) -> (u64, u64, u32) {
         let mut systems = [polling_system(false, threads, timer), polling_system(true, threads, timer)];
         let [steps, in_place] = &mut systems;
@@ -2905,19 +2424,12 @@ mod tests {
             assert_eq!(in_place.history, steps.history, "{threads:x?} {timer:?} frame {frame}");
             assert!(in_place.save_state().unwrap() == steps.save_state().unwrap(), "{threads:x?} {timer:?} elsewhere at frame {frame}");
         }
-        // the current thread's registers are the CPU's
         let rounds = steps.kernel.threads.iter().map(|thread| thread.context.regs[9]).chain([steps.cpu.regs[9]]);
         assert_eq!(steps.recompiled.as_ref().unwrap().in_place(), 0);
         assert_eq!(steps.spin.skipped, 0);
         (in_place.recompiled.as_ref().unwrap().in_place(), in_place.spin.skipped, rounds.max().unwrap())
     }
 
-    /// code that runs its svcs in place leaves the machine just as code
-    /// that leaves for the step at each does, through ticks, scheduling
-    /// passes, yields, sleeps, preemption and frames, only stopping far
-    /// less. the threads, their loops, sleeps and priorities vary, so that
-    /// the svcs fall on every kind of stop. one function runs every label
-    /// here, cutting the code the same way whether it is entered or goes on.
     #[test]
     fn svcs_run_in_place_leave_the_machine_as_steps_would() {
         if !recompiled::svcs_in_place() {
@@ -2937,8 +2449,6 @@ mod tests {
                     (entry, pick(&[0, 0, 900, 13_000, 50_000, 400_000]), pick(&[0x2F, 0x30, 0x30, 0x31]))
                 })
                 .collect();
-            // a thread waiting on a timer the one setting it reads the
-            // clock just ahead of, which then comes due in the code
             if case % 5 == 4 {
                 threads.push((0x0010_0200, 0, pick(&[0x2F, 0x30, 0x31])));
                 threads.push((0x0010_0180, pick(&[2_000, 20_000, 60_000]), pick(&[0x30, 0x31])));
@@ -2949,9 +2459,6 @@ mod tests {
             ran_in_place += in_place;
         }
         assert!(ran_in_place > 100_000, "{ran_in_place} svcs ran in place");
-        // a thread waiting for a time alone, or with others asleep or
-        // waiting, which the run skips turns of, and with others ready or
-        // timers due, which it doesn't
         let mut skipped = 0;
         for (threads, timer) in [
             (&[(0x0010_0300, 13_000, 0x30)][..], None),
@@ -2966,26 +2473,20 @@ mod tests {
             (&[(0x0010_0300, 300_000, 0x30), (0x0010_0300, 2_000_000, 0x31)], None),
             (&[(0x0010_0300, 400_000, 0x30)], Some(300_000)),
             (&[(0x0010_0300, 2_000_000, 0x30)], Some(70_000)),
-            // a thread readying the scheduler's task while it waits
             (&[(0x0010_0300, 2_000_000, 0x31), (0x0010_0380, 1_000_000, 0x30)], None),
             (&[(0x0010_0300, 400_000, 0x31), (0x0010_0380, 3_000_000, 0x30)], None),
-            // turns the code charges more than the instructions they run
             (&[(0x0010_0400, 50_000, 0x30)], None),
             (&[(0x0010_0400, 2_000_000, 0x30)], None),
             (&[(0x0010_0400, 400_000, 0x31), (0x0010_0000, 400_000, 0x30)], None),
             (&[(0x0010_0400, 2_000_000, 0x31), (0x0010_0380, 1_000_000, 0x30)], None),
-            // the clock read twice a turn through a function
             (&[(0x0010_0480, 50_000, 0x30)], None),
             (&[(0x0010_0480, 2_000_000, 0x30)], None),
             (&[(0x0010_0480, 400_000, 0x31), (0x0010_0000, 400_000, 0x30)], None),
             (&[(0x0010_0480, 2_000_000, 0x31), (0x0010_0380, 1_000_000, 0x30)], None),
-            // the turn going another way reading what the turns before it
-            // left
             (&[(0x0010_0540, 50_000, 0x30)], None),
             (&[(0x0010_0540, 400_000, 0x30)], None),
             (&[(0x0010_0540, 2_000_000, 0x30)], None),
             (&[(0x0010_0540, 400_000, 0x31), (0x0010_0380, 3_000_000, 0x30)], None),
-            // turns that change memory each time
             (&[(0x0010_03C0, 0, 0x30)], None),
             (&[(0x0010_03C0, 0, 0x31), (0x0010_0000, 400_000, 0x30)], None),
         ] {
@@ -2999,8 +2500,6 @@ mod tests {
         assert!(held > 50_000, "the code took and let go of the mutex {held} times itself");
     }
 
-    /// runs steps until the run gets to tick or steps runs out, how many it
-    /// took.
     fn steps_to(system: &mut System, tick: u64, steps: usize) -> usize {
         (0..steps).take_while(|_| {
             system.step(None);
@@ -3008,9 +2507,6 @@ mod tests {
         }).count() + 1
     }
 
-    /// a thread alone on the core spinning on nothing waits for the next
-    /// event, the next audio frame here, instead of the interpreter running
-    /// every turn of its loop until then.
     #[test]
     fn a_thread_spinning_alone_skips_to_the_next_event() {
         let mut system = System::new(Config::default());
@@ -3021,9 +2517,6 @@ mod tests {
         assert!(system.idle.skipped > 0);
     }
 
-    /// native code runs past the write log, so a watch it cuts short found
-    /// nothing, and the next one waits instead of logging the writes of every
-    /// stretch the interpreter runs between native ones.
     #[test]
     fn native_code_cutting_a_watch_short_delays_the_next_one() {
         let mut system = System::new(Config::default());
@@ -3035,14 +2528,11 @@ mod tests {
         assert!(!system.idle.due(system.cpu.cycles), "not again at once");
     }
 
-    /// however often native code cuts watches short, the waits do not add up,
-    /// a loop the interpreter then spins in is still found.
     #[test]
     fn a_spin_is_still_skipped_after_native_code_cut_many_watches() {
         let mut system = System::new(Config::default());
         one_spinning_thread(&mut system);
         for _ in 0..100 {
-            // past any wait, so that a watch starts, then cut short
             system.cpu.cycles += 1 << 16;
             system.next_audio_frame = system.cpu.cycles + (1 << 22);
             system.next_frame_boundary = system.next_audio_frame;
@@ -3055,8 +2545,6 @@ mod tests {
         assert!(system.idle.skipped > 0);
     }
 
-    /// what the watches learnt before a state was loaded is of a time line
-    /// that is gone, and must not hold the next one back.
     #[test]
     fn loading_a_state_starts_the_idle_watches_over() {
         let mut system = System::new(Config::default());
@@ -3068,12 +2556,9 @@ mod tests {
         assert!(system.idle.due(system.cpu.cycles));
     }
 
-    /// a loop that counts in memory changes something every turn, and runs
-    /// every one of them.
     #[test]
     fn a_loop_that_counts_is_not_skipped() {
         let mut system = System::new(Config::default());
-        // ldr r1, [r0]; add r1, r1, #1; str r1, [r0]; b back
         one_thread_running(&mut system, &[0xE590_1000, 0xE281_1001, 0xE580_1000, 0xEAFF_FFFB]);
         for _ in 0..40_000 {
             system.step(None);
@@ -3082,13 +2567,9 @@ mod tests {
         assert_eq!(system.memory.read32(0x0010_0800), 10_000, "every turn counted");
     }
 
-    /// a loop that puts back what it wrote, the way taking and letting go of
-    /// a lock does, and pushes and pops, changes nothing and is skipped.
     #[test]
     fn a_loop_that_puts_back_what_it_wrote_is_skipped() {
         let mut system = System::new(Config::default());
-        // ldr r1, [r0]; add r1, r1, #1; str r1, [r0]; sub r1, r1, #1;
-        // str r1, [r0]; push {r4, lr}; pop {r4, lr}; b back
         let code = [0xE590_1000, 0xE281_1001, 0xE580_1000, 0xE241_1001, 0xE580_1000, 0xE92D_4010, 0xE8BD_4010, 0xEAFF_FFF7];
         one_thread_running(&mut system, &code);
         system.memory.write32(0x0010_0800, 7);
@@ -3097,8 +2578,6 @@ mod tests {
         assert_eq!(system.memory.read32(0x0010_0800), 7);
     }
 
-    /// a skip stops at the wake of a thread sleeping, which gets the core
-    /// then.
     #[test]
     fn a_skip_stops_where_a_sleeping_thread_wakes() {
         let mut system = System::new(Config::default());
@@ -3116,7 +2595,6 @@ mod tests {
         assert!((20_000..20_008).contains(&system.cpu.cycles), "woke at {}", system.cpu.cycles);
     }
 
-    /// waits on a handle for good, as svcWaitSynchronization1.
     fn wait_on(system: &mut System, handle: u32) {
         system.cpu.regs[0] = handle;
         system.cpu.regs[2] = u32::MAX;
@@ -3124,7 +2602,6 @@ mod tests {
         kernel::svc::dispatch(system, 0x24);
     }
 
-    /// steps until the thread runs again, the tick it does.
     fn runs_again(system: &mut System, id: ThreadId) -> u64 {
         for _ in 0..1000 {
             if system.kernel.current_thread == Some(id) && system.kernel.thread(id).status == ThreadStatus::Running {
@@ -3135,9 +2612,6 @@ mod tests {
         panic!("the thread never ran again");
     }
 
-    /// a wait the very next schedule ends, on a thread that keeps the core
-    /// as nothing else can run, returns its result before the thread goes
-    /// on, rather than the handle it was given, written over later.
     #[test]
     fn a_wait_the_next_schedule_ends_returns_its_result() {
         let mut system = System::new(Config::default());
@@ -3154,9 +2628,6 @@ mod tests {
         assert_eq!(system.cpu.regs[0], 0, "the wait's result, not the handle");
     }
 
-    /// the top screen's second buffer is the right eye's only while its
-    /// format asks for the 3D the way the console's GSP takes it, bit 5 set
-    /// and bit 6 clear, and the title gave it one.
     #[test]
     fn the_right_eye_shows_only_while_the_title_asks_for_3d() {
         let mut system = System::new(Config::default());
@@ -3170,16 +2641,11 @@ mod tests {
         system.gpu.framebuffers[0].address_a_right = 0;
         system.gpu.framebuffers[0].format = 0x0321;
         assert!(!system.draws_in_3d(), "no buffer for the right eye");
-        // the slider games read moves with it
         system.set_slider_3d(0.5);
         let page = system.memory.phys.shared_page_mut();
         assert_eq!((f32::from_le_bytes(page[0x80..0x84].try_into().unwrap()), page[0x84]), (0.5, 0), "the LED not forced off");
     }
 
-    /// a zero sleep with nobody else ready to run is a no-op: the calling
-    /// thread keeps the core, and no scheduling pass is due. titles poll a
-    /// worker in a tight svcSleepThread(0) loop, and paying a full pass per
-    /// iteration there was most of what one such title spent.
     #[test]
     fn a_zero_sleep_with_nobody_else_ready_does_not_schedule() {
         let mut system = System::new(Config::default());
@@ -3193,8 +2659,6 @@ mod tests {
         assert_eq!(system.cpu.regs[0], 0);
     }
 
-    /// a zero sleep with another thread ready still steps aside, so a title
-    /// polling a worker keeps handing it the core.
     #[test]
     fn a_zero_sleep_with_another_ready_steps_aside() {
         let mut system = System::new(Config::default());
@@ -3209,8 +2673,6 @@ mod tests {
         assert!(system.kernel.reschedule_pending, "the ready thread gets a pass");
     }
 
-    /// a zero sleep while a thread is due to wake still has the pass then,
-    /// so that thread wakes on time, not at the next preemption.
     #[test]
     fn a_zero_sleep_wakes_a_thread_that_is_due() {
         let mut system = System::new(Config::default());
@@ -3228,10 +2690,6 @@ mod tests {
         assert!(system.kernel.reschedule_pending, "the sleeper due gets a pass");
     }
 
-    /// a request to a service has the thread wait for the reply, and a
-    /// thread below it runs meanwhile, as on the console. Star Fox 64 3D
-    /// marks a save job running once the more urgent thread doing it is
-    /// made, which has to be waiting on its first request by then.
     #[test]
     fn a_request_lets_the_threads_below_run_until_the_reply() {
         let mut system = System::new(Config::default());
@@ -3240,7 +2698,6 @@ mod tests {
         system.map_tls_page(below);
         let port = system.kernel.objects.insert(KObject::ClientPort("srv:".into()));
         let handle = system.kernel.handles.create(&mut system.kernel.objects, port, "srv:");
-        // srv:RegisterClient
         let buffer = system.kernel.thread(id).tls + 0x80;
         system.memory.write32(buffer, 0x0001_0002);
         system.memory.write32(buffer + 4, 0x20);
@@ -3261,8 +2718,6 @@ mod tests {
         assert!((due..due + PREEMPT_INTERVAL).contains(&system.cpu.cycles), "replied at {}, due at {due}", system.cpu.cycles);
     }
 
-    /// a request to a service, svcSendSyncRequest to the srv: port, on the
-    /// thread, whose reply is in its command buffer.
     fn ask_srv(system: &mut System, id: ThreadId) {
         let port = system.kernel.objects.insert(KObject::ClientPort("srv:".into()));
         let handle = system.kernel.handles.create(&mut system.kernel.objects, port, "srv:");
@@ -3274,8 +2729,6 @@ mod tests {
         assert_eq!((system.cpu.regs[0], system.memory.read32(buffer + 4)), (0, 0), "answered");
     }
 
-    /// a request with no other thread ready to run is answered at once, the
-    /// thread running on: an idle core would wait for the GPU.
     #[test]
     fn a_request_with_no_thread_below_keeps_running() {
         let mut system = System::new(Config::default());
@@ -3284,7 +2737,6 @@ mod tests {
         assert_eq!(system.kernel.thread(id).status, ThreadStatus::Running, "running on");
     }
 
-    /// request_wait_idle brings the wait back, idle or not.
     #[test]
     fn a_request_waits_when_request_wait_idle_is_on() {
         let mut system = System::new(Config { request_wait_idle: true, ..Config::default() });
@@ -3293,9 +2745,6 @@ mod tests {
         assert_eq!(system.kernel.thread(id).status, ThreadStatus::Sleeping, "waiting for the reply");
     }
 
-    /// a signal still finds its waiter, and a closed timer leaves the list
-    /// with its slot's next object not listed twice, among a great many
-    /// threads that ended.
     #[test]
     fn a_signal_wakes_its_waiter_among_many_ended_threads() {
         let mut system = System::new(Config::default());
@@ -3313,7 +2762,6 @@ mod tests {
         system.kernel.signal_event(object);
         runs_again(&mut system, id);
 
-        // a timer made, closed, and its slot taken by another timer
         for _ in 0..3 {
             system.cpu.regs[1] = 0;
             kernel::svc::dispatch(&mut system, 0x1A);
@@ -3329,14 +2777,10 @@ mod tests {
         assert!(system.kernel.timers.len() <= 1, "closed ones gone");
     }
 
-    /// a timer fires at its tick, not at the next frame, and the thread on
-    /// it wakes then. a pulse timer is gone once it woke a waiter, and comes
-    /// again a period after it was due.
     #[test]
     fn a_timer_fires_at_its_tick() {
         let mut system = System::new(Config::default());
         let id = one_spinning_thread(&mut system);
-        // a pulse timer, due in a millisecond and every millisecond after
         system.cpu.regs[1] = 2;
         kernel::svc::dispatch(&mut system, 0x1A);
         let timer = system.cpu.regs[1];
@@ -3359,7 +2803,6 @@ mod tests {
         assert!((2 * period..2 * period + PREEMPT_INTERVAL).contains(&woke), "woke at {woke}, due at {}", 2 * period);
     }
 
-    /// a pulse timer due in a millisecond and every millisecond after.
     fn pulse_timer(system: &mut System) -> u32 {
         system.cpu.regs[1] = 2;
         kernel::svc::dispatch(system, 0x1A);
@@ -3373,8 +2816,6 @@ mod tests {
         timer
     }
 
-    /// a pulse timer releases every thread waiting on it when it fires, not
-    /// only the first, and a fire nothing waits for is lost.
     #[test]
     fn a_pulse_timer_wakes_every_waiter_then_clears() {
         let mut system = System::new(Config::default());
@@ -3398,7 +2839,6 @@ mod tests {
             assert_ne!(system.kernel.thread(id).status, ThreadStatus::WaitSync, "thread {id} woke");
         }
 
-        // the next fire comes with nothing waiting, and is gone after
         system.cpu.cycles = 2 * period + 10;
         system.kernel.current_thread = Some(first);
         system.kernel.thread_mut(first).status = ThreadStatus::Running;
@@ -3406,8 +2846,6 @@ mod tests {
         assert_eq!(system.kernel.thread(first).status, ThreadStatus::WaitSync, "the fire nothing waited for is lost");
     }
 
-    /// cancelling a timer that came due before the scheduler looked keeps
-    /// its fire, as the console's had already happened.
     #[test]
     fn cancelling_a_timer_due_keeps_its_fire() {
         let mut system = System::new(Config::default());
@@ -3424,7 +2862,6 @@ mod tests {
         let other = system.kernel.create_thread("other", 0x0010_0000, 0x0FF0_0000, 0, 0x30, 0);
         system.map_tls_page(other);
         wait_on(&mut system, timer);
-        // the other thread cancels it after it came due
         system.cpu.cycles = kernel::thread::nanos_to_ticks(1_000_000) + 100;
         system.kernel.current_thread = Some(other);
         system.kernel.thread_mut(other).status = ThreadStatus::Running;
@@ -3435,9 +2872,6 @@ mod tests {
         assert_ne!(system.kernel.thread(id).status, ThreadStatus::WaitSync, "the waiter woke");
     }
 
-    /// a handle closed while a thread waits on its object neither wakes the
-    /// thread as if it was signalled nor gives the object's place to the
-    /// next one made, and the object goes once the wait is over.
     #[test]
     fn closing_what_a_thread_waits_on_keeps_it_waiting() {
         let mut system = System::new(Config::default());
@@ -3446,7 +2880,6 @@ mod tests {
         kernel::svc::dispatch(&mut system, 0x17);
         let event = system.cpu.regs[1];
         let object = system.kernel.resolve(event).unwrap();
-        // for a millisecond
         system.cpu.regs[0] = event;
         system.cpu.regs[2] = 1_000_000;
         system.cpu.regs[3] = 0;
@@ -3470,8 +2903,6 @@ mod tests {
         assert!(system.kernel.objects.get(object).is_none(), "gone after the wait");
     }
 
-    /// a pulse event wakes what waits on it when signalled and is gone
-    /// after, the next wait on it waits.
     #[test]
     fn a_pulse_event_does_not_stay_signalled() {
         let mut system = System::new(Config::default());
@@ -3487,8 +2918,6 @@ mod tests {
         assert_eq!(system.kernel.thread(id).status, ThreadStatus::WaitSync);
     }
 
-    /// an arbiter wait's timeout takes r5 as its high word, -1 waits for
-    /// good.
     #[test]
     fn an_arbiter_timeout_is_64_bits() {
         let mut system = System::new(Config::default());
@@ -3501,7 +2930,6 @@ mod tests {
             system.kernel.thread_mut(id).status = ThreadStatus::Running;
             system.cpu.regs[0] = arbiter;
             system.cpu.regs[1] = address;
-            // wait if less than, with a timeout
             system.cpu.regs[2] = 3;
             system.cpu.regs[3] = 1;
             system.cpu.regs[4] = low;
@@ -3510,17 +2938,12 @@ mod tests {
             let wakeup = system.kernel.thread(id).wakeup_at;
             assert_eq!(wakeup.is_some(), wakes);
             if wakes {
-                // five seconds
                 let five = kernel::thread::nanos_to_ticks(5_000_000_000);
                 assert!(wakeup.unwrap() >= five, "{wakeup:?}");
             }
         }
     }
 
-    /// a thread whose timed arbiter wait ran out, and that then ended, left
-    /// its entry on the arbiter. a signal for one waiter on the address
-    /// passes over it to the thread really waiting there, and the dead one
-    /// stays dead.
     #[test]
     fn an_arbiter_signal_wakes_only_threads_still_waiting() {
         let mut system = System::new(Config::default());
@@ -3546,16 +2969,13 @@ mod tests {
             system.cpu.regs[4] = 1000;
             kernel::svc::dispatch(system, 0x22);
         };
-        // waits if less than 1, for a microsecond, and times out
         arbitrate(&mut system, ended, 3);
         system.kernel.current_thread = None;
         system.kernel.schedule(&mut system.cpu, 1_000_000);
         assert!(matches!(system.kernel.thread(ended).wait_result, Some(WaitResult::TimedOut)));
-        // then ends
         system.kernel.current_thread = Some(ended);
         system.kernel.thread_mut(ended).status = ThreadStatus::Running;
         kernel::svc::dispatch(&mut system, 0x09);
-        // another waits for good, and a third signals one waiter
         arbitrate(&mut system, parked, 1);
         assert_eq!(system.kernel.thread(parked).status, ThreadStatus::WaitArbiter);
         arbitrate(&mut system, signaller, 0);
@@ -3564,8 +2984,6 @@ mod tests {
     }
 }
 
-/// the interpreted share, in percent, of what ran between two readings of
-/// System::instruction_counts. zero when a loaded state took the counts back.
 pub fn interpreted_percent(before: (u64, u64), now: (u64, u64)) -> f64 {
     let total = now.1.saturating_sub(before.1);
     now.0.saturating_sub(before.0).min(total) as f64 * 100.0 / total.max(1) as f64

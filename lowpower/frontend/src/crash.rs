@@ -1,19 +1,11 @@
-//! what ends the game, a panic or a fatal signal, written into the log
-//! first: on Android standard error goes nowhere, and a crash would leave
-//! nothing to go on.
-
 use std::sync::atomic::{AtomicI32, Ordering};
 
-/// the log's file, which a signal handler can write to as it is.
 static LOG: AtomicI32 = AtomicI32::new(2);
 
 const SIGNALS: [libc::c_int; 5] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGABRT];
 
-/// the handlers before, Android's among them, which make its own report.
 static mut PREVIOUS: [Option<libc::sigaction>; 5] = [None; 5];
 
-/// logs panics, and fatal signals into the file log has, standard error
-/// without one.
 pub fn watch(log: Option<libc::c_int>) {
     if let Some(log) = log {
         LOG.store(log, Ordering::Relaxed);
@@ -23,7 +15,6 @@ pub fn watch(log: Option<libc::c_int>) {
         log::error!("the {} thread {info}", std::thread::current().name().unwrap_or("unnamed"));
         before(info);
     }));
-    // SAFETY: installing handlers, the ones before kept for them to go on to
     unsafe {
         for (slot, &signal) in SIGNALS.iter().enumerate() {
             let mut action: libc::sigaction = std::mem::zeroed();
@@ -38,7 +29,7 @@ pub fn watch(log: Option<libc::c_int>) {
     }
 }
 
-/// a line put together without allocating, as a signal handler must.
+// signal handler: must not allocate
 struct Line {
     bytes: [u8; 512],
     len: usize,
@@ -62,16 +53,12 @@ impl Line {
         self.text(&digits[2 + first..]);
     }
 
-    /// SAFETY: text is null or a nul-terminated string
     unsafe fn c_text(&mut self, text: *const libc::c_char) {
         if !text.is_null() {
             self.text(std::ffi::CStr::from_ptr(text).to_bytes());
         }
     }
 
-    /// where an address lies: its library and the offset in it, and the
-    /// function's name when the library keeps it.
-    /// SAFETY: any address, dladdr only looks it up
     unsafe fn place(&mut self, address: u64) {
         self.hex(address);
         let mut found: libc::Dl_info = std::mem::zeroed();
@@ -89,16 +76,11 @@ impl Line {
     }
 }
 
-/// what Android said as it aborted: bionic keeps it in a mapping of its own
-/// name, after two magic words and its length.
-/// SAFETY: reads /proc/self/maps and the mapping it names, nothing allocated
 unsafe fn abort_message() -> Option<*const libc::c_char> {
     let maps = libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY);
     if maps < 0 {
         return None;
     }
-    // a little at a time: a thread's stack for signals can be 8 KiB, half of
-    // it taken by the registers the kernel keeps there
     let (mut chunk, mut line, mut found) = ([0u8; 256], Line { bytes: [0; 512], len: 0 }, None);
     'read: loop {
         let read = libc::read(maps, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len());
@@ -123,9 +105,6 @@ unsafe fn abort_message() -> Option<*const libc::c_char> {
     found.map(|at| (at + 24) as *const libc::c_char)
 }
 
-/// the calls the thread was in, by the frame records on its stack, as far
-/// as they stay on it.
-/// SAFETY: frame is the thread's frame pointer and sp its stack pointer
 #[cfg(target_arch = "aarch64")]
 unsafe fn frames(mut frame: u64, sp: u64) {
     for _ in 0..16 {
@@ -133,7 +112,6 @@ unsafe fn frames(mut frame: u64, sp: u64) {
             return;
         }
         let (next, mut back) = (*(frame as *const u64), *((frame + 8) as *const u64));
-        // xpaclri, pointer authentication's bits off the address
         std::arch::asm!("hint #7", inout("x30") back);
         if back == 0 {
             return;
@@ -151,8 +129,7 @@ unsafe fn frames(mut frame: u64, sp: u64) {
 }
 
 extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
-    // SAFETY: the kernel hands a valid siginfo and context, and what follows
-    // writes and looks up without allocating
+    // SAFETY: the kernel hands a valid siginfo and context, and what follows writes and looks up without allocating
     unsafe {
         let mut line = Line { bytes: [0; 512], len: 0 };
         line.text(b"fatal signal ");
@@ -179,7 +156,6 @@ extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, context
         }
         line.text(b"\n");
         libc::write(LOG.load(Ordering::Relaxed), line.bytes.as_ptr() as *const libc::c_void, line.len);
-        // first, before reading anything that could fault again
         zakuro_gpu::note_compiler_crash(LOG.load(Ordering::Relaxed), pc);
         if let Some(message) = abort_message() {
             let mut line = Line { bytes: [0; 512], len: 0 };
@@ -190,8 +166,6 @@ extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, context
         }
         #[cfg(target_arch = "aarch64")]
         frames(context.uc_mcontext.regs[29], context.uc_mcontext.sp);
-        // the handler before takes it from here, the signal coming again
-        // as the instruction runs again, or as abort raises it once more
         let slot = SIGNALS.iter().position(|&s| s == signal).unwrap_or(0);
         let mut previous = std::ptr::addr_of!(PREVIOUS).read()[slot].unwrap_or_else(|| std::mem::zeroed());
         if previous.sa_sigaction == on_signal as *const () as usize {
@@ -207,16 +181,21 @@ mod tests {
 
     #[test]
     fn abort_message_from_its_mapping() {
-        // SAFETY: a mapping of the test's own, laid out and named as bionic does
+        use std::os::fd::AsRawFd;
+        let dir = std::env::temp_dir().join(format!("abort-message-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let named = dir.join("[anon:abort message]");
+        let mut page = [0u8; 4096];
+        page[24..42].copy_from_slice(b"hwuiTask0 gave up\0");
+        std::fs::write(&named, page).unwrap();
+        let file = std::fs::File::open(&named).unwrap();
         unsafe {
-            let map = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0) as *mut u8;
-            let text = b"hwuiTask0 gave up\0";
-            std::ptr::copy_nonoverlapping(text.as_ptr(), map.add(24), text.len());
-            if libc::prctl(0x5356_4d41, 0, map as libc::c_ulong, 4096 as libc::c_ulong, c"abort message".as_ptr()) != 0 {
-                return;
-            }
+            let map = libc::mmap(std::ptr::null_mut(), page.len(), libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0);
+            assert_ne!(map, libc::MAP_FAILED);
             assert_eq!(std::ffi::CStr::from_ptr(abort_message().unwrap()).to_bytes(), b"hwuiTask0 gave up");
+            libc::munmap(map, page.len());
         }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -224,7 +203,6 @@ mod tests {
     #[inline(never)]
     fn frames_walk_the_stack() {
         let mut ends = [0; 2];
-        // SAFETY: a pipe of the test's own, the log for the walk from here
         unsafe {
             libc::pipe(ends.as_mut_ptr());
             LOG.store(ends[1], Ordering::Relaxed);

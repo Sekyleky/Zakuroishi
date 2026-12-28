@@ -1,7 +1,3 @@
-//! Local wireless is not part of this build: Zakuroishi's own engine has the
-//! rooms. These are only the types the rest of the engine names, so that its
-//! files stay as upstream has them. Nothing here reaches a network.
-
 use std::net::{IpAddr, SocketAddr};
 
 pub type Mac = [u8; 6];
@@ -46,7 +42,6 @@ pub fn parse_mac(text: &str) -> Option<Mac> {
     bytes?.try_into().ok()
 }
 
-/// Every console the same one: no other ever hears from it.
 pub fn new_mac() -> Mac {
     [0x40, 0xF4, 0x07, 0, 0, 1]
 }

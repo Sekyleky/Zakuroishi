@@ -13,7 +13,6 @@
    E12FFF1E */
 #include "overrides.h"
 
-/* a result as the guest's vfp leaves it, as vfp_set_s */
 static inline float result(uint32_t fpscr, float value) {
     union { float f; uint32_t u; } v = {value};
     if (!RECOMP_HARDWARE_FLOAT && (fpscr & FPSCR_FZ) && !(v.u & 0x7F800000u) && (v.u & 0x007FFFFFu)) v.u &= 0x80000000u;
@@ -36,14 +35,6 @@ static inline float absolute(float value) {
     return v.f;
 }
 
-/* the sdk's rotation matrix from x, y and z angles in table units (out,
-   whether to zero the translation, s0-s2), op for op as the original: the
-   angles' sizes brought under its limit by repeated vsub, sine and cosine
-   from its table with a vmla each over the fraction, its constants read
-   from its literal pool past its words, rounded and flushed as each is,
-   leaving its registers and fpscr flags as it does. angles of 2^24 and
-   up, infinite or nan, which take its loops long or forever, and short
-   vector mode go to the original */
 RECOMP_OVERRIDE(ADDRESS) {
     uint32_t out = ctx->r[0], fpscr = *ctx->fpscr;
     float s0 = vfp_s(ctx, 0), s1 = vfp_s(ctx, 1), s2 = vfp_s(ctx, 2);

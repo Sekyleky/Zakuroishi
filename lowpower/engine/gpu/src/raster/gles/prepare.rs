@@ -1,17 +1,8 @@
-//! the programs a start prepares before the game runs: those the game
-//! built on earlier runs, the kit's vertex list and its precache list, this
-//! last one handed out a little each frame for the start's screen.
-
 use super::*;
 
-/// the precache list a start hands out: the vertex list's shaders by
-/// file:entry, as read, translated and as stages, the lines left, and where
-/// to note it built.
 pub(super) struct Precache {
     dir: std::path::PathBuf,
     listed: HashMap<String, Vec<String>>,
-    /// the programs the list has with on/off uniforms, by file:entry and
-    /// output map.
     folded: std::collections::HashSet<String>,
     units: HashMap<String, Option<ShaderUnit>>,
     stages: HashMap<String, Option<u64>>,
@@ -22,8 +13,6 @@ pub(super) struct Precache {
 }
 
 impl Precache {
-    /// the list's lines, the vertex list's shaders by file:entry and the
-    /// programs the list has with on/off uniforms.
     fn new(dir: std::path::PathBuf, text: &str, vertices: &str, stamp: Option<std::path::PathBuf>) -> Precache {
         let listed = vertices
             .lines()
@@ -39,8 +28,6 @@ impl Precache {
     }
 }
 
-/// a vertex program as the manifest and precache list name it, and the
-/// on/off uniforms it was built with, last, none for one built whole.
 fn switched(field: &str) -> Option<(&str, Option<u16>)> {
     match field.rsplit_once(":s") {
         Some((field, switches)) => Some((field, Some(u16::from_str_radix(switches, 16).ok()?))),
@@ -48,9 +35,6 @@ fn switched(field: &str) -> Option<(&str, Option<u16>)> {
     }
 }
 
-/// a setup as the manifest keeps it, flags and the registers its program
-/// comes from: the program's fragment constants, whether it writes depth
-/// and its lighting's shape, None for lighting that is off.
 fn setup<'a>(mut fields: impl Iterator<Item = &'a str>) -> Option<([u32; FRAGMENT_CONSTANTS], bool, Vec<u32>)> {
     let flags = u32::from_str_radix(fields.next()?, 16).ok()?;
     let mut r = [0u32; 0x300];
@@ -81,17 +65,11 @@ impl Gles {
         }
         let started = std::time::Instant::now();
         self.preloading = true;
-        // the compiler threads take the list, the GL thread left free for
-        // the frontend to show them building, which it waits on before the
-        // game starts
         let queue = self.compiler.is_some();
         let (mut translating, mut programs) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
         let mut units: HashMap<u64, Option<ShaderUnit>> = HashMap::new();
         let mut count = 0;
-        // a program built again after it was let go was written in again by
-        // earlier versions: the list is kept with each program once
         let (mut kept, mut repeated, mut capped) = (vec![MANIFEST_HEADER], 0, false);
-        // the pipelines an earlier run made through Vulkan, by their program's line
         let pipelines = if vulkan() { pipelines_path().and_then(|path| std::fs::read_to_string(path).ok()).filter(|text| text.lines().next() == Some(PIPELINES_HEADER)) } else { None };
         let mut by_line: HashMap<u64, Vec<&str>> = HashMap::new();
         for pipeline in pipelines.iter().flat_map(|text| text.lines().skip(1)) {
@@ -101,8 +79,6 @@ impl Gles {
         }
         let mut waiting = Vec::new();
         for line in text.lines().skip(1) {
-            // past the driver's cap the rest build as they're drawn, or on a
-            // Panfrost short of memory now, saved and let go of
             let prepared = self.programs.len() + self.compiler.as_ref().map_or(0, |compiler| compiler.pending.len());
             if !capped && self.program_cap != 0 && prepared >= self.program_cap * 4 / 5 {
                 capped = true;
@@ -118,7 +94,6 @@ impl Gles {
                     let switches = switches.filter(|_| !switches_kept());
                     let Ok(parts) = field.split(':').map(|part| u64::from_str_radix(part, 16)).collect::<Result<Vec<u64>, _>>() else { continue };
                     let Some((&[fingerprint, entry], rest)) = parts.split_first_chunk::<2>() else { continue };
-                    // the key of the binary the title uploaded may follow, for the kit
                     let Some(semantics) = rest.get(..SEMANTICS).filter(|_| rest.len() <= SEMANTICS + 1) else { continue };
                     let Ok(semantics) = <[u32; SEMANTICS]>::try_from(semantics.iter().map(|&value| value as u32).collect::<Vec<u32>>()) else { continue };
                     let unit = units.entry(fingerprint).or_insert_with(|| {
@@ -149,8 +124,6 @@ impl Gles {
             if capped && !self.precaching {
                 continue;
             }
-            // generic, the draws take the generic program with their vertex
-            // program, not the one their setup would have
             if self.generic {
                 constants = generic_constants(&constants);
                 lighting.clear();
@@ -193,9 +166,6 @@ impl Gles {
         );
     }
 
-    /// generic, the vertex shaders the kit found in the game's files, each
-    /// with every generic program, the list ZAKURO_VERTEX_LIST names
-    /// (3dsrecomp shaders writes it), so that nothing is built in game.
     pub(super) fn preload_vertex_list(&mut self) {
         let Some(list) = std::env::var_os("ZAKURO_VERTEX_LIST").map(std::path::PathBuf::from).filter(|_| self.generic) else { return };
         let Ok(text) = std::fs::read_to_string(&list) else { return };
@@ -231,10 +201,6 @@ impl Gles {
         log::info!("{count} generic programs for {shaders} vertex shaders from {} to prepare, handed out in {:.1} s", list.display(), started.elapsed().as_secs_f64());
     }
 
-    /// the shaders the kit worked out from the game's files, the list beside
-    /// the vertex list (3dsrecomp shaders with precache writes it): each line
-    /// one of the vertex list's shaders, file:entry, and a setup as the
-    /// manifest keeps them. what it missed is built as the game needs it.
     pub(super) fn preload_precache(&mut self) {
         let prewarm = std::env::var_os("ZAKURO_SHADER_MANIFEST").is_some();
         let Some(list) = std::env::var_os("ZAKURO_VERTEX_LIST").map(std::path::PathBuf::from).filter(|_| prewarm && !self.generic) else { return };
@@ -243,8 +209,6 @@ impl Gles {
         if text.lines().next() != Some("pocket-native precache 1") || vertices.lines().next() != Some("pocket-native vertex 1") {
             return;
         }
-        // built at an earlier start, its programs saved: the manifest has
-        // those the game used, the rest load as it needs them
         let stamp = program_cache_path(&self.name, "precache", &text).map(|path| path.with_extension("precached"));
         if stamp.as_ref().is_some_and(|path| path.exists()) {
             log::info!("the precache list was built at an earlier start, its shaders load as the game needs them");
@@ -255,16 +219,11 @@ impl Gles {
         self.precache = Some(precache);
     }
 
-    /// makes the pipelines an earlier run kept for a while, each once its
-    /// program is translated, so the game's first draws with them don't
-    /// wait on the driver. a skip, or the game drawing, leaves the rest for
-    /// its draws.
     #[cfg(feature = "vulkan")]
     pub(super) fn make_kept_pipelines(&mut self, budget: std::time::Duration) {
         let Some((mut waiting, mut made, started)) = self.kept_pipelines.take() else { return };
         if SKIP.load(std::sync::atomic::Ordering::Relaxed) || self.pictures > 0 {
             log::info!("{made} pipelines made before the game, {} left for its draws", waiting.len());
-            // the precache list's shaders the driver didn't get, the next start's
             if waiting.iter().any(|(_, pipeline)| pipeline.is_none()) {
                 self.precache_stamp = None;
             }
@@ -284,7 +243,6 @@ impl Gles {
                 log::warn!("could not make pipelines before the game, {error}");
                 0
             });
-            // gone till the game draws with one, built then from its saved SPIR-V
             for (key, program) in warming {
                 this.programs.remove(&key);
                 this.program_used.remove(&program);
@@ -324,9 +282,7 @@ impl Gles {
         PIPELINES_LEFT.store(waiting.len(), std::sync::atomic::Ordering::Relaxed);
         if waiting.is_empty() {
             log::info!("{made} pipelines made before the game in {:.1} s", started.elapsed().as_secs_f64());
-            // the compile threads' memory, freed, back to the system
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            // SAFETY: only lets go of free pages, from any thread
             unsafe {
                 libc::malloc_trim(0);
             }
@@ -335,9 +291,6 @@ impl Gles {
         self.kept_pipelines = Some((waiting, made, started));
     }
 
-    /// hands out the precache list's lines for a while, each one of the
-    /// vertex list's shaders, file:entry, and a setup as the manifest keeps
-    /// them. what it missed, or a skip left, is built as the game needs it.
     pub(super) fn precache_some(&mut self, budget: std::time::Duration) {
         let Some(mut precache) = self.precache.take() else { return };
         if SKIP.load(std::sync::atomic::Ordering::Relaxed) {
@@ -363,13 +316,11 @@ impl Gles {
                 }
             };
             let rest = fields.clone().collect::<Vec<_>>().join(" ");
-            // a line that builds nothing new comes off what the start shows
             let fewer = || _ = PREPARING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             let (Some(vertex), Some((constants, writes_depth, lighting))) = (stage, setup(fields)) else {
                 fewer();
                 continue;
             };
-            // the manifest's own, or an earlier line's
             let key = (constants, writes_depth, lighting, vertex);
             if self.programs.contains_key(&key) || self.precached.contains_key(&key) || self.compiler.as_ref().is_some_and(|compiler| compiler.pending.contains(&key)) {
                 fewer();
@@ -378,7 +329,6 @@ impl Gles {
             match self.program(&key.0, key.1, &key.2, key.3, !queue, None) {
                 Ok(_) => {
                     precache.count += 1;
-                    // through Vulkan the driver builds its shaders with a pipeline
                     #[cfg(feature = "vulkan")]
                     if vulkan() {
                         PREPARING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -403,19 +353,13 @@ impl Gles {
         }
     }
 
-    /// a precache line's vertex program, built with the on/off uniforms the
-    /// line has, else whole.
     fn precache_stage(&mut self, precache: &mut Precache, at: &str) -> Option<u64> {
         let (at, switches) = switched(at)?;
         let kept = switches_kept();
         let switches = switches.filter(|_| !kept);
-        // built whole, every draw of it would be too: a whole line of one the
-        // list has with them, a model's or an older list's, is left out
         if switches.is_none() && !kept && precache.folded.contains(at) {
             return None;
         }
-        // a program the kit read from the game's words, with the output map
-        // the run that found it saw
         let parts: Vec<&str> = at.split(':').collect();
         let stage = if let [file, entry, semantics @ ..] = &parts[..] {
             let semantics: Option<Vec<u32>> = semantics.iter().map(|value| u32::from_str_radix(value, 16).ok()).collect();
@@ -435,7 +379,6 @@ impl Gles {
         })
     }
 
-    /// a program of the kit's vertex list by its file, read once.
     fn listed_unit<'a>(dir: &std::path::Path, units: &'a mut HashMap<String, Option<ShaderUnit>>, file: &str) -> Option<&'a mut ShaderUnit> {
         units
             .entry(file.to_owned())
@@ -451,9 +394,6 @@ impl Gles {
             .as_mut()
     }
 
-    /// a shader of the kit's vertex list, its file, entry, output mask, total
-    /// and map, and whether it hands out the surface's orientation, which lit
-    /// draws need.
     fn listed_vertex(&mut self, dir: &std::path::Path, units: &mut HashMap<String, Option<ShaderUnit>>, fields: &[&str], switches: Option<u16>) -> Option<(u64, bool)> {
         let [file, entry, mask, total, map @ ..] = fields else { return None };
         let hex = |field: &str| u32::from_str_radix(field, 16).ok();
@@ -487,10 +427,76 @@ mod tests {
         assert_eq!(switched("3:1c:sz"), None);
     }
 
-    /// what the precache builds the draws take: a program the list has with
-    /// sets of on/off uniforms is built with those, its whole lines left
-    /// out, and drawn with them and its own, eight in all, then whole; one
-    /// it has only whole is built and drawn whole.
+    fn finish_compiling(gles: &mut Gles) {
+        while gles.compiler.as_ref().is_some_and(|compiler| !compiler.pending.is_empty()) {
+            gles.take_compiled(true);
+        }
+    }
+
+    #[test]
+    fn a_start_cut_short_leaves_no_stamp_and_the_next_builds_the_rest() {
+        const LISTED: usize = 24;
+        let dir = std::env::temp_dir().join(format!("zakuro-cut-start-{}", std::process::id()));
+        let lists = dir.join("vertex");
+        std::fs::create_dir_all(&lists).unwrap();
+        std::fs::write(lists.join("vertex.txt"), "pocket-native vertex 1\n").unwrap();
+        let lines = (0..LISTED).map(|n| format!("0 0 c2={:x}\n", n % 6 | n / 6 << 16)).collect::<String>();
+        std::fs::write(lists.join("precache.txt"), format!("pocket-native precache 1\n{lines}")).unwrap();
+        let (manifest, list, cache) = (dir.join("shaders.txt"), lists.join("vertex.txt"), dir.join("cache"));
+        let alone = crate::runs_in_its_own_process(
+            "raster::gles::prepare::tests::a_start_cut_short_leaves_no_stamp_and_the_next_builds_the_rest",
+            &[("ZAKURO_SHADER_MANIFEST", manifest.as_os_str()), ("ZAKURO_VERTEX_LIST", list.as_os_str()), ("XDG_CACHE_HOME", cache.as_os_str())],
+        );
+        if !alone {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let saved = |kind: &str| {
+            let files = std::fs::read_dir(cache_dir().unwrap().join("gles")).into_iter().flatten().flatten();
+            files.filter(|file| file.path().extension().is_some_and(|extension| extension == kind)).count()
+        };
+        let start = || match Gles::new() {
+            Ok(gles) => Some(gles),
+            Err(error) => {
+                crate::skipped(format!("no OpenGL ES here: {error}"));
+                None
+            }
+        };
+        let Some(mut cut) = start() else { return };
+        assert!(preparing().1 >= LISTED);
+        while cut.precache.as_ref().is_some_and(|precache| precache.lines.len() > LISTED / 2) {
+            cut.precache_some(std::time::Duration::from_micros(1));
+        }
+        skip_preparing();
+        cut.precache_some(std::time::Duration::from_secs(600));
+        finish_compiling(&mut cut);
+        assert!(cut.precache.is_none());
+        assert_eq!((preparing().1, saved("precached")), (0, 0));
+        let from_the_cut_start = saved("bin");
+        cut.stop();
+
+        SKIP.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut whole = start().unwrap();
+        whole.precache_some(std::time::Duration::from_secs(600));
+        finish_compiling(&mut whole);
+        assert_eq!((preparing().1, saved("precached")), (0, 1));
+        assert!(saved("bin") >= from_the_cut_start + LISTED / 2);
+
+        take_compile_work();
+        let (constants, writes_depth, lighting) = setup("0 c2=7".split(' ')).unwrap();
+        assert!(whole.program(&constants, writes_depth, &lighting, 0, true, None).unwrap().is_some());
+        let [programs, waited, waited_ns, stand_in_draws] = take_compile_work();
+        assert_eq!((programs, waited, stand_in_draws), (0, 1, 0));
+        assert!(waited_ns > 0);
+        assert!(whole.program(&constants, writes_depth, &lighting, 0, true, None).unwrap().is_some());
+        assert_eq!(take_compile_work(), [0; 4], "a program already built is no wait");
+        whole.stop();
+
+        let mut again = start().unwrap();
+        assert!(again.precache.is_none(), "a list built once is not handed out again");
+        again.stop();
+    }
+
     #[test]
     fn the_precache_builds_the_vertex_programs_draws_take() {
         let mut gles = match Gles::new() {
@@ -502,9 +508,6 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("pn-precache-switches-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // four ifs on switches 0-3, each moving another input to o0, 1 from
-        // inputs of its own, and a word past the end that tells the three
-        // files apart
         let units: Vec<ShaderUnit> = (0..3)
             .map(|n| {
                 let mut unit = ShaderUnit::new();
@@ -533,7 +536,6 @@ mod tests {
             registers[crate::registers::REG_SHADER_OUTPUT_MAP + register] = 0x1F1F_1F1F;
         }
         let semantics = crate::raster::output_semantics(&registers);
-        // 0 with two sets and whole, 1 whole only, 2 with eight sets and whole
         let mut text = "pocket-native precache 1\n0:0 0\n0:0:s1 0\n0:0:s2 0\n1:0 0\n2:0 0\n".to_owned();
         text.extend((0..8).map(|set| format!("2:0:s{set:x} 0\n")));
         gles.precache = Some(Precache::new(dir.clone(), &text, &format!("pocket-native vertex 1\n{vertices}"), None));
@@ -551,14 +553,12 @@ mod tests {
             gles.drawn_vertex_stage(&unit, semantics).expect("translated")
         };
         assert_eq!([1, 2].map(|bools| drawn(&mut gles, 0, bools)), listed);
-        // six sets more, then whole
         let folded: std::collections::HashSet<u64> = (0..8).map(|bools| drawn(&mut gles, 0, bools)).collect();
         assert_eq!(folded.len(), 8);
         let whole = gles.vertex_stage(&units[0], semantics, None).expect("translated");
         assert!((8..16).all(|bools| drawn(&mut gles, 0, bools) == whole));
         let whole = gles.translated[&(program(1), None)].expect("translated");
         assert!((0..4).all(|bools| drawn(&mut gles, 1, bools) == whole));
-        // 1 with more the title left past its end, its whole one all the same
         let more = |at: usize, bools: u16| {
             let mut unit = ShaderUnit::new();
             unit.program = units[1].program.clone();
@@ -570,7 +570,6 @@ mod tests {
         };
         assert_ne!(more(20, 0).fingerprint(), units[1].fingerprint());
         assert!((0..4).all(|bools| gles.drawn_vertex_stage(&more(20, bools), semantics) == Ok(whole)));
-        // with nothing precached a variant, but whole for generic shaders
         gles.precached.clear();
         assert_ne!(gles.drawn_vertex_stage(&more(21, 1), semantics), Ok(whole));
         gles.generic = true;

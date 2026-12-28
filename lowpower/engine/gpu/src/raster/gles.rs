@@ -1,9 +1,3 @@
-//! filling triangles on the host's GPU through OpenGL ES 3.1, for GPUs
-//! without Vulkan. the CPU shades, clips and places the triangles, the GPU
-//! does the pixels with raster.frag. buffers the GPU draws into go back to
-//! guest memory when the command list ends or something else reads them,
-//! everything else goes through the software paths.
-
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::sync::Arc;
@@ -45,8 +39,6 @@ fn vulkan() -> bool {
 
 static VULKAN_NOTE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
 
-/// what the player should hear of how Vulkan started, when it did not as
-/// chosen: not at all, or with the system's driver in place of theirs.
 pub fn vulkan_note() -> Option<&'static str> {
     #[cfg(feature = "vulkan")]
     if crate::raster::vulkan::FELL_BACK.load(std::sync::atomic::Ordering::Relaxed) && vulkan() {
@@ -55,16 +47,12 @@ pub fn vulkan_note() -> Option<&'static str> {
     VULKAN_NOTE.get().copied().flatten()
 }
 
-/// whether the build has Vulkan.
 pub const VULKAN_BUILT: bool = cfg!(feature = "vulkan");
 
-/// whether Vulkan can draw here, as far as known: built in, and not failed
-/// to start.
 pub fn vulkan_usable() -> bool {
     VULKAN_BUILT && VULKAN_NOTE.get().is_none()
 }
 
-/// whether the GPU is an Adreno, as GL names it.
 pub fn adreno() -> bool {
     ADRENO.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -73,17 +61,12 @@ type Choose = Box<dyn Fn(&str) -> Option<Option<std::path::PathBuf>> + Send + Sy
 
 static CHOOSE: std::sync::OnceLock<Choose> = std::sync::OnceLock::new();
 
-/// what draws, asked with GL's name for the GPU once it is up, before
-/// Vulkan would start: none for OpenGL ES, else Vulkan with a driver's
-/// folder, none for the system's. ZAKURO_VULKAN and ZAKURO_VULKAN_DRIVER
-/// say where nothing asks.
 pub fn choose_vulkan(choose: impl Fn(&str) -> Option<Option<std::path::PathBuf>> + Send + Sync + 'static) {
     let _ = CHOOSE.set(Box::new(choose));
 }
 
 static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// how many pictures went up on the panel so far.
 pub fn shown() -> u64 {
     SHOWN.load(std::sync::atomic::Ordering::Acquire)
 }
@@ -92,29 +75,22 @@ use display::*;
 use prepare::Precache;
 use programs::*;
 use sources::*;
-pub use display::{set_filter, set_filter_failed, filter_failed, set_look, Look, ask_frame_rate, asked_frame_rate, clipboard, laid_out, layout_scale, layout_size, panel_timing, paste, refresh_rate, second_window, set_second_shows_top, set_second_stretched, set_refresh_rate, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, typed, Typed};
-pub use programs::{compiling, compiling_stand_ins, note_compiler_crash, preparing, skip_preparing, waited_draws};
+pub use display::{set_filter, set_filter_failed, filter_failed, set_look, Look, ask_frame_rate, asked_frame_rate, clipboard, laid_out, layout_scale, layout_size, held_by_panel, panel_hz, panel_timing, paste, presents, refresh_rate, screen_holds_the_game, second_window, set_presents, set_second_shows_top, set_second_stretched, set_refresh_rate, set_second_window, set_stacked, set_top_crop, set_typing, set_window, stacked, swaps_for, take_held, typed, wait_until_shown, Typed};
+pub use programs::{few_compilers_in_play, compiling, compiling_stand_ins, note_compiler_crash, preparing, skip_preparing, take_compile_work, waited_draws};
 pub(crate) use programs::{COMPILING, WAITED};
 
 const VERTEX_SIZE: usize = 24 * 4;
 const PROCTEX_WORDS: usize = 8;
-/// the fog's color, unit 0's shadow register and the shadow map's
-/// attenuation.
 const FOG_WORDS: usize = 4;
 const UNIFORM_WORDS: usize = 12 * 4 + 4 + 3 * 4 + 4 + 328 + PROCTEX_WORDS + COLOR_WORDS + FOG_WORDS;
 const TABLES_SIZE: usize = (24 * 256 + 3 * proctex::MAP_ENTRIES + 4 * proctex::COLOR_ENTRIES + crate::fog::ENTRIES) * 8;
 const FRAGMENT_CONSTANTS: usize = 30;
 const WRITES_DEPTH: u32 = 4;
-/// bit 28 of the texture configuration constant, unit 0 projected.
 const PROJECTED: u32 = 1 << 28;
 const CUBE: u32 = 1 << 29;
-/// unit 0 a shadow map, its texels compared with set 0's depth.
 const SHADOW: u32 = 1 << 30;
-/// in the alpha test's constant, a shadow map drawn rather than colors.
 const SHADOW_WRITE: u32 = 0x400;
-/// the shadow map's attenuation, two 16-bit floats.
 const REG_SHADOW: usize = 0x130;
-/// whether the driver has the image atomics shadow maps are drawn with.
 static SHADOW_WRITES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const STAGE_REGISTERS: [usize; 6] = [0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8];
@@ -145,28 +121,17 @@ const EQUATIONS: [u32; 5] = [glow::FUNC_ADD, glow::FUNC_SUBTRACT, glow::FUNC_REV
 
 const TEXTURE_KEEP_FLUSHES: u64 = 600;
 
-/// batches a program nothing drew with is kept for once the driver ran out
-/// of room.
 const PROGRAM_KEEP_FLUSHES: u64 = 600;
 
-/// batches a surface nothing drew into or read stays for, and how often the
-/// ones past it are let go.
 const SURFACE_KEEP_FLUSHES: u64 = 600;
 const RETIRE_EVERY: u64 = 60;
 
-/// the longest side of a buffer the console draws into.
 const LONGEST_SURFACE: u32 = 1024;
 
-/// what a title keeps drawn, at the console's resolution: two dozen
-/// surfaces the top screen's size, room over the most seen, Kid Icarus's
-/// surfaces and copies of them, 526 MiB at 10x, some 14 of them.
 const KEPT_BYTES: u64 = 24 * 400 * 240 * 4;
 
-/// batches a surface drawn bigger stays unused for once memory runs low.
 const ROOM_KEEP_FLUSHES: u64 = 60;
 
-/// batches a surface's memory goes without being compared with its shadow
-/// while the journal says nothing wrote there.
 const SURFACE_TRUSTED_FLUSHES: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,26 +165,14 @@ struct Surface {
     packed: Option<(glow::Texture, glow::Framebuffer)>,
     version: u64,
     stale: bool,
-    /// the batch it was last drawn into or read in.
     used: u64,
-    /// the journal's stamp when memory was last found to hold the shadow,
-    /// and the batch that was in.
     matched: (u64, u64),
-    /// bytes at the end of its memory a transfer into it never writes, which
-    /// another surface has: a texture padded to a wider row whose last
-    /// row's padding runs into the picture copied into it.
     tail_gap: u32,
 }
 
 static VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// words as their bytes, which is how the GPU reads them on a little-endian
-/// host.
-/// what tells a draw's uniforms from the last one's on the GL thread, worked
-/// out on the GPU's: comparing them whole there took 3.5% of the GL thread,
-/// which the R36S's waits on.
 fn words_hash(words: &[u32]) -> u64 {
-    // four lanes, whose multiplies overlap where one chain waited on each
     let step = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
     let (blocks, rest) = words.as_chunks::<8>();
     let mut lanes = [words.len() as u64, 1, 2, 3];
@@ -233,7 +186,6 @@ fn words_hash(words: &[u32]) -> u64 {
 }
 
 fn word_bytes(words: &[u32]) -> &[u8] {
-    // SAFETY: the words' own bytes
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len() * 4) }
 }
 
@@ -241,7 +193,6 @@ fn next_version() -> u64 {
     VERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether GPU-drawn rows overlap the rows sampled by a texture.
 fn drawn_over(s: &Surface, row: u32, height: u32) -> bool {
     s.dirty.is_some_and(|(start, end)| start < row.saturating_add(height) && row < end)
 }
@@ -306,12 +257,6 @@ impl Drop for Timed {
     }
 }
 
-/// whether memory still holds what a surface was made from, in fast mode
-/// judged from a few spots, so a buffer the CPU rewrote whole is still seen.
-/// one in 16 that the spots find the same is compared whole too, picked by
-/// steps of the golden ratio so surfaces checked in turn all are, and once
-/// the spots missed a change at an address it is always, all of them past
-/// the third.
 fn same(bytes: &[u8], shadow: &[u8], addr: u32) -> bool {
     static WHOLE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
     static SPOTTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -332,11 +277,6 @@ fn same(bytes: &[u8], shadow: &[u8], addr: u32) -> bool {
     spots
 }
 
-/// counts draws by what they are, ZAKURO_DRAW_STATS=1 prints the busiest
-/// every 600 calls of a few seconds, ZAKURO_DROP_DRAWS=prefix,prefix>n
-/// leaves out the draws whose signature starts with one (of more than n
-/// indices) and
-/// ZAKURO_THIN_DRAWS=prefix thins them, whether dropped and whether thinned.
 fn draw_filter(signature: impl FnOnce() -> String, count: usize) -> (bool, bool) {
     use std::sync::OnceLock;
     static STATS: OnceLock<bool> = OnceLock::new();
@@ -370,10 +310,6 @@ fn draw_filter(signature: impl FnOnce() -> String, count: usize) -> (bool, bool)
     (dropped, !thin.is_empty() && signature.starts_with(thin.as_str()))
 }
 
-/// the fragment stages' outputs nothing reads, bit 8 the color and bit 9
-/// the alpha, for the alpha test constant: masked off, or blended in with a
-/// zero factor and read by no factor, so the shader leaves out what only
-/// they need.
 fn unused_outputs(r: &[u32]) -> u32 {
     let mask = if r[REG_COLOR_BUFFER_WRITE] != 0 && LogicOp::read(r) != Some(LogicOp::Noop) { (r[REG_DEPTH_COLOR_MASK] >> 8) & 0xF } else { 0 };
     let (color, alpha) = (mask & 7 != 0, mask & 8 != 0);
@@ -395,10 +331,6 @@ fn unused_outputs(r: &[u32]) -> u32 {
     (!color_used as u32) << 8 | (!alpha_used as u32) << 9
 }
 
-/// the draws left out: signature prefixes, each with the indices a draw
-/// needs more than (prefix>n), and, for @depth or @depth:prefix, the
-/// prefixes of the screen-wide passes that read a depth buffer as a texture,
-/// as the shading battles put over the Pokémon.
 struct Drops {
     prefixes: Vec<(String, usize)>,
     depth: Vec<String>,
@@ -406,8 +338,6 @@ struct Drops {
 
 static DROPS: std::sync::RwLock<Option<Arc<Drops>>> = std::sync::RwLock::new(None);
 
-/// leaves out the draws the rules name from now on, written as
-/// ZAKURO_DROP_DRAWS takes them, which they replace.
 pub fn set_drops(rules: &str) {
     let entries: Vec<&str> = rules.split(',').filter(|entry| !entry.is_empty()).collect();
     let prefixes = entries
@@ -430,7 +360,6 @@ fn drops() -> Arc<Drops> {
     drops()
 }
 
-/// times a stretch of GL work for ZAKURO_GLES_TIMES, nothing without it.
 fn timed(index: usize) -> Option<Timed> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ON.get_or_init(|| std::env::var_os("ZAKURO_GLES_TIMES").is_some()).then(|| Timed(index, std::time::Instant::now()))
@@ -439,9 +368,6 @@ fn timed(index: usize) -> Option<Timed> {
 static WAITS: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
 
 
-/// a name from a pool the GL thread makes 64 at a time ahead of need,
-/// sending them once it gets to it, so a new object waits on it only when
-/// the pool runs dry.
 fn pooled<T: Send + 'static>(worker: &Worker, gl: GlRef, (pool, coming): (&mut Vec<T>, &mut Option<std::sync::mpsc::Receiver<Vec<T>>>), make: fn(&glow::Context) -> Option<T>, waited: &'static str) -> Result<T, String> {
     if let Some(names) = coming.as_ref().and_then(|coming| coming.try_recv().ok()) {
         pool.extend(names);
@@ -461,18 +387,13 @@ fn pooled<T: Send + 'static>(worker: &Worker, gl: GlRef, (pool, coming): (&mut V
 }
 
 thread_local! {
-    /// what the next sync is for, so that its wait says so in the log.
     static SYNC_WHY: std::cell::Cell<&'static str> = const { std::cell::Cell::new("sync") };
 }
 
-/// names what the next sync on this thread is for.
 pub(crate) fn sync_why(why: &'static str) {
     SYNC_WHY.with(|cell| cell.set(why));
 }
 
-/// a copy or transfer of a drawing left to the CPU, which reads it back,
-/// in the log the first few times, with the drawing it reads, for telling
-/// which a game needs done on the GPU.
 fn left_to_cpu(what: &str, input: u32, len: u32, details: String, surfaces: &[Surface]) {
     static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let Some(s) = surfaces.iter().find(|s| s.dirty_overlaps(input, len)) else { return };
@@ -495,6 +416,33 @@ fn wait_from(name: &'static str) {
     match waits.iter_mut().find(|(n, _)| *n == name) {
         Some(entry) => entry.1 += 1,
         None => waits.push((name, 1)),
+    }
+}
+
+static DRAW_COUNTS: DrawCounts = DrawCounts::new();
+const DRAW_COUNT_FLUSHES: u64 = 3600;
+
+struct DrawCounts {
+    draws: std::sync::atomic::AtomicU64,
+    alike: std::sync::atomic::AtomicU64,
+    transfers: std::sync::atomic::AtomicU64,
+    unscaled_transfers: std::sync::atomic::AtomicU64,
+    presents: std::sync::atomic::AtomicU64,
+}
+
+impl DrawCounts {
+    const fn new() -> DrawCounts {
+        const ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        DrawCounts { draws: ZERO, alike: ZERO, transfers: ZERO, unscaled_transfers: ZERO, presents: ZERO }
+    }
+
+    fn add(count: &std::sync::atomic::AtomicU64, more: usize) {
+        count.fetch_add(more as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn report(&self) {
+        let [draws, alike, transfers, unscaled, presents] = [&self.draws, &self.alike, &self.transfers, &self.unscaled_transfers, &self.presents].map(|count| count.swap(0, std::sync::atomic::Ordering::Relaxed));
+        log::info!("draw counts: {draws} draws, {alike} like the one before ({}%), {transfers} transfers, {unscaled} unscaled, over {presents} presents", alike * 100 / draws.max(1));
     }
 }
 
@@ -538,12 +486,7 @@ fn pixel_offset(tiled: bool, x: u32, y: u32, width: u32, bpp: u32) -> usize {
     }
 }
 
-/// the rows first..last of a picture read back from GL, bottom up in RGBA8,
-/// stored in a surface's own layout as encode makes each pixel. a tiled row
-/// goes eight pixels at a time, one row of a tile, their places in it from a
-/// table.
 fn store_rows<const BPP: usize>(data: &[u8], out: &mut [u8], width: u32, height: u32, tiled: bool, rows: (u32, u32), encode: impl Fn([u8; 4]) -> [u8; BPP]) {
-    // x's bits spread to the even places of a tile's Morton order
     const SPREAD: [usize; 8] = [0, 1, 4, 5, 16, 17, 20, 21];
     let width = width as usize;
     for y in rows.0..rows.1 {
@@ -587,20 +530,13 @@ struct Cached {
     cull: Option<u32>,
     vertex_array: Option<glow::VertexArray>,
     stride: Option<usize>,
-    /// the shaded vertex array's slots switched on, one bit each.
     enabled: Option<u16>,
-    /// each slot's constant, as bits, which a slot switched on loses.
     constants: [Option<[u32; 4]>; 16],
-    /// the resident arrays the shaded vertex array reads and how.
     resident: Option<(Vec<usize>, Vec<(usize, Attribute)>)>,
     uniforms: Option<u64>,
     shading: Option<u64>,
 }
 
-/// switches the shaded vertex array's slots in `want` on and the rest off,
-/// calling GL only for those that change.
-///
-/// SAFETY: on the GL thread with the shaded vertex array bound
 unsafe fn enable_slots(gl: &glow::Context, enabled: &mut Option<u16>, want: u16) {
     let changed = enabled.map_or(u16::MAX, |was| was ^ want);
     for slot in (0..16).filter(|slot| changed & 1 << slot != 0) {
@@ -613,9 +549,6 @@ unsafe fn enable_slots(gl: &glow::Context, enabled: &mut Option<u16>, want: u16)
     *enabled = Some(want);
 }
 
-/// sets a slot's constant unless it holds it already.
-///
-/// SAFETY: on the GL thread
 unsafe fn constant(gl: &glow::Context, held: &mut [Option<[u32; 4]>; 16], slot: u32, value: [f32; 4]) {
     let bits = Some(value.map(f32::to_bits));
     if held[slot as usize] != bits {
@@ -630,16 +563,9 @@ struct Ring {
     offset: usize,
     align: usize,
     laps: u64,
-    /// the whole buffer mapped for good, where the driver has buffer
-    /// storage, written with no call into GL, and a fence after each
-    /// quarter, waited on before that quarter is written again: Adreno's
-    /// driver waits for the GPU on every map or update of a buffer in use
     mapped: Option<(*mut u8, [Option<glow::Fence>; 4])>,
 }
 
-/// whether rings are mapped for good, where the driver has buffer storage,
-/// unless ZAKURO_NO_PERSISTENT: the R36S's Mali took 11 us a push to map and
-/// unmap, mario kart 7 4% slower.
 fn persistent(gl: &glow::Context) -> bool {
     static PERSISTENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PERSISTENT.get_or_init(|| gl.supported_extensions().contains("GL_EXT_buffer_storage") && !crate::switch("ZAKURO_NO_PERSISTENT", "rings written through GL"))
@@ -647,8 +573,6 @@ fn persistent(gl: &glow::Context) -> bool {
 
 impl Ring {
     fn new(gl: &glow::Context, target: u32, size: usize, align: usize) -> Result<Ring, String> {
-        // SAFETY: the context is current, and the mapping lasts as long as
-        // the buffer, which a ring keeps
         unsafe {
             let mut buffer = gl.create_buffer()?;
             gl.bind_buffer(target, Some(buffer));
@@ -676,12 +600,9 @@ impl Ring {
     fn push_aligned(&mut self, gl: &glow::Context, target: u32, bytes: &[u8], align: usize) -> Result<usize, String> {
         let _timed = timed(17);
         if self.mapped.is_some() && !bytes.is_empty() && bytes.len() + align > self.size / 4 {
-            // more than a quarter: a ring that holds it in place of this one,
-            // GL keeping the old buffer for the draws that read it
             let mut bigger = Ring::new(gl, target, ((bytes.len() + align) * 4).next_power_of_two(), self.align)?;
             bigger.laps = self.laps + 1;
             let old = std::mem::replace(self, bigger);
-            // SAFETY: the context is current
             unsafe {
                 if let Some((_, fences)) = old.mapped {
                     fences.into_iter().flatten().for_each(|fence| gl.delete_sync(fence));
@@ -696,8 +617,6 @@ impl Ring {
             if bytes.is_empty() {
                 return Err(format!("{} bytes for a ring of {}", bytes.len(), self.size));
             }
-            // each push inside one quarter, the next one over when it would
-            // run across, so that a quarter's fence follows every draw of it
             if at / quarter != (at + bytes.len() - 1) / quarter {
                 at = ((at / quarter + 1) * quarter).div_ceil(align) * align;
             }
@@ -706,8 +625,6 @@ impl Ring {
                 self.laps += 1;
             }
             let (open, next) = (self.offset.saturating_sub(1) / quarter, at / quarter);
-            // SAFETY: the context is current, the quarter written is one the
-            // GPU is done with, and the range lies inside the mapping
             unsafe {
                 if next != open {
                     if let Some(old) = fences[open].replace(gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)?) {
@@ -718,8 +635,6 @@ impl Ring {
                         gl.delete_sync(fence);
                     }
                 }
-                // a uniform ring is bound by range after each push, the bind
-                // only for what reads the buffer bound: pointers, indices
                 if target != glow::UNIFORM_BUFFER {
                     gl.bind_buffer(target, Some(self.buffer));
                 }
@@ -728,9 +643,6 @@ impl Ring {
             self.offset = at + bytes.len();
             return Ok(at);
         }
-        // SAFETY: the context is current, the range mapped lies inside the
-        // buffer and past everything a draw before it reads, or in storage
-        // orphaned for it
         unsafe {
             gl.bind_buffer(target, Some(self.buffer));
             if at + bytes.len() > self.size {
@@ -756,10 +668,7 @@ impl Ring {
 
 struct Texture {
     texture: glow::Texture,
-    /// ETC1A4's alpha, which ETC1 leaves out.
     alpha: Option<glow::Texture>,
-    /// what the texture cache knows it by, held there while the texture's
-    /// memory stays the same.
     token: Arc<()>,
     used: u64,
 }
@@ -782,74 +691,44 @@ impl PartialEq for Attribute {
 enum Attributes {
     Packed { bytes: Vec<u8>, stride: usize },
     Fetched { bytes: Vec<u8>, slots: Vec<Attribute> },
-    /// in fast mode, arrays kept in buffers of their own on the GPU while
-    /// the mesh cache keeps them, an offset of a slot is into its array.
     Resident { arrays: Vec<Arc<[u8]>>, slots: Vec<(usize, Attribute)>, streamed: u32 },
 }
 
-/// the vertex arrays of meshes the scenery draws every frame, each in a
-/// buffer on the GPU, so it is uploaded once rather than every draw.
 #[derive(Default)]
 struct Resident {
-    /// each array's buffer, where in it it starts, and the draw that last
-    /// used it.
     buffers: rustc_hash::FxHashMap<(usize, usize), (glow::Buffer, usize, Arc<[u8]>, u64)>,
-    /// the buffers the arrays are packed into, their sizes and where they
-    /// are mapped, the last one taking arrays from `filled` on.
     slabs: Vec<(glow::Buffer, usize, *mut u8)>,
     filled: usize,
     bytes: usize,
     draws: u64,
 }
 
-/// how big a buffer arrays are packed into: Panfrost's kernel takes some
-/// time over every buffer a submit uses, a fifth of Pokémon X's GL thread on
-/// an RG DS with a buffer for each of its 300 arrays a frame.
 const SLAB_BYTES: usize = 4 << 20;
 
-/// the most an array rewritten each frame takes through the ring, a bigger
-/// one getting a buffer of its own.
 const STREAMED_BYTES: usize = 512 << 10;
 
-/// how many bytes of arrays stay on the GPU before the oldest go, each
-/// counted in whole pages.
 const RESIDENT_BYTES: usize = 64 << 20;
 
-/// the memory left, MemAvailable, and below how much of it what can be made
-/// again goes: a fifth of the memory, 128 to 256 MiB. an RG DS Plus slowed to
-/// 1 fps at 170 MiB left, before the system killed Ocarina of Time 3D.
 fn memory_available_mib() -> Option<(u64, u64)> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let field = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)?.split_whitespace().next()?.parse::<u64>().ok()).map(|kib| kib >> 10);
     Some((field("MemAvailable:")?, (field("MemTotal:")? / 5).clamp(128, 256)))
 }
 
-/// all the memory there is, MemTotal.
 fn memory_total_mib() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     text.lines().find_map(|line| line.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok()).map(|kib| kib >> 10)
 }
 
-/// the most quarters surfaces are drawn at: whole times that keep the
-/// biggest within the longest side the driver takes, and what a title keeps
-/// drawn within the memory they may take.
 fn most_quarters(largest: u32, room_mib: Option<u64>) -> u32 {
     let fits = (largest / LONGEST_SURFACE) as u64;
     let room = room_mib.map_or(u64::MAX, |mib| ((mib << 20) / KEPT_BYTES).isqrt());
     (fits.min(room).max(1) * 4) as u32
 }
 
-/// how many buffers of arrays stay on the GPU before the oldest go,
-/// whatever their size: the driver keeps pages and bookkeeping for each,
-/// and Ocarina of Time 3D makes some 85 small arrays a second, which, a
-/// buffer each, ran a 1 GB handheld out of memory with this cache at a
-/// tenth of its bytes.
 const RESIDENT_ARRAYS: usize = 2048;
 
 impl Resident {
-    /// A cached VAO still reads these buffers in this draw, even when no
-    /// attribute pointer changes. Protect them before allocating indices.
-    /// A missing entry forces the caller to rebuild instead of trusting it.
     fn touch(&mut self, array: &Arc<[u8]>) -> bool {
         let key = (Arc::as_ptr(array) as *const u8 as usize, array.len());
         match self.buffers.get_mut(&key) {
@@ -869,21 +748,13 @@ impl Resident {
         let at = self.filled.next_multiple_of(64);
         if self.slabs.last().is_some_and(|&(_, size, base)| !base.is_null() && at + len <= size) {
             let &(buffer, _, base) = self.slabs.last().expect("a buffer with room");
-            // SAFETY: the range lies inside the mapping, past every array a
-            // draw issued before reads
             unsafe { std::ptr::copy_nonoverlapping(array.as_ptr(), base.add(at), len) };
             self.filled = at + len;
             self.buffers.insert(key, (buffer, at, array.clone(), draws));
             return Ok((buffer, at));
         }
-        // a buffer packed where the driver maps one for good, written with no
-        // call into GL, else one an array, as writing a buffer in use again
-        // could wait for the GPU
         let packed = persistent(gl);
         let size = if packed { len.max(SLAB_BYTES) } else { len }.next_multiple_of(4096);
-        // the buffer no draw used for longest goes, one for each new one
-        // once full rather than many in one draw, and never one the draw
-        // being made already took
         let mut newest = rustc_hash::FxHashMap::<glow::Buffer, u64>::default();
         if self.bytes + size > RESIDENT_BYTES || self.slabs.len() >= RESIDENT_ARRAYS {
             for &(buffer, _, _, used) in self.buffers.values() {
@@ -897,11 +768,8 @@ impl Resident {
             let (buffer, size, _) = self.slabs.remove(oldest);
             self.buffers.retain(|_, (taken, ..)| *taken != buffer);
             self.bytes -= size;
-            // SAFETY: on the GL thread, the draws that read it were issued
             unsafe { gl.delete_buffer(buffer) };
         }
-        // SAFETY: on the GL thread with the context current, the mapping
-        // lasting as long as the buffer
         let (buffer, base) = unsafe {
             let mut buffer = gl.create_buffer()?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
@@ -931,10 +799,6 @@ impl Resident {
     }
 }
 
-/// buffers the GPU thread fills for a draw, handed back once the GL thread
-/// has sent them on rather than freed there: glibc frees a buffer made on
-/// another thread through its arena's lock, and the two threads spent about
-/// a fifth of their time making and freeing them.
 struct Pool<T>(std::sync::Mutex<Vec<Vec<T>>>);
 
 impl<T> Pool<T> {
@@ -949,7 +813,6 @@ impl<T> Pool<T> {
     }
 
     fn give(&self, mut buffer: Vec<T>) {
-        // a big one goes, rather than stay held
         if buffer.capacity() == 0 || buffer.capacity() * std::mem::size_of::<T>() > 1 << 20 {
             return;
         }
@@ -961,8 +824,6 @@ impl<T> Pool<T> {
     }
 }
 
-/// word buffers both threads read, handed back as Pool's are by whichever
-/// lets go of one last.
 struct Shared(std::sync::Mutex<Vec<Arc<[u32]>>>);
 
 impl Shared {
@@ -1002,11 +863,9 @@ enum Submit {
 }
 
 struct DrawJob {
-    /// a heavy mesh's key and the picture, for occlusion culling.
     occlusion: Option<(u64, u64)>,
     framebuffer: glow::Framebuffer,
     program: glow::Program,
-    /// the program's sources' fingerprint, 0 for one of ours.
     fingerprint: u64,
     depth_range: (f32, f32),
     scissor: [i32; 4],
@@ -1015,9 +874,7 @@ struct DrawJob {
     depth: Option<u32>,
     depth_mask: bool,
     stencil: Option<(u32, u32, bool)>,
-    /// the units' textures, then ETC1A4's alphas.
     bound: [(glow::Texture, Option<glow::Sampler>); 6],
-    /// unit 0's cube map, on a unit of its own.
     cube: Option<(glow::Texture, glow::Sampler)>,
     uniforms: Arc<[u32]>,
     uniforms_hash: u64,
@@ -1027,7 +884,6 @@ struct DrawJob {
     targets: [Option<glow::Texture>; 2],
     sources: [Option<glow::Texture>; 3],
     tables: Option<(u64, Arc<[u8]>)>,
-    /// the color surface a shadow map is drawn into, as an image.
     shadow: Option<glow::Texture>,
 }
 
@@ -1055,8 +911,6 @@ impl DrawJob {
             flush_clears(Some(source));
         }
         local(|local| {
-            // the GL thread puts them past what the draws before still read,
-            // this draw and those after bind them there
             if let Some((id, bytes)) = &self.tables {
                 match local.table_sets.get(id).filter(|(laps, _)| *laps == local.tables.laps) {
                     Some(&(_, at)) => local.tables_at = Some(at),
@@ -1072,7 +926,6 @@ impl DrawJob {
                     },
                 }
             }
-            // SAFETY: on the GL thread
             let query = match self.occlusion {
                 Some((key, picture)) => match unsafe { local.occlusion.check(&gl, key, picture) } {
                     (false, _) => return Ok(()),
@@ -1088,8 +941,6 @@ impl DrawJob {
                     continue;
                 }
                 let clear = local.clears.swap_remove(i);
-                // SAFETY: on the GL thread, the framebuffer holds the surface,
-                // cleared first thing in its pass
                 unsafe {
                     if !cleared {
                         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.framebuffer));
@@ -1099,8 +950,6 @@ impl DrawJob {
                 cleared = true;
             }
             if std::mem::take(&mut local.disturbed) || cleared {
-                // what only draws set stays: the uniform blocks and tables
-                // they bound and the shaded vertex array's attributes
                 let old = std::mem::take(&mut local.cache);
                 local.cache = Cached { uniforms: old.uniforms, shading: old.shading, tables_bound: old.tables_bound, stride: old.stride, enabled: old.enabled, constants: old.constants, resident: old.resident, ..Cached::default() };
                 if cleared {
@@ -1110,8 +959,6 @@ impl DrawJob {
             let cache = &mut local.cache;
             let factor = |raw: u32| FACTORS.get((raw & 0xF) as usize).copied().unwrap_or(glow::ONE);
             let equation = |raw: u32| EQUATIONS.get((raw & 7) as usize).copied().unwrap_or(glow::FUNC_ADD);
-            // SAFETY: on the GL thread, everything bound was made from its
-            // context and the buffers are sized for what is written into them
             unsafe {
                 if cache.framebuffer != Some(self.framebuffer) {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.framebuffer));
@@ -1181,8 +1028,6 @@ impl DrawJob {
                     }
                     cache.stencil = Some(stencil);
                 }
-                // the texture and the sampler each only when it changed, the
-                // alpha units mostly share their colour unit's sampler
                 for (unit, (texture, sampler)) in self.bound.into_iter().enumerate() {
                     let was = cache.units[unit];
                     if was.map(|(texture, _)| texture) != Some(texture) {
@@ -1242,8 +1087,6 @@ impl DrawJob {
                             cache.viewport = Some(viewport);
                         }
                         if cache.cull != Some(cull) {
-                            // bit 2 a buffer upside down, its triangles wound
-                            // the other way round in the window
                             match cull & 3 {
                                 0 => gl.disable(glow::CULL_FACE),
                                 mode => {
@@ -1288,17 +1131,12 @@ impl DrawJob {
                             }
                             Attributes::Resident { arrays, slots, streamed } => {
                                 local.resident.draws += 1;
-                                // the draw before's arrays read the same way,
-                                // the vertex array still has them
                                 let at = |array: &Arc<[u8]>| Arc::as_ptr(array) as *const u8 as usize;
                                 let same = streamed == 0 && local.cache.resident.as_ref().is_some_and(|(last, read)| last.len() == arrays.len() && last.iter().zip(&arrays).all(|(&last, array)| last == at(array)) && *read == slots)
                                     && arrays.iter().all(|array| local.resident.touch(array));
                                 if !same {
                                     let key: Vec<usize> = arrays.iter().map(at).collect();
                                     let _respec = timed(22);
-                                    // an array rewritten each frame goes through the ring
-                                    // rather than into a buffer of its own made each frame,
-                                    // as all do without the mesh cache, new for every draw
                                     let cached = crate::fast_with(crate::speedup::MESHES);
                                     let mut buffers = Vec::with_capacity(arrays.len());
                                     for (index, array) in arrays.iter().enumerate() {
@@ -1356,7 +1194,6 @@ impl DrawJob {
                                 (offset / vertex_bytes) as i32
                             }
                         };
-                        // a mesh's indices stay on the GPU, others go through the ring
                         let (index_offset, kind) = match &resident_indices {
                             Some(bytes) => {
                                 let (buffer, at) = local.resident.buffer(&gl, bytes)?;
@@ -1371,9 +1208,6 @@ impl DrawJob {
                             }
                         };
                         let called = timed(18);
-                        // the range the indices span, which the driver would
-                        // otherwise work out reading them back from the
-                        // buffer, memory the CPU does not cache
                         let draw_range = DRAW_RANGE.load(std::sync::atomic::Ordering::Relaxed);
                         static NO_RANGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                         if let Some(query) = query {
@@ -1405,7 +1239,6 @@ thread_local! {
     static MIRRORS: std::cell::RefCell<[Option<(glow::Texture, (u32, u32))>; 2]> = const { std::cell::RefCell::new([None, None]) };
 }
 
-/// GL_EXT_memory_object_fd and GL_EXT_semaphore_fd, which glow does not wrap.
 #[cfg(feature = "vulkan")]
 struct ShareFns {
     create_memory: unsafe extern "system" fn(i32, *mut u32),
@@ -1427,8 +1260,6 @@ const OPAQUE_FD: u32 = 0x9586;
 #[cfg(feature = "vulkan")]
 const LAYOUT_GENERAL: u32 = 0x958D;
 
-/// a screen's image Vulkan shares with GL: GL's texture, memory object and
-/// semaphores, its size, and whether GL has shown it yet.
 #[cfg(feature = "vulkan")]
 struct SharedScreen {
     texture: glow::Texture,
@@ -1443,13 +1274,9 @@ struct SharedScreen {
 thread_local! {
     static SHARING: std::cell::OnceCell<Option<ShareFns>> = const { std::cell::OnceCell::new() };
     static SCREENS: std::cell::RefCell<[Option<SharedScreen>; 2]> = const { std::cell::RefCell::new([None, None]) };
-    /// after anything went wrong sharing, read back for good
     static SHARE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// GL's ways into Vulkan's memory, where GL has them and runs on the same
-/// device and driver.
-/// SAFETY: on the GL thread
 #[cfg(feature = "vulkan")]
 unsafe fn share_fns(gl: &glow::Context) -> Result<ShareFns, String> {
     let extensions = gl.supported_extensions();
@@ -1459,7 +1286,6 @@ unsafe fn share_fns(gl: &glow::Context) -> Result<ShareFns, String> {
     let uuids = vk(|vk| Ok::<_, String>(vk.can_share()))?.ok_or("Vulkan has no external memory and semaphores")?;
     let egl = ["libEGL.so.1", "libEGL.so"].iter().find_map(|name| libloading::Library::new(name).ok()).ok_or("no EGL")?;
     let get: unsafe extern "system" fn(*const std::ffi::c_char) -> *const c_void = *egl.get(b"eglGetProcAddress\0").map_err(|e| e.to_string())?;
-    // EGL stays loaded with the context
     std::mem::forget(egl);
     let load = |name: &std::ffi::CStr| {
         let address = get(name.as_ptr());
@@ -1492,10 +1318,6 @@ unsafe fn share_fns(gl: &glow::Context) -> Result<ShareFns, String> {
     Ok(fns)
 }
 
-/// the screen in the slot's image shared with GL, made again at another size:
-/// GL signals it is done with the last before Vulkan copies the new one in,
-/// and waits for the copy before showing it, on the GPU.
-/// SAFETY: on the GL thread
 #[cfg(feature = "vulkan")]
 unsafe fn shared(gl: &glow::Context, fns: &ShareFns, texture: glow::Texture, slot: usize) -> Result<glow::Texture, String> {
     let extent = vk(|vk| vk.extent(texture))?;
@@ -1505,7 +1327,6 @@ unsafe fn shared(gl: &glow::Context, fns: &ShareFns, texture: glow::Texture, slo
                 gl.finish();
                 let_go(gl, fns, old);
             }
-            // errors from before are not the import's
             while gl.get_error() != glow::NO_ERROR {}
             let texture = gl.create_texture()?;
             let exported = match vk(|vk| vk.share_image(slot, extent)) {
@@ -1548,8 +1369,6 @@ unsafe fn shared(gl: &glow::Context, fns: &ShareFns, texture: glow::Texture, slo
     })
 }
 
-/// GL's side of a shared screen deleted.
-/// SAFETY: on the GL thread, GL done with it
 #[cfg(feature = "vulkan")]
 unsafe fn let_go(gl: &glow::Context, fns: &ShareFns, screen: SharedScreen) {
     gl.delete_texture(screen.texture);
@@ -1557,8 +1376,6 @@ unsafe fn let_go(gl: &glow::Context, fns: &ShareFns, screen: SharedScreen) {
     (fns.delete_semaphores)(2, [screen.ready, screen.done].as_ptr());
 }
 
-/// EGL's and GL's ways to take in an Android hardware buffer and to swap
-/// sync files with Vulkan, which glutin and glow do not all wrap.
 #[cfg(all(feature = "vulkan", target_os = "android"))]
 struct BufferFns {
     egl: egl::Egl,
@@ -1567,8 +1384,6 @@ struct BufferFns {
     target_texture: unsafe extern "system" fn(u32, *const c_void),
 }
 
-/// a screen's hardware buffer as GL has it: its texture and EGL image, its
-/// size, and whether GL has shown it yet.
 #[cfg(all(feature = "vulkan", target_os = "android"))]
 struct BufferScreen {
     texture: glow::Texture,
@@ -1585,7 +1400,6 @@ thread_local! {
     static BUFFER_WAITS_ON_CPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// SAFETY: on the GL thread, its context current
 #[cfg(all(feature = "vulkan", target_os = "android"))]
 unsafe fn buffer_fns() -> Result<BufferFns, String> {
     if !vk(|vk| vk.can_share_buffers()) {
@@ -1617,16 +1431,10 @@ unsafe fn buffer_fns() -> Result<BufferFns, String> {
         egl: loaded,
         display,
     };
-    // EGL stays loaded with the context
     std::mem::forget(library);
     Ok(fns)
 }
 
-/// the screen in the slot's hardware buffer, made again at another size:
-/// GL's sync file for its last use goes to Vulkan to wait for before the
-/// copy, and Vulkan's for the copy to GL to wait for before showing it, on
-/// the GPU.
-/// SAFETY: on the GL thread
 #[cfg(all(feature = "vulkan", target_os = "android"))]
 unsafe fn buffered(gl: &glow::Context, fns: &BufferFns, texture: glow::Texture, slot: usize, extent: (u32, u32)) -> Result<glow::Texture, String> {
     let (egl, display) = (&fns.egl, fns.display);
@@ -1656,7 +1464,6 @@ unsafe fn buffered(gl: &glow::Context, fns: &BufferFns, texture: glow::Texture, 
             };
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             (fns.target_texture)(glow::TEXTURE_2D, image);
-            // one level, the default filter would want more and show nothing
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
             let screen = BufferScreen { texture, image, extent, shown: false };
             match gl.get_error() {
@@ -1681,7 +1488,6 @@ unsafe fn buffered(gl: &glow::Context, fns: &BufferFns, texture: glow::Texture, 
             let fd = egl.DupNativeFenceFDANDROID(display, sync);
             egl.DestroySyncKHR(display, sync);
             if fd < 0 {
-                // no file for it: Vulkan goes on once GL is done
                 gl.finish();
             }
             Some(fd.max(-1))
@@ -1695,8 +1501,6 @@ unsafe fn buffered(gl: &glow::Context, fns: &BufferFns, texture: glow::Texture, 
     })
 }
 
-/// GL's next commands after Vulkan's copy, whose sync file this takes.
-/// SAFETY: on the GL thread
 #[cfg(all(feature = "vulkan", target_os = "android"))]
 unsafe fn wait_for_copy(fns: &BufferFns, ready: i32) -> Result<(), String> {
     let (egl, display) = (&fns.egl, fns.display);
@@ -1709,7 +1513,6 @@ unsafe fn wait_for_copy(fns: &BufferFns, ready: i32) -> Result<(), String> {
         libc::close(ready);
         return Err(format!("EGL could not take in Vulkan's sync file, 0x{:X}", egl.GetError()));
     }
-    // GL waits on the GPU, or where EGL can't, here
     let waited = egl.WaitSyncKHR(display, sync, 0) == egl::TRUE as i32 || {
         if !BUFFER_WAITS_ON_CPU.replace(true) {
             log::warn!("EGL could not wait for Vulkan's copy on the GPU, 0x{:X}, waiting for it here", egl.GetError());
@@ -1723,9 +1526,6 @@ unsafe fn wait_for_copy(fns: &BufferFns, ready: i32) -> Result<(), String> {
     Ok(())
 }
 
-/// whether GL finds in a new hardware buffer what Vulkan writes there: two
-/// drivers that lay it out differently show noise and report nothing.
-/// SAFETY: on the GL thread
 #[cfg(all(feature = "vulkan", target_os = "android"))]
 unsafe fn agrees(gl: &glow::Context, fns: &BufferFns, screen: &BufferScreen, slot: usize) -> Result<(), String> {
     let (width, height) = (screen.extent.0, screen.extent.1.min(64));
@@ -1747,16 +1547,12 @@ unsafe fn agrees(gl: &glow::Context, fns: &BufferFns, screen: &BufferScreen, slo
 #[cfg(all(feature = "vulkan", target_os = "android"))]
 const NATIVE_BUFFER_ANDROID: u32 = 0x3140;
 
-/// GL's side of a hardware buffer's screen deleted.
-/// SAFETY: on the GL thread, GL done with it
 #[cfg(all(feature = "vulkan", target_os = "android"))]
 unsafe fn let_go_buffer(gl: &glow::Context, fns: &BufferFns, screen: BufferScreen) {
     gl.delete_texture(screen.texture);
     fns.egl.DestroyImageKHR(fns.display, screen.image);
 }
 
-/// both sides of every hardware buffer's screen let go of.
-/// SAFETY: on the GL thread
 #[cfg(all(feature = "vulkan", target_os = "android"))]
 unsafe fn let_go_buffers(gl: &glow::Context) {
     let Some(fns) = BUFFERING.with(|buffering| buffering.get().and_then(Option::as_ref).map(|fns| fns as *const BufferFns)) else { return };
@@ -1771,15 +1567,11 @@ unsafe fn let_go_buffers(gl: &glow::Context) {
     }
 }
 
-/// a Vulkan screen in a hardware buffer GL takes in, where EGL and Vulkan
-/// have the ways to share them.
-/// SAFETY: on the GL thread
 #[cfg(all(feature = "vulkan", target_os = "android"))]
 unsafe fn through_buffer(gl: &glow::Context, texture: glow::Texture, slot: usize) -> Option<glow::Texture> {
     if BUFFERS_OFF.get() {
         return None;
     }
-    // a picture that isn't Vulkan's goes the other way, this time only
     let extent = vk(|vk| vk.extent(texture)).ok()?;
     let fns = BUFFERING.with(|buffering| {
         buffering
@@ -1807,9 +1599,6 @@ unsafe fn through_buffer(gl: &glow::Context, texture: glow::Texture, slot: usize
     }
 }
 
-/// a Vulkan screen as a GL texture of the top or bottom panel's, shared with
-/// GL where it can be.
-/// SAFETY: on the GL thread
 #[cfg(feature = "vulkan")]
 unsafe fn mirrored(gl: &glow::Context, texture: glow::Texture, slot: usize) -> Option<glow::Texture> {
     #[cfg(target_os = "android")]
@@ -1838,8 +1627,6 @@ unsafe fn mirrored(gl: &glow::Context, texture: glow::Texture, slot: usize) -> O
         match shared(gl, &*fns, texture, slot) {
             Ok(shown) => return Some(shown),
             Err(error) => {
-                // a semaphore may be left signalled with nothing waiting:
-                // both sides let go of everything and sharing stops
                 log::error!("Vulkan could not share a screen with GL, reading them back from now on: {error}");
                 SHARE_OFF.set(true);
                 gl.finish();
@@ -1857,8 +1644,6 @@ unsafe fn mirrored(gl: &glow::Context, texture: glow::Texture, slot: usize) -> O
     None
 }
 
-/// a screen read back, as the GL texture of the top or bottom panel's.
-/// SAFETY: on the GL thread, the pixels cover the size
 #[cfg(feature = "vulkan")]
 unsafe fn mirror(gl: &glow::Context, slot: usize, pixels: &[u8], (width, height): (u32, u32)) -> Result<glow::Texture, String> {
     MIRRORS.with_borrow_mut(|mirrors| {
@@ -1881,9 +1666,6 @@ unsafe fn mirror(gl: &glow::Context, slot: usize, pixels: &[u8], (width, height)
     })
 }
 
-/// a buffer of the display's kernel driver that Vulkan draws a screen into
-/// and GL shows it from: Vulkan's texture and GL's, whether a picture on its
-/// way holds it, and the fence of GL's last use.
 #[cfg(all(feature = "vulkan", not(target_os = "android")))]
 struct Plane {
     drawn: glow::Texture,
@@ -1900,7 +1682,6 @@ struct Planes {
     target_texture: unsafe extern "system" fn(u32, *const c_void),
     card: std::os::fd::OwnedFd,
     made: Vec<Plane>,
-    /// one could not be made, the pictures on their way keep theirs
     failed: bool,
 }
 
@@ -1911,7 +1692,6 @@ thread_local! {
 
 #[cfg(all(feature = "vulkan", not(target_os = "android")))]
 impl Planes {
-    /// SAFETY: on the GL thread
     unsafe fn open() -> Result<Planes, String> {
         if !vk(|vk| vk.can_plane()) {
             return Err("Vulkan takes in no display buffers".to_owned());
@@ -1936,15 +1716,12 @@ impl Planes {
             return Err("EGL takes in no display buffers".to_owned());
         }
         let card = std::fs::OpenOptions::new().read(true).write(true).open("/dev/dri/card0").map_err(|error| format!("could not open /dev/dri/card0, {error}"))?;
-        // EGL stays loaded with the context
         std::mem::forget(library);
         Ok(Planes { egl, display, target_texture: std::mem::transmute::<*const c_void, unsafe extern "system" fn(u32, *const c_void)>(target_texture), card: card.into(), made: Vec::new(), failed: false })
     }
 
-    /// SAFETY: on the GL thread
     unsafe fn make(&self, gl: &glow::Context, extent: (u32, u32)) -> Result<Plane, String> {
         use std::os::fd::{AsRawFd, FromRawFd};
-        // struct drm_mode_create_dumb
         #[repr(C)]
         #[derive(Default)]
         struct Create {
@@ -1956,7 +1733,6 @@ impl Planes {
             pitch: u32,
             size: u64,
         }
-        // struct drm_prime_handle
         #[repr(C)]
         struct Prime {
             handle: u32,
@@ -1964,7 +1740,6 @@ impl Planes {
             fd: i32,
         }
         let card = self.card.as_raw_fd();
-        // rows that end on 64 bytes, as Mali wants them
         let mut create = Create { width: extent.0.next_multiple_of(16), height: extent.1, bits: 32, ..Create::default() };
         let failed = |what: &str| format!("could not {what} a display buffer, {}", std::io::Error::last_os_error());
         if libc::ioctl(card, 0xC020_64B2u32 as _, &mut create) != 0 {
@@ -1973,10 +1748,8 @@ impl Planes {
         let mut prime = Prime { handle: create.handle, flags: (libc::O_CLOEXEC | libc::O_RDWR) as u32, fd: -1 };
         let shared = libc::ioctl(card, 0xC00C_642Du32 as _, &mut prime) == 0 && prime.fd >= 0;
         let shared = if shared { Ok(std::os::fd::OwnedFd::from_raw_fd(prime.fd)) } else { Err(failed("share")) };
-        // the file keeps the buffer
         libc::ioctl(card, 0xC004_64B4u32 as _, &mut create.handle);
         let file = shared?;
-        // AB24, red in the first byte
         let attributes = [egl::WIDTH as i32, extent.0 as i32, egl::HEIGHT as i32, extent.1 as i32, 0x3271, 0x3432_4241, 0x3272, file.as_raw_fd(), 0x3273, 0, 0x3274, create.pitch as i32, egl::NONE as i32];
         let image = self.egl.CreateImageKHR(self.display, egl::NO_CONTEXT, 0x3270, std::ptr::null(), attributes.as_ptr());
         if image.is_null() {
@@ -1986,9 +1759,7 @@ impl Planes {
         let shown = gl.create_texture()?;
         gl.bind_texture(glow::TEXTURE_2D, Some(shown));
         (self.target_texture)(glow::TEXTURE_2D, image);
-        // one level, the default filter would want more and show nothing
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-        // the texture keeps it
         self.egl.DestroyImageKHR(self.display, image);
         let drawn = match gl.get_error() {
             glow::NO_ERROR => vk(|vk| vk.plane(extent, file, create.pitch)),
@@ -2003,8 +1774,6 @@ impl Planes {
         }
     }
 
-    /// a buffer of the size no picture holds and GL is done with.
-    /// SAFETY: on the GL thread
     unsafe fn free(&mut self, gl: &glow::Context, extent: (u32, u32)) -> Result<usize, String> {
         for (index, plane) in self.made.iter_mut().enumerate().filter(|(_, plane)| plane.extent == extent && !plane.held) {
             if plane.fence.is_none_or(|fence| gl.get_sync_status(fence) == glow::SIGNALED) {
@@ -2020,8 +1789,6 @@ impl Planes {
     }
 }
 
-/// a screen on its way into a display buffer, none where there is no such way.
-/// SAFETY: on the GL thread
 #[cfg(feature = "vulkan")]
 unsafe fn plane_later(gl: &glow::Context, texture: glow::Texture) -> Option<(vk::Read, usize)> {
     #[cfg(not(target_os = "android"))]
@@ -2049,13 +1816,11 @@ unsafe fn plane_later(gl: &glow::Context, texture: glow::Texture) -> Option<(vk:
     }
 }
 
-/// a picture for the panel waiting on the GPU, and which of its parts are
-/// being read back or drawn into which display buffer.
 #[cfg(feature = "vulkan")]
 struct Late {
     parts: Vec<Part>,
     reads: Vec<(usize, vk::Read, Option<usize>)>,
-    frames: u32,
+    hold: Hold,
     presenting: Arc<std::sync::atomic::AtomicUsize>,
     waiter: std::thread::Thread,
 }
@@ -2065,15 +1830,11 @@ thread_local! {
     static LATE: std::cell::RefCell<std::collections::VecDeque<Late>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
-/// whether the oldest picture waiting on the GPU can go up, none with none
-/// waiting.
 #[cfg(feature = "vulkan")]
 fn late_done() -> Option<bool> {
     LATE.with_borrow(|late| late.front().map(|late| late.reads.iter().all(|(_, read, _)| vk::read_done(read))))
 }
 
-/// the pictures the GPU is done with shown, the drawing between going on
-/// rather than waiting with the GPU each time.
 #[cfg(feature = "vulkan")]
 fn show_late(gl: GlRef) {
     while late_done() == Some(true) {
@@ -2088,31 +1849,26 @@ fn show_late(gl: GlRef) {
                 *texture = PLANES.with_borrow(|open| open.as_ref().and_then(|open| open.as_ref().ok()).expect("made before").made[plane].shown);
                 continue;
             }
-            // SAFETY: on the GL thread
             match vk::read_back(read, |pixels, size| unsafe { mirror(&gl, !*top as usize, pixels, size) }) {
                 Ok(mirror) => *texture = mirror,
                 Err(error) => log::error!("Vulkan could not show a screen, {error}"),
             }
         }
-        show_counted(gl, late.parts, late.frames, &late.presenting, &late.waiter);
+        show_counted(gl, late.parts, late.hold, &late.presenting, &late.waiter);
         #[cfg(not(target_os = "android"))]
         PLANES.with_borrow_mut(|open| {
             let Some(Ok(open)) = open else { return };
             for plane in planes {
                 open.made[plane].held = false;
-                // SAFETY: on the GL thread
                 open.made[plane].fence = unsafe { gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) }.ok();
             }
         });
     }
 }
 
-fn show_counted(gl: GlRef, parts: Vec<Part>, frames: u32, presenting: &std::sync::atomic::AtomicUsize, waiter: &std::thread::Thread) {
-    // with the next picture already waiting this one goes up at
-    // once: held for even pacing, it would hold up the title, which
-    // then skips frames and stays behind, Pokémon X at 16 fps
-    let frames = if presenting.load(std::sync::atomic::Ordering::Acquire) >= 2 { 1 } else { frames };
-    match show(gl, parts, frames) {
+fn show_counted(gl: GlRef, parts: Vec<Part>, hold: Hold, presenting: &std::sync::atomic::AtomicUsize, waiter: &std::thread::Thread) {
+    let flip_after = if presenting.load(std::sync::atomic::Ordering::Acquire) >= 2 { 1 } else { hold.ticks_since_last.min(2) };
+    match show(gl, parts, hold, flip_after) {
         Ok(()) => {
             SHOWN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
@@ -2120,9 +1876,9 @@ fn show_counted(gl: GlRef, parts: Vec<Part>, frames: u32, presenting: &std::sync
     }
     presenting.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     waiter.unpark();
+    finish_showing();
 }
 
-/// the GL thread's next work, pictures the GPU finishes shown while there is none.
 fn next_job(receiver: &std::sync::mpsc::Receiver<(bool, Job)>, gl: GlRef) -> Option<(bool, Job)> {
     #[cfg(feature = "vulkan")]
     if vulkan() {
@@ -2144,38 +1900,27 @@ fn next_job(receiver: &std::sync::mpsc::Receiver<(bool, Job)>, gl: GlRef) -> Opt
 #[derive(Clone, Copy)]
 struct GlRef(*const glow::Context);
 
-// SAFETY: the context is only ever used on the GL thread, which every
-// holder hands its work to
+// SAFETY: the context is only ever used on the GL thread, which every holder hands its work to
 unsafe impl Send for GlRef {}
 
 impl std::ops::Deref for GlRef {
     type Target = glow::Context;
 
     fn deref(&self) -> &glow::Context {
-        // SAFETY: the context is leaked when the GL thread makes it
         unsafe { &*self.0 }
     }
 }
 
-/// in fast mode, ZAKURO_NO_CULL turning it off, heavy meshes drawn inside an
-/// occlusion query, and left
-/// out for a few pictures after one found nothing of them on screen, which
-/// spares the GPU shading the vertices of scenery out of view.
 #[derive(Default)]
 struct Occlusion {
     meshes: rustc_hash::FxHashMap<u64, Copies>,
     free: Vec<glow::Query>,
 }
 
-/// a mesh's copies, the first drawn in a picture, the second and so on: a
-/// mesh the game draws in more than one place, as Super Mario 3D Land does
-/// its coins, blocks and enemies, is one mesh to the key, and one copy out
-/// of view left out all of them
 #[derive(Default)]
 struct Copies {
     picture: u64,
     drawn: usize,
-    /// how many the last two pictures drew
     counts: [usize; 2],
     copies: Vec<Hidden>,
 }
@@ -2184,32 +1929,18 @@ struct Copies {
 struct Hidden {
     query: Option<(glow::Query, u64)>,
     until: u64,
-    /// when a query found it off screen
     hidden_at: Option<std::time::Instant>,
-    /// found on screen, drawn without a query until then
     next: u64,
 }
 
-/// heavy draws left out and heavy draws looked at, for ZAKURO_GLES_TIMES.
 static CULLED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// pictures a mesh found off screen is left out for, two or three frames,
-/// and no longer than this: a game that shows fewer pictures a frame would
-/// leave it out for a fifth of a second, and its coming back into view late
-/// shows as popping in
 const HIDDEN_PICTURES: u64 = 8;
 const HIDDEN_TIME: std::time::Duration = std::time::Duration::from_millis(50);
-/// pictures one found off screen and then on it is drawn without a query: a
-/// mesh going in and out of view, a part of a model turning, flickers
 const BACK_PICTURES: u64 = 32;
-/// pictures one found on screen is drawn without a query: each query costs a
-/// tiled GPU's driver work, and what is on screen mostly stays there
 const SEEN_PICTURES: u64 = 4;
 
 impl Occlusion {
-    /// whether to draw the mesh, and the query to draw it inside when it is
-    /// tried again.
-    /// SAFETY: on the GL thread
     unsafe fn check(&mut self, gl: &glow::Context, key: u64, picture: u64) -> (bool, Option<glow::Query>) {
         let Occlusion { meshes, free } = self;
         if meshes.len() > 8192 {
@@ -2275,8 +2006,6 @@ struct Local {
     vertices: Ring,
     resident: Resident,
     occlusion: Occlusion,
-    /// the lighting and procedural texture tables, each set where the last
-    /// upload left it.
     tables: Ring,
     tables_at: Option<usize>,
     table_sets: rustc_hash::FxHashMap<u64, (u64, usize)>,
@@ -2294,10 +2023,6 @@ thread_local! {
     static GL_CONTEXT: std::cell::Cell<Option<&'static glow::Context>> = const { std::cell::Cell::new(None) };
 }
 
-/// clears the bound framebuffer's attachment of a kind to a pixel.
-///
-/// # Safety
-/// on the GL thread, with a framebuffer holding that kind bound
 unsafe fn clear_bound(gl: &glow::Context, kind: Kind, pixel: &[u8]) {
     gl.disable(glow::SCISSOR_TEST);
     match kind {
@@ -2319,10 +2044,6 @@ unsafe fn clear_bound(gl: &glow::Context, kind: Kind, pixel: &[u8]) {
     }
 }
 
-/// ZAKURO_SIM_GPU=factor, for a PC standing in for a handheld: the GPU time
-/// the kernel counts for this process, times the factor, goes on a modelled
-/// GPU's timeline, a present waits until that GPU finished the picture before
-/// and a write back until it finished everything.
 struct SimGpu {
     factor: f64,
     counted: u64,
@@ -2342,7 +2063,6 @@ fn sim_factor() -> Option<f64> {
     *FACTOR.get_or_init(|| std::env::var("ZAKURO_SIM_GPU").ok().and_then(|factor| factor.parse().ok()))
 }
 
-/// nanoseconds the GPU spent on this process's work, from its DRM files.
 fn sim_gpu_time() -> u64 {
     let Ok(entries) = std::fs::read_dir("/proc/self/fdinfo") else { return 0 };
     entries
@@ -2353,14 +2073,12 @@ fn sim_gpu_time() -> u64 {
         .unwrap_or(0)
 }
 
-/// the modelled GPU's work so far, and when it is done with it.
 fn sim_finish(gl: &glow::Context) -> Option<std::time::Instant> {
     let factor = sim_factor()?;
     SIM_GPU.with(|sim| {
         let mut sim = sim.borrow_mut();
         let now = std::time::Instant::now();
         let sim = sim.get_or_insert_with(|| SimGpu { factor, counted: sim_gpu_time(), checked: now, free_at: now, previous: None, busy: 0.0, since: now });
-        // SAFETY: on the GL thread
         unsafe { gl.finish() };
         let counted = sim_gpu_time();
         let modelled = counted.saturating_sub(sim.counted) as f64 * 1e-9 * sim.factor;
@@ -2393,8 +2111,6 @@ fn sim_wait(gl: &glow::Context) {
     }
 }
 
-/// does the clears left for a draw into their surfaces, all of them or the
-/// one surface's.
 fn make_program(gl: &glow::Context, vertex: &str, fragment: &str, cached: Option<&std::path::Path>) -> Result<glow::Program, String> {
     #[cfg(feature = "vulkan")]
     if vulkan() {
@@ -2403,7 +2119,6 @@ fn make_program(gl: &glow::Context, vertex: &str, fragment: &str, cached: Option
     build_program(gl, vertex, fragment, cached)
 }
 
-/// SAFETY: on the GL thread, after every draw that used it
 unsafe fn delete_texture(gl: &glow::Context, texture: glow::Texture) {
     #[cfg(feature = "vulkan")]
     if vulkan() {
@@ -2412,7 +2127,6 @@ unsafe fn delete_texture(gl: &glow::Context, texture: glow::Texture) {
     unsafe { gl.delete_texture(texture) }
 }
 
-/// SAFETY: on the GL thread, after every draw that used it
 unsafe fn delete_framebuffer(gl: &glow::Context, framebuffer: glow::Framebuffer) {
     #[cfg(feature = "vulkan")]
     if vulkan() {
@@ -2438,7 +2152,6 @@ fn flush_clears(only: Option<glow::Texture>) {
                 continue;
             }
             let clear = local.clears.swap_remove(i);
-            // SAFETY: on the GL thread, the framebuffer holds the surface
             unsafe {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(clear.framebuffer));
                 clear_bound(gl, clear.kind, &clear.pixel);
@@ -2466,16 +2179,10 @@ fn disturb() {
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// a vertex program by its words, entry point and output map.
 type VertexProgram = (u64, u32, [u32; SEMANTICS]);
 
-/// the sets of on/off uniforms a vertex program is built for, from the
-/// lists or drawn, before draws take it whole.
 const SWITCH_SETS: u8 = 8;
 
-/// vertex programs built whole as before, on Panfrost too: Mesa 25.0.7 drew
-/// Mario Kart 7's track black from its program built with them set.
-/// ZAKURO_SWITCHES_KEPT=1 or 0 to choose.
 fn switches_kept() -> bool {
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *KEPT.get_or_init(|| {
@@ -2493,30 +2200,22 @@ fn switches_kept() -> bool {
 
 struct AssertSend<T>(T);
 
-// SAFETY: only used for work the sending thread waits on, so nothing it
-// holds is touched from two threads at once
+// SAFETY: only used for work the sending thread waits on, so nothing it holds is touched from two threads at once
 unsafe impl<T> Send for AssertSend<T> {}
 
 struct Worker {
     jobs: std::sync::mpsc::Sender<(bool, Job)>,
     thread: ThreadId,
-    /// draws waiting to go over together, one wakeup for many
     held: std::sync::Mutex<Vec<Held>>,
 }
 
-/// a draw, or work between draws.
 enum Held {
     Draw(DrawJob, GlRef),
     Job(Job),
 }
 
-/// the lists of draws sent over, handed back empty to be filled again.
 static DRAWN: Pool<Held> = Pool::new();
 
-/// whether a draw can go in with the one before as one: alike in all but
-/// their meshes, whose arrays are read the same way. Mario Kart 7 draws
-/// nearly half its draws so, runs of tiny meshes, and each draw costs the
-/// R36S's driver some 55 us however small.
 fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
     let (
         Submit::Shaded { viewport, cull, uniforms_hash, attributes: Attributes::Resident { arrays, slots, streamed: 0 }, count, .. },
@@ -2534,17 +2233,12 @@ fn mergeable(a: &DrawJob, b: &DrawJob) -> bool {
             == (b.framebuffer, b.program, b.depth_range.0.to_bits(), b.depth_range.1.to_bits(), b.scissor, b.color_mask, b.blend, b.depth, b.depth_mask, b.stencil)
         && (a.bound, a.cube, a.vertex_array, a.shaded_array, a.targets, a.sources, a.shadow) == (b.bound, b.cube, b.vertex_array, b.shaded_array, b.targets, b.sources, b.shadow)
         && (viewport, cull) == (other_viewport, other_cull)
-        // the uniforms by their hashes alone, as the GL thread takes them
         && a.uniforms_hash == b.uniforms_hash
         && uniforms_hash == other_hash
         && arrays.len() == other_arrays.len()
         && slots == other_slots
 }
 
-/// runs of draws alike made one on Mali, whose drivers take the longest over
-/// each draw: Mario Kart 7 in a race +23-36% on the R36S, from 15-20 fps to 30
-/// on an RG DS Plus with Panfrost. on the S25 it gained nothing, a draw
-/// costing Adreno little. ZAKURO_MERGE_DRAWS=1 or 0 to choose.
 fn merging() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -2560,13 +2254,8 @@ fn merging() -> bool {
     })
 }
 
-/// the most a run of merged draws copies, arrays and indices: Mario Kart 7's
-/// runs take 3 KB a mesh.
 const MERGED_BYTES: usize = 128 << 10;
 
-/// each array's stride, from the slots that read it, when every slot's
-/// value lies inside its vertex: then a mesh's vertices can follow another's
-/// in a copy of the array.
 fn array_strides(slots: &[(usize, Attribute)], arrays: usize) -> Option<Vec<usize>> {
     let mut strides = vec![0; arrays];
     for (array, attribute) in slots {
@@ -2581,10 +2270,27 @@ fn array_strides(slots: &[(usize, Attribute)], arrays: usize) -> Option<Vec<usiz
     Some(strides)
 }
 
-/// the runs of mergeable draws in a list made one draw each: the meshes'
-/// arrays copied one after another, each array's copies in a block of its
-/// own, and every mesh's indices moved past the vertices before it.
+fn draws_and_alike(held: &[Held]) -> (usize, usize) {
+    let draws = held.iter().filter(|held| matches!(held, Held::Draw(..))).count();
+    let alike = held.windows(2).filter(|pair| matches!(pair, [Held::Draw(last, _), Held::Draw(next, _)] if mergeable(last, next))).count();
+    (draws, alike)
+}
+
+fn counts_draws() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch("ZAKURO_DRAWN_TRANSFERS", "draws counted, unscaled display transfers drawn on Mali with OpenGL ES"))
+}
+
+fn drawing_transfers() -> bool {
+    counts_draws() && programs::RENDERER.get().is_some_and(|renderer| renderer.contains("Mali"))
+}
+
 fn merge_runs(held: &mut Vec<Held>) {
+    if counts_draws() {
+        let (draws, alike) = draws_and_alike(held);
+        DrawCounts::add(&DRAW_COUNTS.draws, draws);
+        DrawCounts::add(&DRAW_COUNTS.alike, alike);
+    }
     if merging() {
         merge_alike(held);
     }
@@ -2609,9 +2315,6 @@ fn merge_alike(held: &mut Vec<Held>) {
             at += 1;
             continue;
         };
-        // what a mesh adds to the copy, which stays small: the rings take a
-        // quarter of themselves at most, and a big mesh is better left in
-        // its buffer on the GPU than copied every frame
         let size = |job: &DrawJob| match &job.geometry {
             Submit::Shaded { count, range, .. } => (range.1 as usize + 1) * strides.iter().sum::<usize>() + *count as usize * 4,
             _ => usize::MAX,
@@ -2641,7 +2344,6 @@ fn merge_alike(held: &mut Vec<Held>) {
 
 fn merge(mut jobs: Vec<DrawJob>, strides: &[usize]) -> DrawJob {
     let (bytes, starts, packed, count, vertices) = {
-        // each mesh's vertices, from its first to the highest it indexes
         let meshes: Vec<(&[Arc<[u8]>], &[u8], i32, u32)> = jobs
             .iter()
             .filter_map(|job| match &job.geometry {
@@ -2726,7 +2428,6 @@ impl Worker {
                     let egl: &'static Egl = Box::leak(Box::new(egl));
                     let output = match output {
                         Some(output) => Some(output),
-                        // SAFETY: on the GL thread, its context current
                         None if std::env::var_os("ZAKURO_PANEL_SHOT").is_some() => unsafe {
                             let image = gl.create_renderbuffer().expect("a renderbuffer for the panel");
                             gl.bind_renderbuffer(glow::RENDERBUFFER, Some(image));
@@ -2744,7 +2445,6 @@ impl Worker {
                         set_layout(if turn.is_some_and(|turn| turn != 2) { (height, width) } else { (width, height) });
                         PANEL.with(|screen| *screen.borrow_mut() = Some(Panel { egl, output, program: None, textures: [None, None], empty: None, linear: None, overlay: None, overlay_textures: HashMap::new(), between: Between::default(), canvas: None, second: None, filter: None, pictures: Default::default() }));
                     }
-                    // SAFETY: on the GL thread, its context current
                     let _ = programs::RENDERER.set(unsafe { format!("{} ({})", gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION)) });
                     let gl: &'static glow::Context = Box::leak(Box::new(gl));
                     GL_CONTEXT.set(Some(gl));
@@ -2770,9 +2470,6 @@ impl Worker {
         thread::current().id() == self.thread
     }
 
-    /// posts work that touches no surface, the clears left for draws stay,
-    /// in among the draws held when there are some rather than sending them
-    /// off short.
     fn post_keeping(&self, job: impl FnOnce() + Send + 'static) {
         if self.here() {
             job();
@@ -2787,7 +2484,6 @@ impl Worker {
         }
     }
 
-    /// posts work something waits on, the draws held going first.
     fn post_now(&self, job: impl FnOnce() + Send + 'static) {
         if self.here() {
             job();
@@ -2797,7 +2493,6 @@ impl Worker {
         }
     }
 
-    /// a draw, held to go with the next few.
     fn post_draw(&self, job: DrawJob, gl: GlRef) {
         if self.here() {
             job.submit_logged(gl);
@@ -2811,7 +2506,6 @@ impl Worker {
             *held = DRAWN.take(16);
         }
         held.push(item);
-        // a run of draws merged into one goes whole, up to a point
         let running = || matches!(&held[held.len() - 2..], [Held::Draw(last, _), Held::Draw(next, _)] if mergeable(last, next));
         if held.len() >= 64 || held.len() >= 16 && !(merging() && running()) {
             let draws = std::mem::take(&mut *held);
@@ -2847,8 +2541,6 @@ impl Worker {
         self.run_with(false, job)
     }
 
-    /// run for work that touches no surface but those whose clears it sees to
-    /// itself, the clears left for draws stay.
     fn run_keeping<R>(&self, job: impl FnOnce() -> R) -> R {
         self.run_with(true, job)
     }
@@ -2866,8 +2558,6 @@ impl Worker {
             let job = job;
             let _ = done.send(AssertSend((job.0)()));
         });
-        // SAFETY: this thread waits below until the job has run, so what it
-        // borrows outlives it, and nothing else touches that meanwhile
         let wrapped: Job = unsafe { std::mem::transmute::<Box<dyn FnOnce() + '_>, Box<dyn FnOnce() + Send + 'static>>(wrapped) };
         let _timed = timed(20);
         self.flush();
@@ -2876,7 +2566,6 @@ impl Worker {
     }
 }
 
-/// a geometry halfway picture, the screen surface at addr as it was drawn halfway to the picture of that version
 struct MidPicture {
     texture: glow::Texture,
     framebuffer: glow::Framebuffer,
@@ -2896,20 +2585,15 @@ pub struct Gles {
     compiler: Option<Compiler>,
     shades: bool,
     translated: rustc_hash::FxHashMap<(VertexProgram, Option<u16>), Option<u64>>,
-    /// how many sets of on/off uniforms each vertex program was built for.
     switch_variants: rustc_hash::FxHashMap<VertexProgram, u8>,
-    /// programs whose SPIR-V a translator saved, made at the next draw
     spirv_ready: rustc_hash::FxHashSet<ProgramKey>,
     vertex_sources: HashMap<u64, String>,
-    /// what each translation came from, for the manifest.
     vertex_inputs: HashMap<u64, (VertexProgram, Option<u64>, Option<u16>)>,
-    /// what each program being made came from, for the manifest.
     inputs: HashMap<ProgramKey, String>,
     shaded_array: glow::VertexArray,
     generic: bool,
     vertex_array: glow::VertexArray,
     tables: Option<(u64, u64, u64)>,
-    /// tables changed since the last draw went, they go with the next.
     tables_due: Option<(u64, Arc<[u8]>)>,
     table_hashes: [(u64, u64); 24],
     table_sets: rustc_hash::FxHashMap<[u64; 26], (u64, Arc<[u8]>)>,
@@ -2923,103 +2607,69 @@ pub struct Gles {
     surfaces: Vec<Surface>,
     framebuffers: rustc_hash::FxHashMap<(Option<usize>, Option<usize>), glow::Framebuffer>,
     textures: rustc_hash::FxHashMap<usize, Texture>,
-    /// texture pack pictures on the GPU, by the hash of the texture each
-    /// replaces.
-    // ponytail: kept for the whole game, a budget and letting the least used
-    // go if a pack ever outgrows the GPU's memory
     replaced: rustc_hash::FxHashMap<u64, glow::Texture>,
         samplers: rustc_hash::FxHashMap<(bool, Wrap, Wrap, Lod, bool), glow::Sampler>,
     blank: glow::Texture,
     transfer: Option<glow::Program>,
     transfer_one: Option<glow::Program>,
+    draws_transfers: bool,
+    transfer_drawer: Option<(glow::Program, glow::VertexArray)>,
     reinterpreter: Option<glow::Program>,
-    /// the last draw's colour words and program and what they came from.
     fragment: Option<((u64, u32, [bool; 3], bool, bool, u64), Arc<[u32]>, glow::Program, u64)>,
-    /// the last draw's vertex uniform words and their hash.
     vertex_words: Option<(Arc<[u32]>, u64)>,
     upright: Option<glow::Program>,
     packers: Option<(glow::Program, glow::Program, glow::VertexArray)>,
     copiers: Option<([glow::Program; 3], glow::VertexArray)>,
     copies: rustc_hash::FxHashMap<DrawnTexture, (glow::Texture, glow::Framebuffer)>,
     copied: rustc_hash::FxHashMap<DrawnTexture, (glow::Texture, u64, u32)>,
-    /// the memory rows a texture over a drawing last had, to upload them
-    /// again only when they change.
     over_drawing: rustc_hash::FxHashMap<DrawnTexture, Vec<u8>>,
     flushes: u64,
-    /// the batch surfaces left unused are next looked for.
     retire_at: u64,
-    /// the batch each program last drew in, and the last one stamped.
     program_used: rustc_hash::FxHashMap<glow::Program, u64>,
     stamped: Option<(glow::Program, u64)>,
-    /// the batch room was last made in, and the programs that got a second
-    /// try after it.
     room_made: Option<u64>,
-    /// the memory left when room was last made for it, and how many batches
-    /// to wait before the next: longer each time that gave little back.
     room_left: u64,
     room_wait: u64,
-    /// how many linked programs stay alive at most, ZAKURO_PROGRAM_CAP, none
-    /// when 0: Mali-G31's r13p0 driver, on handhelds of 1 GB, fails to link
-    /// any more past a few hundred and then draws on the CPU.
+    // driver bug: Mali-G31 r13p0 fails every link past a few hundred live programs
     program_cap: usize,
     retried: rustc_hash::FxHashSet<ProgramKey>,
-    /// fingerprints of the sources the driver crashed on before.
     crashed: rustc_hash::FxHashSet<u64>,
-    /// the sources' fingerprints of programs queued, then of those built,
-    /// for a crash in the driver's compiler at a draw to name its program.
     fingerprints: (rustc_hash::FxHashMap<ProgramKey, u64>, rustc_hash::FxHashMap<glow::Program, u64>),
-    /// display transfers so far, the clock occlusion culling keeps time by.
     pictures: u64,
     warned_logic_op: bool,
     preloading: bool,
     precaching: bool,
-    /// the programs the manifest has a line for, so one built again after
-    /// it was let go isn't written in twice.
     noted: rustc_hash::FxHashSet<ProgramKey>,
-    /// the precache list's programs, built at a first start, with the setup
-    /// each came from: one the game uses goes into the manifest then, as the
-    /// next starts prepare the manifest and leave the list.
     precached: HashMap<ProgramKey, String>,
-    /// where to note the list built once its programs are, beside their
-    /// saved copies, which a cleared cache takes with them.
     precache_stamp: Option<std::path::PathBuf>,
-    /// the list's lines still to hand out, a few each time the screens go up.
     precache: Option<Precache>,
-    /// a hash of the manifest's line of each program a start prepared,
-    /// through Vulkan.
     lines: rustc_hash::FxHashMap<ProgramKey, u64>,
-    /// the pipelines an earlier run kept, each with its program, or none for
-    /// a precached program's shaders, still to make before the game draws,
-    /// how many were made, and since when.
     #[cfg(feature = "vulkan")]
     kept_pipelines: Option<(Vec<(ProgramKey, Option<String>)>, usize, std::time::Instant)>,
-    /// the console's resolution times this over 4 is what the surfaces are
-    /// drawn at, 4 native.
     quarters: u32,
-    /// the quarters set, or fewer after Vulkan ran out of memory.
     set_quarters: u32,
-    /// the longest side the driver takes for a texture, a renderbuffer and
-    /// the viewport.
     largest: u32,
-    /// textures and framebuffers the console's size, by depth or not and
-    /// size, which a surface drawn bigger goes through to and from memory.
     natives: rustc_hash::FxHashMap<(bool, u32, u32), (glow::Texture, glow::Framebuffer)>,
 }
 
 impl Gles {
     pub fn new() -> Result<Gles, String> {
-        let (worker, gl, compiler) = Worker::start()?;
-        let worker = Arc::new(worker);
-        let on = worker.clone();
-        on.run(move || Self::made(worker, gl, compiler))
+        let made = Worker::start().and_then(|(worker, gl, compiler)| {
+            let worker = Arc::new(worker);
+            let on = worker.clone();
+            on.run(move || Self::made(worker, gl, compiler))
+        });
+        #[cfg(test)]
+        if let Err(error) = &made {
+            crate::skipped(format_args!("no OpenGL ES here: {error}"));
+        }
+        made
     }
 
     fn made(worker: Arc<Worker>, gl: GlRef, compiler: Option<Compiler>) -> Result<Gles, String> {
-        // SAFETY: on the GL thread, every object is made from its context
         unsafe {
             let name = format!("{} ({})", gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION));
             if RENDERER_NAME.set(name.clone()).is_ok() && !vulkan() {
-                // once the game has started and loaded what it has
                 let _ = std::thread::Builder::new().name("saved programs".into()).spawn(|| {
                     std::thread::sleep(std::time::Duration::from_secs(60));
                     trim_cache();
@@ -3048,9 +2698,6 @@ impl Gles {
             let shades = !crate::switch("ZAKURO_CPU_SHADERS", "vertices shaded on the CPU") && gl.get_parameter_i32(glow::MAX_VERTEX_ATTRIBS) >= 16;
             let storage_align = gl.get_parameter_i32(glow::SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT).max(16) as usize;
             let tables = Ring::new(&gl, glow::SHADER_STORAGE_BUFFER, 8 << 20, storage_align)?;
-            // the generic programs check the fog at run time and so read the
-            // tables whatever the draw, which Panfrost faults on with nothing
-            // bound there: the ring's start stands in until a draw's go up
             gl.bind_buffer_range(glow::SHADER_STORAGE_BUFFER, 4, Some(tables.buffer), 0, TABLES_SIZE as i32);
             #[cfg(feature = "vulkan")]
             let chosen = match CHOOSE.get() {
@@ -3145,6 +2792,8 @@ impl Gles {
                 blank,
                 transfer: None,
                 transfer_one: None,
+                draws_transfers: !vulkan() && drawing_transfers(),
+                transfer_drawer: None,
                 reinterpreter: None,
                 fragment: None,
                 vertex_words: None,
@@ -3193,10 +2842,6 @@ impl Gles {
         }
     }
 
-    /// builds the programs copies, transfers and read backs use before the
-    /// compiler thread has work, rather than the first one a game needs
-    /// waiting on the GL thread for the compiler's lock while it builds the
-    /// game's own, which stopped everything for half a minute on a first run.
     fn prepare_helpers(&mut self) {
         let mut build = || -> Result<(), String> {
             self.transfer = Some(self.compute(TRANSFER_SOURCE)?);
@@ -3213,20 +2858,19 @@ impl Gles {
                 self.graphics(PACK_VERTEX_SOURCE, COPY_DEPTH_SOURCE)?,
                 self.graphics(PACK_VERTEX_SOURCE, COPY_STENCIL_SOURCE)?,
             ];
-            // SAFETY: on the GL thread
             let (packing, copying) = unsafe { (self.gl.create_vertex_array()?, self.gl.create_vertex_array()?) };
             self.packers = Some((depth, stencil, packing));
             self.copiers = Some((copiers, copying));
+            if self.draws_transfers {
+                self.transfer_drawer()?;
+            }
             Ok(())
         };
-        // the ones not built are built when first needed, as before
         if let Err(error) = build() {
             log::warn!("the copy and transfer programs wait until needed, {error}");
         }
     }
 
-    /// has the compiler thread make the generic programs a draw stands in
-    /// with while its own compiles, before any draw needs one.
     fn prepare_stand_ins(&mut self) {
         for writes_depth in [false, true] {
             for unbordered in [0, 0x400] {
@@ -3241,9 +2885,6 @@ impl Gles {
         }
     }
 
-    /// a vertex program's variant for a buffer upside down, y turned over
-    /// where it leaves the program, under a hash of its own so that the
-    /// programs of buffers the right way up stay as they were.
     fn flipped(&mut self, vertex: u64) -> u64 {
         const FROM: &str = "gl_Position = vec4(position.xy,";
         let flipped = vertex ^ 1 << 63;
@@ -3267,19 +2908,12 @@ impl Gles {
         self.shades
     }
 
-    /// the scale pictures read back come at: always the console's own, the
-    /// surfaces drawn bigger are brought down to it.
     pub fn scale(&self) -> u32 {
         1
     }
 
-    /// draws at scale times the console's resolution from now on, in
-    /// quarters from 1 to 10, and says what it draws at: whole times less
-    /// where the GPU or the memory would not take it.
     pub fn set_scale(&mut self, scale: f32) -> f32 {
         let asked = (scale * 4.0).round().max(4.0).min(40.0) as u32;
-        // Vulkan's budget for the memory images go in where the driver gives
-        // one, as it is what this process may take, else a quarter of it all
         #[cfg(feature = "vulkan")]
         let budget = if vulkan() { self.worker.run(|| vk(|vk| vk.budget_mib())) } else { None };
         #[cfg(not(feature = "vulkan"))]
@@ -3294,14 +2928,10 @@ impl Gles {
         self.quarters as f32 / 4.0
     }
 
-    /// a length of the console's in the surfaces' pixels: whole for any
-    /// multiple of 4, as every tile and surface edge is.
-    /// whether pictures between can be kept, not yet where the screens are Vulkan images
     pub(crate) fn keeps_mid(&self) -> bool {
         !vulkan()
     }
 
-    /// keeps the screen surface at addr as the halfway picture to the one it is drawn over with next
     pub(crate) fn keep_mid(&mut self, addr: u32) -> Result<(), String> {
         if !self.worker.here() {
             let worker = self.worker.clone();
@@ -3314,7 +2944,6 @@ impl Gles {
         let slot = self.mid_next;
         disturb();
         let gl = &self.gl;
-        // SAFETY: on the GL thread, as the transfer before it
         unsafe {
             if self.mids[slot].as_ref().is_none_or(|mid| mid.size != size) {
                 if let Some(old) = self.mids[slot].take() {
@@ -3343,7 +2972,6 @@ impl Gles {
         Ok(())
     }
 
-    /// the halfway picture kept last goes with the screen surface's version the real picture made
     pub(crate) fn tag_mid(&mut self, addr: u32) {
         let version = self.surfaces.iter().find(|s| s.addr == addr && matches!(s.kind, Kind::Color(_)) && !s.tiled).map(|s| s.version);
         if let Some(mid) = self.mids.iter_mut().flatten().find(|mid| mid.addr == addr && mid.version.is_none()) {
@@ -3359,14 +2987,10 @@ impl Gles {
         self.quarters != 4
     }
 
-    /// the console-size texture and framebuffer for a kind of surface and
-    /// size.
-    /// SAFETY: on the GL thread
     unsafe fn native(&mut self, depth: bool, width: u32, height: u32) -> Result<(glow::Texture, glow::Framebuffer), String> {
         if let Some(&made) = self.natives.get(&(depth, width, height)) {
             return Ok(made);
         }
-        // blitted, so with no framebuffer of its own
         #[cfg(feature = "vulkan")]
         if vulkan() {
             let made = vk(|vk| {
@@ -3395,10 +3019,6 @@ impl Gles {
         Ok((texture, framebuffer))
     }
 
-    /// rows of a surface, from the bottom as GL counts them, between it and
-    /// its console-size twin, the nearest pixel scaled each way: up after an
-    /// upload into the twin, or down to read it back.
-    /// SAFETY: on the GL thread
     unsafe fn through_native(&mut self, index: usize, up: bool, rows: &[(u32, u32)]) -> Result<(glow::Texture, glow::Framebuffer), String> {
         let (width, height, kind) = (self.surfaces[index].width, self.surfaces[index].height, self.surfaces[index].kind);
         let depth = matches!(kind, Kind::Depth(_));
@@ -3454,11 +3074,6 @@ impl Gles {
                     let offset = texture.addr.checked_sub(s.addr).filter(|offset| offset % tile_rows == 0);
                     offset.is_some_and(|offset| {
                         let row = offset / tile_rows * 8;
-                        // a power-of-two texture over a smaller drawing, as a
-                        // 512 row texture over 400 drawn rows, repeats the
-                        // last row past it unless another drawing of its kind
-                        // is there: Smash's small colour and depth buffers
-                        // below its picture would read as noise
                         let below = s.addr as u64 + s.size() as u64;
                         row + texture.height <= s.height
                             || (past && matches!(s.kind, Kind::Color(_)) && row < s.height && !self.surfaces.iter().any(|o| o.dirty.is_some() && o.kind == s.kind && below < o.addr as u64 + o.size() as u64 && (o.addr as u64) < end))
@@ -3468,19 +3083,12 @@ impl Gles {
             .max_by_key(|&i| {
                 let s = &self.surfaces[i];
                 let row = (texture.addr - s.addr) / tile_rows * 8;
-                // Prefer drawing over the sampled rows to a taller surface
-                // whose dirty rows lie elsewhere in the same memory.
                 (drawn_over(s, row, texture.height), s.dirty.is_some(), s.height)
             })
             .map(|index| (index, (texture.addr - self.surfaces[index].addr) / tile_rows * 8))
     }
 
-    /// a texture that starts with rows nothing drew and goes on into a
-    /// drawing, as Fire Emblem Awakening samples its picture for an effect:
-    /// the drawing and how many rows of memory come before it, which the
-    /// copy takes from memory as they are.
     fn texture_over_drawing(&self, texture: &DrawnTexture) -> Option<(usize, u32)> {
-        // above the console's resolution this stays with memory for now
         if self.scaled() {
             return None;
         }
@@ -3496,22 +3104,10 @@ impl Gles {
             let fits = s.kind == kind && s.tiled && !s.stale && s.dirty.is_some() && s.width == texture.width && lead < texture.height && texture.height <= lead + s.height;
             fits.then_some((index, lead))
         })?;
-        // the rows before it as memory has them, which another drawing there
-        // would not be
         let lead_bytes = lead / 8 * tile_rows;
         (!self.surfaces.iter().any(|s| s.dirty_overlaps(texture.addr, lead_bytes))).then_some((index, lead))
     }
 
-    /// a texture inside rows drawings of other widths drew, as Moon's bloom
-    /// samples the smaller buffers it drew into the bigger one's memory, and
-    /// Kingdom Hearts 3D a 256x512 texture over its picture and the glow
-    /// drawn below it: each drawing, how many tiles past the texture's start
-    /// it starts, and the texture's tiles it holds, or none for whole rows of
-    /// tiles no drawing holds, which come from memory at the console's size.
-    /// the copy takes the drawings' tiles over a run at a time on the GPU
-    /// rather than reading them back. RGBA8 alone, which a blit leaves as it
-    /// is. drawings of other kinds inside the rows from memory are written
-    /// back first, those alone.
     fn retiled_sources(&self, texture: &DrawnTexture) -> Option<(Vec<(Option<usize>, i64, i64, i64)>, Vec<usize>)> {
         let kind = Kind::Color(ColorFormat::Rgba8);
         if texture.format != ColorFormat::Rgba8 || !texture.width.is_multiple_of(8) || !texture.height.is_multiple_of(8) {
@@ -3521,7 +3117,6 @@ impl Gles {
         let (across, tiles) = ((texture.width / 8) as i64, (texture.width / 8 * texture.height / 8) as i64);
         let (mut pieces, mut apart) = (Vec::new(), Vec::new());
         for (index, s) in self.surfaces.iter().enumerate().filter(|(_, s)| s.dirty_overlaps(texture.addr, len)) {
-            // its dirty rows are what it drew, though others took rows of it
             let (first, last) = s.dirty?;
             let offset = s.addr as i64 - texture.addr as i64;
             let other_across = (s.width / 8) as i64;
@@ -3546,7 +3141,6 @@ impl Gles {
         if pieces.is_empty() {
             return None;
         }
-        // the whole texture, a piece after another
         pieces.sort_by_key(|piece| piece.2);
         let mut whole = Vec::with_capacity(pieces.len() + 1);
         let mut at = 0;
@@ -3573,8 +3167,6 @@ impl Gles {
         apart.iter().all(|&index| inside_memory(&self.surfaces[index])).then_some((whole, apart))
     }
 
-    /// the surface a drawn texture is the whole of, as it is, which a draw
-    /// into another surface samples in place, upside down, rather than a copy.
     fn whole_surface(&self, texture: &DrawnTexture) -> Option<usize> {
         static COPIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *COPIED.get_or_init(|| crate::switch("ZAKURO_NO_IN_PLACE", "drawn textures copied, not sampled in place")) {
@@ -3615,7 +3207,6 @@ impl Gles {
                         self.graphics(PACK_VERTEX_SOURCE, COPY_STENCIL_SOURCE)?,
                     ],
                 };
-                // SAFETY: on the GL thread
                 let empty = unsafe { self.gl.create_vertex_array()? };
                 self.copiers = Some((programs, empty));
                 (programs, empty)
@@ -3635,8 +3226,6 @@ impl Gles {
                 return;
             }
             disturb();
-            // SAFETY: on the GL thread, the names are new and the copy is the
-            // texture's size
             unsafe {
                 gl.bind_texture(glow::TEXTURE_2D, Some(copy));
                 gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, width, height);
@@ -3648,16 +3237,9 @@ impl Gles {
         Ok((copiers, (copy, framebuffer)))
     }
 
-    /// lets go of the surfaces nothing drew into or read for a while, what
-    /// they drew written back first, with their framebuffers and the copies
-    /// made from them. a title drawing into new places scene after scene
-    /// would fill a handheld's memory otherwise, Mario Kart 7 sixty-four at
-    /// a time. no surface index is held between draws, so they can move.
     fn retire<M: GpuMemory>(&mut self, memory: &mut M) -> Result<(), String> {
         self.retire_at = self.flushes + RETIRE_EVERY;
         let flushes = self.flushes;
-        // drawn bigger, the surfaces are most of what the driver holds: with
-        // memory short the ones not used for a moment go too
         let keep = if self.scaled() && self.room_made.is_some_and(|at| flushes - at < RETIRE_EVERY) { ROOM_KEEP_FLUSHES } else { SURFACE_KEEP_FLUSHES };
         let old: Vec<usize> = (0..self.surfaces.len()).filter(|&i| flushes - self.surfaces[i].used > keep).collect();
         if old.is_empty() {
@@ -3668,7 +3250,6 @@ impl Gles {
         Ok(())
     }
 
-    /// a quarter step under the set resolution while smaller() asks for it.
     pub(crate) fn follow_scale<M: GpuMemory>(&mut self, memory: &mut M) -> Result<(), String> {
         let quarters = if crate::SMALLER.load(std::sync::atomic::Ordering::Relaxed) { (self.set_quarters - 1).max(4) } else { self.set_quarters };
         if quarters == self.quarters {
@@ -3681,7 +3262,6 @@ impl Gles {
         self.resize_surfaces(quarters)
     }
 
-    /// every surface copied on the GPU to its size at quarters, nothing read back.
     fn resize_surfaces(&mut self, quarters: u32) -> Result<(), String> {
         let (mut textures, mut framebuffers): (Vec<_>, Vec<_>) = self.copies.drain().map(|(_, made)| made).unzip();
         framebuffers.extend(self.framebuffers.drain().map(|(_, framebuffer)| framebuffer));
@@ -3701,8 +3281,6 @@ impl Gles {
         let worker = self.worker.clone();
         let made = worker.run(|| -> Result<Vec<glow::Texture>, String> {
             disturb();
-            // SAFETY: on the GL thread after every draw into the surfaces,
-            // each blit inside both textures
             unsafe {
                 let (read, draw) = (gl.create_framebuffer()?, gl.create_framebuffer()?);
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
@@ -3741,7 +3319,6 @@ impl Gles {
         self.quarters = quarters;
         self.worker.post_keeping(move || {
             disturb();
-            // SAFETY: on the GL thread, after every draw that used them
             unsafe {
                 for framebuffer in framebuffers {
                     delete_framebuffer(&gl, framebuffer);
@@ -3754,8 +3331,6 @@ impl Gles {
         Ok(())
     }
 
-    /// every surface written back and let go of, and from the next draw on
-    /// drawn at quarters.
     fn rescale<M: GpuMemory>(&mut self, memory: &mut M, quarters: u32) -> Result<(), String> {
         let all: Vec<usize> = (0..self.surfaces.len()).collect();
         self.let_go_of(memory, &all)?;
@@ -3763,8 +3338,6 @@ impl Gles {
         Ok(())
     }
 
-    /// Vulkan out of memory: room made, and when it runs out again soon
-    /// after, the surfaces drawn a whole step smaller.
     #[cfg(feature = "vulkan")]
     fn out_of_memory<M: GpuMemory>(&mut self, memory: &mut M) -> Result<(), String> {
         if self.scaled() && self.room_made.is_some_and(|at| self.flushes - at < RETIRE_EVERY) {
@@ -3777,8 +3350,6 @@ impl Gles {
         Ok(())
     }
 
-    /// the surfaces written back and let go of, with their framebuffers and
-    /// the copies made from them.
     fn let_go_of<M: GpuMemory>(&mut self, memory: &mut M, old: &[usize]) -> Result<(), String> {
         let dirty = old.iter().copied().filter(|&i| self.surfaces[i].dirty.is_some()).collect();
         self.write_back(memory, dirty)?;
@@ -3832,7 +3403,6 @@ impl Gles {
         let gl = self.gl;
         self.worker.post_keeping(move || {
             disturb();
-            // SAFETY: on the GL thread, after every draw that used them
             unsafe {
                 for framebuffer in framebuffers {
                     delete_framebuffer(&gl, framebuffer);
@@ -3896,11 +3466,8 @@ impl Gles {
             }
             flush_clears(Some(image));
             disturb();
-            // SAFETY: on the GL thread, the copy is the texture's size and
-            // only rows of the surface are read
             unsafe {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
-                // the copy is drawn whole, what it held needn't be loaded
                 gl.invalidate_framebuffer(glow::FRAMEBUFFER, &[glow::COLOR_ATTACHMENT0]);
                 gl.viewport(0, 0, width, height);
                 gl.disable(glow::SCISSOR_TEST);
@@ -3946,9 +3513,6 @@ impl Gles {
         Ok(copy)
     }
 
-    /// the copy of a texture inside drawings of other widths, their tiles
-    /// blitted over from each a run at a time as adopt does, and the rows no
-    /// drawing holds uploaded from memory.
     fn copy_retiled<M: GpuMemory>(&mut self, memory: &mut M, texture: &DrawnTexture, pieces: Vec<(Option<usize>, i64, i64, i64)>) -> Result<glow::Texture, String> {
         let (_, (copy, framebuffer)) = self.copy_objects(texture)?;
         let (width, across) = (texture.width, (texture.width / 8) as i64);
@@ -3975,7 +3539,6 @@ impl Gles {
         if !drawn_again && unchanged {
             return Ok(copy);
         }
-        // memory's rows the right way up, as the copy is
         let decoded: Vec<(u32, u32, Vec<u8>)> = rows
             .iter()
             .map(|&(first, last, start)| {
@@ -4020,8 +3583,6 @@ impl Gles {
                 flush_clears(Some(run.1));
             }
             disturb();
-            // SAFETY: on the GL thread, every run lies inside both the
-            // drawing and the copy, and the rows uploaded inside the copy
             unsafe {
                 gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(framebuffer));
                 gl.disable(glow::SCISSOR_TEST);
@@ -4030,7 +3591,6 @@ impl Gles {
                 for &(read, _, _, other_across, height, offset, from, to) in &runs {
                     gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
                     let run = across.min(other_across);
-                    // the drawing upside down, the copy the right way up
                     for at in (from..to).step_by(run as usize) {
                         let (x, y) = ((at - offset) % other_across * 8, (at - offset) / other_across * 8);
                         let (to_x, to_y) = (at % across * 8, at / across * 8);
@@ -4049,17 +3609,12 @@ impl Gles {
         Ok(copy)
     }
 
-    /// the copy of a texture whose first rows are memory and the rest a
-    /// drawing: the drawing's rows drawn in on the GPU as copy_texture does,
-    /// the rows before them uploaded from memory.
     fn copy_over_drawing<M: GpuMemory>(&mut self, memory: &mut M, texture: &DrawnTexture, source: usize, lead: u32) -> Result<glow::Texture, String> {
         self.surfaces[source].used = self.flushes;
         let (([color, _, _], empty), (copy, framebuffer)) = self.copy_objects(texture)?;
         let (width, height) = (texture.width, texture.height);
         let bpp = texture.format.bytes_per_pixel();
         let length = (lead * width) as usize * bpp;
-        // the memory rows, compared with what they were rather than hashed,
-        // which a byte at a time took a fifth of the GPU thread's time
         let unchanged = match (memory.slice(texture.addr, length), self.over_drawing.get(texture)) {
             (Some(now), Some(before)) => now == &before[..],
             (None, Some(before)) => {
@@ -4078,8 +3633,6 @@ impl Gles {
         let mut bytes = vec![0u8; length];
         memory.read(texture.addr, &mut bytes);
         let image = surface.texture;
-        // the copy's row y is the texture's row y, the drawing's first row
-        // the texture's row lead
         let base = surface.height as i32 - 1 + lead as i32;
         let opaque = matches!(texture.format, ColorFormat::Rgb8 | ColorFormat::Rgb565) as i32;
         let levels = match texture.format {
@@ -4088,7 +3641,6 @@ impl Gles {
             ColorFormat::Rgb5A1 => [31.0, 31.0, 31.0, 1.0],
             ColorFormat::Rgba4 => [15.0; 4],
         };
-        // Vulkan's copy goes over the whole texture, these rows too
         let rows = (!unchanged || vulkan()).then(|| {
             let mut rows = vec![0u8; (lead * width * 4) as usize];
             for y in 0..lead {
@@ -4116,9 +3668,6 @@ impl Gles {
             }
             flush_clears(Some(image));
             disturb();
-            // SAFETY: on the GL thread, the copy is the texture's size, the
-            // drawing's rows are read inside it and the upload covers the
-            // rows before them
             unsafe {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
                 gl.viewport(0, 0, width as i32, height as i32);
@@ -4149,11 +3698,6 @@ impl Gles {
         Ok(copy)
     }
 
-    /// a texture copy of whole rows of tiles of a picture the GPU drew and
-    /// has not written to memory, done on the GPU as a display transfer that
-    /// keeps the layout and format: done on the CPU, the picture would have
-    /// to be read back first, which stalls the GPU every time. false leaves
-    /// it to the CPU. widths and skips are in bytes, as the copy gives them.
     pub(crate) fn texture_copy<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, input_lines: (u32, u32), output_lines: (u32, u32)) -> Result<bool, String> {
         let done = self.texture_copy_on_gpu(memory, input, output, size, input_lines, output_lines)?;
         if !done {
@@ -4165,8 +3709,6 @@ impl Gles {
 
     fn texture_copy_on_gpu<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, input_lines: (u32, u32), output_lines: (u32, u32)) -> Result<bool, String> {
         static CPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        // Drawn texture copies set to Memory in the menu leaves these to the
-        // CPU too, the way out if one goes wrong
         let cpu = || std::env::var_os("ZAKURO_NO_GPU_TEXTURES").is_some() || crate::switch("ZAKURO_CPU_TEXTURE_COPIES", "texture copies on the CPU");
         if *CPU.get_or_init(cpu) {
             return Ok(false);
@@ -4174,7 +3716,6 @@ impl Gles {
         if size == 0 {
             return Ok(false);
         }
-        // above the console's resolution these stay with the CPU for now
         if self.scaled() {
             return self.texture_copy_depth_tiles(memory, input, output, size, input_lines, output_lines);
         }
@@ -4189,15 +3730,11 @@ impl Gles {
             if offset >= s.size() || !offset.is_multiple_of(tile) {
                 return None;
             }
-            // a line of the input is whole rows of tiles, or the same few
-            // tiles of each row of tiles, part of the picture's width
             let line = match input_lines {
                 (0, _) | (_, 0) => tile_row,
                 (bytes, skip) if bytes + skip == tile_row => bytes,
                 _ => return None,
             };
-            // whole rows of tiles can run on past the drawing into memory,
-            // as Federation Force copies 64 rows out of 56
             if offset + size > s.size() && line != tile_row {
                 return None;
             }
@@ -4206,9 +3743,6 @@ impl Gles {
                 return None;
             }
             let (row, column) = (offset / tile_row * 8, start / tile * 8);
-            // the output one run of bytes, a texture just as wide, or lines
-            // as long as the input's with whole tiles between them, the
-            // left of a wider texture's rows of tiles
             let output_width = match output_lines {
                 (0, _) | (_, 0) => line / bpp / 8,
                 (bytes, skip) if bytes == line && skip.is_multiple_of(tile) => (bytes + skip) / bpp / 8,
@@ -4240,9 +3774,6 @@ impl Gles {
         self.display_transfer_on_gpu(memory, &transfer)
     }
 
-    /// a few tiles of a drawn depth buffer copied out, as MK7 looks at the
-    /// depth where the sun is for its lens flare: only those tiles read back,
-    /// not the whole buffer.
     fn texture_copy_depth_tiles<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, input_lines: (u32, u32), output_lines: (u32, u32)) -> Result<bool, String> {
         let contiguous = |lines: (u32, u32)| lines.0 == 0 || lines.1 == 0;
         if vulkan() || size == 0 || size > 4096 || !contiguous(input_lines) || !contiguous(output_lines) || self.surfaces.iter().any(|s| s.dirty_overlaps(output, size)) {
@@ -4278,7 +3809,6 @@ impl Gles {
         let _timed = timed(4);
         self.current()?;
         let (width, gl_y) = (tiles * 8, self.surfaces[index].height - (row + 8));
-        // SAFETY: on the GL thread
         let native = if self.scaled() { Some(unsafe { self.through_native(index, false, &[(0, self.surfaces[index].height)])? }.0) } else { None };
         let mut data = vec![0u8; (width * 8 * 4) as usize];
         self.read_depth(index, native, (col as i32, gl_y as i32, width as i32, 8), &mut data)?;
@@ -4306,9 +3836,6 @@ impl Gles {
         Ok(true)
     }
 
-    /// a copy from memory nothing drew into part of a drawing, Federation
-    /// Force's strip beside its 240 wide picture: done in memory, and the
-    /// tiles it wrote go up into the drawing instead of reading it back.
     fn copy_into_drawing<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, input_lines: (u32, u32), output_lines: (u32, u32)) -> bool {
         let span = |(bytes, skip): (u32, u32)| if bytes == 0 { size } else { size + size.div_ceil(bytes) * skip };
         if self.surfaces.iter().any(|s| s.dirty_overlaps(input, span(input_lines))) {
@@ -4366,7 +3893,6 @@ impl Gles {
                 return;
             }
             disturb();
-            // SAFETY: on the GL thread, the rows and columns are inside the texture
             unsafe {
                 gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                 gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, column as i32, top, across as i32, count as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&staging)));
@@ -4407,16 +3933,11 @@ impl Gles {
         let input_kind = Kind::Color(t.input_format);
         let output_kind = Kind::Color(t.output_format);
         static CPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        // flipped, an input shorter than the output fills the output's last
-        // rows, which the CPU puts where they go
         let short = t.flip && t.copy.1 < t.output_height;
         if t.copy.0 == 0 || t.copy.1 == 0 || short || *CPU.get_or_init(|| crate::switch("ZAKURO_CPU_TRANSFERS", "display transfers on the CPU")) {
             return Ok(false);
         }
-        // the input rows read, from the first
         let rows = t.copy.1 * t.scale.1;
-        // a linear input is a picture an earlier transfer left linear, as
-        // Paper Mario's, read the same way, row by row rather than eight
         let tiled = !t.input_linear;
         let step = if tiled { 8 } else { 1 };
         let tile_rows = step * t.input_width * input_kind.bytes();
@@ -4437,13 +3958,7 @@ impl Gles {
         };
         let input_end = addr as u64 + (input_size.0 * input_size.1 * input_kind.bytes()) as u64;
         let output_end = t.output as u64 + output_len as u64;
-        // a tiled output wider than the copy has its last row of tiles' end
-        // left as it was, which may be the input's start: Yo-kai Watch 2
-        // copies its 240 wide top screen into a texture 256 wide just before it
         let gap = if t.output_tiled && t.copy.0 < t.output_width && t.copy.1 == t.output_height { ((t.output_width - t.copy.0) * 8 * output_kind.bytes()) as u64 } else { 0 };
-        // or the output takes rows of the drawing nothing drew and the copy
-        // doesn't read, as RE:R and MH3U put their bottom screen just
-        // before the rows of the drawing they copy to it
         let read = (addr as u64 + (row / step * tile_rows) as u64, addr as u64 + ((row + rows).div_ceil(step) * tile_rows) as u64);
         let beside = !drawn_under && (read.1 <= t.output as u64 || output_end <= read.0);
         if !beside && (addr as u64) < output_end - gap && (t.output as u64) < input_end {
@@ -4467,9 +3982,6 @@ impl Gles {
         Ok(true)
     }
 
-    /// a drawn depth buffer sent on as the colours its bytes make, as Ace
-    /// Combat sends its own to linear memory four times a picture: from the
-    /// copy a texture over it gets, which is the right way up.
     fn transfer_depth<M: GpuMemory>(&mut self, memory: &mut M, t: &Transfer) -> Result<bool, String> {
         let rows = t.copy.1 * t.scale.1;
         let texture = DrawnTexture { addr: t.input, width: t.input_width, height: rows, format: t.input_format };
@@ -4496,11 +4008,20 @@ impl Gles {
         Ok(true)
     }
 
-    /// the transfer into a surface, from each part's texture, how many rows
-    /// it has, the first one read, and the output rows it fills, from and
-    /// how many.
     fn run_transfer(&mut self, t: &Transfer, parts: Vec<(glow::Texture, u32, u32, u32, u32)>, target: usize) -> Result<(), String> {
+        DrawCounts::add(&DRAW_COUNTS.transfers, 1);
+        DrawCounts::add(&DRAW_COUNTS.unscaled_transfers, (t.scale == (1, 1)) as usize);
         let one = t.scale == (1, 1) && !vulkan();
+        let reads_inside = t.column + t.copy.0 <= t.input_width && parts.iter().all(|part| part.0 != self.surfaces[target].texture);
+        if one && self.draws_transfers && reads_inside {
+            match self.transfer_drawer() {
+                Ok(drawer) => return self.draw_transfer(t, parts, target, drawer),
+                Err(error) => {
+                    log::warn!("display transfers are computed, {error}");
+                    self.draws_transfers = false;
+                }
+            }
+        }
         let program = match if one { self.transfer_one } else { self.transfer } {
             Some(program) => program,
             None => {
@@ -4514,7 +4035,6 @@ impl Gles {
         let t = t.clone();
         let rows = t.copy.1 * t.scale.1;
         let target_texture = self.surfaces[target].texture;
-        // in the surfaces' pixels: the copy, the rows, and where it reads
         let quarters = self.quarters;
         let up = move |length: u32| length * quarters / 4;
         self.worker.post_keeping(move || {
@@ -4525,7 +4045,6 @@ impl Gles {
                 let groups = (up(t.copy.0).div_ceil(8), up(count).div_ceil(8));
                 let pairs = [("size", [up(t.copy.0) as i32, up(count) as i32]), ("scale", [t.scale.0 as i32, t.scale.1 as i32])];
                 let values = [
-                    // a flip turns the rows read over, not the whole input
                     ("input_height", up(rows) as i32),
                     ("output_height", up(t.output_height) as i32),
                     ("flip", t.flip as i32),
@@ -4548,8 +4067,6 @@ impl Gles {
                 flush_clears(Some(source));
                 flush_clears(Some(target_texture));
                 disturb();
-                // SAFETY: on the GL thread, both textures have immutable rgba8
-                // storage and the dispatch stays inside them
                 unsafe {
                     gl.use_program(Some(program));
                     for (name, [x, y]) in pairs {
@@ -4565,29 +4082,88 @@ impl Gles {
                 }
             }
         });
+        self.transferred(target);
+        Ok(())
+    }
+
+    fn transferred(&mut self, target: usize) {
         let target = &mut self.surfaces[target];
         target.drew((0, target.height));
         target.screen_batch += 1;
         self.end_batch();
+    }
+
+    fn transfer_drawer(&mut self) -> Result<(glow::Program, glow::VertexArray), String> {
+        if let Some(drawer) = self.transfer_drawer {
+            return Ok(drawer);
+        }
+        let worker = self.worker.clone();
+        let drawer = worker.run(|| Ok::<_, String>((self.graphics(PACK_VERTEX_SOURCE, &drawn_transfer_source())?, unsafe { self.gl.create_vertex_array()? })))?;
+        self.transfer_drawer = Some(drawer);
+        Ok(drawer)
+    }
+
+    fn draw_transfer(&mut self, t: &Transfer, parts: Vec<(glow::Texture, u32, u32, u32, u32)>, target: usize, (program, empty): (glow::Program, glow::VertexArray)) -> Result<(), String> {
+        let framebuffer = self.framebuffer(Some(target), None)?;
+        let (gl, t, quarters) = (self.gl, t.clone(), self.quarters);
+        let surface = &self.surfaces[target];
+        let (target_texture, target_size) = (surface.texture, (surface.width, surface.height));
+        let up = move |length: u32| (length * quarters / 4) as i32;
+        self.worker.post_keeping(move || {
+            flush_clears(Some(target_texture));
+            for (source, source_height, source_row, target_row, count) in parts {
+                if count == 0 {
+                    continue;
+                }
+                let values = [
+                    ("source", 0),
+                    ("input_height", up(t.copy.1)),
+                    ("output_height", up(t.output_height)),
+                    ("flip", t.flip as i32),
+                    ("input_format", format_index(t.input_format)),
+                    ("output_format", format_index(t.output_format)),
+                    ("source_row", up(source_row)),
+                    ("source_column", up(t.column)),
+                    ("target_row", up(target_row)),
+                    ("source_height", up(source_height)),
+                ];
+                flush_clears(Some(source));
+                disturb();
+                unsafe {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+                    if t.copy.0 >= target_size.0 && count >= target_size.1 {
+                        gl.invalidate_framebuffer(glow::FRAMEBUFFER, &[glow::COLOR_ATTACHMENT0]);
+                    }
+                    gl.viewport(0, up(t.output_height) - up(target_row) - up(count), up(t.copy.0), up(count));
+                    gl.disable(glow::SCISSOR_TEST);
+                    gl.disable(glow::BLEND);
+                    gl.disable(glow::DEPTH_TEST);
+                    gl.disable(glow::STENCIL_TEST);
+                    gl.disable(glow::CULL_FACE);
+                    gl.color_mask(true, true, true, true);
+                    gl.bind_vertex_array(Some(empty));
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.bind_sampler(0, None);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(source));
+                    gl.use_program(Some(program));
+                    for (name, value) in values {
+                        gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), value);
+                    }
+                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                }
+            }
+        });
+        self.transferred(target);
         Ok(())
     }
 
-    /// a display transfer whose input starts with rows nothing drew and
-    /// goes on into a drawing to its end, as Fire Emblem Awakening shrinks
-    /// its picture for an effect, or goes on past a drawing into rows nothing
-    /// drew, as Metroid Samus Returns shrinks its 400 rows as 512: the rows
-    /// from memory and the drawing each go through the transfer on the GPU,
-    /// into their parts of the output, rather than the drawing being read
-    /// back for the CPU.
     fn transfer_below_memory<M: GpuMemory>(&mut self, memory: &mut M, t: &Transfer) -> Result<bool, String> {
-        // above the console's resolution this stays with the CPU for now
         if self.scaled() || t.flip || t.input_linear || t.column != 0 {
             return Ok(false);
         }
         let (input_kind, output_kind) = (Kind::Color(t.input_format), Kind::Color(t.output_format));
         let tile_rows = 8 * t.input_width * input_kind.bytes();
         let rows = t.copy.1 * t.scale.1;
-        // the drawing, its size, and the rows of memory before or after it
         let Some((addr, size, lead, before)) = self.surfaces.iter().find_map(|s| {
             if s.kind != input_kind || !s.tiled || s.width != t.input_width || s.dirty.is_none() {
                 return None;
@@ -4603,8 +4179,6 @@ impl Gles {
         }) else {
             return Ok(false);
         };
-        // the rows of memory come as they are, which another drawing there
-        // would make a read back again
         let rest = if before { t.input } else { addr + size.1 / 8 * tile_rows };
         if self.surfaces.iter().any(|s| s.dirty_overlaps(rest, lead / 8 * tile_rows)) {
             return Ok(false);
@@ -4639,7 +4213,6 @@ impl Gles {
         let _compiling = compiler_lock();
         let _watched = Watched;
         at_compiler([source, ""]);
-        // SAFETY: the context is current, the shader is deleted once linked
         unsafe {
             let program = gl.create_program()?;
             let shader = gl.create_shader(glow::COMPUTE_SHADER)?;
@@ -4706,13 +4279,10 @@ impl Gles {
         if self.surfaces[index].screen_batch != screen.batch {
             return Ok(None);
         }
-        // the screen's clear only, the others wait for their draws
         flush_clears(Some(self.surfaces[index].texture));
         #[cfg(feature = "vulkan")]
         if vulkan() {
-            // drawn bigger, it comes down to the console's size first
             let texture = match self.scaled() {
-                // SAFETY: on the GL thread
                 true => unsafe { self.through_native(index, false, &[(0, height)])? }.0,
                 false => self.surfaces[index].texture,
             };
@@ -4744,8 +4314,6 @@ impl Gles {
         let gl = &self.gl;
         let surface = &mut self.surfaces[index];
         let mut pixels = vec![0u8; (up_width * up_height * 4) as usize];
-        // SAFETY: the context is current, the upright texture is made the
-        // size the dispatch and the read cover
         unsafe {
             let (texture, framebuffer) = match surface.upright {
                 Some(made) => made,
@@ -4781,8 +4349,6 @@ impl Gles {
         Ok(())
     }
 
-    /// the program for a draw, none while the compiler thread is still
-    /// making it, unless wait.
     fn program(&mut self, constants: &[u32; FRAGMENT_CONSTANTS], writes_depth: bool, lighting: &[u32], vertex: u64, wait: bool, inputs: Option<&dyn Fn() -> String>) -> Result<Option<glow::Program>, String> {
         let key = (*constants, writes_depth, lighting.to_vec(), vertex);
         if let Some(&program) = self.programs.get(&key) {
@@ -4794,23 +4360,20 @@ impl Gles {
             }
             return Ok(Some(program));
         }
-        // a precached one left as a saved copy, loaded on its first use
         if !self.preloading {
             if let Some(setup) = self.precached.remove(&key) {
                 self.inputs.insert(key.clone(), setup);
             }
         }
-        // what the compiler finished, still compiles or could not, and what
-        // it is given, are seen to here, only a program built here and now
-        // waits on the GL thread
         self.take_compiled(false);
         if let Some(&program) = self.programs.get(&key) {
             return Ok(Some(program));
         }
+        if let Some(error) = self.compiler.as_ref().and_then(|compiler| compiler.failed.get(&key)) {
+            return Err(error.clone());
+        }
+        let _wait_on_draw = (!self.preloading && (wait || self.compiler.is_none())).then(WaitOnDraw::start);
         if let Some(compiler) = self.compiler.as_mut() {
-            if let Some(error) = compiler.failed.get(&key) {
-                return Err(error.clone());
-            }
             if compiler.pending.contains(&key) {
                 if !self.preloading && compiler.bumped.insert(key.clone()) {
                     compiler.jobs.bump(&key);
@@ -4824,8 +4387,6 @@ impl Gles {
                 if let Some(&program) = self.programs.get(&key) {
                     return Ok(Some(program));
                 }
-                // one a skip or the precache let go is built here, an error
-                // would leave its vertex program on the CPU for good
                 if let Some(error) = self.compiler.as_ref().map_or(Some("the compiler thread stopped".to_owned()), |compiler| compiler.failed.get(&key).cloned()) {
                     return Err(error);
                 }
@@ -4873,8 +4434,6 @@ impl Gles {
                 return Ok(None);
             }
         }
-        // built on the GL thread from the sources made here, where making
-        // them again there doubled the string work of every program
         let build = |this: &mut Self| {
             if let Some(&program) = this.programs.get(&key) {
                 return Ok(Some(program));
@@ -4908,22 +4467,16 @@ impl Gles {
         build(self)
     }
 
-    /// past the cap, the programs drawn with longest ago let go of, down to
-    /// four fifths of it, but for the one just built and those the batch
-    /// being made draws with: their binaries stay cached, so one needed
-    /// again links quickly.
     fn cap_programs(&mut self, kept: &ProgramKey) {
         if self.program_cap == 0 {
             return;
         }
-        // one built and not drawn with yet counts as the newest
         if let Some(&program) = self.programs.get(kept) {
             self.program_used.entry(program).or_insert(self.flushes);
         }
         if self.programs.len() <= self.program_cap {
             return;
         }
-        // the stand-ins stay, a draw would wait for one to come back
         let mut oldest: Vec<(u64, ProgramKey)> = self.programs.iter().filter(|(key, _)| *key != kept && key.0[29] == 0).map(|(key, program)| (self.program_used.get(program).copied().unwrap_or(0), key.clone())).collect();
         oldest.sort_unstable_by_key(|(at, _)| *at);
         let mut programs = Vec::new();
@@ -4944,15 +4497,12 @@ impl Gles {
         self.worker.post_keeping(move || {
             programs.into_iter().for_each(|program| delete_program(&gl, program));
             if programs::low_ram() {
-                // SAFETY: on the GL thread, the driver taking their memory back
                 unsafe { gl.finish() };
                 programs::trim_heap();
             }
         });
     }
 
-    /// takes up what the compiler thread finished, waiting for one when
-    /// block.
     fn take_compiled(&mut self, block: bool) {
         let Some(compiler) = self.compiler.as_mut() else { return };
         let first = if block { compiler.done.recv().ok() } else { compiler.done.try_recv().ok() };
@@ -4988,8 +4538,6 @@ impl Gles {
                     self.precache_stamp = None;
                 }
                 Err(error) => {
-                    // the driver out of memory, most likely: the next draw
-                    // that needs it tries again once room is made
                     if error != REFUSED {
                         log::warn!("{error}");
                         if self.retried.insert(key.clone()) {
@@ -5009,7 +4557,6 @@ impl Gles {
                 }
             }
         }
-        // through Vulkan, once the driver has its shaders too
         #[cfg(feature = "vulkan")]
         let warming = self.kept_pipelines.is_some();
         #[cfg(not(feature = "vulkan"))]
@@ -5023,8 +4570,6 @@ impl Gles {
         }
     }
 
-    /// writes a new program the title used into the manifest, for the next
-    /// run to prepare at startup.
     fn note_program(&mut self, key: &ProgramKey) -> Option<u64> {
         let inputs = self.inputs.remove(key)?;
         if key.0[29] != 0 {
@@ -5073,7 +4618,6 @@ impl Gles {
                 return;
             }
             disturb();
-            // SAFETY: on the GL thread, the textures are the surfaces'
             unsafe {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
                 match color_texture {
@@ -5093,9 +4637,6 @@ impl Gles {
         Ok(framebuffer)
     }
 
-    /// a framebuffer with nothing attached the size of a color surface, for
-    /// drawing a shadow map into it as an image. kept as one that has the
-    /// surface for depth would be, so it goes when the surface does.
     fn bare_framebuffer(&mut self, color: usize) -> Result<glow::Framebuffer, String> {
         if let Some(&framebuffer) = self.framebuffers.get(&(None, Some(color))) {
             return Ok(framebuffer);
@@ -5120,8 +4661,6 @@ impl Gles {
         let (gl, width, height) = (self.gl, self.up(self.surfaces[color].width) as i32, self.up(self.surfaces[color].height) as i32);
         self.worker.post_keeping(move || {
             disturb();
-            // SAFETY: on the GL thread, the address is the loader's
-            // glFramebufferParameteri
             unsafe {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
                 let set: extern "C" fn(u32, u32, i32) = std::mem::transmute(parameter);
@@ -5138,7 +4677,6 @@ impl Gles {
     }
 
     fn texture_name(&mut self) -> Result<glow::Texture, String> {
-        // SAFETY: on the GL thread, which makes the names
         pooled(&self.worker, self.gl, (&mut self.texture_names, &mut self.names_coming), |gl| match vulkan() {
             #[cfg(feature = "vulkan")]
             true => Some(vk(|vk| vk.reserve_texture())),
@@ -5147,7 +4685,6 @@ impl Gles {
     }
 
     fn framebuffer_name(&mut self) -> Result<glow::Framebuffer, String> {
-        // SAFETY: on the GL thread, which makes the names
         pooled(&self.worker, self.gl, (&mut self.framebuffer_names, &mut self.framebuffers_coming), |gl| match vulkan() {
             #[cfg(feature = "vulkan")]
             true => Some(vk(|vk| vk.reserve_framebuffer())),
@@ -5185,12 +4722,8 @@ impl Gles {
                 let size = self.surfaces[index].size();
                 let row = self.surfaces[index].row_bytes();
                 let (from, to) = rows.map_or((addr, size), |(start, end)| (addr + start * row, (end - start) * row));
-                // what others drew there comes over without waiting on the GL thread
                 let others = self.adopt_all(memory, index, from, to)?;
                 if self.drop_gone(memory, index, others).is_empty() {
-                    // memory nothing wrote over since it held the shadow
-                    // still does, it is compared again now and then all the
-                    // same in case a write went past the journal
                     let (stamp, batch) = self.surfaces[index].matched;
                     let (written, now) = crate::journal::written_since(stamp, from, to);
                     if written == crate::journal::Written::Nothing && self.flushes - batch < SURFACE_TRUSTED_FLUSHES {
@@ -5212,9 +4745,6 @@ impl Gles {
                         (surface.checked, surface.stale, surface.matched) = (true, false, (now, flushes));
                         return Ok(index);
                     }
-                    // all of it drawn, as after taking another's tiles, no
-                    // row of memory goes up: memory is only kept as the GL
-                    // thread would
                     if self.surfaces[index].dirty == Some((0, height)) {
                         let mut bytes = vec![0; size as usize];
                         memory.read(addr, &mut bytes);
@@ -5233,7 +4763,6 @@ impl Gles {
             None => {
                 let (drawn_width, drawn_height) = (self.up(width) as i32, self.up(height) as i32);
                 let gl = &self.gl;
-                // SAFETY: the context is current
                 let texture = match () {
                     #[cfg(feature = "vulkan")]
                     () if vulkan() => vk(|vk| {
@@ -5309,12 +4838,6 @@ impl Gles {
         Ok(index)
     }
 
-    /// of the others drawn over a surface's memory, those it leaves as they
-    /// are. a depth buffer a colour buffer is drawn over is another buffer's
-    /// memory by now, as one a fill runs over is: Kid Icarus draws a small
-    /// colour buffer where its scene's depth was, every frame. and a
-    /// colour buffer inside a depth buffer drawn over it, shown by then:
-    /// Smash draws its top screen's depth where its bottom screen was
     fn drop_gone<M: GpuMemory>(&mut self, memory: &mut M, index: usize, others: Vec<usize>) -> Vec<usize> {
         if others.is_empty() || !crate::fast_with(crate::speedup::CLEARS) {
             return others;
@@ -5332,12 +4855,8 @@ impl Gles {
         kept
     }
 
-    /// the surfaces drawn over a surface's memory from addr for len bytes
-    /// whose tiles could not come over, tried again while any does, the
-    /// rows one brings may join those of one that could not come before it.
     fn adopt_all<M: GpuMemory>(&mut self, memory: &mut M, index: usize, addr: u32, len: u32) -> Result<Vec<usize>, String> {
         let mut others: Vec<usize> = (0..self.surfaces.len()).filter(|&i| i != index && self.surfaces[i].dirty_overlaps(addr, len)).collect();
-        // the oldest first, a row two share comes over from the newer last
         others.sort_by_key(|&i| self.surfaces[i].version);
         loop {
             let before = others.len();
@@ -5354,13 +4873,6 @@ impl Gles {
         }
     }
 
-    /// tiles another surface drew over this one's memory come over on the
-    /// GPU, with the drawing, rather than through memory, as runs of tiles
-    /// within a row of both: Kid Icarus draws its bottom screen at 240 wide
-    /// where it draws a 256 wide picture. a row of this one the tiles fill
-    /// in part keeps the rest from its own drawing, or from memory first. a
-    /// row of the other they take in part stays drawn in both, when whole
-    /// rows of it go.
     fn adopt<M: GpuMemory>(&mut self, memory: &mut M, index: usize, other: usize) -> Result<bool, String> {
         let (s, o) = (&self.surfaces[index], &self.surfaces[other]);
         if matches!((s.kind, o.kind), (Kind::Color(_), Kind::Color(_))) && (s.kind != o.kind || s.tiled != o.tiled) && crate::exact_with(crate::speedup::TILES) {
@@ -5380,7 +4892,6 @@ impl Gles {
         let (start, end) = ((first / 8) as i64 * other_across, (last / 8) as i64 * other_across);
         let (start, end) = (start.max(offset), end.min(offset + (s.height / 8) as i64 * across));
         let (tile_bytes, row_bytes) = (tile as u32, s.row_bytes() * 8);
-        // tiles a third drew there too: what came over last stays to compare
         let drawn_by_others = |from: u32, len: u32| self.surfaces.iter().enumerate().any(|(i, x)| i != index && i != other && x.dirty_overlaps(from, len));
         if start >= end || drawn_by_others(o.addr + start as u32 * tile_bytes, (end - start) as u32 * tile_bytes) {
             return Ok(false);
@@ -5426,8 +4937,6 @@ impl Gles {
             Kind::Color(_) => Some((self.framebuffer(Some(other), None)?, self.framebuffer(Some(index), None)?, glow::COLOR_BUFFER_BIT)),
             Kind::Depth(_) => Some((self.framebuffer(None, Some(other))?, self.framebuffer(None, Some(index))?, glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT)),
         };
-        // in the surfaces' pixels, whole for tiles at any scale: from x, y,
-        // to x, y, width and height
         let quarters = self.quarters as i64;
         let up = |length: i64| (length * quarters / 4) as i32;
         let rect = |(x, y): (i64, i64), (to_x, to_y): (i64, i64), (wide, high): (i64, i64)| [up(x), up(other_height - y - high), up(to_x), up(height - to_y - high), up(wide), up(high)];
@@ -5446,7 +4955,6 @@ impl Gles {
         };
         let gl = self.gl;
         let textures = (self.surfaces[other].texture, self.surfaces[index].texture);
-        // from the GPU thread as well, the draws before it go first
         self.worker.post_keeping(move || {
             let Some((source, target, mask)) = framebuffers else {
                 #[cfg(feature = "vulkan")]
@@ -5455,12 +4963,9 @@ impl Gles {
                 }
                 return;
             };
-            // what either was cleared to is in before tiles go over
             flush_clears(Some(textures.0));
             flush_clears(Some(textures.1));
             disturb();
-            // SAFETY: on the GL thread, every tile copied lies inside both
-            // surfaces
             unsafe {
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(source));
                 gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(target));
@@ -5478,9 +4983,6 @@ impl Gles {
         o.dirty = left;
         o.checked = false;
         o.stale = true;
-        // the rows that came over no longer match memory, the rest still say
-        // what it held, for a write back to see the CPU wrote there since,
-        // as Kid Icarus keeps its heap where a picture's last rows were drawn
         let row = o.row_bytes() as usize;
         if let Some(rows) = o.shadow.get_mut(gone_from as usize * row..gone_to as usize * row) {
             rows.iter_mut().for_each(|byte| *byte = !*byte);
@@ -5493,11 +4995,6 @@ impl Gles {
         Ok(true)
     }
 
-    /// the rows another colour surface drew over this one's memory in
-    /// another format or layout, as Kingdom Hearts 3D draws the same 128 KiB
-    /// as RGBA4 and as RGBA8 in turn: its pixels go through memory's bytes
-    /// into this one's on the GPU rather than being read back. whole rows of
-    /// both, at the console's size.
     fn reinterpret(&mut self, index: usize, other: usize) -> Result<bool, String> {
         let (s, o) = (&self.surfaces[index], &self.surfaces[other]);
         let Some((first, last)) = o.dirty else { return Ok(false) };
@@ -5552,8 +5049,6 @@ impl Gles {
             flush_clears(Some(source));
             flush_clears(Some(target));
             disturb();
-            // SAFETY: on the GL thread, both textures have immutable rgba8
-            // storage and every pixel read and written lies inside them
             unsafe {
                 gl.use_program(Some(program));
                 let location = |name: &str| gl.get_uniform_location(program, name);
@@ -5580,9 +5075,7 @@ impl Gles {
         self.surfaces[index].version = next_version();
         let s = &self.surfaces[index];
         let (width, height, kind, tiled, mut texture) = (s.width, s.height, s.kind, s.tiled, s.texture);
-        // drawn bigger, the pixels go into the console-size twin first
         if self.scaled() {
-            // SAFETY: on the GL thread, as uploads are
             match unsafe { self.native(matches!(kind, Kind::Depth(_)), width, height) } {
                 Ok((native, _)) => texture = native,
                 Err(error) => log::error!("could not upload a surface drawn bigger, {error}"),
@@ -5617,7 +5110,6 @@ impl Gles {
                     }
                     return self.up_from_native(index, ranges);
                 }
-                // SAFETY: the context is current and the staging covers the texture
                 unsafe {
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                     for &range in ranges {
@@ -5656,7 +5148,6 @@ impl Gles {
                     }
                     return self.up_from_native(index, ranges);
                 }
-                // SAFETY: as above
                 unsafe {
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                     for &range in ranges {
@@ -5679,13 +5170,10 @@ impl Gles {
         self.up_from_native(index, ranges);
     }
 
-    /// rows just uploaded into a surface drawn bigger's console-size twin,
-    /// drawn up into it.
     fn up_from_native(&mut self, index: usize, ranges: &[(u32, u32)]) {
         if self.scaled() {
             let height = self.surfaces[index].height;
             let rows: Vec<(u32, u32)> = ranges.iter().map(|&(from, to)| (height - to, to - from)).collect();
-            // SAFETY: on the GL thread, as uploads are
             if let Err(error) = unsafe { self.through_native(index, true, &rows) } {
                 log::error!("could not upload a surface drawn bigger, {error}");
             }
@@ -5717,7 +5205,6 @@ impl Gles {
                     return;
                 }
                 local.disturbed = true;
-                // SAFETY: on the GL thread, the framebuffer holds the surface
                 unsafe {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
                     clear_bound(&gl, kind, &pixel);
@@ -5763,8 +5250,6 @@ impl Gles {
         Ok(())
     }
 
-    /// a fill of exactly a surface with one value, in fast mode, clears it
-    /// on the GPU alone and leaves the memory to its next write back.
     pub(crate) fn fill_only(&mut self, addr: u32, len: u32, pattern: &[u8]) -> Result<bool, String> {
         if !crate::fast_with(crate::speedup::CLEARS) {
             return Ok(false);
@@ -5782,7 +5267,6 @@ impl Gles {
         surface.dirty = Some((0, surface.height));
         surface.checked = false;
         surface.picture = None;
-        // what the surfaces inside the fill drew before it is gone
         let end = addr as u64 + len as u64;
         for (other, s) in self.surfaces.iter_mut().enumerate() {
             if other != index && s.dirty.is_some() && s.addr >= addr && s.addr as u64 + s.size() as u64 <= end {
@@ -5813,21 +5297,12 @@ impl Gles {
                 s.dirty_overlaps(addr, len) && (s.addr < addr || s.addr as u64 + s.size() as u64 > end)
             })
             .partition(|&i| matches!(self.surfaces[i].kind, Kind::Depth(_)) && crate::fast_with(crate::speedup::CLEARS));
-        // a depth buffer a fill runs over in part is another buffer's memory
-        // by now, its depth past the fill went with the frame that drew it:
-        // Smash clears its bottom screen over the top screen's depth
         for index in dropped {
             let s = &mut self.surfaces[index];
             s.shadow.resize(s.size() as usize, 0);
             memory.read(s.addr, &mut s.shadow);
             (s.dirty, s.checked, s.picture) = (None, false, None);
         }
-        // a fill takes the first or last rows of a drawing it runs over from
-        // it, rather than the drawing going to memory first: Smash clears a
-        // 256x320 buffer over its top picture's first 160 rows each frame
-        // after a Final Smash. one memory gets leaves those rows to go up
-        // from it, even where memory held the same before, as Federation
-        // Force clears its bottom screen over its top picture
         let gpu_only = crate::fast_with(crate::speedup::CLEARS) && self.surfaces.iter().find(|s| s.addr == addr && s.size() == len).is_some_and(|s| s.kind.bytes().is_multiple_of(width));
         partial.retain(|&index| {
             let took = self.fill_takes_rows(index, addr, end);
@@ -5843,8 +5318,6 @@ impl Gles {
         Ok(())
     }
 
-    /// a drawing's dirty rows without those a fill from addr to end covers,
-    /// when they are whole rows (of tiles) at the start or end of them.
     fn fill_takes_rows(&mut self, index: usize, addr: u32, end: u64) -> bool {
         let s = &mut self.surfaces[index];
         let Some((first, last)) = s.dirty else { return false };
@@ -5864,13 +5337,10 @@ impl Gles {
         true
     }
 
-    /// the ranges that are a drawing's, whole, not written back yet.
     pub(crate) fn drawn_over(&self, ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
         self.surfaces.iter().filter(|s| s.dirty.is_some()).map(|s| (s.addr, s.size())).filter(|range| ranges.contains(range)).collect()
     }
 
-    /// memory replaced whole, as by a loaded state: the surfaces go without
-    /// being written back, with the copies made from them.
     pub(crate) fn forget<M: GpuMemory>(&mut self, memory: &mut M) -> Result<(), String> {
         self.surfaces.iter_mut().for_each(|s| s.dirty = None);
         let all: Vec<usize> = (0..self.surfaces.len()).collect();
@@ -5910,8 +5380,6 @@ impl Gles {
         for surface in &mut self.surfaces {
             surface.checked = false;
         }
-        // the batch to the GPU now, as GL's driver sends it, rather than when
-        // something waits for it: a GPU left idle meanwhile clocks down
         #[cfg(feature = "vulkan")]
         if vulkan() {
             self.worker.post_keeping(|| {
@@ -5925,17 +5393,14 @@ impl Gles {
         if flushes.is_multiple_of(60) && std::env::var_os("ZAKURO_GLES_TIMES").is_some() {
             report_times();
         }
+        if counts_draws() && flushes.is_multiple_of(DRAW_COUNT_FLUSHES) {
+            DRAW_COUNTS.report();
+        }
         if flushes.is_multiple_of(600) {
             log::debug!("{} surfaces, {} textures, {} programs", self.surfaces.len(), self.textures.len(), self.programs.len());
         }
-        // the system near killing the program for its memory, on a handheld
-        // whose driver keeps what each new shader took: Miku on an RG DS
-        // Plus climbed to 740 MiB over a few songs
         if flushes.is_multiple_of(120) && self.room_made.is_none_or(|at| flushes - at > self.room_wait) {
             if let Some((available, low)) = memory_available_mib().filter(|&(mib, low)| mib < low) {
-                // the driver keeping what it took, a purge gives little back,
-                // and one every few seconds is a hitch every few seconds. next
-                // to nothing left, it's that or the system ending the game
                 let most = if programs::low_ram() && available < 64 { 600 } else { 9600 };
                 self.room_wait = if self.room_made.is_some() && available < self.room_left + 32 { (self.room_wait * 2).min(most) } else { 600 };
                 self.room_left = available;
@@ -5944,10 +5409,6 @@ impl Gles {
         }
         let mut gone = Vec::new();
         self.textures.retain(|_, texture| {
-            // one whose texels the cache let go of, for new ones at the same
-            // place, is never asked for again: a video's every picture would
-            // stay its 600 batches otherwise, memory running out on a 1 GB
-            // handheld
             let replaced = Arc::strong_count(&texture.token) == 1;
             let keep = flushes - texture.used < TEXTURE_KEEP_FLUSHES && !replaced;
             if !keep {
@@ -5960,28 +5421,20 @@ impl Gles {
             self.worker.post_keeping(move || {
                 disturb();
                 for texture in gone {
-                    // SAFETY: on the GL thread, after every draw that used it
                     unsafe { delete_texture(&gl, texture) };
                 }
             });
         }
     }
 
-    /// lets go of what the driver holds that can be made again when it
-    /// could not build a program or memory runs low, on a handheld: the
-    /// textures, the vertex arrays kept on the GPU and the programs nothing
-    /// drew with for a while, rather than every draw after it going to the
-    /// CPU. Once a batch at most.
     fn make_room(&mut self, why: &str) {
         if self.room_made == Some(self.flushes) {
             return;
         }
         self.room_made = Some(self.flushes);
-        // drawn bigger, the next draw lets go of surfaces, writing them back
         if self.scaled() {
             self.retire_at = self.flushes;
         }
-        // the batch being made keeps what its draws already took
         let mut textures = Vec::new();
         let flushes = self.flushes;
         self.textures.retain(|_, texture| {
@@ -6014,14 +5467,11 @@ impl Gles {
             local(|local| {
                 local.resident.buffers.clear();
                 for (buffer, _, _) in local.resident.slabs.drain(..) {
-                    // SAFETY: on the GL thread, after every draw that used it
                     unsafe { gl.delete_buffer(buffer) };
                 }
                 (local.resident.bytes, local.resident.filled) = (0, 0);
                 (local.cache.resident, local.cache.stride) = (None, None);
             });
-            // SAFETY: on the GL thread, after every draw that used them, the
-            // finish letting the driver take their memory back
             unsafe {
                 textures.into_iter().for_each(|texture| delete_texture(&gl, texture));
                 programs.into_iter().for_each(|program| delete_program(&gl, program));
@@ -6058,7 +5508,9 @@ impl Gles {
         link(&self.gl, vertex, fragment)
     }
 
-    pub(crate) fn present(&mut self, shown: [Option<(crate::PanelImage, [i32; 4])>; 2], cursor: Option<(i32, i32)>, overlays: Vec<Arc<crate::Overlay>>, smooth: bool, interpolate: Option<crate::Timing>, frames: u32) {
+    pub(crate) fn present(&mut self, shown: [Option<(crate::PanelImage, [i32; 4])>; 2], cursor: Option<(i32, i32)>, overlays: Vec<Arc<crate::Overlay>>, smooth: bool, interpolate: Option<crate::Timing>, ticks_since_last: u32) {
+        let hold = Hold { ticks_since_last, swaps: held_swaps(interpolate) };
+        DrawCounts::add(&DRAW_COUNTS.presents, 1);
         if self.precache.is_some() {
             self.precache_some(std::time::Duration::from_millis(100));
         }
@@ -6079,7 +5531,6 @@ impl Gles {
                         let up = |length: u32| self.up(length) as i32;
                         let screen = [up(screen.rows.1), up(screen.columns), up(s.height), up(screen.rows.0)];
                         let top = index == 0;
-                        // the bottom screen too once it is drawn bigger, its pixels no longer the console's
                         let smooth = smooth && (top || self.scaled());
                         let mid = self.mids.iter().flatten().find(|mid| top && mid.addr == s.addr && mid.version == Some(s.version)).map(|mid| mid.texture);
                         parts.push(Part::Surface { texture: s.texture, screen, area, smooth, top, picture: interpolate.filter(|_| top).map(|timing| (s.version, timing)), mid });
@@ -6092,31 +5543,27 @@ impl Gles {
             parts.push(Part::Cursor { x, y });
         }
         parts.extend(overlays.into_iter().map(Part::Overlay));
-        // with two waiting for the panel already, this one waits its turn:
-        // dropped, its frame would have been drawn for nothing, where held
-        // up, the title falls behind and skips drawing frames instead
         let held = std::time::Instant::now();
+        panel_hold().begin(held);
         while self.presenting.load(std::sync::atomic::Ordering::Acquire) >= 2 {
             std::thread::park_timeout(std::time::Duration::from_millis(2));
         }
+        panel_hold().end(std::time::Instant::now());
         crate::PANEL_HELD.fetch_add(held.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         self.presenting.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        begin_showing();
         let (presenting, waiter) = (self.presenting.clone(), std::thread::current());
         let gl = self.gl;
         self.worker.post_now(move || {
             let mut parts = parts;
-            // the shown screens' clears, those of pictures still being drawn
-            // wait for their draws
             #[cfg(feature = "vulkan")]
             let mut reads = Vec::new();
             for (_index, part) in parts.iter_mut().enumerate() {
                 if let Part::Surface { texture, .. } = part {
                     flush_clears(Some(*texture));
                 }
-                // read back for the panel's GL where that has no way into Vulkan's images
                 #[cfg(feature = "vulkan")]
                 if let (true, Part::Surface { texture, top, .. }) = (vulkan(), part) {
-                    // SAFETY: on the GL thread
                     match unsafe { mirrored(&gl, *texture, !*top as usize) } {
                         Some(mirror) => *texture = mirror,
                         None => match unsafe { plane_later(&gl, *texture) } {
@@ -6135,15 +5582,25 @@ impl Gles {
                 if let Err(error) = vk(|vk| vk.send()) {
                     log::error!("Vulkan could not send its work, {error}");
                 }
-                LATE.with_borrow_mut(|late| late.push_back(Late { parts, reads, frames, presenting, waiter }));
+                LATE.with_borrow_mut(|late| late.push_back(Late { parts, reads, hold, presenting, waiter }));
                 return;
             }
-            show_counted(gl, parts, frames, &presenting, &waiter);
+            show_counted(gl, parts, hold, &presenting, &waiter);
         });
     }
 
-    /// a depth surface's depth and stencil packed into color and read, from
-    /// its console-size twin when it is drawn bigger.
+    pub(crate) fn present_again(&mut self, interpolate: Option<crate::Timing>) {
+        let Some(swaps) = held_swaps(interpolate) else { return };
+        let gl = self.gl;
+        begin_showing();
+        self.worker.post_now(move || {
+            if let Err(error) = show_again(gl, swaps) {
+                log::error!("could not show the screens again, {error}");
+            }
+            finish_showing();
+        });
+    }
+
     fn read_depth(&mut self, index: usize, native: Option<glow::Texture>, (x, y, w, h): (i32, i32, i32, i32), data: &mut [u8]) -> Result<(), String> {
         let _timed = timed(4);
         disturb();
@@ -6152,7 +5609,6 @@ impl Gles {
             None => {
                 let depth = self.graphics(PACK_VERTEX_SOURCE, PACK_DEPTH_SOURCE)?;
                 let stencil = self.graphics(PACK_VERTEX_SOURCE, PACK_STENCIL_SOURCE)?;
-                // SAFETY: the context is current
                 let empty = unsafe { self.gl.create_vertex_array()? };
                 self.packers = Some((depth, stencil, empty));
                 (depth, stencil, empty)
@@ -6162,8 +5618,6 @@ impl Gles {
         let surface = &mut self.surfaces[index];
         let (width, height, texture) = (surface.width as i32, surface.height as i32, native.unwrap_or(surface.texture));
         let with_stencil = surface.kind == Kind::Depth(4);
-        // SAFETY: the context is current, the packed texture is the size of
-        // the surface and the buffer covers it
         unsafe {
             let (_, framebuffer) = match surface.packed {
                 Some(made) => made,
@@ -6185,6 +5639,7 @@ impl Gles {
             gl.disable(glow::BLEND);
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::STENCIL_TEST);
+            gl.disable(glow::CULL_FACE);
             gl.bind_vertex_array(Some(empty));
             gl.active_texture(glow::TEXTURE0);
             gl.bind_sampler(0, None);
@@ -6192,8 +5647,6 @@ impl Gles {
             gl.color_mask(true, true, true, true);
             gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0; 4]);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::DEPTH_STENCIL_TEXTURE_MODE, glow::DEPTH_COMPONENT as i32);
-            // the finishes only split the timings: GL keeps the passes in
-            // order and the read waits on them
             let pending = timed(15);
             if pending.is_some() {
                 gl.finish();
@@ -6233,7 +5686,6 @@ impl Gles {
     }
 
     fn write_back<M: GpuMemory>(&mut self, memory: &mut M, mut dirty: Vec<usize>) -> Result<(), String> {
-        // nothing to write, the GL thread's work needn't be waited on
         if dirty.is_empty() {
             return Ok(());
         }
@@ -6245,16 +5697,11 @@ impl Gles {
         let _timed = timed(5);
         sim_wait(&self.gl);
         self.current()?;
-        // a row two drawings share goes out from the newer last
         dirty.sort_by_key(|&i| self.surfaces[i].version);
         for index in dirty {
             let s = &self.surfaces[index];
             let (width, height, tiled, kind, texture) = (s.width, s.height, s.tiled, s.kind, s.texture);
             let (first, last) = s.dirty.unwrap_or((0, height));
-            // memory the CPU wrote since the GPU last looked is newer than the
-            // drawing, as when a draw finds it changed, a title that freed the
-            // buffer may keep its heap there: the rows that would go out are
-            // the ones compared
             let (addr, size) = (s.addr, s.size() as usize);
             let (from, to) = (first as usize * s.row_bytes() as usize, (last as usize * s.row_bytes() as usize).min(size - s.tail_gap as usize));
             let written = s.shadow.len() == size
@@ -6273,8 +5720,6 @@ impl Gles {
                 continue;
             }
             let mut data = vec![0u8; (width * height * 4) as usize];
-            // drawn bigger, it comes down to the console's size first
-            // SAFETY: on the GL thread, as write backs are
             let native = if self.scaled() { Some(unsafe { self.through_native(index, false, &[(0, height)])? }) } else { None };
             let _ = texture;
             match kind {
@@ -6289,7 +5734,6 @@ impl Gles {
                     };
                     disturb();
                     let gl = &self.gl;
-                    // SAFETY: the context is current, the buffer covers the surface
                     unsafe {
                         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
                         gl.read_buffer(glow::COLOR_ATTACHMENT0);
@@ -6332,7 +5776,6 @@ impl Gles {
             let row = s.row_bytes() as usize;
             let end = (last as usize * row).min(bytes.len() - s.tail_gap as usize);
             memory.write(addr + (first as usize * row) as u32, &bytes[first as usize * row..end]);
-            // and what another drawing there keeps of memory has it, it is no write of the CPU's
             let (written, to) = (addr as usize + first as usize * row, addr as usize + end);
             for (i, x) in self.surfaces.iter_mut().enumerate() {
                 let (at, row) = (x.addr as usize, x.row_bytes() as usize);
@@ -6342,7 +5785,6 @@ impl Gles {
                     x.shadow[from - at..until - at].copy_from_slice(&bytes[from - addr as usize..until - addr as usize]);
                 }
             }
-            // memory holds what was just written, and around it what was there
             if (first, last) != (0, height) {
                 memory.read(addr, &mut bytes);
             }
@@ -6369,7 +5811,6 @@ impl Gles {
         if bound.texels.is_empty() && bound.packed.is_none() {
             return Err("the texture's bytes were let go of".into());
         }
-        // its texels go up after the draws before
         let texture = self.texture_name()?;
         let alpha = match bound.packed {
             Some((Packing::Etc1A4, _)) => Some(self.texture_name()?),
@@ -6410,15 +5851,10 @@ impl Gles {
                 return;
             }
             disturb();
-            // SAFETY: on the GL thread, the name is new and the texels cover
-            // the texture
             unsafe {
                 gl.bind_texture(if cube { glow::TEXTURE_CUBE_MAP } else { glow::TEXTURE_2D }, Some(texture));
                 match packed {
                     Some((packing @ (Packing::Etc1 | Packing::Etc1A4), blocks)) => {
-                        // each size's blocks, then with ETC1A4 its alphas.
-                        // ETC1 is ETC2 too, whose storage takes every size,
-                        // where ETC1's own way drew the smaller ones wrong
                         gl.tex_storage_2d(glow::TEXTURE_2D, levels, glow::COMPRESSED_RGB8_ETC2, width, height);
                         if let (Packing::Etc1A4, Some(alpha)) = (packing, alpha) {
                             gl.bind_texture(glow::TEXTURE_2D, Some(alpha));
@@ -6493,13 +5929,10 @@ impl Gles {
         Ok((texture, alpha))
     }
 
-    /// a texture pack's picture on the GPU, once it has been read, none
-    /// until then, the texture drawing as it is meanwhile.
     fn replacement(&mut self, material: &Arc<crate::pack::Material>) -> Result<Option<glow::Texture>, String> {
         if let Some(&texture) = self.replaced.get(&material.hash()) {
             return Ok(Some(texture));
         }
-        // read in the background, asked for again by each draw until it is
         if vulkan() {
             return Ok(None);
         }
@@ -6508,8 +5941,6 @@ impl Gles {
         let gl = self.gl;
         self.worker.post_keeping(move || {
             disturb();
-            // SAFETY: on the GL thread, the name is new and each level's
-            // texels lie inside the picture's
             unsafe {
                 gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                 gl.tex_storage_2d(glow::TEXTURE_2D, picture.levels.len() as i32, glow::RGBA8, picture.width as i32, picture.height as i32);
@@ -6519,14 +5950,11 @@ impl Gles {
                 }
             }
         });
-        // the GPU's copy is the one kept, read again should it go
         material.release();
         self.replaced.insert(material.hash(), texture);
         Ok(Some(texture))
     }
 
-    /// a sampler magnifying bilinear or not, minifying as lod has it,
-    /// between sizes when there are some.
     fn sampler(&mut self, linear: bool, s: Wrap, t: Wrap, lod: Lod, sizes: bool) -> Result<glow::Sampler, String> {
         let lod = Lod { bias: 0, ..lod };
         let lod = if sizes { lod } else { Lod { min: 0, max: 0, between: false, ..lod } };
@@ -6547,7 +5975,6 @@ impl Gles {
             (true, false, true) => glow::NEAREST_MIPMAP_LINEAR,
             (true, true, true) => glow::LINEAR_MIPMAP_LINEAR,
         } as i32;
-        // SAFETY: on the GL thread, which makes the names
         let sampler = pooled(&self.worker, self.gl, (&mut self.sampler_names, &mut self.samplers_coming), |gl| match vulkan() {
             #[cfg(feature = "vulkan")]
             true => Some(vk(|vk| vk.reserve_sampler())),
@@ -6562,7 +5989,6 @@ impl Gles {
                 }
                 return;
             }
-            // SAFETY: on the GL thread, the name is new
             unsafe {
                 gl.sampler_parameter_i32(sampler, glow::TEXTURE_MIN_FILTER, minify);
                 gl.sampler_parameter_i32(sampler, glow::TEXTURE_MAG_FILTER, filter);
@@ -6623,8 +6049,6 @@ impl Gles {
                 (self.table_set_ids, bytes)
             }
         };
-        // they go with the next draw rather than on their own, which would
-        // send the draws held so far off early
         self.tables_due = Some((id, bytes));
     }
 
@@ -6693,9 +6117,6 @@ impl Gles {
             Geometry::Shaded(shading) => self.drawn_vertex_stage(shading.unit, shading.semantics)?,
             Geometry::Triangles(_) => 0,
         };
-        // a buffer upside down: its vertex program's own variant, y turned
-        // over, the viewport mirrored and the winding with it. the CPU placed
-        // its own triangles that way already
         let flip = matches!(draw.geometry, Geometry::Shaded(_)) && super::upside_down(draw.registers);
         let vertex = if flip { self.flipped(vertex) } else { vertex };
 
@@ -6704,8 +6125,6 @@ impl Gles {
             Geometry::Triangles(triangles) => (0, triangles.len() * 3),
         };
         let r = draw.registers;
-        // ending in the address of the mesh's indices, which tells one
-        // mesh of the scenery from another
         let mesh = (r[crate::registers::REG_ATTRIBUTE_BASE] << 3).wrapping_add(r[crate::registers::REG_INDEX_ARRAY] & 0x0FFF_FFFF);
         let signature = || format!("{vertex:016x}/{cull}/{:x}/{:x}/{}x{}/{mesh:x}", r[REG_DEPTH_COLOR_MASK] & 0x1F01, draw.target, draw.width, draw.height);
         let (dropped, thin) = draw_filter(signature, count);
@@ -6713,8 +6132,6 @@ impl Gles {
             return Ok(());
         }
         let rows = ((draw.height as i32 - top) as u32, (draw.height as i32 - bottom) as u32);
-        // a shadow map is drawn into the color buffer as depths, with no
-        // depth buffer. one the driver can't draw stays as it was, lit
         let shadow_write = r[REG_COLOR_OPERATION] & 3 == 3;
         if shadow_write && (draw.format != ColorFormat::Rgba8 || !SHADOW_WRITES.load(std::sync::atomic::Ordering::Relaxed) || !vulkan() && display::FRAMEBUFFER_PARAMETER.load(std::sync::atomic::Ordering::Relaxed) == 0) {
             return Ok(());
@@ -6786,8 +6203,6 @@ impl Gles {
         };
 
         let worded = timed(19);
-        // most draws' fragment registers are the last one's, as they stay set
-        // on the console until a list changes them, and so are the words
         static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let check = *CHECK.get_or_init(|| crate::switch("ZAKURO_CHECK_REUSE", "reused colour words checked"));
         let key = (draw.fragment_state, enabled | split << 4, sources.map(|source| source.is_some()), shaded, writes_depth, vertex);
@@ -6803,7 +6218,6 @@ impl Gles {
             let texture_config = (r[REG_TEXTURE_CONFIG] & !7) | enabled;
             words.extend([r[REG_UPDATE_BUFFER], r[REG_BUFFER_COLOR], r[REG_ALPHA_TEST], texture_config]);
             for (unit, (base, source)) in TEXTURE_UNIT_BASES.into_iter().zip(sources).enumerate() {
-                // the bias in the top half of the in place flag's word
                 let bias = ((r[base + 3] << 19) as i32 >> 19) as u16 as u32;
                 words.extend([r[base + 2], r[base], source.is_some() as u32 | bias << 16, split >> unit & 1]);
             }
@@ -6828,23 +6242,17 @@ impl Gles {
             if self.generic || *GENERIC_LIGHTING.get_or_init(|| crate::switch("ZAKURO_GENERIC_LIGHTING", "generic lighting")) {
                 lighting.clear();
             }
-            // what the manifest keeps of the draw, for a later run to work
-            // the program out from again
             let flags = enabled | split << 4 | sources.into_iter().enumerate().map(|(unit, source)| (source as u32) << (8 + unit)).sum::<u32>() | depth_flags << 12 | (writes_depth as u32) << 16 | (draw.lighting.is_some() as u32) << 17;
             let inputs = || std::iter::once(format!("{flags:x}")).chain(key_registers().filter(|&register| r[register] != 0).map(|register| format!("{register:x}={:x}", r[register]))).collect::<Vec<_>>().join(" ");
             let mut exact = true;
             let ready = draw.small && self.programs.contains_key(&(generic_constants(&constants), writes_depth, Vec::new(), 0));
             let wait = waits_for_own(draw.small, shadow_write, ready);
-            // a stand-in takes a program of its own only when one was built,
-            // its own vertex program comes first and makes it needless
             let built = match draw.stand_in && !shadow_write && (!draw.small || ready) {
                 true => Ok(self.programs.get(&(constants, writes_depth, lighting.clone(), vertex)).copied()),
                 false => self.program(&constants, writes_depth, &lighting, vertex, wait, Some(&inputs)),
             };
             let program = match built {
                 Ok(Some(program)) => program,
-                // with split shaders its vertex stage goes with the generic
-                // fragment stage meanwhile, no link, else shaded on the CPU
                 Ok(None) if vertex != 0 => match (separable() && !shadow_write).then(|| self.program(&generic_constants(&constants), writes_depth, &[], vertex, false, None)) {
                     Some(Ok(Some(program))) => {
                         exact = false;
@@ -6852,10 +6260,11 @@ impl Gles {
                     }
                     _ => return Err(COMPILING.to_owned()),
                 },
-                Ok(None) if draw.skippable => return Ok(()),
+                Ok(None) if draw.skippable => {
+                    WAITED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(());
+                }
                 Ok(None) if shadow_write => return Ok(()),
-                // waited for even where it is still building: a target may be
-                // drawn only this once, and left out would stay missing
                 Ok(None) => {
                     exact = false;
                     self.program(&generic_constants(&constants), writes_depth, &[], 0, true, None)?.ok_or("no generic program")?
@@ -6885,6 +6294,8 @@ impl Gles {
                 if let Some((_, old, ..)) = self.fragment.replace((key, shared.clone(), program, hash)) {
                     SHARED.give(old);
                 }
+            } else {
+                count_stand_in_draw();
             }
             (shared, program, hash)
         };
@@ -6899,8 +6310,6 @@ impl Gles {
         let writable = r[REG_DEPTH_STENCIL_WRITE] != 0;
         let depth_test = mask & 1 != 0;
         let depth_write = writable && mask & (1 << 12) != 0;
-        // the stencil's operations apply with its test's bit clear too, the
-        // test then passing always, see Stencil::read
         let stencil_test = draw_depth.is_some_and(|(_, bytes)| bytes == 4) && super::Stencil::read(r, writable).is_some();
         let stencil_compare = match r[REG_STENCIL_TEST] & 1 {
             0 => r[REG_STENCIL_TEST] & !0x70 | 0x10,
@@ -6932,7 +6341,6 @@ impl Gles {
         }
         let framebuffer = if shadow_write { self.bare_framebuffer(color)? } else { self.framebuffer(Some(color), depth)? };
 
-        // the viewport and scissor in the surfaces' pixels
         let k = self.quarters as f32 / 4.0;
         let up = |length: i32| (length as f32 * k).round() as i32;
         let geometry = match draw.geometry {
@@ -7005,7 +6413,6 @@ impl Gles {
         static CULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let culled = crate::fast() && !*CULL.get_or_init(|| crate::switch("ZAKURO_NO_CULL", "culling off")) && count >= 300 && color_mask != 0 && !stencil_test;
         let job = DrawJob {
-            // the area too: a mesh drawn for both screens into one buffer, as Pokemon-Amie does, is two
             occlusion: culled.then(|| (mesh as u64 ^ vertex.rotate_left(17) ^ (draw.target as u64) << 32 ^ (left as u64 | (bottom as u64) << 12 | (right as u64) << 24 | (top as u64) << 36).rotate_left(20), self.pictures)),
             framebuffer,
             program,
@@ -7037,9 +6444,7 @@ impl Gles {
         Ok(())
     }
 
-    /// lets the compiler thread end after the program it builds, and the GL
-    /// thread finish what it was sent, before the process ends: the driver's
-    /// exit freeing what a build still used corrupted the heap.
+    // must finish both threads before exit: the driver freeing what a build still uses corrupts the heap
     pub fn stop(&mut self) {
         if let Some(Compiler { jobs, thread, done, .. }) = self.compiler.take() {
             drop((jobs, done));
@@ -7048,18 +6453,14 @@ impl Gles {
         #[cfg(all(feature = "vulkan", target_os = "android"))]
         {
             let gl = self.gl;
-            // SAFETY: run on the GL thread
             self.worker.run(move || unsafe { let_go_buffers(&gl) });
         }
-        // a picture still waiting on the GPU would go up as the process ends
         self.worker.run(|| {
             #[cfg(feature = "vulkan")]
             LATE.with_borrow_mut(|late| late.clear());
         });
     }
 
-    /// the surfaces of two eyes' buffers, colour then depth, alike in kind
-    /// and size, a copy can go between.
     fn eye_surfaces(&self, first: [(u32, u32); 2], other: [(u32, u32); 2]) -> Option<[(usize, usize); 2]> {
         let find = |(addr, size): (u32, u32), depth: bool| self.surfaces.iter().position(|s| s.addr == addr && s.tiled && s.size() == size && matches!(s.kind, Kind::Depth(_)) == depth);
         let pairs = [(find(first[0], false)?, find(other[0], false)?), (find(first[1], true)?, find(other[1], true)?)];
@@ -7071,8 +6472,6 @@ impl Gles {
         self.eye_surfaces(first, other).is_some()
     }
 
-    /// copies one eye's colour and depth over the other's, the draws the
-    /// other left out as stereo twins.
     pub(crate) fn mirror(&mut self, first: [(u32, u32); 2], other: [(u32, u32); 2]) -> Result<(), String> {
         let pairs = self.eye_surfaces(first, other).ok_or("an eye's buffers are gone")?;
         let mut copies = Vec::new();
@@ -7101,8 +6500,6 @@ impl Gles {
                 flush_clears(Some(to));
             }
             disturb();
-            // SAFETY: on the GL thread, the framebuffers are the surfaces'
-            // and both of a copy the same size
             unsafe {
                 gl.disable(glow::SCISSOR_TEST);
                 gl.color_mask(true, true, true, true);
@@ -7124,19 +6521,12 @@ impl Gles {
         Ok(())
     }
 
-    /// sends the draws held back.
     pub fn flush_draws(&self) {
         self.worker.flush();
     }
 
-    /// a draw's vertex program with the on/off uniforms it reads set as the
-    /// draw has them, which leaves out what they turn off and is often far
-    /// shorter to build. one built whole already, from an earlier run or a
-    /// list that has it only whole, or built with eight sets of them, from
-    /// the lists or drawn, is used whole.
     fn drawn_vertex_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS]) -> Result<u64, String> {
         let read = unit.switches_read();
-        // generic shaders: one program a vertex shader, as their list has it
         let switches = (read != 0 && !switches_kept() && !self.generic).then_some(unit.bool_uniforms & read);
         let program = (unit.fingerprint(), unit.entry_point, semantics);
         if let Some(found) = self.translated.get(&(program, switches)) {
@@ -7148,8 +6538,6 @@ impl Gles {
             self.translated.insert((program, switches), whole);
             return found;
         }
-        // the precache list's, whole, from a program memory the title left
-        // more in than the kit's file has
         if switches.is_some() && !self.precached.is_empty() {
             let whole = self.vertex_stage(unit, semantics, None);
             if whole.as_ref().is_ok_and(|hash| self.precached.keys().any(|key| key.3 == *hash)) {
@@ -7162,7 +6550,6 @@ impl Gles {
     }
 
     fn vertex_stage(&mut self, unit: &ShaderUnit, semantics: [u32; SEMANTICS], switches: Option<u16>) -> Result<u64, String> {
-        // those it reads, a list's from a program memory with more in it
         let read = unit.switches_read();
         let switches = switches.map(|switches| switches & read).filter(|_| read != 0);
         let program = (unit.fingerprint(), unit.entry_point, semantics);
@@ -7187,8 +6574,6 @@ impl Gles {
                 let hash = fnv(&[&source]);
                 self.vertex_sources.insert(hash, source);
                 self.vertex_inputs.insert(hash, (program, uploaded, switches));
-                // the manifest's lines need it, a vertex shader from the
-                // kit's list included
                 if let Some(path) = manifest_path() {
                     let file = vertex_path(&path, program.0);
                     let bytes: Vec<u8> = unit.program.iter().chain(unit.descriptors.iter()).flat_map(|word| word.to_le_bytes()).collect();
@@ -7212,7 +6597,6 @@ impl Gles {
         let read = unit.inputs_read();
         let registers = || (0..INPUT_REGISTERS).filter(move |r| read & (1 << r) != 0);
         let count = registers().count();
-        // SAFETY: the floats' own bits
         let floats: &[u32] = unsafe { std::slice::from_raw_parts(unit.float_uniforms.as_ptr().cast(), FLOAT_UNIFORMS * 4) };
         let mut rest = [0; 28];
         for (words, [count, start, step, _]) in rest.as_chunks_mut::<4>().0.iter_mut().zip(unit.int_uniforms) {
@@ -7220,8 +6604,6 @@ impl Gles {
         }
         let (x, y, width, height) = shading.viewport;
         rest[16..].copy_from_slice(&[unit.bool_uniforms as u32, unit.entry_point, count as u32, 0, depth_map.scale.to_bits(), depth_map.offset.to_bits(), shading.wide.0.to_bits(), shading.wide.1.to_bits(), x.to_bits(), y.to_bits(), width.to_bits(), height.to_bits()]);
-        // most draws' uniforms are the last one's, kept rather than copied
-        // and hashed again
         let (words, hash) = match last {
             Some((words, hash)) if words[..floats.len()] == *floats && words[floats.len()..] == rest => (words.clone(), *hash),
             _ => {
@@ -7236,7 +6618,6 @@ impl Gles {
                 (words, hash)
             }
         };
-        // the vertices the GPU fetches itself have no inputs to pack
         if shading.fetched.is_some() {
             return (words, hash, Vec::new(), count);
         }
@@ -7255,9 +6636,6 @@ impl Gles {
     }
 }
 
-/// whether a draw waits for its own program. A draw of a quad or two is never
-/// left out, but goes with a built stand-in rather than wait; a shadow map
-/// waits, as no stand-in writes one.
 fn waits_for_own(small: bool, shadow_write: bool, stand_in_ready: bool) -> bool {
     shadow_write || small && !stand_in_ready
 }
@@ -7275,7 +6653,7 @@ mod tests {
         let gles = Gles::new().map_err(|error| eprintln!("no OpenGL ES here, Vulkan alone: {error}")).ok();
         let device = match Device::new() {
             Ok(device) => device,
-            Err(error) => return eprintln!("no Vulkan here, skipped: {error}"),
+            Err(error) => return crate::skipped(format_args!("no Vulkan here: {error}")),
         };
         let mut constants = [0u32; FRAGMENT_CONSTANTS];
         constants[0] = 0x00E0_00E0;
@@ -7432,7 +6810,6 @@ mod tests {
         assert_eq!(most_quarters(16384, None), 64);
         assert_eq!(most_quarters(8192, None), 32);
         assert_eq!(most_quarters(4096, Some(4 << 10)), 16);
-        // 256 MiB holds what a title keeps at 5x, 1 GiB at 10x
         assert_eq!(most_quarters(16384, Some(256)), 20);
         assert_eq!(most_quarters(16384, Some(1024)), 40);
         assert_eq!(most_quarters(512, Some(64)), 4);
@@ -7458,7 +6835,6 @@ mod tests {
         let (vertex_array, shaded_array, blank) = (gles.vertex_array, gles.shaded_array, gles.blank);
         let observed = gles.worker.run(|| {
             let gl = GL_CONTEXT.with(|gl| gl.get()).expect("the GL thread's context");
-            // SAFETY: all objects and accesses are on the owning GL thread.
             unsafe {
                 eprintln!("resident-lifetime GLES renderer: {}; vendor: {}", gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VENDOR));
                 let vertex = "#version 310 es\nlayout(location = 0) in vec4 first;\nlayout(location = 0) out vec4 passed;\nvoid main() { vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0); gl_Position = vec4(p, 0.0, 1.0); passed = first; }\n";
@@ -7472,8 +6848,6 @@ mod tests {
                 gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(image));
                 assert_eq!(gl.check_framebuffer_status(glow::FRAMEBUFFER), glow::FRAMEBUFFER_COMPLETE);
                 disturb();
-                // Exactly the real 64 MiB budget: no fabricated accounting,
-                // environment override, or test-only cache implementation.
                 let mut bytes = vec![0; RESIDENT_BYTES];
                 let red: Vec<u8> = [1.0f32, 0.0, 0.0, 1.0].into_iter().flat_map(f32::to_le_bytes).collect();
                 for vertex in bytes[..48].chunks_exact_mut(16) { vertex.copy_from_slice(&red); }
@@ -7510,7 +6884,6 @@ mod tests {
                 observations
             }
         });
-        // Shut down even when a regression assertion below will fail.
         gles.stop();
         assert_eq!(observed.len(), 3);
         for (step, (same_and_current, alive, pixel, error)) in observed.into_iter().enumerate() {
@@ -7521,7 +6894,6 @@ mod tests {
     }
 
 
-    /// guest memory as one flat block from address zero.
     struct Flat(Vec<u8>);
 
     impl GpuMemory for Flat {
@@ -7534,8 +6906,6 @@ mod tests {
         }
     }
 
-    /// the copy of a drawn texture as the GPU holds it, RGBA rows from the
-    /// texture's first.
     fn read_copy(gles: &mut Gles, texture: &DrawnTexture) -> Vec<u8> {
         let (_, framebuffer) = gles.copies[texture];
         let (gl, width, height) = (gles.gl, texture.width, texture.height);
@@ -7549,8 +6919,6 @@ mod tests {
         })
     }
 
-    /// a program the driver turned down is remembered beside its saved
-    /// copy, and the next build of it is turned down without the driver.
     #[test]
     fn a_program_the_driver_turned_down_is_not_built_again() {
         let gles = match Gles::new() {
@@ -7602,19 +6970,14 @@ mod tests {
         let drawing = base + lead / 8 * 8 * width * 4;
         let index = gles.surface_rows(&mut memory, drawing, (width, drawn), Kind::Color(format), true, None).unwrap();
         gles.surfaces[index].drew((0, drawn));
-        // the case that already worked, a texture the drawing is the whole of
-        // but for its copy, to check which way up the copy is
         let inside = DrawnTexture { addr: drawing, width, height: drawn, format };
         assert!(gles.holds(&inside));
         gles.copy_texture(&mut memory, &inside).unwrap();
         assert_eq!(read_copy(&mut gles, &inside), decoded(&memory, drawing, drawn));
-        // memory's rows first, then the drawing's
         let over = DrawnTexture { addr: base, width, height: lead + drawn, format };
         assert!(gles.holds(&over));
         gles.copy_texture(&mut memory, &over).unwrap();
         assert_eq!(read_copy(&mut gles, &over), decoded(&memory, base, lead + drawn));
-        // again unchanged, then with memory's rows changed, which the copy
-        // takes up
         gles.copy_texture(&mut memory, &over).unwrap();
         assert_eq!(read_copy(&mut gles, &over), decoded(&memory, base, lead + drawn));
         for byte in &mut memory.0[base as usize..base as usize + 64] {
@@ -7622,7 +6985,6 @@ mod tests {
         }
         gles.copy_texture(&mut memory, &over).unwrap();
         assert_eq!(read_copy(&mut gles, &over), decoded(&memory, base, lead + drawn));
-        // the drawing stayed on the GPU
         assert!(gles.surfaces.iter().any(|s| s.addr == drawing && s.dirty.is_some()));
     }
 
@@ -7636,8 +6998,6 @@ mod tests {
             }
         };
         let bound = |texels: Arc<[[u8; 4]]>, token: Arc<()>| BoundTexture { texels, packed: None, replacement: None, token, drawn: None, cube: false, linear: false, wrap_s: Wrap::ClampToEdge, wrap_t: Wrap::ClampToEdge, width: 8, height: 8, border: [0.0; 4], levels: 1, lod: Lod::default() };
-        // one the cache keeps, and a video's pictures, each held only until
-        // the next takes its place
         let kept = Arc::new(());
         gles.texture(&bound(vec![[1, 2, 3, 4]; 64].into(), kept.clone())).unwrap();
         for picture in 0..50u8 {
@@ -7666,7 +7026,6 @@ mod tests {
         }
         let index = gles.surface_rows(&mut memory, base, (width, height), Kind::Color(format), true, None).unwrap();
         gles.surfaces[index].drew((0, height));
-        // Moon's bloom samples the smaller buffers it drew in the bigger one's memory
         for (offset, w, h) in [(0x10000u32, 64u32, 32u32), (0x8000, 128, 64), (0, 512, 16)] {
             let texture = DrawnTexture { addr: base + offset, width: w, height: h, format };
             assert!(gles.retiled_sources(&texture).is_some());
@@ -7682,8 +7041,6 @@ mod tests {
             assert_eq!(read_copy(&mut gles, &texture), expected, "{w}x{h} at {offset:X}");
         }
         assert!(gles.surfaces[index].dirty.is_some(), "the drawing stayed on the GPU");
-        // and over two drawings, as Kingdom Hearts 3D's picture and the glow
-        // below it
         let (top, below) = (0x20000u32, 0x20000 + 256 * 64 * 4);
         for (i, byte) in memory.0[top as usize..(top + 0x20000) as usize].iter_mut().enumerate() {
             *byte = (i * 13 + i / 5) as u8;
@@ -7692,8 +7049,6 @@ mod tests {
             let index = gles.surface_rows(&mut memory, addr, (w, h), Kind::Color(format), true, None).unwrap();
             gles.surfaces[index].drew((0, h));
         }
-        // and on past them into rows nothing drew, from memory, a small
-        // drawing of another kind there written back first
         let small = gles.surface_rows(&mut memory, top + 256 * 112 * 4, (64, 16), Kind::Color(ColorFormat::Rgb5A1), true, None).unwrap();
         gles.surfaces[small].drew((0, 16));
         for (height, pieces, apart) in [(96, 2, 0), (128, 3, 1)] {
@@ -7726,7 +7081,6 @@ mod tests {
         let mut memory = Flat(vec![0; 0x20000]);
         let index = gles.surface_rows(&mut memory, base, (width, 40), Kind::Color(format), true, None).unwrap();
         gles.surfaces[index].drew((0, 40));
-        // Smash's small colour and depth buffers below the picture it reads as 512x512
         let below = base + width * 48 * 4;
         let small = gles.surface_rows(&mut memory, below, (16, 16), Kind::Color(ColorFormat::Rgb5A1), true, None).unwrap();
         gles.surfaces[small].drew((0, 16));
@@ -7750,7 +7104,6 @@ mod tests {
         let base = 0x1000u32;
         let mut memory = Flat(vec![0; 0x100000]);
         let picture = gles.surface_rows(&mut memory, base, (512, 400), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
-        // a 256x320 fill at its start runs over its first 160 rows
         for (from, len, dirty) in [(0, 256 * 320 * 4, Some((160, 400))), (512 * 4 * 8 * 30, 512 * 4 * 8 * 20, Some((0, 240))), (512 * 4 * 8 * 30, 512 * 4 * 8, None), (4, 256 * 320 * 4, None)] {
             gles.surfaces[picture].dirty = Some((0, 400));
             let took = gles.fill_takes_rows(picture, base + from, (base + from + len) as u64);
@@ -7771,7 +7124,6 @@ mod tests {
                 return;
             }
         };
-        // a Mii's face, 64x64 in RGBA4
         let (addr, len) = (0x1000u32, 64 * 64 * 2);
         let mut memory = Flat(vec![0; 0x10000]);
         let face = gles.surface_rows(&mut memory, addr, (64, 64), Kind::Color(ColorFormat::Rgba4), true, None).unwrap();
@@ -7779,6 +7131,57 @@ mod tests {
         gles.surfaces[face].drew((0, 64));
         assert!(gles.drawn_over(&[(0, 0x10000), (addr, len / 2), (addr + 8, len)]).is_empty(), "flushes of more, less and elsewhere");
         assert_eq!(gles.drawn_over(&[(0, 0x10000), (addr, len)]), [(addr, len)]);
+    }
+
+    fn as_this_driver_samples_depth(gles: &Gles, words: &[u8]) -> Vec<u8> {
+        const FLOAT_BITS_SOURCE: &str = "#version 310 es\nprecision highp float;\nprecision highp int;\nuniform highp sampler2D depth;\nlayout(location = 0) out highp uvec4 color;\nvoid main() { color = uvec4(floatBitsToUint(texelFetch(depth, ivec2(gl_FragCoord.xy), 0).r)) >> uvec4(0, 8, 16, 24) & 255u; }\n";
+        let words: Vec<u32> = words.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+        let uploaded: Vec<u8> = words.iter().flat_map(|word| word.rotate_left(8).to_ne_bytes()).collect();
+        let mut sampled = vec![0u8; uploaded.len()];
+        let width = words.len() as i32;
+        gles.worker.run(|| unsafe {
+            let gl = GL_CONTEXT.with(|gl| gl.get()).expect("the GL thread's context");
+            disturb();
+            let texture = |format| {
+                let texture = gl.create_texture().unwrap();
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.tex_storage_2d(glow::TEXTURE_2D, 1, format, width, 1);
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+                texture
+            };
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_sampler(0, None);
+            let bits = texture(glow::RGBA8UI);
+            let depth = texture(glow::DEPTH24_STENCIL8);
+            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width, 1, glow::DEPTH_STENCIL, glow::UNSIGNED_INT_24_8, glow::PixelUnpackData::Slice(Some(&uploaded)));
+            let framebuffer = gl.create_framebuffer().unwrap();
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(bits), 0);
+            gl.viewport(0, 0, width, 1);
+            for test in [glow::SCISSOR_TEST, glow::BLEND, glow::DEPTH_TEST, glow::STENCIL_TEST, glow::CULL_FACE] {
+                gl.disable(test);
+            }
+            gl.color_mask(true, true, true, true);
+            gl.bind_vertex_array(Some(gl.create_vertex_array().unwrap()));
+            gl.use_program(Some(link(gl, PACK_VERTEX_SOURCE, FLOAT_BITS_SOURCE).unwrap()));
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            gl.read_pixels(0, 0, width, 1, glow::RGBA_INTEGER, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut sampled)));
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            assert_eq!(gl.get_error(), glow::NO_ERROR);
+        });
+        let one_float_step = 1;
+        words
+            .iter()
+            .zip(sampled.chunks_exact(4))
+            .flat_map(|(word, bits)| {
+                let (depth, bits) = (word & 0xFF_FFFF, u32::from_le_bytes(bits.try_into().unwrap()));
+                let exact = (depth as f64 / 16_777_215.0) as f32;
+                assert!(bits.abs_diff(exact.to_bits()) <= one_float_step, "the driver samples depth {depth:06X} as {}, not {exact}", f32::from_bits(bits));
+                let back = (f32::from_bits(bits) * 16_777_215.0).round_ties_even() as u32;
+                (word & 0xFF00_0000 | back).to_le_bytes()
+            })
+            .collect()
     }
 
     #[test]
@@ -7796,14 +7199,15 @@ mod tests {
         for (i, byte) in memory.0[addr as usize..addr as usize + len].iter_mut().enumerate() {
             *byte = (i * 37 + i / 5) as u8;
         }
-        let came = memory.0.clone();
+        let mut expected = memory.0.clone();
+        let came = as_this_driver_samples_depth(&gles, &memory.0[addr as usize..addr as usize + len]);
+        expected[addr as usize..addr as usize + len].copy_from_slice(&came);
         let depth = gles.surface_rows(&mut memory, addr, (width, height), Kind::Depth(4), true, None).unwrap();
         gles.surfaces[depth].drew((0, height));
-        // only the GPU has it now
         memory.0[addr as usize..addr as usize + len].fill(0);
         gles.surfaces[depth].shadow.fill(0);
         gles.write_back(&mut memory, vec![depth]).unwrap();
-        assert!(memory.0 == came, "depth and stencil came back changed");
+        assert!(memory.0 == expected, "depth and stencil came back changed");
     }
 
     #[test]
@@ -7856,7 +7260,7 @@ mod tests {
             }
         };
         if (0..PIPELINE_FNS.len()).any(|index| pipeline_fn(index) == 0) {
-            eprintln!("no program pipelines here, skipped");
+            crate::skipped("no program pipelines here");
             return;
         }
         let worker = gles.worker.clone();
@@ -7871,7 +7275,6 @@ mod tests {
                     let fragment = fragment_source(&generic_constants(&constants), writes_depth, &[]);
                     let token = build_separable(gl, VERTEX_SOURCE, &fragment).expect("the stages build");
                     let (vertex, fragment) = SEPARATE.lock().unwrap().as_ref().unwrap()[&(SHARE_GROUP.get(), token)];
-                    // SAFETY: on the GL thread with its context current
                     unsafe {
                         let generate: extern "system" fn(i32, *mut u32) = std::mem::transmute(pipeline_fn(1));
                         let stages_of: extern "system" fn(u32, u32, u32) = std::mem::transmute(pipeline_fn(3));
@@ -7930,11 +7333,11 @@ mod tests {
                 GlRef(std::ptr::null()),
             )
         };
-        // a mesh too big to copy each frame stays apart, in its buffer
         let mut big = vec![mesh(0, 3, &[0, 1, 2], false, 1), mesh(0, MERGED_BYTES / 12, &[0, 1, 2], false, 1)];
         merge_alike(&mut big);
         assert_eq!(big.len(), 2);
         let mut held = vec![mesh(0, 3, &[0, 1, 2], false, 1), mesh(50, 4, &[1, 2, 3], false, 1), mesh(100, 3, &[0, 2, 1], true, 1), mesh(150, 3, &[0, 1, 2], false, 2)];
+        assert_eq!(draws_and_alike(&held), (4, 2));
         merge_alike(&mut held);
         assert_eq!(held.len(), 2, "the three alike go as one, the one with other shading stays apart");
         let Held::Draw(job, _) = &held[0] else { panic!("a draw") };
@@ -7942,7 +7345,6 @@ mod tests {
         assert_eq!((*count, *range, resident_indices.is_none()), (9, (0, 9), true));
         let indices: Vec<u16> = indices.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
         assert_eq!(indices, [0, 1, 2, 4, 5, 6, 7, 9, 8]);
-        // the positions' block, then the colors' at the next 16 bytes past ten vertices of 8
         assert!(slots[0] == Attribute::Array { offset: 0, ty: 3, count: 2, stride: 8 });
         assert!(slots[1] == Attribute::Array { offset: 80, ty: 1, count: 4, stride: 4 });
         assert!(slots[2] == Attribute::Constant([1.0; 4]));
@@ -7962,7 +7364,7 @@ mod tests {
             }
         };
         if (0..PIPELINE_FNS.len()).any(|index| pipeline_fn(index) == 0) {
-            eprintln!("no program pipelines here, skipped");
+            crate::skipped("no program pipelines here");
             return;
         }
         let worker = gles.worker.clone();
@@ -8011,7 +7413,6 @@ mod tests {
         })
         .collect();
         assert_eq!(order, ["draw 1", "draw 2", "stand-in 1", "stand-in 2", "stand-in 3"]);
-        // closed, a waiting thread is let go and nothing more is taken
         queue.close();
         assert!(queue.take().is_none());
         assert!(queue.send(job("late", false)).is_err());
@@ -8028,14 +7429,11 @@ mod tests {
         for (id, preload, load) in [(1, true, true), (2, true, false), (3, true, true), (4, true, false), (5, false, false), (6, false, true)] {
             assert!(queue.send(job(id, preload, load)).is_ok());
         }
-        // a draw waiting on one the start loads takes it next
         queue.bump(&job(3, true, true).key);
         let order: Vec<String> = std::iter::from_fn(|| queue.jobs.lock().unwrap().0.pop_front().map(|job| job.vertex)).collect();
         assert_eq!(order, ["3", "5", "6", "2", "4", "1"]);
     }
 
-    /// a draw's vertex program is built for the on/off uniforms it reads
-    /// as the draw has them, eight sets of them at most, then whole.
     #[test]
     fn a_vertex_program_is_built_for_the_switches_it_reads() {
         let mut gles = match Gles::new() {
@@ -8045,7 +7443,6 @@ mod tests {
                 return;
             }
         };
-        // four ifs on switches 0-3, each moving another input to o0
         let mut unit = ShaderUnit::new();
         for k in 0..4u32 {
             let at = 3 * k as usize;
@@ -8085,7 +7482,6 @@ mod tests {
             ring.push(gl, glow::ARRAY_BUFFER, &[1; 1000]).unwrap();
             let big: Vec<u8> = (0..600_000u32).map(|k| k as u8).collect();
             let at = ring.push(gl, glow::ARRAY_BUFFER, &big).unwrap();
-            // SAFETY: the mapped range holds what was pushed there
             let read = ring.mapped.as_ref().map(|(base, _)| unsafe { std::slice::from_raw_parts(base.add(at), big.len()) } == big.as_slice());
             (ring.size, at, read)
         });
@@ -8102,8 +7498,6 @@ mod tests {
                 return;
             }
         };
-        // separable stages are kept as programs of their own, and loaded
-        // from the program cache before any shader is compiled
         if separable() {
             return;
         }
@@ -8116,20 +7510,15 @@ mod tests {
             assert!(build_program(gl, VERTEX, &first, None).is_ok());
             let after_one = SHADERS.with(|shaders| shaders.borrow().len());
             assert!(build_program(gl, VERTEX, &second, None).is_ok());
-            // a program whose fragment stage fails leaves what was kept usable
             assert!(build_program(gl, VERTEX, "#version 310 es\nthis is not glsl\n", None).is_err());
             assert!(build_program(gl, VERTEX, &first, None).is_ok());
             (after_one, SHADERS.with(|shaders| shaders.borrow().len()))
         });
-        // the vertex stage and the first fragment stage, then only the second
-        // fragment stage new
         assert_eq!(kept, (2, 3));
     }
 
     #[test]
     fn a_shrinking_transfer_from_memory_into_a_drawing_matches_the_console() {
-        // memory first, as Fire Emblem Awakening's, or the drawing first, as
-        // Metroid Samus Returns'
         shrinking_transfer(false);
         shrinking_transfer(true);
     }
@@ -8149,7 +7538,6 @@ mod tests {
         for (i, byte) in memory.0[input as usize..(input + bytes) as usize].iter_mut().enumerate() {
             *byte = (i * 37 + i / 5) as u8;
         }
-        // the drawing starts two rows of tiles in, as Fire Emblem Awakening's
         let drawing = if drawing_first { input } else { input + lead / 8 * 8 * width * 4 };
         let index = gles.surface_rows(&mut memory, drawing, (width, drawn), Kind::Color(format), true, None).unwrap();
         gles.surfaces[index].drew((0, drawn));
@@ -8186,7 +7574,6 @@ mod tests {
             }
         }
         assert!(gles.display_transfer(&mut memory, &transfer).unwrap());
-        // the drawing stayed on the GPU, nothing read it back
         assert!(gles.surfaces.iter().any(|s| s.addr == drawing && s.dirty.is_some()));
         gles.flush(&mut memory).unwrap();
         assert_eq!(&memory.0[output as usize..output as usize + expected.len()], &expected[..], "drawing first {drawing_first}");
@@ -8201,8 +7588,6 @@ mod tests {
                 return;
             }
         };
-        // a picture an earlier transfer left linear, transferred back into a
-        // tiled texture, as Paper Mario: Sticker Star does every frame
         let format = ColorFormat::Rgba8;
         let (input, output, width, height) = (0x1000u32, 0x10000u32, 32u32, 48u32);
         let mut memory = Flat(vec![0; 0x20000]);
@@ -8245,6 +7630,60 @@ mod tests {
     }
 
     #[test]
+    fn a_drawn_transfer_writes_the_same_bytes_as_a_computed_one() {
+        let mut gles = match Gles::new() {
+            Ok(gles) => gles,
+            Err(error) => {
+                eprintln!("no OpenGL ES here, skipped: {error}");
+                return;
+            }
+        };
+        if vulkan() {
+            return;
+        }
+        let formats = [ColorFormat::Rgba8, ColorFormat::Rgb8, ColorFormat::Rgb565, ColorFormat::Rgb5A1, ColorFormat::Rgba4];
+        let shapes = [(false, 32, 48, 48, 0, 0), (true, 32, 48, 48, 0, 0), (false, 24, 40, 48, 0, 8), (true, 24, 40, 40, 0, 8), (false, 16, 48, 48, 8, 0), (true, 16, 48, 48, 8, 0)];
+        let (input, output, width, height) = (0x1000u32, 0x10000u32, 32u32, 48u32);
+        for quarters in [4, 8] {
+            for input_format in formats {
+                for output_format in formats {
+                    for (flip, copy_width, copy_height, output_height, column, first_row) in shapes {
+                        let [computed, drawn] = [false, true].map(|drawn| {
+                            let mut memory = Flat((0..0x20000usize).map(|i| (i * 37 + i / 5 + i / 251) as u8).collect());
+                            gles.forget(&mut memory).unwrap();
+                            gles.rescale(&mut memory, quarters).unwrap();
+                            gles.draws_transfers = drawn;
+                            let index = gles.surface_rows(&mut memory, input, (width, height), Kind::Color(input_format), true, None).unwrap();
+                            gles.surfaces[index].drew((0, height));
+                            let transfer = Transfer {
+                                input: input + first_row * width * Kind::Color(input_format).bytes(),
+                                output,
+                                input_width: width,
+                                input_height: height - first_row,
+                                output_width: width,
+                                output_height,
+                                copy: (copy_width, copy_height),
+                                scale: (1, 1),
+                                flip,
+                                input_linear: false,
+                                output_tiled: false,
+                                input_format,
+                                output_format,
+                                column,
+                            };
+                            assert!(gles.display_transfer(&mut memory, &transfer).unwrap());
+                            gles.flush(&mut memory).unwrap();
+                            memory.0[output as usize..].to_vec()
+                        });
+                        assert!(computed == drawn, "{input_format:?} to {output_format:?} flip {flip} {copy_width}x{copy_height} column {column} row {first_row} at {quarters} quarters");
+                    }
+                }
+            }
+        }
+        assert!(gles.transfer_drawer.is_some());
+    }
+
+    #[test]
     fn a_transfer_of_a_drawn_depth_buffer_stays_on_the_gpu_and_sends_its_bytes() {
         let mut gles = match Gles::new() {
             Ok(gles) => gles,
@@ -8254,7 +7693,6 @@ mod tests {
             }
         };
         let (width, height) = (32u32, 48u32);
-        // each where nothing was drawn before
         for (case, (flip, output_tiled, first, rows)) in [(true, false, 0, height), (false, false, 0, height), (false, true, 8, 32), (true, true, 16, 32)].into_iter().enumerate() {
             let input = 0x1000 + case as u32 * 0x10000;
             let output = input + 0x8000;
@@ -8264,12 +7702,13 @@ mod tests {
                 *byte = (i * 37 + i / 5) as u8;
             }
             let start = input + first / 8 * 8 * width * 4;
+            let sampled = as_this_driver_samples_depth(&gles, &memory.0[start as usize..input as usize + size]);
             let mut expected = vec![0u8; (width * rows * 4) as usize];
             for y in 0..rows {
                 for x in 0..width {
-                    let from = start as usize + pixel_offset(true, x, y, width, 4);
+                    let from = pixel_offset(true, x, y, width, 4);
                     let to = pixel_offset(output_tiled, x, if flip { rows - 1 - y } else { y }, width, 4);
-                    expected[to..to + 4].copy_from_slice(&memory.0[from..from + 4]);
+                    expected[to..to + 4].copy_from_slice(&sampled[from..from + 4]);
                 }
             }
             let depth = gles.surface_rows(&mut memory, input, (width, height), Kind::Depth(4), true, None).unwrap();
@@ -8315,16 +7754,12 @@ mod tests {
             }
             let index = gles.surface_rows(&mut memory, source, (width, height), Kind::Color(format), true, None).unwrap();
             gles.surfaces[index].drew((0, height));
-            // the second and third rows of tiles, as a game copies part of one
             let tile_rows = 8 * width * format.bytes_per_pixel() as u32;
             assert!(gles.texture_copy(&mut memory, source + tile_rows, target, 2 * tile_rows, (0, 0), (0, 0)).unwrap());
             gles.flush(&mut memory).unwrap();
             let copied = &memory.0[target as usize..(target + 2 * tile_rows) as usize];
             let original = &memory.0[(source + tile_rows) as usize..(source + 3 * tile_rows) as usize];
             assert_eq!(copied, original, "{format:?}");
-            // part of the width, the way Fire Emblem Awakening copies a
-            // strip of its picture for an effect: lines of a few tiles, the
-            // rest of each row of tiles skipped, as the CPU would copy it
             let tile = 64 * format.bytes_per_pixel() as u32;
             for (first_tile, tiles, rows_of_tiles) in [(0u32, 2u32, 3u32), (1, 1, 2), (2, 2, 1)] {
                 let start = source + tile_rows + first_tile * tile;
@@ -8336,15 +7771,12 @@ mod tests {
                     expected.extend_from_slice(&memory.0[at..at + line as usize]);
                 }
                 let target = 0xC000;
-                // drawn again, the last check wrote it back
                 let index = gles.surfaces.iter().position(|s| s.addr == source && s.kind == Kind::Color(format)).unwrap();
                 gles.surfaces[index].drew((0, height));
                 assert!(gles.texture_copy(&mut memory, start, target, size, (line, skip), (line, 0)).unwrap(), "{format:?} {first_tile} {tiles}");
                 gles.flush(&mut memory).unwrap();
                 assert_eq!(&memory.0[target as usize..(target + size) as usize], &expected[..], "{format:?} {first_tile} {tiles}");
             }
-            // into the same layout, gaps and all, as its battles save the
-            // picture: the columns between the lines keep what was there
             {
                 let index = gles.surfaces.iter().position(|s| s.addr == source && s.kind == Kind::Color(format)).unwrap();
                 gles.surfaces[index].drew((0, height));
@@ -8364,7 +7796,6 @@ mod tests {
                 gles.flush(&mut memory).unwrap();
                 assert_eq!(&memory.0[target..target + 2 * tile_rows as usize], &expected[..], "{format:?} strided");
             }
-            // not starting on a tile is the CPU's
             assert!(!gles.texture_copy(&mut memory, source + 16, target, tile_rows, (0, 0), (0, 0)).unwrap());
         }
     }
@@ -8378,8 +7809,6 @@ mod tests {
                 return;
             }
         };
-        // Yo-kai Watch 2's top screen, 240x400, into a texture 256 wide that
-        // ends 512 bytes into it
         let (width, height, padded) = (240u32, 400u32, 256u32);
         let source = 0x80000u32;
         let (line, skip) = (8 * width * 4, 8 * (padded - width) * 4);
@@ -8419,7 +7848,6 @@ mod tests {
         }
         let index = gles.surface_rows(&mut memory, source, (width, height), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
         gles.surfaces[index].drew((0, height));
-        // a row of tiles more than the drawing has, as Federation Force copies 64 rows out of 56
         assert!(gles.texture_copy(&mut memory, source, target, 4 * tile_rows, (0, 0), (0, 0)).unwrap());
         gles.flush(&mut memory).unwrap();
         assert_eq!(&memory.0[target as usize..(target + 4 * tile_rows) as usize], &memory.0[source as usize..(source + 4 * tile_rows) as usize]);
@@ -8434,8 +7862,6 @@ mod tests {
                 return;
             }
         };
-        // Federation Force's strip, 16 wide, into the last two tiles of each
-        // row of tiles of a drawing 256 wide
         let (target, source, width, height) = (0x1000u32, 0x40000u32, 256u32, 64u32);
         let tile_row = 8 * width * 4;
         let (line, skip, size) = (512u32, tile_row - 512, 512 * height / 8);
@@ -8467,8 +7893,6 @@ mod tests {
                 return;
             }
         };
-        // Federation Force fills from below a 32x128 drawing into its first
-        // half, with what memory held there already
         let (target, width, height) = (0x1000u32, 32u32, 64u32);
         let half = width * 4 * height / 2;
         let mut memory = Flat(vec![0; 0x8000]);
@@ -8530,8 +7954,6 @@ mod tests {
                 return;
             }
         };
-        // Kingdom Hearts 3D draws the same 128 KiB as 256x256 RGBA4 and as
-        // 128x256 RGBA8
         let (addr, len) = (0x1000u32, 0x20000usize);
         let mut memory = Flat(vec![0; 0x30000]);
         let fill = |memory: &mut Flat, seed: usize| {
@@ -8545,7 +7967,6 @@ mod tests {
         let drawn = memory.0.clone();
         let rgba8 = gles.surface_rows(&mut memory, addr, (128, 256), Kind::Color(ColorFormat::Rgba8), true, None).unwrap();
         gles.surfaces[rgba8].drew((0, 256));
-        // memory no longer holds the drawing, only the GPU does
         fill(&mut memory, 3);
         assert!(gles.reinterpret(rgba4, rgba8).unwrap());
         assert_eq!((gles.surfaces[rgba4].dirty, gles.surfaces[rgba8].dirty), (Some((0, 256)), None));
@@ -8565,7 +7986,6 @@ mod tests {
                 assert_eq!(read[o..o + 4], ColorFormat::Rgba4.decode(&drawn[at..at + 2]), "at ({x}, {y})");
             }
         }
-        // and back, the bytes the RGBA8 drawing had
         assert!(gles.reinterpret(rgba8, rgba4).unwrap());
         let framebuffer = gles.framebuffer(Some(rgba8), None).unwrap();
         let read = worker.run(move || unsafe {
@@ -8592,9 +8012,6 @@ mod tests {
                 return;
             }
         };
-        // Emerald's layers: a 256x512 one of the title screen, then 256x256
-        // ones of later screens in its memory, the first drawn at its start,
-        // which goes into the taller surface, the other at its end
         let format = ColorFormat::Rgba8;
         let (base, width) = (0x1000u32, 256u32);
         let half = width * 256 * 4;
@@ -8604,7 +8021,6 @@ mod tests {
         }
         let tall = gles.surface_rows(&mut memory, base, (width, 512), Kind::Color(format), true, None).unwrap();
         gles.surfaces[tall].drew((0, 256));
-        // what the later screen has at the end, which the taller one never saw
         for (i, byte) in memory.0[(base + half) as usize..(base + 2 * half) as usize].iter_mut().enumerate() {
             *byte = (i * 13 + 5) as u8;
         }
@@ -8626,11 +8042,8 @@ mod tests {
         assert_eq!(gles.texture_source(&texture), Some((end, 0)), "the drawing over its rows, not the taller one");
         gles.copy_texture(&mut memory, &texture).unwrap();
         assert_eq!(read_copy(&mut gles, &texture), decoded(&memory, base + half));
-        // the taller one's start, which it drew, is still its own
         let start = DrawnTexture { addr: base, width, height: 256, format };
         assert_eq!(gles.texture_source(&start), Some((tall, 0)));
-        // with the end written back, nothing the GPU holds is newer than
-        // memory there: the taller one, which drew elsewhere, holds nothing
         gles.write_back(&mut memory, vec![end]).unwrap();
         assert!(!gles.holds(&texture), "read from memory");
     }

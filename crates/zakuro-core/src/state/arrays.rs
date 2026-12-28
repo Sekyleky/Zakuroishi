@@ -1,11 +1,7 @@
-//! arrays longer than serde takes, written as sequences, and bytes written
-//! in one go.
-
 use serde::de::Error;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// an array of any length, its items one after another.
 pub fn serialize<S: Serializer, T: Serialize, const N: usize>(array: &[T; N], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_seq(array.iter())
 }
@@ -16,16 +12,10 @@ pub fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>, const N: usiz
     items.try_into().map_err(|_| D::Error::invalid_length(length, &"as many items as the array has"))
 }
 
-/// bytes all at once, rather than one at a time through serde. postcard
-/// writes the same for both, so what reads a sequence of them reads these.
 pub fn bytes<S: Serializer, T: AsRef<[u8]> + ?Sized>(bytes: &T, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_bytes(bytes.as_ref())
 }
 
-/// decoded samples, many at a time. postcard writes each as a varint of its
-/// zigzag, which one at a time took most of the DSP's part of a state. it
-/// writes a float as its bytes and counts nothing after a sequence's length,
-/// so those bytes go eight at a time, for postcard alone.
 pub fn samples<S: Serializer>(samples: &[i16], serializer: S) -> Result<S::Ok, S::Error> {
     let mut bytes = Vec::with_capacity(samples.len() * 3);
     for &sample in samples {
@@ -47,8 +37,6 @@ pub fn samples<S: Serializer>(samples: &[i16], serializer: S) -> Result<S::Ok, S
     sequence.end()
 }
 
-/// arrays of arrays of arrays, the mixes of the DSP, their innermost items
-/// one after another.
 pub mod nested {
     use super::*;
 
@@ -76,7 +64,6 @@ pub mod nested {
 
 #[cfg(test)]
 mod tests {
-    /// the shortcuts write what serde's own way does.
     #[test]
     fn samples_and_bytes_are_written_as_serde_writes_them() {
         #[derive(serde::Serialize)]

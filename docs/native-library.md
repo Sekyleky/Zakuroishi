@@ -157,6 +157,9 @@ Settings. Select the replacement Android `title.so`. Preflight runs before
 staging and checks capacity for the new library plus a backup of the old one.
 Only code is replaced: the ROM, optional pack and stable in-game saves remain.
 The old library backup is synced before a single atomic replacement of title.so.
+A build made on the device replaces title.so the same way but keeps no backup, since it can be built again.
+Built libraries carry no symbol table (only the dynamic symbols the loader reads), so a native crash report or a
+profiler cannot name functions inside the game code.
 Restart the game after replacement.
 
 Do not uninstall to work around an ABI error: uninstall can erase saves. Updating

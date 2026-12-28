@@ -16,11 +16,6 @@
    E3A00000 */
 #include "overrides.h"
 
-/* rvct's 64-bit unsigned divide, (numerator, denominator) two words each:
-   the quotient in r0 and r1 and the remainder in r2 and r3, the rest its
-   callers don't count on. by zero it goes through the original, which
-   calls __aeabi_ldiv0. it takes the time the original takes for a clock
-   reading over a constant, so a game timing a wait with it waits as long */
 RECOMP_OVERRIDE(ADDRESS) {
     uint64_t n = (uint64_t)ctx->r[1] << 32 | ctx->r[0], d = (uint64_t)ctx->r[3] << 32 | ctx->r[2];
     if (UNLIKELY(!d)) {

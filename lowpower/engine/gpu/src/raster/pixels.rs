@@ -1,8 +1,5 @@
-//! per-pixel work: depth, stencil, blending and triangle filling.
-
 use super::*;
 
-/// where and how depth testing reads/writes, or None when disabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compare {
     Never,
@@ -43,7 +40,6 @@ impl Compare {
     }
 }
 
-/// discards fragments whose alpha fails a comparison.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct AlphaTest {
     function: Compare,
@@ -64,7 +60,6 @@ impl AlphaTest {
     }
 }
 
-/// what a stencil update does to the stored value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StencilOp {
     Keep,
@@ -105,27 +100,18 @@ impl StencilOp {
     }
 }
 
-/// GPUREG_STENCIL_TEST and GPUREG_STENCIL_OP.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Stencil {
     function: Compare,
     reference: u8,
-    /// bits the comparison looks at.
     compare_mask: u8,
-    /// bits an update may change.
     write_mask: u8,
-    /// applied when the stencil test fails, when it passes but the depth
-    /// test fails, and when both pass.
     fail: StencilOp,
     depth_fail: StencilOp,
     pass: StencilOp,
 }
 
 impl Stencil {
-    /// the stencil test, none when it does nothing. with bit 0 of
-    /// GPUREG_STENCIL_TEST clear it passes always, as the depth test does,
-    /// but its operations still change the buffer where it may be written:
-    /// Star Fox 64 3D counts its shadow volumes into the stencil that way.
     pub(super) fn read(registers: &[u32], writable: bool) -> Option<Stencil> {
         let test = registers[REG_STENCIL_TEST];
         let op = registers[REG_STENCIL_OP];
@@ -145,7 +131,6 @@ impl Stencil {
         })
     }
 
-    /// the reference, not the stored value, is on the left of the comparison.
     fn passes(&self, stored: u8) -> bool {
         self.function
             .passes(self.reference & self.compare_mask, stored & self.compare_mask)
@@ -157,11 +142,8 @@ impl Stencil {
     }
 }
 
-/// the depth/stencil buffer, and what a draw does with it.
 pub(super) struct DepthStencil {
     pub(super) addr: u32,
-    /// bytes per sample, 2 for D16, 3 for D24, 4 for D24S8, which keeps
-    /// the stencil in the top byte.
     pub(super) bytes: u32,
     test: Option<Compare>,
     pub(super) write_depth: bool,
@@ -171,8 +153,6 @@ pub(super) struct DepthStencil {
 
 impl DepthStencil {
     pub(super) fn read<M: GpuMemory>(registers: &[u32], memory: &M) -> Option<DepthStencil> {
-        // GPUREG_DEPTH_COLOR_MASK, bit 0 enables the depth test, bits 4-6
-        // pick the comparison, bit 12 enables writing depth back.
         let mask = registers[REG_DEPTH_COLOR_MASK];
         let writable = registers[REG_DEPTH_STENCIL_WRITE] != 0;
         let format = registers[REG_DEPTH_BUFFER_FORMAT] & 0x3;
@@ -196,7 +176,6 @@ impl DepthStencil {
         })
     }
 
-    /// the stored depth, as 0..1, and stencil.
     fn read_sample(&self, surface: &mut Band, index: u32) -> (f32, u8) {
         let mut raw = [0u8; 4];
         raw[..self.bytes as usize].copy_from_slice(surface.at(index));
@@ -212,7 +191,6 @@ impl DepthStencil {
         if self.bytes == 2 {
             sample.copy_from_slice(&((depth * 65535.0) as u16).to_le_bytes());
         } else {
-            // only the low three bytes, the stencil shares the word.
             sample[..3].copy_from_slice(&((depth * 16_777_215.0) as u32).to_le_bytes()[..3]);
         }
     }
@@ -224,13 +202,10 @@ impl DepthStencil {
     }
 }
 
-/// how clip-space depth becomes the value in the depth buffer, z/w scaled and
-/// offset by GPUREG_DEPTHMAP_SCALE and _OFFSET.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DepthMap {
     pub(super) scale: f32,
     pub(super) offset: f32,
-    /// a w-buffer multiplies the mapped value by w.
     pub(super) w_buffer: bool,
 }
 
@@ -244,25 +219,17 @@ impl DepthMap {
     }
 }
 
-/// the color buffer a draw renders into.
-/// a copy of the rows of a buffer a draw can reach, so that its pixels do
-/// not each go through guest memory. it goes back when the draw is done.
 pub(super) struct Surface {
     base: u32,
     bytes: u32,
-    /// where the copy starts inside the buffer, in bytes.
     first: u32,
     data: Vec<u8>,
 }
 
 impl Surface {
-    /// copies buffer rows rows of a tiled buffer, rounded out to whole
-    /// rows of tiles, which is what keeps the copy one piece of memory.
     pub(super) fn load<M: GpuMemory>(memory: &mut M, base: u32, bytes: u32, width: u32, height: u32, rows: Range<u32>) -> Surface {
         let tile_row = width / 8 * 64 * bytes;
         let total = height.div_ceil(8) * tile_row;
-        // a width that is not a whole number of tiles spills into the
-        // next row of tiles.
         let spill = if width.is_multiple_of(8) { 0 } else { 64 * bytes };
         let first = rows.start / 8 * tile_row;
         let end = (rows.end.div_ceil(8) * tile_row + spill).min(total).max(first);
@@ -279,7 +246,6 @@ impl Surface {
         Band { bytes: self.bytes, first: self.first, data: &mut self.data }
     }
 
-    /// the copy cut into one band per row of tiles, top of the buffer first.
     fn tile_rows(&mut self, width: u32) -> Vec<Band<'_>> {
         let tile_row = (width / 8 * 64 * self.bytes) as usize;
         let (bytes, first) = (self.bytes, self.first);
@@ -291,16 +257,13 @@ impl Surface {
     }
 }
 
-/// a stretch of a surface's rows, the part one thread fills.
 struct Band<'a> {
     bytes: u32,
-    /// where the stretch starts inside the buffer, in bytes.
     first: u32,
     data: &'a mut [u8],
 }
 
 impl Band<'_> {
-    /// the bytes of the pixel at a tiled index.
     fn at(&mut self, index: u32) -> &mut [u8] {
         let offset = (index * self.bytes - self.first) as usize;
         &mut self.data[offset..offset + self.bytes as usize]
@@ -309,22 +272,16 @@ impl Band<'_> {
 
 pub(super) struct ColorTarget {
     pub(super) addr: u32,
-    /// the pixels a draw may touch, in window coordinates, the viewport,
-    /// cut to the buffer.
     pub(super) left: i32,
     pub(super) bottom: i32,
     pub(super) right: i32,
     pub(super) top: i32,
-    /// the buffer's size.
     pub(super) buffer_width: u32,
     pub(super) buffer_height: u32,
     pub(super) format: ColorFormat,
-    /// which of red, green, blue and alpha the draw may change.
     pub(super) write: [bool; 4],
 }
 
-/// what happened to the fragments of a draw, for tracing why a draw that
-/// covers the screen leaves nothing on it.
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct FillStats {
     pub(super) written: u32,
@@ -342,7 +299,6 @@ impl FillStats {
     }
 }
 
-/// everything about a draw that stays the same from triangle to triangle.
 pub(super) struct DrawState<'a> {
     pub(super) target: ColorTarget,
     pub(super) depth_map: DepthMap,
@@ -352,16 +308,12 @@ pub(super) struct DrawState<'a> {
     pub(super) blend: Option<crate::blend::Blend>,
     pub(super) logic_op: Option<crate::blend::LogicOp>,
     pub(super) textures: &'a [Option<BoundTexture>; 3],
-    /// texture unit 2 can read coordinate set 1 instead of its own.
     pub(super) texture2_uses_coord1: bool,
-    /// unit 0 is projected, type 3 in bits 28-30 of its parameters.
     pub(super) texture0_projected: bool,
     pub(super) lighting: Option<Lighting>,
     pub(super) tables: &'a Tables,
-    /// texture 3, made up from its coordinates, and its tables.
     pub(super) proctex: Option<crate::proctex::ProcTex<'a>>,
     pub(super) proctex_tables: &'a crate::proctex::Tables,
-    /// the fog, when its mode mixes it in, and its table.
     pub(super) fog: Option<crate::fog::Fog<'a>>,
     pub(super) fog_table: &'a crate::fog::Table,
     pub(super) fragment_state: u64,
@@ -369,7 +321,6 @@ pub(super) struct DrawState<'a> {
 
 #[cfg(feature = "gles")]
 impl DrawState<'_> {
-    /// the draw as the GPU takes it.
     pub(super) fn hardware<'a>(&'a self, registers: &'a [u32], geometry: host::Geometry<'a>) -> host::Draw<'a> {
         let target = &self.target;
         host::Draw {
@@ -397,9 +348,6 @@ impl DrawState<'_> {
     }
 }
 
-/// rasterizes one triangle, texturing and the combiners, then the alpha,
-/// stencil and depth tests in the order the hardware runs them, then
-/// blending and the color write.
 fn fill_triangle(
     color_surface: Option<&mut Band>,
     mut depth_surface: Option<&mut Band>,
@@ -417,8 +365,6 @@ fn fill_triangle(
         return;
     }
 
-    // q and -q are the same orientation, but halfway between them is not,
-    // so the quaternions all go to the side of the first one.
     let flip = |mut vertex: Screen| {
         let q = vertex.quaternion_over_w;
         if (0..4).map(|i| q[i] * a.quaternion_over_w[i]).sum::<f32>() < 0.0 {
@@ -428,8 +374,6 @@ fn fill_triangle(
     };
     let (b, c) = (flip(b), flip(c));
 
-    // wind every triangle the same way, so that "inside" is the positive
-    // side of all three edges.
     let mut area = Edge::new(&a, &b).at(fixed(c.x), fixed(c.y));
     let (b, c) = if area < 0 {
         area = -area;
@@ -437,7 +381,6 @@ fn fill_triangle(
     } else {
         (b, c)
     };
-    // zero area means the triangle is degenerate.
     if area == 0 {
         return;
     }
@@ -453,18 +396,14 @@ fn fill_triangle(
 
     for y in min_y..max_y {
         for x in min_x..max_x {
-            // the pixel's center, in sixteenths
             let (px, py) = (x as i64 * 16 + 8, y as i64 * 16 + 8);
 
-            // barycentric weights via the edge functions.
             let values = edges.map(|edge| edge.at(px, py));
             if !edges.iter().zip(values).all(|(edge, value)| edge.covers(value)) {
                 continue;
             }
             let [w0, w1, w2] = values.map(|value| value as f32 * inverse_area);
 
-            // perspective-correct interpolation, interpolate attribute/w and
-            // 1/w linearly in screen space, then divide.
             let inv_w = w0 * a.inv_w + w1 * b.inv_w + w2 * c.inv_w;
             if inv_w.abs() < 1e-8 {
                 continue;
@@ -481,8 +420,6 @@ fn fill_triangle(
             let row = target.buffer_height - 1 - y as u32;
             let index = crate::format::morton_offset(x as u32, row, target.buffer_width, 1);
 
-            // with no stencil to update, a fragment that fails the depth
-            // test is gone whatever its color, so skip the shading.
             let stored = state
                 .depth_stencil
                 .as_ref()
@@ -502,9 +439,6 @@ fn fill_triangle(
                 interpolate([a.color_over_w[i], b.color_over_w[i], c.color_over_w[i]]).clamp(0.0, 1.0)
             });
 
-            // sample the bound textures, then let the texture environment
-            // decide what the fragment's color actually is, the samples and
-            // the vertex color are only its inputs.
             let mut samples = [[0.0f32, 0.0, 0.0, 1.0]; 4];
             if any_texture {
                 for (unit, texture) in state.textures.iter().enumerate() {
@@ -515,7 +449,6 @@ fn fill_triangle(
                     };
                     let u = interpolate([a.texcoords_over_w[set][0], b.texcoords_over_w[set][0], c.texcoords_over_w[set][0]]);
                     let v = interpolate([a.texcoords_over_w[set][1], b.texcoords_over_w[set][1], c.texcoords_over_w[set][1]]);
-                    // a projected texture divides its coordinates by set 0's w
                     let w = match unit == 0 && state.texture0_projected {
                         true => interpolate([a.view_over_w[3], b.view_over_w[3], c.view_over_w[3]]),
                         false => 1.0,
@@ -576,9 +509,6 @@ fn fill_triangle(
 
             let Some(surface) = color_surface.as_deref_mut() else { continue };
 
-            // combine with what is already in the buffer, the way the output
-            // merger is configured to, and keep the channels the draw may not
-            // change.
             if state.blend.is_some() || state.logic_op.is_some() || partial_write {
                 pixel[..bpp].copy_from_slice(surface.at(index));
                 let existing = target.format.decode(&pixel[..bpp]);
@@ -605,15 +535,10 @@ fn fill_triangle(
     }
 }
 
-/// a row of tiles, its color and depth and the window rows it holds.
 type Piece<'a> = (Option<Band<'a>>, Option<Band<'a>>, Range<i32>);
 
-/// pixels a draw has to cover before it is worth splitting over threads.
 const PARALLEL_PIXELS: f32 = 4096.0;
 
-/// fills the triangles on the copies of the buffers, rows being the window
-/// rows they can reach. a big draw is cut into rows of tiles that threads
-/// take on, which never touch the same pixel.
 pub(super) fn fill(
     color: &mut Option<Surface>,
     depth: &mut Option<Surface>,
@@ -631,8 +556,6 @@ pub(super) fn fill(
             span(x) * span(y)
         })
         .sum();
-    // a width that is not a whole number of tiles spills across rows of
-    // tiles, so those stay on one thread.
     if area < PARALLEL_PIXELS || !target.buffer_width.is_multiple_of(8) {
         let mut color_band = color.as_mut().map(Surface::whole);
         let mut depth_band = depth.as_mut().map(Surface::whole);
@@ -652,8 +575,6 @@ pub(super) fn fill(
     let mut depths = depths.map(|bands| bands.into_iter().map(Some).collect::<Vec<_>>());
     let pieces: Vec<Piece> = (0..count)
         .map(|i| {
-            // tile row t holds buffer rows 8t to 8t+7, window rows counting
-            // from the other end
             let t = first_tile_row + i as i32;
             let band_rows = (height - 8 * t - 8).max(rows.start)..(height - 8 * t).min(rows.end);
             let color_band = colors.as_mut().and_then(|bands| bands[i].take());
@@ -678,15 +599,10 @@ pub(super) fn fill(
     stats.add(total);
 }
 
-/// a screen coordinate in sixteenths of a pixel, the steps the PICA places
-/// vertices on.
 fn fixed(c: f32) -> i64 {
     (c * 16.0).round() as i64
 }
 
-/// one edge of a triangle, as a function that is zero on the edge and positive
-/// on the triangle's side of it, in whole sixteenths so that a pixel exactly on
-/// the edge is known to be.
 #[derive(Debug, Clone, Copy)]
 struct Edge {
     x: i64,
@@ -700,12 +616,9 @@ impl Edge {
     fn new(from: &Screen, to: &Screen) -> Edge {
         let (x, y) = (fixed(from.x), fixed(from.y));
         let (dx, dy) = (fixed(to.x) - x, fixed(to.y) - y);
-        // a pixel centered on an edge goes to the triangle on its right, or
-        // above it when the edge is flat, as on the PICA
         Edge { x, y, dx, dy, owns_ties: dy < 0 || (dy == 0 && dx > 0) }
     }
 
-    /// the function at a point in sixteenths.
     #[inline]
     fn at(&self, px: i64, py: i64) -> i64 {
         self.dx * (py - self.y) - self.dy * (px - self.x)

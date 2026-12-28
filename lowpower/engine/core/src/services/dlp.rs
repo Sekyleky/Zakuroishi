@@ -1,5 +1,3 @@
-//! Download Play with the console's wireless switched off, see wireless.
-
 use serde::{Deserialize, Serialize};
 
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
@@ -48,8 +46,6 @@ pub fn download(_system: &System) -> Download {
     Download::Searching
 }
 
-/// Success, the words, and data in the caller's first static buffer, whose
-/// descriptor and address are 0x100 bytes into its command buffer.
 pub(crate) fn reply_static(system: &mut System, buffer: &CommandBuffer, command: u16, words: &[u32], data: &[u8]) {
     let room = (buffer.get(&mut system.memory, 0x40) >> 14) as usize;
     let address = buffer.get(&mut system.memory, 0x41);

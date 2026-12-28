@@ -1,17 +1,10 @@
 #version 450
 
-// the PICA200's vertex shader, run on the GPU. each vertex interprets the
-// title's program the way the CPU's shader interpreter does, then hands the
-// fragment stages what the rasterizer would have, clipping and perspective
-// left to the GPU. the PICA clips z to -w..0, which the position turns
-// into Vulkan's 0..w.
-
 layout(location = 0) out vec4 out_color;
 layout(location = 1) out vec4 out_texcoords01;
 layout(location = 2) out vec2 out_texcoord2;
 layout(location = 3) noperspective out float out_depth;
 layout(location = 4) out vec4 out_quaternion;
-// the view vector, and in w texture coordinate set 0's w
 layout(location = 5) out vec4 out_view;
 
 layout(std430, set = 0, binding = 5) readonly buffer Program {
@@ -21,30 +14,17 @@ layout(std430, set = 0, binding = 5) readonly buffer Program {
 
 layout(std430, set = 0, binding = 6) readonly buffer Shading {
     vec4 floats[96];
-    // per integer uniform, the count, start and step of a loop
     ivec4 integers[4];
     uint bools;
     uint entry;
     uint pad[2];
-    // per semantic component, the output register times four plus the
-    // component, or none, position xyzw, color rgba, texture coordinates
-    // 0, 1 and 2 uv, quaternion xyzw and view xyz
     uint semantics[24];
-    // x, the depth map's scale, y, its offset
     vec4 depth_map;
-    // left, bottom, width and height
     vec4 viewport;
-    // per input register, the byte its attribute starts at in the first
-    // vertex, the bytes from a vertex to the next, and the attribute's
-    // offset in its vertex | type << 8 | components << 16, no components
-    // reading the default alone
     uvec4 attributes[16];
-    // what each register reads where its attribute gives no component
     vec4 defaults[16];
 };
 
-// the vertex arrays as guest memory holds them, or the registers the CPU
-// worked out, as floats
 layout(std430, set = 0, binding = 7) readonly buffer Inputs {
     uint vertex_bytes[];
 };
@@ -58,7 +38,6 @@ vec4 outputs[16];
 ivec3 address;
 bvec2 condition;
 
-// open calls, if bodies and loops, innermost last
 uint block_end[BLOCKS];
 uint block_return[BLOCKS];
 uint block_repeat[BLOCKS];
@@ -67,13 +46,11 @@ uint block_start[BLOCKS];
 bool block_loop[BLOCKS];
 int blocks = 0;
 
-// zero rather than NaN for zero times infinity
 float multiply(float a, float b) {
     float product = a * b;
     return isnan(product) && !isnan(a) && !isnan(b) ? 0.0 : product;
 }
 
-// a float as Rust casts it, saturating, NaN being zero
 int to_int(float value) {
     return isnan(value) ? 0 : int(clamp(value, -2147483648.0, 2147483520.0));
 }
@@ -90,13 +67,10 @@ float dot4(vec4 a, vec4 b) {
     return dot3(a, b) + multiply(a.w, b.w);
 }
 
-// a byte of the arrays
 uint byte_at(uint at) {
     return (vertex_bytes[at >> 2u] >> ((at & 3u) * 8u)) & 0xFFu;
 }
 
-// the little-endian word from a byte of the arrays on, which can run into
-// the word after
 uint word_at(uint at) {
     uint shift = (at & 3u) * 8u;
     uint low = vertex_bytes[at >> 2u];
@@ -106,8 +80,6 @@ uint word_at(uint at) {
     return (low >> shift) | (vertex_bytes[(at >> 2u) + 1u] << (32u - shift));
 }
 
-// a component of a type, a signed byte, a byte, a signed short or a
-// float, whose bits come as they are
 float component(uint at, uint type) {
     if (type == 0u) {
         float value = float(byte_at(at));
@@ -123,8 +95,6 @@ float component(uint at, uint type) {
     return uintBitsToFloat(word_at(at));
 }
 
-// an input register of this vertex, its attribute's components over the
-// default
 vec4 input_register(uint r) {
     uvec4 field = attributes[r];
     vec4 value = defaults[r];
@@ -148,8 +118,6 @@ vec4 input_register(uint r) {
     return value;
 }
 
-// a register's value, the wide ones reaching the uniforms, offset by an
-// address register when index says so
 vec4 source(uint register, uint index) {
     if (register < 0x10u) {
         return inputs[register];
@@ -164,7 +132,6 @@ vec4 source(uint register, uint index) {
     return uniform_index >= 0 && uniform_index < 96 ? floats[uniform_index] : vec4(0.0);
 }
 
-// a source with its descriptor's swizzle and negation
 vec4 operand(uint descriptor, uint which, uint register, uint index) {
     uint shift = which == 1u ? 5u : (which == 2u ? 14u : 23u);
     uint pattern = (descriptor >> shift) & 0xFFu;
@@ -179,7 +146,6 @@ vec4 operand(uint descriptor, uint which, uint register, uint index) {
 }
 
 void write_masked(uint register, uint mask, vec4 value) {
-    // the mask's most significant bit selects x
     for (uint component = 0u; component < 4u; component++) {
         if ((mask & (8u >> component)) == 0u) {
             continue;
@@ -210,11 +176,9 @@ bool flow_condition(uint word, uint opcode) {
     }
     uint bool_index = (word >> 22u) & 0xFu;
     bool set = (bools & (1u << bool_index)) != 0u;
-    // callu, ifu
     if (opcode == 0x26u || opcode == 0x27u) {
         return set;
     }
-    // jmpu, the low bit of its count inverts it
     if (opcode == 0x2Du) {
         return set == ((word & 1u) == 0u);
     }
@@ -256,10 +220,8 @@ void arithmetic(uint word, uint opcode) {
     case 0x00u: result = a + b; break;
     case 0x01u: result = vec4(dot3(a, b)); break;
     case 0x02u: result = vec4(dot4(a, b)); break;
-    // dph and its inverted form take the first operand's w as one
     case 0x03u:
     case 0x18u: result = vec4(dot3(a, b) + b.w); break;
-    // dst and its inverted form
     case 0x04u:
     case 0x19u: result = vec4(1.0, multiply(a.y, b.y), a.z, b.w); break;
     case 0x05u: result = vec4(exp2(a.x)); break;
@@ -269,14 +231,11 @@ void arithmetic(uint word, uint opcode) {
         result = vec4(max(a.x, 0.0), clamp(a.y, -127.9961, 127.9961), 0.0, max(a.w, 0.0));
         break;
     case 0x08u: result = multiply4(a, b); break;
-    // sge and slt, and their inverted forms
     case 0x09u:
     case 0x1Au: result = vec4(greaterThanEqual(a, b)); break;
     case 0x0Au:
     case 0x1Bu: result = vec4(lessThan(a, b)); break;
     case 0x0Bu: result = floor(a); break;
-    // written so NaN behaves as on hardware, max(0, NaN) is NaN but
-    // max(NaN, 0) is 0
     case 0x0Cu:
         result = vec4(a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z > b.z ? a.z : b.z, a.w > b.w ? a.w : b.w);
         break;
@@ -319,10 +278,7 @@ void multiply_add(uint word, uint opcode) {
 
 void run() {
     uint pc = entry;
-    // a program that never ends is a decoding bug, cap it rather than hang
     for (uint budget = 0u; budget < 0x10000u; budget++) {
-        // finishing a block, go round a loop again, or return to whatever
-        // follows it, several blocks can end at the same address
         while (blocks > 0 && pc == block_end[blocks - 1]) {
             int top = blocks - 1;
             address.z += block_increment[top];
@@ -356,7 +312,6 @@ void run() {
             }
         } else if (opcode == 0x27u || opcode == 0x28u) {
             if (flow_condition(word, opcode)) {
-                // the body, then past the else block
                 next = enter(pc + 1u, destination - min(pc + 1u, destination), destination + count);
             } else {
                 next = enter(destination, count, destination + count);
@@ -375,7 +330,6 @@ void run() {
             }
         } else if (opcode == 0x20u || opcode == 0x23u) {
             if (opcode == 0x20u || flow_condition(word, opcode)) {
-                // leave the innermost loop, and any if or call inside it
                 while (blocks > 0) {
                     blocks--;
                     if (block_loop[blocks]) {
@@ -385,7 +339,6 @@ void run() {
                 }
             }
         } else if (opcode == 0x21u || opcode == 0x2Au || opcode == 0x2Bu) {
-            // nop, and the geometry shader's emits, which a vertex has none of
         } else {
             arithmetic(word, opcode);
         }
@@ -393,8 +346,6 @@ void run() {
     }
 }
 
-// a semantic component's value, the default for one no register carries,
-// zero for one past the registers the output mask enables
 float semantic(uint which, float missing) {
     uint slot = semantics[which];
     if (slot == NONE) {
@@ -404,7 +355,6 @@ float semantic(uint which, float missing) {
 }
 
 void main() {
-    // each input register worked out once, operands read them many times
     for (uint r = 0u; r < 16u; r++) {
         inputs[r] = input_register(r);
     }
@@ -417,19 +367,14 @@ void main() {
     run();
 
     vec4 position = vec4(semantic(0u, 0.0), semantic(1u, 0.0), semantic(2u, 0.0), semantic(3u, 0.0));
-    // widescreen, see narrows in raster.rs
     if (depth_map.z != 0.0 && position.w != 1.0) {
         position.xy *= depth_map.zw;
     }
-    // the PICA places vertices on a sixteenth of a pixel, halves to even
-    // the way translated programs place them too
     if (position.w > 1e-5) {
         vec2 window = viewport.xy + (position.xy / position.w * 0.5 + 0.5) * viewport.zw;
         window = roundEven(window * 16.0) / 16.0;
         position.xy = ((window - viewport.xy) / viewport.zw * 2.0 - 1.0) * position.w;
     }
-    // z on an end of the range the PICA draws when it misses one only by
-    // rounding, as clip_triangle has it
     float z_over_w = position.z / position.w;
     if (z_over_w > 0.0 && z_over_w < 1e-8) {
         position.z = 0.0;
@@ -437,7 +382,6 @@ void main() {
         position.z = -position.w;
     }
     gl_Position = vec4(position.xy, -position.z, position.w);
-    // no color is white, an untextured draw comes out lit
     out_color = vec4(semantic(4u, 1.0), semantic(5u, 1.0), semantic(6u, 1.0), semantic(7u, 1.0));
     out_texcoords01 = vec4(semantic(8u, 0.0), semantic(9u, 0.0), semantic(10u, 0.0), semantic(11u, 0.0));
     out_texcoord2 = vec2(semantic(12u, 0.0), semantic(13u, 0.0));

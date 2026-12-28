@@ -1,11 +1,6 @@
-//! filters for the screens as other programs keep them: RetroArch's .glsl
-//! and .slang files and its .glslp and .slangp presets of several, and the
-//! one file shaders of Dolphin, Citra and Azahar.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// what a pass's size goes by.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Scale {
     Source,
@@ -32,18 +27,13 @@ pub enum Format {
 
 #[derive(Debug, Clone)]
 pub struct Pass {
-    /// the vertex and the fragment stage, in the ways to try in turn.
     pub stages: Vec<[String; 2]>,
-    /// the names it goes by in later passes besides its number.
     pub alias: String,
-    /// how it reads what came before, none to go by Smooth scaling.
     pub linear: Option<bool>,
     pub wrap: Wrap,
     pub mipmap: bool,
     pub format: Format,
-    /// across and down, none for the last pass over the whole viewport.
     pub scale: Option<[(Scale, f32); 2]>,
-    /// FrameCount starts over after that many, 0 for never.
     pub frames: u32,
 }
 
@@ -60,20 +50,15 @@ pub struct Lookup {
 pub struct Preset {
     pub passes: Vec<Pass>,
     pub lookups: Vec<Lookup>,
-    /// every parameter's value, the preset's over the files' own.
     pub values: HashMap<String, f32>,
-    /// named as .slang files name what they are given rather than .glsl.
     pub slang: bool,
-    /// the pass .glsl files call Feedback.
     pub feedback: usize,
 }
 
-/// no pass, file or chain of files is anywhere near these.
 const MOST_PASSES: usize = 64;
 const MOST_BYTES: u64 = 4 << 20;
 const DEEPEST: usize = 16;
 
-/// the extensions of the files taken, in a folder of them.
 pub const EXTENSIONS: [&str; 4] = ["glslp", "slangp", "glsl", "slang"];
 
 const COPY: &str = "#if defined(VERTEX)
@@ -96,7 +81,6 @@ void main() {
 #endif
 ";
 
-/// Dolphin's, Citra's and Azahar's names for what their shaders are given.
 const DOLPHIN: &str = "in vec2 at_;
 out vec4 color_;
 uniform sampler2D Source;
@@ -149,7 +133,6 @@ void main() {
 }
 ";
 
-/// for the files written for desktops' looser rules, where the driver has it.
 const HEADER: &str = "#version 310 es
 #extension GL_EXT_shader_implicit_conversions : enable
 #extension GL_EXT_shader_non_constant_global_initializers : enable
@@ -168,12 +151,10 @@ fn read(path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&std::fs::read(path).map_err(|error| named(&error))?).replace("\r\n", "\n"))
 }
 
-/// a path out of a file in from, Windows's way of writing it too.
 fn beside(from: &Path, path: &str) -> PathBuf {
     from.parent().unwrap_or(Path::new("")).join(path.trim().replace('\\', "/"))
 }
 
-/// a directive's rest when the line is one, `#pragma stage` for one.
 fn directive<'a>(line: &'a str, words: &[&str]) -> Option<&'a str> {
     let mut rest = line.trim_start().strip_prefix('#')?;
     for word in words {
@@ -185,7 +166,6 @@ fn directive<'a>(line: &'a str, words: &[&str]) -> Option<&'a str> {
     Some(rest.trim())
 }
 
-/// a file with the ones it includes in their places.
 fn whole(path: &Path, depth: usize) -> Result<String, String> {
     if depth > DEEPEST {
         return Err(format!("{}: includes go too deep", path.display()));
@@ -204,8 +184,6 @@ fn whole(path: &Path, depth: usize) -> Result<String, String> {
     Ok(out)
 }
 
-/// a `#pragma parameter NAME "words" default least most step`'s name and
-/// default.
 fn parameters(source: &str) -> impl Iterator<Item = (String, f32)> + '_ {
     source.lines().filter_map(|line| {
         let rest = directive(line, &["pragma", "parameter"])?;
@@ -215,9 +193,6 @@ fn parameters(source: &str) -> impl Iterator<Item = (String, f32)> + '_ {
     })
 }
 
-/// the two stages of a .glsl, in one source told apart by VERTEX and
-/// FRAGMENT, as the newer dialect and as the older. A version line has to be
-/// the first, so the file's own goes: the ones with both ask __VERSION__.
 fn glsl(source: &str) -> Vec<[String; 2]> {
     let modern = source.contains("__VERSION__") || source.lines().filter_map(|line| directive(line, &["version"])).any(|version| version != "100");
     let body: String = source.lines().filter(|line| !["version", "pragma"].iter().any(|word| directive(line, &[word]).is_some())).flat_map(|line| [line, "\n"]).collect();
@@ -232,8 +207,6 @@ fn glsl(source: &str) -> Vec<[String; 2]> {
     ways
 }
 
-/// the two stages of a .slang, which are Vulkan's GLSL: its blocks of
-/// uniforms turned into structs, its sampler bindings left out.
 fn slang(source: &str) -> Vec<[String; 2]> {
     let mut stages = [String::new(), String::new()];
     let mut stage = None;
@@ -261,7 +234,6 @@ fn slang(source: &str) -> Vec<[String; 2]> {
     ways
 }
 
-/// the source without its comments, each a space.
 fn bare(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
@@ -274,10 +246,6 @@ fn bare(source: &str) -> String {
     out + rest
 }
 
-/// what OpenGL ES has no short way to write, written out: lists in braces,
-/// and a number in each part of a vector, `a.xx`. Constants some sources
-/// turn into variables are constants again, and the one word it keeps for
-/// itself that Vulkan doesn't is another.
 fn eased(source: &str) -> String {
     let source: String = bare(source).split_inclusive('\n').filter(|line| directive(line, &["extension"]).is_none() && directive(line, &["define", "const"]).is_none_or(|rest| !rest.is_empty())).collect();
     let source = source.replace(" packed", " packed_").replace("(packed", "(packed_");
@@ -286,8 +254,6 @@ fn eased(source: &str) -> String {
     while let Some(at) = rest.find('{') {
         let (before, list) = rest.split_at(at);
         out += before;
-        // `kind name[size] = {` or `kind[size] name = {`, the size and the
-        // kind together
         let kind = before.trim_end().strip_suffix('=').and_then(|left| {
             let left = left[left.trim_end().rfind([';', '{', '}', '\n']).map_or(0, |end| end + 1)..].trim();
             let (open, close) = (left.find('[').unwrap_or(left.len()), left.rfind(']').map_or(left.len(), |close| close + 1));
@@ -306,7 +272,6 @@ fn eased(source: &str) -> String {
     spread(&(out + rest))
 }
 
-/// where the list's first brace closes.
 fn closing(list: &str) -> Option<usize> {
     let mut depth = 0;
     list.char_indices().find_map(|(at, c)| {
@@ -315,8 +280,6 @@ fn closing(list: &str) -> Option<usize> {
     })
 }
 
-/// a list's parts as the kind made from them, lists within as the kind with
-/// a size less.
 fn listed(parts: &str, kind: &str) -> String {
     let inner = kind.split_once('[').map_or(kind.to_owned(), |(name, sizes)| format!("{name}{}", sizes.split_once(']').map_or("", |(_, rest)| rest).trim()));
     let mut out = format!("{kind}(");
@@ -327,13 +290,10 @@ fn listed(parts: &str, kind: &str) -> String {
         out += &listed(&list[1..end], &inner);
         rest = &list[end + 1..];
     }
-    // a comma after the last is fine in braces alone
     out += rest.trim_end().strip_suffix(',').unwrap_or(rest);
     out + ")"
 }
 
-/// `a.xx`, which a lone number has no parts for, as a function's of it, and
-/// `0.5.xx` as `vec2(0.5)`, a constant still.
 fn spread(source: &str) -> String {
     let part = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = String::with_capacity(source.len());
@@ -346,7 +306,6 @@ fn spread(source: &str) -> String {
         rest = &after[1 + size..];
         let number = out.len() - out.chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').count();
         let start = spread_from(&out);
-        // one part alone is a vector's but for a number behind a macro
         let next = rest.trim_start();
         let set = next.starts_with('=') && !next.starts_with("==") || ["+=", "-=", "*=", "/="].iter().any(|set| next.starts_with(set));
         let macros = || !set && source.contains(&format!("#define {} ", &out[start..]));
@@ -367,8 +326,6 @@ fn spread(source: &str) -> String {
     functions.collect::<String>() + &out + rest
 }
 
-/// where what a `.` at the end goes after starts: a name, a call, brackets or
-/// parts of them.
 fn spread_from(text: &str) -> usize {
     let bytes = text.as_bytes();
     let mut at = bytes.len();
@@ -397,13 +354,10 @@ fn spread_from(text: &str) -> usize {
     }
 }
 
-/// the words in a source, the numbers left out.
 fn words(source: &str) -> impl Iterator<Item = &str> {
     source.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|word| word.starts_with(|c: char| c.is_alphabetic() || c == '_'))
 }
 
-/// a source's statements outside any braces, by where each starts and ends,
-/// the semicolon left out. Preprocessor lines and functions come between.
 fn statements(source: &str) -> Vec<std::ops::Range<usize>> {
     let bytes = source.as_bytes();
     let (mut found, mut depth, mut start, mut at) = (Vec::new(), 0usize, 0, 0);
@@ -428,7 +382,6 @@ fn statements(source: &str) -> Vec<std::ops::Range<usize>> {
             b'{' => depth += 1,
             b'}' => {
                 depth = depth.saturating_sub(1);
-                // a function's end, where a value's braces go on to a ;
                 if depth == 0 && !source[start..at].split('{').next().unwrap_or_default().contains('=') {
                     start = at + 1;
                 }
@@ -445,9 +398,6 @@ fn statements(source: &str) -> Vec<std::ops::Range<usize>> {
     found
 }
 
-/// the source, its comments gone, with the globals that start as more than a
-/// constant, which OpenGL ES won't have, given what they start as once main
-/// does. None without any.
 fn settled(source: &str) -> Option<String> {
     let macros: Vec<(&str, &str)> = source.lines().filter_map(|line| directive(line, &["define"])).filter_map(|rest| Some((words(rest).next()?, rest))).collect();
     let mut changing: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -455,7 +405,6 @@ fn settled(source: &str) -> Option<String> {
     let mut copied = 0;
     let mut late: Vec<&str> = Vec::new();
     let all = statements(source);
-    // what the functions are called, as the text before their brackets
     for (index, _) in source.match_indices('{') {
         if let Some(name) = source[..index].trim_end().strip_suffix(')').and_then(|before| words(&before[..before.rfind('(')?]).last()) {
             changing.insert(name);
@@ -502,7 +451,6 @@ fn settled(source: &str) -> Option<String> {
         }
     }
     let (out, freed) = unfixed(&(out + &source[copied..]));
-    // which of them there are goes by the source's own #if
     let starts: String = late.iter().map(|name| format!("\n#ifdef {name}_late\n{name}_();\n#endif\n")).collect();
     let mut parts = out.split("void main");
     let mut out = parts.next().unwrap_or_default().to_owned();
@@ -513,9 +461,6 @@ fn settled(source: &str) -> Option<String> {
     (freed || !late.is_empty()).then_some(out)
 }
 
-/// the source with the constants in its functions as plain variables, which
-/// may start as more than a constant, those that are a list's size kept, and
-/// whether there were any. So are the ones macros write.
 fn unfixed(source: &str) -> (String, bool) {
     let mut out = String::with_capacity(source.len());
     let (mut depth, mut any, mut defining) = (0i32, false, false);
@@ -542,11 +487,8 @@ fn unfixed(source: &str) -> (String, bool) {
     (out, any)
 }
 
-/// a name, the brackets after it and what it starts as.
 type Start<'a> = (&'a str, &'a str, &'a str);
 
-/// `const float a = 1.0, b[2] = float[2](1.0, 2.0)`'s type and each of its
-/// parts, none for a statement that isn't such.
 fn declared(text: &str) -> Option<(&str, Vec<Start<'_>>)> {
     let mut rest = text.trim();
     for word in ["static ", "const "] {
@@ -584,7 +526,6 @@ fn declared(text: &str) -> Option<(&str, Vec<Start<'_>>)> {
     Some((kind, parts))
 }
 
-/// the source without Vulkan's layouts, locations alone kept.
 fn unbound(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
@@ -599,8 +540,6 @@ fn unbound(source: &str) -> String {
             continue;
         };
         rest = after_layout;
-        // a block, its members as a struct's, or as themselves where the
-        // block has no name of its own to reach them by
         let Some((name, members, instance, end)) = block(after_layout) else { continue };
         let members: String = members.split_inclusive(';').map(|member| member.trim_start().strip_prefix("layout").and_then(|member| member.split_once(')')).map_or(member, |(_, member)| member)).collect();
         if instance.is_empty() {
@@ -616,7 +555,6 @@ fn unbound(source: &str) -> String {
     out + rest
 }
 
-/// ` uniform Name { members } instance;`'s parts and what comes after.
 fn block(source: &str) -> Option<(&str, &str, &str, &str)> {
     let (name, rest) = source.trim_start().strip_prefix("uniform")?.split_once('{')?;
     let (members, rest) = rest.split_once('}')?;
@@ -626,7 +564,6 @@ fn block(source: &str) -> Option<(&str, &str, &str, &str)> {
     (!name.is_empty() && word(name) && word(instance)).then_some((name, members, instance, rest))
 }
 
-/// a Dolphin shader with its options at their defaults.
 fn dolphin(source: &str) -> Vec<[String; 2]> {
     let mut options = Vec::new();
     if let Some((_, rest)) = source.split_once("[configuration]") {
@@ -667,7 +604,6 @@ fn pass(stages: Vec<[String; 2]>) -> Pass {
     Pass { stages, alias: String::new(), linear: None, wrap: Wrap::default(), mipmap: false, format: Format::Plain, scale: None, frames: 0 }
 }
 
-/// one file's pass, and whether it names things as .slang does.
 fn file(path: &Path, values: &mut HashMap<String, f32>) -> Result<(Pass, bool), String> {
     let is_slang = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("slang"));
     let source = whole(path, 0)?;
@@ -688,7 +624,6 @@ fn file(path: &Path, values: &mut HashMap<String, f32>) -> Result<(Pass, bool), 
     Ok((built, true))
 }
 
-/// the pass of a source in one of the other two dialects.
 fn one(source: &str) -> (Pass, bool) {
     if source.contains("SetOutput") && !source.contains("VERTEX") {
         return (pass(dolphin(source)), true);
@@ -697,7 +632,6 @@ fn one(source: &str) -> (Pass, bool) {
 }
 
 impl Preset {
-    /// a .glsl's source as a filter of one pass.
     pub fn of_source(source: &str) -> Preset {
         let (pass, slang) = one(source);
         Preset { passes: vec![pass], values: parameters(source).collect(), slang, ..Preset::default() }
@@ -755,8 +689,6 @@ impl Preset {
                 };
                 Some((kind, by.unwrap_or(1.0)))
             };
-            // without a size the last is over the viewport, the others as
-            // big as what they read
             let (x, y) = (side("_x"), side("_y"));
             pass.scale = match (x, y) {
                 (None, None) if index + 1 == count => None,
@@ -764,7 +696,6 @@ impl Preset {
             };
             preset.passes.push(pass);
         }
-        // the last one at a size of its own is scaled to the viewport after
         if preset.passes[count - 1].scale.is_some_and(|scale| scale != [(Scale::Viewport, 1.0); 2]) {
             preset.passes.push(pass(copy(preset.slang)));
         } else {
@@ -787,8 +718,6 @@ impl Preset {
     }
 }
 
-/// a preset's `key = "value"` lines, each with the file it is from, the ones
-/// of the presets it is made from under its own.
 fn settings(path: &Path, keys: &mut HashMap<String, (String, PathBuf)>, depth: usize) -> Result<(), String> {
     if depth > DEEPEST {
         return Err(format!("{}: made from presets too deep", path.display()));
@@ -837,8 +766,6 @@ mod tests {
         assert!(out.contains("uniform mat4 MVP;") && out.contains("uniform float x;") && !out.contains("binding"), "{out}");
     }
 
-    /// a global started from a uniform is read through a function, one that
-    /// is a constant stays, and so does what is in the functions.
     #[test]
     fn globals_that_are_not_constants_move() {
         let source = "uniform float GAIN;\n#define TWICE (GAIN * 2.0)\nconst float a = 1.0, b = a;\n/* c */ float c = TWICE;\nvec2 d = vec2(c, b);\nfloat f(float x) { return 1.0; }\nconst float g = f(2.0);\nfloat list[2] = float[2](GAIN, 1.0);\nvoid main() { float h = GAIN; }\n";
@@ -876,7 +803,6 @@ mod tests {
         assert!(vertex.contains("shared\n\nvertex"), "{vertex}");
         assert!(!vertex.contains("fragment\n") && fragment.contains("fragment\n"));
         assert_eq!((preset.lookups[0].path.clone(), preset.lookups[0].linear), (dir.join("lut.png"), true));
-        // one that leads to itself ends
         std::fs::write(dir.join("loop.slangp"), "#reference \"loop.slangp\"\n").unwrap();
         assert!(Preset::load(&dir.join("loop.slangp")).is_err());
         let _ = std::fs::remove_dir_all(dir);

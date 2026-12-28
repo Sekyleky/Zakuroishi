@@ -1,7 +1,103 @@
 use std::time::{Duration, Instant};
+use zakuro_gpu::{CACHE_LOOKS, CACHE_LOOK_NS, COMPILED_PIPELINES, COMPILED_PROGRAMS, COMPILE_WORK, GENERAL_DRAWS, ON_DRAW_COMPILES, ON_DRAW_NS, WAITING_BATCHES};
 
-/// Back off when prediction costs more than a frame. Avoid repeated stutters
-/// on heavy scenes by spacing unsuccessful retries farther apart.
+const LONGEST_FIRST_FRAME_HOLD: Duration = Duration::from_secs(30);
+
+pub(crate) fn shaders_to_wait_for(left: [usize; 3], warm_before_start: bool) -> usize {
+    let [programs, recorded, general] = left.map(|count| if count > isize::MAX as usize { 0 } else { count });
+    if warm_before_start { programs + recorded + general } else { general }
+}
+
+pub(crate) fn holds_first_frame(shaders_left: usize, held: Duration) -> bool {
+    shaders_left != 0 && held < LONGEST_FIRST_FRAME_HOLD
+}
+
+pub(crate) type CompileWork = [u64; COMPILE_WORK.len()];
+
+pub(crate) fn compile_work() -> CompileWork {
+    COMPILE_WORK.each_ref().map(|count| count.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn work_since(before: &CompileWork, now: &CompileWork) -> CompileWork {
+    std::array::from_fn(|slot| now[slot].saturating_sub(before[slot]))
+}
+
+fn wait_on_draw(work: &CompileWork) -> Duration {
+    Duration::from_nanos(work[ON_DRAW_NS] + work[CACHE_LOOK_NS])
+}
+
+fn late_for_shaders(core: Duration, budget: Duration, work: &CompileWork) -> bool {
+    core > budget && (wait_on_draw(work) >= core - budget || work[WAITING_BATCHES] > 0)
+}
+
+#[derive(Clone, Copy)]
+struct CompileTally {
+    start: CompileWork,
+    late_frames: u32,
+    worst_wait: Duration,
+}
+
+impl CompileTally {
+    fn new(start: CompileWork) -> CompileTally {
+        CompileTally { start, late_frames: 0, worst_wait: Duration::ZERO }
+    }
+
+    fn add(&mut self, late: bool, wait: Duration) {
+        self.late_frames += u32::from(late);
+        self.worst_wait = self.worst_wait.max(wait);
+    }
+
+    fn fields(&self, now: &CompileWork) -> String {
+        let work = work_since(&self.start, now);
+        let ms = |ns: u64| ns as f64 / 1e6;
+        format!("compiles[pipelines={} programs={} on_draw={} on_draw_ms={:.1} looks={} look_ms={:.1} general_draws={} waiting_batches={} late_frames={} worst_ms={:.1}]",
+            work[COMPILED_PIPELINES], work[COMPILED_PROGRAMS], work[ON_DRAW_COMPILES], ms(work[ON_DRAW_NS]), work[CACHE_LOOKS], ms(work[CACHE_LOOK_NS]),
+            work[GENERAL_DRAWS], work[WAITING_BATCHES], self.late_frames, self.worst_wait.as_secs_f64() * 1000.0)
+    }
+}
+
+pub(crate) struct CompileReport {
+    window: CompileTally,
+    session: CompileTally,
+    frames: u32,
+}
+
+impl CompileReport {
+    const FRAMES_BETWEEN_SESSION_LINES: u32 = 3600;
+
+    pub fn new(now: CompileWork) -> CompileReport {
+        CompileReport { window: CompileTally::new(now), session: CompileTally::new(now), frames: 0 }
+    }
+
+    pub fn frame(&mut self, before: &CompileWork, now: &CompileWork, core: Duration, budget: Duration) {
+        let work = work_since(before, now);
+        let (late, wait) = (late_for_shaders(core, budget, &work), wait_on_draw(&work));
+        self.window.add(late, wait);
+        self.session.add(late, wait);
+        self.frames += 1;
+    }
+
+    pub fn take_window(&mut self, now: CompileWork) -> String {
+        std::mem::replace(&mut self.window, CompileTally::new(now)).fields(&now)
+    }
+
+    pub fn session_line_is_due(&self) -> bool {
+        self.frames != 0 && self.frames % Self::FRAMES_BETWEEN_SESSION_LINES == 0
+    }
+
+    pub fn log_session(&self) {
+        log::info!("compiles this session: {}", self.session.fields(&compile_work()));
+    }
+}
+
+impl Drop for CompileReport {
+    fn drop(&mut self) {
+        if self.frames != 0 {
+            self.log_session();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RunAheadBudget {
     cooldown: u32,
@@ -48,15 +144,10 @@ fn run_ahead_recovers_after_sustained_overload() {
     assert!(budget.ready());
 }
 
-/// How long Android is told a frame may take: the pacing interval, or a quarter of the game's
-/// frame without a speed limit. `tight` asks for a quarter of the interval, so the cores stay
-/// fast instead of idling between frames; unlimited speed is that tight already.
 pub(crate) fn hint_target(interval: Duration, frame_time: Duration, tight: bool) -> Duration {
     if interval.is_zero() { frame_time / 4 } else if tight { interval / 4 } else { interval }
 }
 
-/// Whether a frame's time is reported. With the helpers in the session it is not without a
-/// speed limit (fast-forward, filming): there is no frame time to aim for then.
 pub(crate) fn hint_reports(interval: Duration, helpers: bool) -> bool {
     !(helpers && interval.is_zero())
 }
@@ -65,7 +156,7 @@ pub(crate) fn hint_reports(interval: Duration, helpers: bool) -> bool {
 fn hint_target_follows_the_pacing() {
     let frame = Duration::from_micros(16_000);
     assert_eq!(hint_target(frame, frame, false), frame);
-    assert_eq!(hint_target(frame / 2, frame, false), frame / 2); // 120 FPS or 200% speed
+    assert_eq!(hint_target(frame / 2, frame, false), frame / 2);
     assert_eq!(hint_target(frame, frame, true), frame / 4);
     assert_eq!(hint_target(Duration::ZERO, frame, false), frame / 4);
     assert_eq!(hint_target(Duration::ZERO, frame, true), frame / 4);
@@ -73,14 +164,12 @@ fn hint_target_follows_the_pacing() {
     assert!(!hint_reports(Duration::ZERO, true));
 }
 
-/// Guest cycles measure game-clock progress even when presentation skips or repeats pictures.
 pub(crate) fn emulation_rates(cycles: u64, elapsed: Duration, frame_cycles: u64) -> (f64, f64) {
     if elapsed.is_zero() { return (0.0, 0.0); }
     let cycles_per_second = cycles as f64 / elapsed.as_secs_f64();
     (cycles_per_second / frame_cycles as f64, cycles_per_second / 268_111_856.0 * 100.0)
 }
 
-/// Decides when a 120 Hz guest is too slow and drops to 60: four seconds of real play in a row.
 #[derive(Default)]
 pub(crate) struct SlowWatch {
     calm: Option<Instant>,
@@ -88,19 +177,15 @@ pub(crate) struct SlowWatch {
 }
 
 impl SlowWatch {
-    /// Windows starting before `until` do not count (start, resume, state load, speed change).
     pub(crate) fn ignore_until(&mut self, until: Instant) {
         self.calm = self.calm.max(Some(until));
         self.slow = 0;
     }
 
-    /// Whether `now` is still in that time.
     pub(crate) fn waits(&self, now: Instant) -> bool {
         self.calm.is_some_and(|calm| now < calm)
     }
 
-    /// Takes one stats window. A long one held a load, shader compiles stall any device, and a
-    /// speed setting other than 100 % is the player's choice: each starts the count over.
     pub(crate) fn drops_to_60(&mut self, start: Instant, elapsed: Duration, setting: i32, compiled: bool, speed: f64) -> bool {
         let play = self.calm.is_none_or(|calm| start >= calm)
             && elapsed < Duration::from_secs(2) && setting == 100 && !compiled;
@@ -109,13 +194,27 @@ impl SlowWatch {
     }
 }
 
-/// Interpolation and frame generation only add to a 60 Hz game, never one that just fell from 120.
+pub(crate) fn resolution_hint(slow: &SlowWatch, resolution: u32, adding: bool) -> bool {
+    resolution > 1 && !adding && slow.slow >= 5
+}
+
+#[test]
+fn the_resolution_hint_needs_lasting_slowness_above_1x() {
+    let mut slow = SlowWatch::default();
+    for n in 1..=5 {
+        assert!(!resolution_hint(&slow, 2, false), "after {} windows", n - 1);
+        slow.drops_to_60(Instant::now(), Duration::from_secs(1), 100, false, 80.0);
+    }
+    assert!(resolution_hint(&slow, 2, false));
+    assert!(!resolution_hint(&slow, 1, false) && !resolution_hint(&slow, 0, false) && !resolution_hint(&slow, 2, true));
+    slow.drops_to_60(Instant::now(), Duration::from_secs(1), 100, false, 99.0);
+    assert!(!resolution_hint(&slow, 2, false));
+}
+
 pub(crate) fn may_add_pictures(guest_rate: u32, dropped_from_120: bool) -> bool {
     guest_rate == 60 && !dropped_from_120
 }
 
-/// Rests the pictures added between the game's own while they cost it its speed: two slow seconds
-/// stop them for 10 s, twice as long each time they fail again within a minute.
 #[derive(Default)]
 pub(crate) struct AddedPictures {
     until: Option<Instant>,
@@ -127,7 +226,6 @@ impl AddedPictures {
         self.until.is_some_and(|until| now < until)
     }
 
-    /// Takes one stats window, with the slow ones in a row so far; true when a rest starts.
     pub(crate) fn window(&mut self, now: Instant, adding: bool, slow: &SlowWatch) -> bool {
         if !adding || slow.slow < 2 || self.resting(now) {
             return false;
@@ -139,7 +237,6 @@ impl AddedPictures {
     }
 }
 
-/// The session's late frames, for the log.
 #[derive(Default)]
 pub(crate) struct LateFrames {
     pub(crate) late: u32,
@@ -148,7 +245,6 @@ pub(crate) struct LateFrames {
 }
 
 impl LateFrames {
-    /// Late: more work than a frame has time for, or a wait for the GPU well past it.
     pub(crate) fn add(&mut self, work: Duration, whole: Duration, frame_time: Duration) {
         let late = work > frame_time || whole > frame_time.mul_f64(1.2);
         self.late += u32::from(late);
@@ -157,25 +253,86 @@ impl LateFrames {
     }
 }
 
-/// How many frames a hitch may be caught up by. More than one only where the display holds the loop
-/// back: the pictures then fill its queue again and still go up one a refresh.
 pub(crate) fn catch_up_steps(refill: bool, vsync: bool, panel_outruns_60: bool) -> u32 {
     if refill && vsync && !panel_outruns_60 { 3 } else { 1 }
 }
 
-/// Keep alternating heavy/cheap guest ticks on the same timeline, with at most `debt` steps of debt.
 pub(crate) fn next_deadline(deadline: Instant, now: Instant, step: Duration, debt: u32) -> Instant {
     (deadline + step).max(now.checked_sub(step * debt).unwrap_or(now))
 }
 
-/// the panel rate to ask for: the player's choice where the panel offers it. none for Auto, for a
-/// panel without it, and for a choice below what the game needs (a 120 FPS patch under 60).
 pub(crate) fn choose_refresh(offered: &[f32], wanted: Option<f32>, needed: u32) -> Option<f32> {
     let wanted = wanted.filter(|&hz| hz + 2.0 >= needed as f32)?;
     offered.iter().copied().filter(|&hz| (hz - wanted).abs() < 2.0).min_by(|a, b| (a - wanted).abs().total_cmp(&(b - wanted).abs()))
 }
 
-/// whether the panel runs at 120 Hz, by its measured rate, whatever was asked of it.
+#[derive(Default)]
+pub(crate) struct CalmPeriods {
+    seen: Option<Instant>,
+}
+
+impl CalmPeriods {
+    pub(crate) fn begun(&mut self, slow: &SlowWatch, now: Instant) -> Option<Duration> {
+        let calm = slow.calm.filter(|_| slow.calm != self.seen);
+        self.seen = slow.calm;
+        calm.map(|calm| calm.saturating_duration_since(now))
+    }
+}
+
+pub(crate) struct LockConditions {
+    pub(crate) follows_screen: bool,
+    pub(crate) speed: i32,
+    pub(crate) in_room: bool,
+    pub(crate) filming: bool,
+    pub(crate) plays_clip: bool,
+    pub(crate) generating: bool,
+}
+
+impl LockConditions {
+    pub(crate) fn allow_lock(&self) -> bool {
+        self.follows_screen && self.speed == 100 && !self.in_room && !self.filming && !self.plays_clip && !self.generating
+    }
+}
+
+pub(crate) fn rates_up_to(offered: &[f32], highest: f32) -> Vec<f32> {
+    offered.iter().copied().filter(|&hz| hz < highest + 2.0).collect()
+}
+
+#[derive(Default)]
+pub(crate) struct RefreshRequest {
+    asked: Option<f32>,
+    ticks_below: u32,
+    told: bool,
+}
+
+impl RefreshRequest {
+    const PATIENCE: u32 = 300;
+
+    pub(crate) fn asked(&self) -> Option<f32> {
+        self.asked
+    }
+
+    pub(crate) fn change(&mut self, wanted: f32) -> bool {
+        let changed = self.asked != Some(wanted);
+        if changed {
+            self.asked = Some(wanted);
+            self.ticks_below = 0;
+        }
+        changed
+    }
+
+    pub(crate) fn withdraw(&mut self) -> bool {
+        self.ticks_below = 0;
+        self.asked.take().is_some()
+    }
+
+    pub(crate) fn stays_at_60(&mut self, panel_hz: f64) -> bool {
+        let refused = self.asked.is_some_and(|hz| hz > 100.0) && (panel_hz - 60.0).abs() < 2.5;
+        self.ticks_below = if refused { self.ticks_below + 1 } else { 0 };
+        self.ticks_below >= Self::PATIENCE && !std::mem::replace(&mut self.told, true)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FastPanel {
     ticks: u32,
@@ -183,11 +340,8 @@ pub(crate) struct FastPanel {
 }
 
 impl FastPanel {
-    /// ticks at 120 Hz before it counts: over a second, as Android may still lower the panel for a
-    /// 60 FPS game that just started, and the rate is only asked every 64 presents.
     const SETTLED: u32 = 90;
 
-    /// takes the rate each tick; at once where the player chose 120.
     pub(crate) fn look(&mut self, panel_hz: f64, chosen: Option<f32>) {
         self.ticks = if (panel_hz - 120.0).abs() >= 2.5 {
             0
@@ -198,7 +352,6 @@ impl FastPanel {
         };
     }
 
-    /// the game ran at half speed on it: not at 120 whatever it says, for the rest of the session.
     pub(crate) fn fail(&mut self) {
         self.failed = true;
     }
@@ -208,13 +361,9 @@ impl FastPanel {
     }
 }
 
-/// Gives up the second present while the game cannot hold its speed with it: both wait for the
-/// display, and a heavy game misses refreshes it would make with one. Tries again after a minute,
-/// twice as long each time that fails soon.
 #[derive(Default)]
 pub(crate) struct Doubling {
     last: Option<Instant>,
-    /// This window's start, ticks and emulated cycles, and whether it held a stall.
     since: Option<Instant>,
     ticks: u32,
     cycles: u64,
@@ -229,14 +378,8 @@ impl Doubling {
         self.until.is_none_or(|until| now >= until)
     }
 
-    /// A longer tick is a load, a shader compile or a pause, which one present stalls on too. The
-    /// second present costs ticks of 33 to 50 ms, with short ones after that make up for a part.
     const STALL: Duration = Duration::from_millis(100);
 
-    /// Takes the end of a tick, whether it presented twice (and counts: not just after a start or a
-    /// load, see `SlowWatch::waits`), and what it emulated of a game with
-    /// `frame_cycles` a frame. The speed, percent, as the benchmark line has it, and the seconds of
-    /// rest when one starts.
     pub(crate) fn tick(&mut self, now: Instant, doubled: bool, cycles: u64, frame_cycles: u64) -> Option<(f64, u64)> {
         if !doubled {
             *self = Self { until: self.until, rest: self.rest, ..Self::default() };
@@ -258,7 +401,6 @@ impl Doubling {
         if std::mem::take(&mut self.stalled) {
             return None;
         }
-        // measured: 84 to 93% where two presents cost speed, 99.7% where they do not (a panel at 119.3 Hz)
         let since_retry = self.until.map(|until| now.saturating_duration_since(until));
         self.slow = if speed >= 99.0 { 0 } else if speed < 97.0 { 2 } else { self.slow + 1 };
         if self.slow < 2 {
@@ -271,17 +413,11 @@ impl Doubling {
     }
 }
 
-/// how often each tick's picture is presented: twice for a 60 Hz game on a panel at 120 Hz, so it
-/// holds exactly two refreshes. once there leaves the queue empty, and every picture appears as unevenly
-/// as its emulation took. frame generation presents on its own.
 pub(crate) fn presents_per_tick(fast: bool, guest_rate: u32, vsync: bool, generating: bool) -> u32 {
     if fast && guest_rate == 60 && vsync && !generating { 2 } else { 1 }
 }
 
-/// what the display did with a benchmark window's pictures: the median, 95th percentile and longest
-/// time one stayed up, ms, and the percent that stayed within half a refresh of `expected_ms`.
 pub(crate) fn cadence(shown_at_ns: &[u64], refresh_ms: f64, expected_ms: f64) -> (f64, f64, f64, f64) {
-    // a pause, a menu or a rebuilt swapchain is no frame interval
     let mut held: Vec<f64> = shown_at_ns.windows(2).map(|pair| pair[1].saturating_sub(pair[0]) as f64 / 1e6).filter(|&ms| ms > 0.0 && ms < 500.0).collect();
     if held.is_empty() {
         return (0.0, 0.0, 0.0, 0.0);
@@ -292,44 +428,201 @@ pub(crate) fn cadence(shown_at_ns: &[u64], refresh_ms: f64, expected_ms: f64) ->
     (at(50), at(95), at(100), on_time as f64 * 100.0 / held.len() as f64)
 }
 
-/// frames between looks at how fast vsync pacing runs, 2 s on a 60 Hz panel.
 pub(crate) const PACE_WINDOW: u32 = 120;
 
-/// whether frames paced by vsync came faster than a 60 Hz panel can show them.
 pub(crate) fn outruns_60(frames: u32, elapsed: Duration) -> bool {
     frames as f64 > 60.5 * elapsed.as_secs_f64()
 }
 
-/// whether frame generation's two presents per frame run into a panel held at 60 Hz: the loop then
-/// runs at half speed, game included, with nothing else wrong. a GPU that can't keep up lands elsewhere.
 pub(crate) fn held_at_60(frames: u32, elapsed: Duration) -> bool {
     let fps = frames as f64 / elapsed.as_secs_f64();
     (29.0..31.0).contains(&fps)
 }
 
-/// whether to tell the player that a mod's code is not built: only when it really is not loaded and
-/// the interpreter is seen doing a part of the work that costs speed. an unmodded game measures 0.02%.
 pub(crate) fn mod_code_note(missing: bool, interpreted_pct: f64) -> bool {
     missing && interpreted_pct >= 5.0
 }
 
-/// The cores less than half as fast as the fastest, by each one's capacity.
-/// None unless four others are left, for the emulation and its three helpers.
 pub(crate) fn slow_cores(capacities: &[u32]) -> Vec<usize> {
     let fastest = capacities.iter().copied().max().unwrap_or(0);
     let slow: Vec<usize> = (0..capacities.len()).filter(|&core| capacities[core] * 2 < fastest).collect();
     if capacities.len() - slow.len() < 4 { Vec::new() } else { slow }
 }
 
+const HELPERS: usize = 3;
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct HelperPlan {
+    pub(crate) helpers: usize,
+    pub(crate) cores: usize,
+    pub(crate) fast: usize,
+    pub(crate) judged_by: &'static str,
+    pub(crate) helper_cores: Vec<usize>,
+}
+
+pub(crate) fn helper_plan(lean: bool, capacities: &[Option<u32>], max_frequencies: &[Option<u32>]) -> HelperPlan {
+    let all = |values: &[Option<u32>]| values.iter().copied().collect::<Option<Vec<u32>>>().filter(|values| !values.is_empty());
+    let cores = capacities.len();
+    let (judged_by, values, slow_below) = if let Some(values) = all(capacities) {
+        let fastest = values.iter().copied().max().unwrap_or(0);
+        ("capacity", values, fastest.div_ceil(2))
+    } else if let Some(values) = all(max_frequencies) {
+        let slowest = values.iter().copied().min().unwrap_or(0);
+        let mixed = values.iter().any(|&value| value != slowest);
+        ("max frequency", values, slowest + u32::from(mixed))
+    } else {
+        ("core count", vec![0; cores], 0)
+    };
+    let fast: Vec<usize> = (0..values.len()).filter(|&core| values[core] >= slow_below).collect();
+    let helpers = if lean && cores > 0 { fast.len().saturating_sub(1).clamp(1, HELPERS) } else { HELPERS };
+    let fastest = values.iter().copied().max().unwrap_or(0);
+    let lone = values.iter().filter(|&&value| value == fastest).count() == 1;
+    let helper_cores = if lean && lone && fast.len() > HELPERS {
+        fast.iter().copied().filter(|&core| values[core] != fastest).collect()
+    } else {
+        Vec::new()
+    };
+    HelperPlan { helpers, cores, fast: fast.len(), judged_by, helper_cores }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BUDGET: Duration = Duration::from_millis(16);
+
+    fn draw_waits(compile_ms: u64, look_ms: u64, waiting_batches: u64) -> CompileWork {
+        let mut work = [0; COMPILE_WORK.len()];
+        work[ON_DRAW_NS] = compile_ms * 1_000_000;
+        work[CACHE_LOOK_NS] = look_ms * 1_000_000;
+        work[WAITING_BATCHES] = waiting_batches;
+        work
+    }
+
+    #[test]
+    fn a_frame_is_late_for_shaders_only_when_they_explain_the_overrun() {
+        let late = |core_ms, work| late_for_shaders(Duration::from_millis(core_ms), BUDGET, &work);
+        assert!(!late(30, draw_waits(0, 0, 0)), "no compile");
+        assert!(!late(30, draw_waits(13, 0, 0)), "shorter than the overrun");
+        assert!(late(30, draw_waits(14, 0, 0)), "as long as the overrun");
+        assert!(late(30, draw_waits(200, 0, 0)), "longer");
+        assert!(late(30, draw_waits(7, 7, 0)), "compile and look together");
+        assert!(late(30, draw_waits(0, 0, 1)), "interpreted batch");
+        assert!(!late(16, draw_waits(16, 0, 9)), "inside the budget");
+    }
+
+    #[test]
+    fn the_first_frame_is_never_held_past_the_limit() {
+        assert!(!holds_first_frame(0, Duration::ZERO));
+        assert!(holds_first_frame(1, Duration::ZERO));
+        assert!(holds_first_frame(1, LONGEST_FIRST_FRAME_HOLD - Duration::from_millis(1)));
+        assert!(!holds_first_frame(1, LONGEST_FIRST_FRAME_HOLD));
+        assert!(!holds_first_frame(usize::MAX, LONGEST_FIRST_FRAME_HOLD));
+    }
+
+    #[test]
+    fn the_hold_waits_for_what_the_settings_ask() {
+        assert_eq!(shaders_to_wait_for([5, 3, 2], true), 10);
+        assert_eq!(shaders_to_wait_for([5, 3, 2], false), 2);
+        assert_eq!(shaders_to_wait_for([5, 3, 0], false), 0);
+        assert_eq!(shaders_to_wait_for([0usize.wrapping_sub(4), 3, 2], true), 5, "a count below zero holds nothing");
+    }
+
+    #[test]
+    fn the_compile_line_counts_its_window_and_the_session_goes_on() {
+        let start = [100; COMPILE_WORK.len()];
+        let mut report = CompileReport::new(start);
+        let after = [101, 102, 101, 20_000_100, 103, 1_500_100, 104, 100];
+        report.frame(&start, &after, Duration::from_millis(30), BUDGET);
+        let seen = "compiles[pipelines=1 programs=2 on_draw=1 on_draw_ms=20.0 looks=3 look_ms=1.5 general_draws=4 waiting_batches=0 late_frames=1 worst_ms=21.5]";
+        assert_eq!(report.take_window(after), seen);
+        report.frame(&after, &after, Duration::from_millis(30), BUDGET);
+        assert_eq!(report.take_window(after),
+            "compiles[pipelines=0 programs=0 on_draw=0 on_draw_ms=0.0 looks=0 look_ms=0.0 general_draws=0 waiting_batches=0 late_frames=0 worst_ms=0.0]");
+        assert_eq!(report.session.fields(&after), seen);
+    }
+
+    #[test]
+    fn the_session_line_comes_every_3600_frames() {
+        let still = [0; COMPILE_WORK.len()];
+        let mut report = CompileReport::new(still);
+        assert!(!report.session_line_is_due());
+        let due: Vec<u32> = (1..=7200).filter(|_| {
+            report.frame(&still, &still, Duration::ZERO, BUDGET);
+            report.session_line_is_due()
+        }).collect();
+        assert_eq!(due, [3600, 7200]);
+    }
 
     #[test]
     fn the_mod_code_note_needs_missing_code_and_a_measured_share() {
         assert!(mod_code_note(true, 21.0));
         assert!(!mod_code_note(true, 0.02));
         assert!(!mod_code_note(false, 21.0));
+    }
+
+    #[test]
+    fn the_lock_is_allowed_only_in_plain_play_at_full_speed() {
+        let play = || LockConditions { follows_screen: true, speed: 100, in_room: false, filming: false, plays_clip: false, generating: false };
+        assert!(play().allow_lock());
+        assert!(!LockConditions { follows_screen: false, ..play() }.allow_lock());
+        for speed in [0, 50, 99, 101, 200] {
+            assert!(!LockConditions { speed, ..play() }.allow_lock(), "{speed}%");
+        }
+        assert!(!LockConditions { in_room: true, ..play() }.allow_lock());
+        assert!(!LockConditions { filming: true, ..play() }.allow_lock());
+        assert!(!LockConditions { plays_clip: true, ..play() }.allow_lock());
+        assert!(!LockConditions { generating: true, ..play() }.allow_lock());
+    }
+
+    #[test]
+    fn a_choice_of_60_hides_the_faster_modes() {
+        let panel = [60.000004, 90.0, 120.00001];
+        assert_eq!(rates_up_to(&panel, 60.0), [60.000004]);
+        assert_eq!(rates_up_to(&panel, 120.0), panel);
+        assert!(rates_up_to(&[90.0], 60.0).is_empty());
+    }
+
+    #[test]
+    fn a_refresh_rate_is_requested_once_and_withdrawn_once() {
+        let mut request = RefreshRequest::default();
+        assert!(!request.withdraw());
+        assert!(request.change(120.0) && !request.change(120.0));
+        assert!(request.change(60.0) && request.asked() == Some(60.0));
+        assert!(request.withdraw() && !request.withdraw());
+        assert!(request.asked().is_none() && request.change(60.0));
+    }
+
+    #[test]
+    fn a_panel_that_stays_at_60_is_told_about_once() {
+        let mut request = RefreshRequest::default();
+        let told = |request: &mut RefreshRequest, ticks: u32, hz: f64| (0..ticks).filter(|_| request.stays_at_60(hz)).count();
+        request.change(60.0);
+        assert_eq!(told(&mut request, 1000, 60.23), 0, "60 is what was asked for");
+        request.change(120.0);
+        assert_eq!(told(&mut request, 200, 60.23), 0, "the panel needs time to change");
+        assert_eq!(told(&mut request, 1000, 119.25), 0);
+        assert_eq!(told(&mut request, 299, 60.23), 0);
+        assert_eq!(told(&mut request, 1000, 60.23), 1);
+        request.change(60.0);
+        request.change(120.0);
+        assert_eq!(told(&mut request, 1000, 60.23), 0);
+    }
+
+    #[test]
+    fn a_calm_period_restarts_the_lock_once_with_what_is_left_of_it() {
+        let now = Instant::now();
+        let (mut slow, mut periods) = (SlowWatch::default(), CalmPeriods::default());
+        assert_eq!(periods.begun(&slow, now), None);
+        slow.ignore_until(now + Duration::from_secs(5));
+        assert_eq!(periods.begun(&slow, now + Duration::from_secs(1)), Some(Duration::from_secs(4)));
+        assert_eq!(periods.begun(&slow, now + Duration::from_secs(1)), None);
+        slow.ignore_until(now + Duration::from_secs(3));
+        assert_eq!(periods.begun(&slow, now + Duration::from_secs(3)), None, "still inside the first period");
+        slow = SlowWatch::default();
+        assert_eq!(periods.begun(&slow, now), None);
+        slow.ignore_until(now + Duration::from_secs(15));
+        assert_eq!(periods.begun(&slow, now), Some(Duration::from_secs(15)));
     }
 
     #[test]
@@ -352,11 +645,8 @@ mod tests {
         }
     }
 
-    /// A heavy scene, made to a measured one's speed and longest ticks: a tick that waits for the
-    /// display, then short ones that catch up a part. 88% on the whole.
     const HEAVY: [f64; 5] = [36.0, 12.0, 12.0, 16.0, 19.0];
 
-    /// One window of ticks this long, ms, from `now` on; what came of it.
     fn doubled(doubling: &mut Doubling, now: &mut Instant, tick_ms: &[f64]) -> Option<(f64, u64)> {
         let cycles = zakuro_core::CYCLES_PER_FRAME;
         if doubling.last.is_none() {
@@ -376,17 +666,14 @@ mod tests {
         assert_eq!(doubled(&mut doubling, &mut now, &[16.76]), None);
         let start = now;
         let (speed, rest) = doubled(&mut doubling, &mut now, &HEAVY).unwrap();
-        // the same number as the benchmark line's
         let benchmark = emulation_rates(zakuro_core::CYCLES_PER_FRAME * u64::from(PACE_WINDOW), now - start, zakuro_core::CYCLES_PER_FRAME).1;
         assert!((87.0..89.0).contains(&speed) && (speed - benchmark).abs() < 0.01 && rest == 60, "{speed} {benchmark} {rest}");
         assert!(!doubling.allowed(now) && doubling.allowed(now + Duration::from_secs(60)));
-        // wherever in a window it begins, the next full one ends it
         let (mut doubling, mut now) = (Doubling::default(), Instant::now());
         let mut late = [16.76; PACE_WINDOW as usize];
         late[110..115].copy_from_slice(&HEAVY);
         assert_eq!(doubled(&mut doubling, &mut now, &late), None);
         assert!(doubled(&mut doubling, &mut now, &HEAVY).is_some());
-        // a small loss takes two windows in a row
         let (mut doubling, mut now) = (Doubling::default(), Instant::now());
         for tick in [17.0, 16.76, 17.0] {
             assert_eq!(doubled(&mut doubling, &mut now, &[tick]), None, "{tick}");
@@ -397,7 +684,6 @@ mod tests {
     #[test]
     fn full_speed_and_stalls_keep_the_second_present() {
         let (mut doubling, mut now) = (Doubling::default(), Instant::now());
-        // a light game on a panel at 119.3 Hz, uneven waits that add up, and a load or a compile
         let mut stall = [16.76; PACE_WINDOW as usize];
         stall[7] = 250.0;
         for ticks in [&[16.76][..], &[8.4, 25.1], &stall, &[150.0]] {
@@ -405,14 +691,12 @@ mod tests {
                 assert_eq!(doubled(&mut doubling, &mut now, ticks), None);
             }
         }
-        // a stall hides its own window only
         assert!(doubled(&mut doubling, &mut now, &HEAVY).is_some());
     }
 
     #[test]
     fn a_start_or_a_load_does_not_count_against_the_second_present() {
         let cycles = zakuro_core::CYCLES_PER_FRAME;
-        // a start, slow for its first seconds as measured, and a state load, which is given less
         for grace in [15, 5] {
             let (mut doubling, mut watch, mut now) = (Doubling::default(), SlowWatch::default(), Instant::now());
             let calm = now + Duration::from_secs(grace);
@@ -426,7 +710,6 @@ mod tests {
             };
             assert_eq!(run(calm, 1671.4 / 91.7), None);
             assert_eq!(run(calm + Duration::from_secs(10), 16.76), None);
-            // from then on a loss counts, within two windows
             let dropped = run(calm + Duration::from_secs(20), 19.0).unwrap();
             assert!(dropped - calm < Duration::from_millis(14_600), "{:?}", dropped - calm);
         }
@@ -441,14 +724,11 @@ mod tests {
             assert!(doubling.allowed(now));
             assert_eq!(doubling.tick(now, false, 0, 1), None);
         }
-        // one window a little slow after a retry, as measured (98.0%; those around it are made up)
         for speed in [99.7, 99.3, 99.3, 98.0, 99.7] {
             assert_eq!(doubled(&mut doubling, &mut now, &[1671.4 / speed]), None, "{speed}");
         }
-        // another one, where the scene does turn heavy
         assert_eq!(doubled(&mut doubling, &mut now, &[1671.4 / 98.4]), None);
         assert_eq!(doubled(&mut doubling, &mut now, &HEAVY).map(|(_, rest)| rest), Some(480));
-        // held for five minutes: the next one starts over
         now += Duration::from_secs(480 + 300);
         doubling.tick(now, false, 0, 1);
         assert_eq!(doubled(&mut doubling, &mut now, &HEAVY).map(|(_, rest)| rest), Some(60));
@@ -461,14 +741,12 @@ mod tests {
             (0..ticks).for_each(|_| panel.look(hz, chosen));
             panel
         };
-        // Auto, once Android left it there; at once where the player chose it
         assert!(!after(FastPanel::SETTLED - 1, 119.9, None).steady());
         assert!(after(FastPanel::SETTLED + 5, 119.9, None).steady());
         assert!(after(1, 120.0, Some(120.0)).steady());
         for hz in [60.0, 90.0, 144.0] {
             assert!(!after(500, hz, None).steady() && !after(500, hz, Some(120.0)).steady());
         }
-        // a drop to 60 ends it at the next tick, and it may come back
         let mut panel = after(200, 120.0, None);
         panel.look(60.0, None);
         assert!(!panel.steady());
@@ -496,13 +774,63 @@ mod tests {
         assert!(slow_cores(&[]).is_empty());
     }
 
+    fn known(values: &[u32]) -> Vec<Option<u32>> {
+        values.iter().map(|&value| Some(value)).collect()
+    }
+
+    fn layout(clusters: &[(usize, u32)]) -> Vec<u32> {
+        clusters.iter().flat_map(|&(count, value)| std::iter::repeat_n(value, count)).collect()
+    }
+
+    #[test]
+    fn lean_helpers_follow_the_core_layout() {
+        type Layout = (&'static str, &'static [(usize, u32)], usize, usize, &'static [usize]);
+        let layouts: [Layout; 9] = [
+            ("4+4", &[(4, 280), (4, 1024)], 3, 4, &[]),
+            ("3+4+1", &[(3, 280), (4, 855), (1, 1024)], 3, 5, &[3, 4, 5, 6]),
+            ("3+2+2+1", &[(3, 326), (2, 828), (2, 867), (1, 1024)], 3, 5, &[3, 4, 5, 6]),
+            ("4+3+1", &[(4, 380), (3, 870), (1, 1024)], 3, 4, &[4, 5, 6]),
+            ("5+2+1", &[(5, 300), (2, 800), (1, 1024)], 2, 3, &[]),
+            ("6+2", &[(6, 380), (2, 1024)], 1, 2, &[]),
+            ("8 equal", &[(8, 1024)], 3, 8, &[]),
+            ("4 small", &[(4, 380)], 3, 4, &[]),
+            ("1 core", &[(1, 1024)], 1, 1, &[]),
+        ];
+        for (name, clusters, helpers, fast, helper_cores) in layouts {
+            let values = known(&layout(clusters));
+            let lean = helper_plan(true, &values, &[]);
+            assert_eq!((lean.helpers, lean.fast, lean.judged_by), (helpers, fast, "capacity"), "{name}");
+            assert_eq!(lean.helper_cores, helper_cores, "{name}");
+            let off = helper_plan(false, &values, &[]);
+            assert_eq!((off.helpers, off.helper_cores.len()), (3, 0), "{name} with the switch off");
+        }
+    }
+
+    #[test]
+    fn unreadable_capacities_fall_back_to_frequencies_then_to_the_count() {
+        let plan = |capacities: &[Option<u32>], clusters: &[(usize, u32)]| {
+            let plan = helper_plan(true, capacities, &known(&layout(clusters)));
+            (plan.helpers, plan.fast, plan.judged_by, plan.helper_cores)
+        };
+        let unknown = |cores| vec![None; cores];
+        let prime = [(3, 2_016_000), (4, 2_803_000), (1, 3_187_000)];
+        assert_eq!(plan(&unknown(8), &prime), (3, 5, "max frequency", vec![3, 4, 5, 6]));
+        assert_eq!(plan(&unknown(8), &[(6, 1_800_000), (2, 2_400_000)]), (1, 2, "max frequency", vec![]));
+        assert_eq!(plan(&unknown(8), &[(8, 2_000_000)]), (3, 8, "max frequency", vec![]));
+        let mut partly = known(&[1024; 8]);
+        partly[7] = None;
+        assert_eq!(plan(&partly, &prime), (3, 5, "max frequency", vec![3, 4, 5, 6]));
+        assert_eq!(plan(&unknown(4), &[]), (3, 4, "core count", vec![]));
+        assert_eq!(plan(&unknown(2), &[]), (1, 2, "core count", vec![]));
+        assert_eq!(plan(&[], &[]), (3, 0, "core count", vec![]));
+    }
+
     #[test]
     fn only_four_slow_seconds_of_play_in_a_row_drop_120_to_60() {
         let start = Instant::now();
         let second = Duration::from_secs(1);
         let mut watch = SlowWatch::default();
         let slow = |watch: &mut SlowWatch| watch.drops_to_60(start, second, 100, false, 50.0);
-        // every kind of excluded or fast window starts the count over
         for (elapsed, setting, compiled, speed) in [
             (second * 3, 100, false, 50.0),
             (second, 50, false, 50.0),
@@ -523,12 +851,12 @@ mod tests {
         let second = Duration::from_secs(1);
         let mut watch = SlowWatch::default();
         watch.ignore_until(start + second * 15);
-        watch.ignore_until(start + second * 5); // a resume never shortens the start grace
+        watch.ignore_until(start + second * 5);
         for at in 0..18 {
             assert!(!watch.drops_to_60(start + second * at, second, 100, false, 50.0), "{at}");
         }
         assert!(watch.drops_to_60(start + second * 18, second, 100, false, 50.0));
-        watch.ignore_until(start + second * 20); // a state load starts over
+        watch.ignore_until(start + second * 20);
         assert!(!watch.drops_to_60(start + second * 21, second, 100, false, 50.0));
     }
 
@@ -605,8 +933,6 @@ mod tests {
         assert_eq!(catch_up_steps(true, true, true), 1, "so would a 120 Hz panel");
     }
 
-    /// A 60 Hz display with four images, 5 ms frames and two 60 ms ones: how many refreshes
-    /// repeat a picture.
     fn repeats(debt: u32) -> u32 {
         let start = Instant::now();
         let (refresh, step) = (Duration::from_micros(16_667), Duration::from_secs_f64(1.0 / 61.0));
@@ -614,7 +940,6 @@ mod tests {
         let (mut queued, mut repeated) = (0u32, 0u32);
         for frame in 0..600 {
             now = now.max(deadline) + Duration::from_millis(if frame == 400 || frame == 410 { 60 } else { 5 });
-            // one image is on screen, so a fourth picture waits for the next refresh
             while vblank <= now || queued == 3 {
                 now = now.max(vblank);
                 vblank += refresh;

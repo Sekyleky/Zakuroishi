@@ -1,61 +1,96 @@
-//! the sound queue and time stretcher, shared with the Android frontend,
-//! which includes this file by path (no cpal here).
-
 use std::{collections::VecDeque, sync::Mutex};
 
-/// how much sound to keep waiting, in the console's samples, about 125 ms.
-/// more rides out uneven frames, less answers sooner.
 const TARGET: usize = 4096;
-/// how much a queue that ran dry waits for before it plays again.
 const RESUME: usize = TARGET / 4;
-/// the queue stretches sound only once it is down to this, about 63 ms.
-/// every stretch splices the sound, so smaller shortfalls are left to DRIFT.
 const STRETCH_BELOW: usize = TARGET / 2;
-/// how much faster or slower than the rates say playback may go to keep
-/// the queue near its target, too little to hear.
 const DRIFT: f64 = 0.005;
-/// how fast the trim below learns a steady difference between the rates,
-/// per frame queued and per TARGET off.
 const TRIM_GAIN: f64 = 3e-5;
-/// samples over which a join is blended, about 3 ms, so that it does not click.
 const JOIN: usize = 128;
+const PACE_LIMIT: f64 = 0.015;
+const PACE_SLEW: f64 = 0.0001;
 
-/// the console's samples waiting to be played.
+pub(crate) struct Pace {
+    now: f64,
+    wanted: f64,
+}
+
+impl Pace {
+    pub(crate) fn new() -> Pace {
+        Pace { now: 1.0, wanted: 1.0 }
+    }
+
+    pub(crate) fn set(&mut self, pace: f64) {
+        self.wanted = if pace.is_finite() { pace.clamp(1.0 - PACE_LIMIT, 1.0 + PACE_LIMIT) } else { 1.0 };
+    }
+
+    pub(crate) fn advance_one_tick(&mut self) {
+        self.now += (self.wanted - self.now).clamp(-PACE_SLEW, PACE_SLEW);
+    }
+
+    pub(crate) fn now(&self) -> f64 {
+        self.now
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Fill(Option<(usize, usize)>);
+
+impl Fill {
+    pub(crate) fn note(&mut self, queued: usize) {
+        let (low, high) = self.0.unwrap_or((queued, queued));
+        self.0 = Some((low.min(queued), high.max(queued)));
+    }
+
+    pub(crate) fn take(&mut self, queued: usize) -> (usize, usize) {
+        self.0.take().unwrap_or((queued, queued))
+    }
+}
+
 pub(crate) struct Queue {
     pub(crate) samples: VecDeque<[f32; 2]>,
-    /// how far the output is between the first two samples.
     fraction: f64,
-    /// console samples per output sample.
     pub(crate) step: f64,
-    /// ran dry, and waits to fill up before it plays again.
     starved: bool,
-    /// the last sample played, which fades out when the queue runs dry
-    /// instead of stopping short.
     last: [f32; 2],
-    /// times the queue ran dry.
     pub(crate) underruns: u64,
-    /// how much a queue that ran dry waits for before it plays again.
     refill: usize,
-    /// a steady difference between the rates, learned from how far the queue
-    /// sits off its target: a game paced by a 60.00 Hz display runs 0.3% fast,
-    /// and DRIFT alone would balance that only 60% of TARGET over.
     trim: f64,
-    /// output samples still to blend in, after waiting to fill, from the level
-    /// the fade out had reached.
     joining: usize,
     from: [f32; 2],
+    pace: Pace,
+    fill: Fill,
 }
 
 impl Queue {
-    /// an empty queue, waiting to fill a little before it plays, step being
-    /// console samples per output sample.
     pub(crate) fn new(step: f64) -> Queue {
-        Queue { samples: VecDeque::new(), fraction: 0.0, step, starved: true, last: [0.0; 2], underruns: 0, refill: RESUME, trim: 0.0, joining: 0, from: [0.0; 2] }
+        Queue { samples: VecDeque::new(), fraction: 0.0, step, starved: true, last: [0.0; 2], underruns: 0, refill: RESUME, trim: 0.0, joining: 0, from: [0.0; 2], pace: Pace::new(), fill: Fill::default() }
     }
 
-    /// the next output sample, between two of the console's.
+    #[allow(dead_code)]
+    pub(crate) fn set_pace(&mut self, pace: f64) {
+        self.pace.set(pace);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn take_fill(&mut self) -> (usize, usize) {
+        self.note_fill();
+        self.fill.take(self.samples.len())
+    }
+
+    fn note_fill(&mut self) {
+        if !self.starved {
+            self.fill.note(self.samples.len());
+        }
+    }
+
+    fn rate(&self) -> f64 {
+        let error = (self.samples.len() as f64 - TARGET as f64) / TARGET as f64;
+        self.pace.now() * (1.0 + error.clamp(-1.0, 1.0) * DRIFT + self.trim)
+    }
+
     pub(crate) fn next(&mut self) -> [f32; 2] {
         if !self.starved && self.samples.len() < 2 {
+            self.note_fill();
             self.starved = true;
             self.underruns += 1;
         }
@@ -77,9 +112,7 @@ impl Queue {
             self.joining -= 1;
         }
         self.last = out;
-        // a longer queue plays a little faster, a shorter one slower
-        let error = (self.samples.len() as f64 - TARGET as f64) / TARGET as f64;
-        self.fraction += self.step * (1.0 + error.clamp(-1.0, 1.0) * DRIFT + self.trim);
+        self.fraction += self.step * self.rate();
         while self.fraction >= 1.0 && self.samples.len() > 1 {
             self.samples.pop_front();
             self.fraction -= 1.0;
@@ -87,31 +120,23 @@ impl Queue {
         out
     }
 
-    /// stops it while the game is stopped, without counting that as running
-    /// dry, and has it fill all the way up before it plays again, so the
-    /// first frames after do not run it dry either.
     pub(crate) fn hold(&mut self) {
         self.starved = true;
         self.refill = TARGET;
         self.underruns = 0;
     }
 
-    /// drops the oldest of what is queued past the target, blending what
-    /// would have played next into what is left.
     fn catch_up(&mut self) {
         let excess = self.samples.len().saturating_sub(TARGET);
         if excess == 0 {
             return;
         }
-        // from the far end, so nothing is read after it was written
         for i in (0..JOIN.min(self.samples.len() - excess)).rev() {
             self.samples[excess + i] = blend(self.samples[i], self.samples[excess + i], i as f32 / JOIN as f32);
         }
         self.samples.drain(..excess);
     }
 
-    /// drops what is queued, holding as above, fading out from what played
-    /// last.
     pub(crate) fn clear(&mut self) {
         self.samples.clear();
         self.fraction = 0.0;
@@ -119,56 +144,36 @@ impl Queue {
     }
 }
 
-/// from a to b, gain 0 to 1.
 fn blend(a: [f32; 2], b: [f32; 2], gain: f32) -> [f32; 2] {
     [a[0] + (b[0] - a[0]) * gain, a[1] + (b[1] - a[1]) * gain]
 }
 
-/// the pieces of sound stretching moves around, about 16 ms, and how far
-/// apart they go out, half of that.
 const GRAIN: usize = 512;
 const HOP: usize = GRAIN / 2;
-/// how far a piece may shift, about 4 ms, to line up with the one before.
 const SEARCH: usize = 128;
-/// sound gets at most twice as long as the game's speed asks, which itself
-/// asks for four times at most.
 const MOST_STRETCH: f64 = 2.0;
 const MOST_SLOWED: f64 = 4.0;
 
-/// how much longer sound made at speed percent must get to fill the time it
-/// plays in.
 fn slowed(speed: i32) -> f64 {
     if speed <= 0 { 1.0 } else { (100.0 / f64::from(speed)).clamp(1.0, MOST_SLOWED) }
 }
 
-/// time stretching, sound made longer without its pitch changing, for when
-/// the emulation falls behind and the queue would run dry. overlapping
-/// pieces of it go out further apart than they came in, each shifted to
-/// line up with the one before, which is WSOLA.
 pub(crate) struct Stretch {
-    /// what came in and has not gone out yet.
     input: Vec<[f32; 2]>,
-    /// where in input the next piece is due.
     position: f64,
-    /// where the last piece came from, none before the first.
     last: Option<usize>,
-    /// the last piece's second half, which the next one's first adds to.
     tail: Vec<[f32; 2]>,
-    /// how much longer sound comes out, eased toward what the queue asks.
     factor: f64,
-    /// the speed the last sound was made at, in percent.
     speed: i32,
     window: Vec<f32>,
 }
 
 impl Stretch {
     pub(crate) fn new() -> Stretch {
-        // a periodic Hann window, whose halves add up to one
         let window = (0..GRAIN).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / GRAIN as f32).cos()).collect();
         Stretch { input: Vec::new(), position: 0.0, last: None, tail: vec![[0.0; 2]; HOP], factor: 1.0, speed: 100, window }
     }
 
-    /// forgets what came in, to start over on other sound.
     pub(crate) fn clear(&mut self) {
         self.input.clear();
         self.position = 0.0;
@@ -177,17 +182,13 @@ impl Stretch {
         self.factor = 1.0;
     }
 
-    /// stretches samples by about factor, passing out what is ready.
     fn process(&mut self, samples: &[[f32; 2]], factor: f64, out: &mut Vec<[f32; 2]>) {
         self.input.extend_from_slice(samples);
         self.factor += (factor - self.factor) * 0.2;
-        // close to not stretching any more, it stops
         if factor == 1.0 && self.factor < 1.001 {
             self.factor = 1.0;
         }
         loop {
-            // not stretching, each piece follows on from the last, with no
-            // search and so no splice
             if let Some(last) = self.last.filter(|_| self.factor == 1.0) {
                 self.position = (last + HOP) as f64;
             }
@@ -196,9 +197,6 @@ impl Stretch {
             if due + SEARCH + GRAIN > self.input.len() || natural + GRAIN > self.input.len() {
                 break;
             }
-            // the piece around where it is due that most looks like the
-            // last one's continuation, which is where it is due when
-            // nothing is stretched
             let start = if natural == due {
                 due
             } else {
@@ -216,7 +214,6 @@ impl Stretch {
             self.last = Some(start);
             self.position += HOP as f64 / self.factor;
         }
-        // what no piece can reach any more goes
         let used = (self.position as usize).min(self.last.unwrap_or(0)).saturating_sub(SEARCH);
         if used > 0 {
             self.input.drain(..used);
@@ -226,20 +223,14 @@ impl Stretch {
     }
 }
 
-/// candidates the search scores side by side.
 const LANES: usize = 8;
 
-/// where from low to high the piece that most looks like the one at natural
-/// starts, a tie going to the one nearest natural. LANES candidates are
-/// scored side by side, each adding up in the same order as by itself, which
-/// the compiler can do with vectors.
 fn best_match(input: &[[f32; 2]], low: usize, high: usize, natural: usize) -> usize {
     let mono = |s: &[f32; 2]| s[0] + s[1];
     let mut template = [0.0f32; HOP];
     for (out, s) in template.iter_mut().zip(&input[natural..natural + HOP]) {
         *out = mono(s);
     }
-    // zeros past the end, for the last group's lanes that are no candidate
     let mut around = [0.0f32; 2 * SEARCH + HOP + LANES];
     for (out, s) in around.iter_mut().zip(&input[low..high + HOP]) {
         *out = mono(s);
@@ -262,18 +253,12 @@ fn best_match(input: &[[f32; 2]], low: usize, high: usize, natural: usize) -> us
         .map_or(low, |(_, candidate)| candidate)
 }
 
-/// adds what the console played to the queue, stretched by how far the
-/// queue has run down.
 pub(crate) fn enqueue(queue: &mut Queue, stretch: &mut Stretch, samples: &[[f32; 2]]) {
     let stretched = stretched_for(queue.samples.len(), stretch, samples);
     append(queue, stretched, stretch.speed);
 }
 
-/// enqueue on a queue the output also locks, which it does not hold while
-/// stretching, so the output never waits on the search. the sound was made at
-/// speed percent, 0 as fast as it can; a new speed starts with the queue near
-/// its target: what fast-forward piled up would lag for long.
-#[allow(dead_code)] // the desktop's push uses enqueue
+#[allow(dead_code)]
 pub(crate) fn enqueue_shared(queue: &Mutex<Queue>, stretch: &mut Stretch, samples: &[[f32; 2]], speed: i32) {
     let changed = std::mem::replace(&mut stretch.speed, speed) != speed;
     let queued = queue.lock().map(|mut queue| {
@@ -292,7 +277,6 @@ pub(crate) fn enqueue_shared(queue: &Mutex<Queue>, stretch: &mut Stretch, sample
     }
 }
 
-/// samples, stretched as a queue holding queued samples asks.
 fn stretched_for(queued: usize, stretch: &mut Stretch, samples: &[[f32; 2]]) -> Vec<[f32; 2]> {
     let short = STRETCH_BELOW.saturating_sub(queued) as f64 / STRETCH_BELOW as f64;
     let factor = slowed(stretch.speed) * (1.0 + short).min(MOST_STRETCH);
@@ -302,17 +286,17 @@ fn stretched_for(queued: usize, stretch: &mut Stretch, samples: &[[f32; 2]]) -> 
 }
 
 fn append(queue: &mut Queue, stretched: Vec<[f32; 2]>, speed: i32) {
+    queue.note_fill();
+    queue.pace.advance_one_tick();
     queue.samples.extend(stretched);
-    // at another speed how far off it is says nothing about the rates
     if !queue.starved && speed == 100 {
         let error = (queue.samples.len() as f64 - TARGET as f64) / TARGET as f64;
         queue.trim = (queue.trim + error.clamp(-1.0, 1.0) * TRIM_GAIN).clamp(-DRIFT, DRIFT);
     }
-    // far ahead, after a stall on the output side, it drops the oldest
-    // rather than lag behind the picture
     if queue.samples.len() > TARGET * 4 {
         queue.catch_up();
     }
+    queue.note_fill();
 }
 
 #[cfg(test)]
@@ -331,10 +315,11 @@ mod tests {
             trim: 0.0,
             joining: 0,
             from: [0.0; 2],
+            pace: Pace::new(),
+            fill: Fill::default(),
         }
     }
 
-    /// the biggest step from one output sample to the next, from level on.
     fn biggest_step(queue: &mut Queue, mut level: f32, count: usize) -> f32 {
         let mut most = 0.0f32;
         for _ in 0..count {
@@ -345,7 +330,6 @@ mod tests {
         most
     }
 
-    /// after running dry it comes back in from where the fade out was.
     #[test]
     fn coming_back_after_running_dry_does_not_click() {
         for faded_for in [0, 100, 2000] {
@@ -362,14 +346,11 @@ mod tests {
         }
     }
 
-    /// dropping half a wave more than whole ones would jump from a crest to a
-    /// trough without the blend.
     #[test]
     fn catching_up_does_not_click() {
         for excess in [1, 64, 1227, TARGET * 3 + 1227] {
             let mut queue = queue(0, 1.0);
             queue.samples.extend(tone(TARGET + excess));
-            // to a crest, where a cut is heard most
             for _ in 0..19 {
                 queue.next();
             }
@@ -378,13 +359,10 @@ mod tests {
             queue.catch_up();
             assert_eq!(queue.samples.len(), TARGET);
             let most = biggest_step(&mut queue, level, 1000);
-            // the tone itself steps up to 0.043
             assert!(most < 0.06, "{most} dropping {excess}");
         }
     }
 
-    /// held, as when the output is stopped under a menu, the queue keeps what it
-    /// had; cleared, as on a state load, it fades out and fills up to the target.
     #[test]
     fn a_cleared_queue_fades_out_and_fills_all_the_way() {
         let mut queue = queue(0, 1.0);
@@ -400,7 +378,6 @@ mod tests {
         assert_eq!((queue.last, queue.underruns), ([-0.5; 2], 0));
     }
 
-    /// a tone at 440 Hz, the console's rate.
     fn tone(count: usize) -> Vec<[f32; 2]> {
         (0..count)
             .map(|i| {
@@ -410,7 +387,6 @@ mod tests {
             .collect()
     }
 
-    /// how many times a sound crosses zero going up, which tells its pitch.
     fn rises(samples: &[[f32; 2]]) -> usize {
         samples.windows(2).filter(|w| w[0][0] < 0.0 && w[1][0] >= 0.0).count()
     }
@@ -423,15 +399,12 @@ mod tests {
         for chunk in input.chunks(546) {
             stretch.process(chunk, 1.0, &mut out);
         }
-        // past the first piece fading in, every sample is the one that came in
         assert!(out.len() > 18_000);
         for (a, b) in out[HOP..].iter().zip(&input[HOP..]) {
             assert!((a[0] - b[0]).abs() < 1e-4);
         }
     }
 
-    /// a sound that repeats nowhere, with a stretch of silence in the
-    /// middle, so where any piece of it came from is clear.
     fn noise_with_a_pause(count: usize) -> Vec<[f32; 2]> {
         let mut x = 1u32;
         (0..count)
@@ -443,8 +416,6 @@ mod tests {
             .collect()
     }
 
-    /// a queue a little short of its target is left to DRIFT, its sound goes
-    /// in as it came, with no splice.
     #[test]
     fn a_queue_a_little_short_is_not_stretched() {
         let mut queue = queue(TARGET - 1000, 1.0);
@@ -455,7 +426,6 @@ mod tests {
             let before = queue.samples.len();
             enqueue(&mut queue, &mut stretch, chunk);
             out.extend(queue.samples.range(before..).copied());
-            // the output plays as much as came in
             queue.samples.drain(..chunk.len());
         }
         assert!(out.len() > 19_000);
@@ -464,8 +434,6 @@ mod tests {
         }
     }
 
-    /// once the queue is full again the stretcher stops, and the sound
-    /// follows on as it came in, silence included, with no splice.
     #[test]
     fn stretching_stops_cleanly() {
         let input = noise_with_a_pause(60_000);
@@ -475,13 +443,10 @@ mod tests {
             stretch.process(chunk, if i < 20 { 1.5 } else { 1.0 }, &mut out);
         }
         assert_eq!(stretch.factor, 1.0);
-        // where the last of it came from, found in noise, which matches in
-        // one place only
         let end = &out[out.len() - 10_000..];
         let from = (0..input.len() - end.len())
             .find(|&at| end.iter().zip(&input[at..]).take(64).all(|(a, b)| (a[0] - b[0]).abs() < 1e-4))
             .expect("the end is somewhere in the input");
-        // and the input in a row back from there, through the end of the pause
         let tail = &out[out.len() - 28_000..];
         let start = from - 18_000;
         assert!(start < 33_000, "it covers the pause");
@@ -500,13 +465,10 @@ mod tests {
         }
         let ratio = out.len() as f64 / input.len() as f64;
         assert!(ratio > 1.35 && ratio < 1.55, "stretched by {ratio}");
-        // the same number of cycles a second
         let pitch = rises(&out) as f64 / out.len() as f64 * 32728.0;
         assert!((pitch - 440.0).abs() < 10.0, "pitch {pitch}");
     }
 
-    /// the search picks what scoring one candidate at a time picks, in noise
-    /// and in silence, where all tie.
     #[test]
     fn the_search_matches_one_candidate_at_a_time() {
         let input = noise_with_a_pause(40_000);
@@ -531,7 +493,6 @@ mod tests {
         }
     }
 
-    /// cargo test --release -p zakuro-android stretch_timing -- --ignored --nocapture
     #[test]
     #[ignore]
     fn stretch_timing() {
@@ -554,7 +515,6 @@ mod tests {
         assert_eq!(queue.next(), [1.0, -1.0]);
     }
 
-    /// the output sample once the sound is all the way back in.
     fn joined(queue: &mut Queue) -> [f32; 2] {
         for _ in 0..JOIN {
             queue.next();
@@ -575,8 +535,6 @@ mod tests {
         assert!(queue.samples.len() >= RESUME, "with nothing skipped");
     }
 
-    /// stopped while the game is, it does not count running dry, and plays
-    /// again only once it is full.
     #[test]
     fn a_held_queue_waits_to_fill_up_and_counts_nothing() {
         let mut queue = queue(0, 1.0);
@@ -589,7 +547,6 @@ mod tests {
         queue.samples.extend((0..TARGET).map(|_| [1.0, 1.0]));
         assert_eq!(joined(&mut queue), [1.0, 1.0]);
         assert_eq!(queue.underruns, 0);
-        // running dry later is counted, and waits for the usual amount
         queue.samples.clear();
         queue.next();
         assert_eq!(queue.underruns, 1);
@@ -597,8 +554,6 @@ mod tests {
         assert_eq!(joined(&mut queue), [1.0, 1.0]);
     }
 
-    /// a game starting or stopping drops what the last one queued, and the
-    /// new sound plays once there is enough of it.
     #[test]
     fn a_cleared_queue_plays_none_of_the_old_sound() {
         let mut queue = queue(TARGET, 1.0);
@@ -609,10 +564,6 @@ mod tests {
         assert_eq!(queue.underruns, 0);
     }
 
-    /// how far behind the picture the sound is, in ms, after each second of
-    /// a minute where the console makes exactly as much sound as the output
-    /// plays, but a frame now and then comes late and the next ones catch up,
-    /// as when the emulation hitches.
     fn latency_with_hitches() -> Vec<f64> {
         const CONSOLE: f64 = 32728.498;
         const OUTPUT: f64 = 48000.0;
@@ -623,8 +574,6 @@ mod tests {
         let mut at = 0;
         let mut late: Vec<[f32; 2]> = Vec::new();
         for frame in 0..3600usize {
-            // a frame's worth of sound, held back every 45th frame for three
-            // frames' time
             let count = (CONSOLE * (frame + 1) as f64 / 60.0) as usize - (CONSOLE * frame as f64 / 60.0) as usize;
             let mut chunk: Vec<[f32; 2]> = (0..count).map(|i| tone[(at + i) % tone.len()]).collect();
             at += count;
@@ -660,8 +609,6 @@ mod tests {
         assert!(most < 160.0, "up to {most:.0} ms behind");
     }
 
-    /// a game paced by a 60.00 Hz display makes 0.3% more sound than the
-    /// output plays; the queue still settles near its target, not 60% over.
     #[test]
     fn a_game_running_a_little_fast_stays_near_the_target() {
         const CONSOLE: f64 = 32728.498;
@@ -689,8 +636,6 @@ mod tests {
         assert_eq!(queue.underruns, 0);
     }
 
-    /// runs a game at a speed in percent for so many of the output's 60ths of
-    /// a second, its sound coming a whole frame at a time.
     fn play(queue: &Mutex<Queue>, stretch: &mut Stretch, speed: i32, ticks: usize) {
         let tone = tone(546);
         for tick in 0..ticks as i32 {
@@ -704,8 +649,6 @@ mod tests {
         }
     }
 
-    /// wherever fast-forward is let go, the sound is back with the picture
-    /// within a second.
     #[test]
     fn sound_catches_up_after_fast_forward() {
         for speed in [150, 200, 400] {
@@ -722,8 +665,6 @@ mod tests {
         }
     }
 
-    /// slow motion makes half or a quarter of the sound the output plays, and
-    /// the stretcher all of the rest.
     #[test]
     fn slow_motion_does_not_run_the_sound_dry() {
         for speed in [90, 75, 50, 33, 25] {
@@ -734,7 +675,6 @@ mod tests {
             {
                 let queue = shared.lock().unwrap();
                 assert_eq!(queue.underruns, 0, "at {speed}%");
-                // the last frame's sound, stretched, comes on top at once
                 let most = TARGET * 5 / 4 + 546 * 100 / speed as usize;
                 assert!(queue.samples.len() < most, "{} queued at {speed}%", queue.samples.len());
             }
@@ -745,7 +685,6 @@ mod tests {
         }
     }
 
-    /// with nothing playing meanwhile, both ways queue the same.
     #[test]
     fn a_shared_queue_gets_what_enqueue_gives() {
         let (mut alone, shared) = (queue(0, 1.0), Mutex::new(queue(0, 1.0)));
@@ -759,8 +698,6 @@ mod tests {
         assert_eq!(alone.trim, shared.trim);
     }
 
-    /// the longest the output waited for the queue while sound was stretched.
-    /// cargo test --release -p zakuro-android output_wait_timing -- --ignored --nocapture
     #[test]
     #[ignore]
     fn output_wait_timing() {
@@ -775,7 +712,6 @@ mod tests {
                     let start = std::time::Instant::now();
                     let mut queue = shared.lock().unwrap();
                     worst = worst.max(start.elapsed());
-                    // empty it, so every push stretches
                     queue.samples.clear();
                     drop(queue);
                     std::thread::sleep(std::time::Duration::from_micros(200));
@@ -801,5 +737,163 @@ mod tests {
         }
         assert!(TARGET * 2 - long.samples.len() > 1000, "the long queue went through more than it played");
         assert!(TARGET - short.samples.len() < 1000, "the short queue went through less than it played");
+    }
+
+    const CONSOLE_SAMPLES: f64 = 32728.498;
+    const CONSOLE_FRAMES: f64 = 59.8261;
+    const DEVICE_SAMPLES: f64 = 48000.0;
+    const DEVICE_BURST: usize = 192;
+    const TODAYS_SPEED: f64 = 60.0 / CONSOLE_FRAMES;
+
+    struct Simulation {
+        queue: Queue,
+        stretch: Stretch,
+        device_rate: f64,
+        seconds: f64,
+        made: f64,
+        phase: f64,
+        due: f64,
+        level: f32,
+        biggest_step: f32,
+        stretched: bool,
+        rates: (f64, f64),
+    }
+
+    #[derive(Debug)]
+    struct Heard {
+        low_ms: f64,
+        high_ms: f64,
+        slowest: f64,
+        fastest: f64,
+    }
+
+    impl Simulation {
+        fn new(device_error_ppm: f64) -> Simulation {
+            Simulation {
+                queue: Queue::new(CONSOLE_SAMPLES / DEVICE_SAMPLES),
+                stretch: Stretch::new(),
+                device_rate: DEVICE_SAMPLES * (1.0 + device_error_ppm * 1e-6),
+                seconds: 0.0,
+                made: 0.0,
+                phase: 0.0,
+                due: 0.0,
+                level: 0.0,
+                biggest_step: 0.0,
+                stretched: false,
+                rates: (f64::MAX, f64::MIN),
+            }
+        }
+
+        fn tick(&mut self, speed: f64) {
+            self.made += CONSOLE_SAMPLES / CONSOLE_FRAMES;
+            let count = self.made as usize;
+            self.made -= count as f64;
+            let chunk: Vec<[f32; 2]> = (0..count)
+                .map(|_| {
+                    self.phase = (self.phase + 440.0 / CONSOLE_SAMPLES).fract();
+                    [(std::f64::consts::TAU * self.phase).sin() as f32 * 0.5; 2]
+                })
+                .collect();
+            enqueue(&mut self.queue, &mut self.stretch, &chunk);
+            self.stretched |= self.stretch.factor > 1.0;
+            let tick_seconds = 1.0 / (CONSOLE_FRAMES * speed);
+            self.seconds += tick_seconds;
+            self.due += self.device_rate * tick_seconds;
+            while self.due >= DEVICE_BURST as f64 {
+                self.due -= DEVICE_BURST as f64;
+                for _ in 0..DEVICE_BURST {
+                    let next = self.queue.next()[0];
+                    self.biggest_step = self.biggest_step.max((next - self.level).abs());
+                    self.level = next;
+                }
+                let rate = self.queue.rate();
+                self.rates = (self.rates.0.min(rate), self.rates.1.max(rate));
+            }
+        }
+
+        fn run(&mut self, speed: f64, seconds: f64) -> Heard {
+            self.queue.take_fill();
+            self.rates = (f64::MAX, f64::MIN);
+            let end = self.seconds + seconds;
+            while self.seconds < end {
+                self.tick(speed);
+            }
+            let (low, high) = self.queue.take_fill();
+            let ms = |samples: usize| samples as f64 * 1000.0 / CONSOLE_SAMPLES;
+            Heard { low_ms: ms(low), high_ms: ms(high), slowest: self.rates.0, fastest: self.rates.1 }
+        }
+    }
+
+    #[test]
+    fn a_locked_game_keeps_its_sound_for_ten_minutes() {
+        for speed in [0.9966, 1.0029, 1.0067] {
+            for device_error_ppm in [-200.0, 0.0, 200.0] {
+                let mut simulation = Simulation::new(device_error_ppm);
+                simulation.queue.set_pace(speed);
+                simulation.run(speed, 30.0);
+                simulation.stretched = false;
+                let heard = simulation.run(speed, 570.0);
+                eprintln!("speed {speed} device {device_error_ppm:+} ppm: {heard:.4?}");
+                assert_eq!(simulation.queue.underruns, 0);
+                assert!(!simulation.stretched);
+                assert!(heard.low_ms >= 85.0 && heard.high_ms <= 150.0, "{heard:?}");
+                assert!(speed - heard.slowest < 0.0025 && heard.fastest - speed < 0.0025, "{heard:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn locking_and_letting_go_is_smooth() {
+        let loudest_step = std::f32::consts::TAU * 440.0 / CONSOLE_SAMPLES as f32 * 0.5;
+        for speed in [0.9966, 1.0067] {
+            for device_error_ppm in [-200.0, 200.0] {
+                let mut simulation = Simulation::new(device_error_ppm);
+                simulation.run(TODAYS_SPEED, 120.0);
+                (simulation.biggest_step, simulation.stretched) = (0.0, false);
+                simulation.queue.set_pace(speed);
+                let locked = simulation.run(speed, 120.0);
+                simulation.queue.set_pace(1.0);
+                let released = simulation.run(TODAYS_SPEED, 120.0);
+                eprintln!("speed {speed} device {device_error_ppm:+} ppm: locking {locked:.4?}, letting go {released:.4?}, step {}", simulation.biggest_step);
+                assert_eq!(simulation.queue.underruns, 0);
+                assert!(!simulation.stretched);
+                let console_step = (CONSOLE_SAMPLES / DEVICE_SAMPLES) as f32 * loudest_step;
+                assert!(simulation.biggest_step <= console_step * 1.02, "{} over {console_step}", simulation.biggest_step);
+                assert!(locked.low_ms.min(released.low_ms) >= 65.0 && locked.high_ms.max(released.high_ms) <= 170.0);
+            }
+        }
+    }
+
+    #[test]
+    fn pace_moves_slowly_and_stays_within_its_limits() {
+        let mut pace = Pace::new();
+        for (wanted, reached) in [(1.0067, 1.0067), (2.0, 1.015), (0.0, 0.985), (f64::NAN, 1.0)] {
+            pace.set(wanted);
+            for _ in 0..400 {
+                let before = pace.now();
+                pace.advance_one_tick();
+                assert!((pace.now() - before).abs() <= PACE_SLEW * 1.000001);
+            }
+            assert_eq!(pace.now(), reached);
+        }
+    }
+
+    #[test]
+    fn fill_reports_the_extremes_since_the_last_call() {
+        let mut queue = queue(TARGET, 1.0);
+        append(&mut queue, vec![[0.0; 2]; 500], 100);
+        for _ in 0..1000 {
+            queue.next();
+        }
+        assert_eq!(queue.take_fill(), (queue.samples.len(), TARGET + 500));
+        assert_eq!(queue.take_fill(), (queue.samples.len(), queue.samples.len()));
+        queue.hold();
+        append(&mut queue, vec![[0.0; 2]; TARGET], 100);
+        queue.next();
+        let playing = queue.samples.len();
+        assert_eq!(queue.take_fill(), (playing, playing), "filling up after a hold is not a low");
+        queue.samples.clear();
+        queue.next();
+        assert_eq!(queue.take_fill().0, 0, "running dry is");
     }
 }

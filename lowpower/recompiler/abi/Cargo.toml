@@ -8,7 +8,6 @@ description = "The interface between the code 3dsrecomp generates and the progra
 
 [features]
 default = ["load"]
-# opening libraries of recompiled code while running
 load = ["dep:libloading"]
 
 [dependencies]

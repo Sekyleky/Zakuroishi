@@ -1,9 +1,7 @@
 # Standalone Zakuro Android toolchain, adapted from local Pocket Native scripts/android.
 FROM docker.io/library/ubuntu:22.04
 ARG NDK_VERSION=r27c
-# SHA-256 of the Linux NDK zip, checked below; Google publishes only SHA-1 (repository2-3.xml 090e8083...), which also matched.
 ARG NDK_SHA256=59c2f6dc96743b5daf5d1626684640b20a6bd2b1d85b13156b90333741bad5cc
-# Android 11 minimum native API.
 ARG ANDROID_API=30
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         gcc g++ libc6-dev make cmake ninja-build pkg-config ca-certificates python3 curl unzip zip util-linux openjdk-17-jdk-headless \
@@ -13,10 +11,7 @@ RUN curl -sSfL "https://dl.google.com/android/repository/android-ndk-${NDK_VERSI
     && unzip -q /tmp/ndk.zip -d /opt \
     && mv "/opt/android-ndk-${NDK_VERSION}" /opt/ndk \
     && rm /tmp/ndk.zip
-# the SDK's build tools and the platform an APK is linked against, for
-# packaging the app without Gradle
 ARG CMDLINE_TOOLS=11076708
-# Google SHA-1 d313adb7... matched; sdkmanager then checks every package it installs.
 ARG CMDLINE_TOOLS_SHA256=2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258
 ARG SDK_PLATFORM=37.0
 ARG BUILD_TOOLS=36.0.0
@@ -33,7 +28,6 @@ ENV ANDROID_HOME=/opt/sdk \
     BUILD_TOOLS_BIN=/opt/sdk/build-tools/${BUILD_TOOLS} \
     ANDROID_JAR=/opt/sdk/platforms/android-${SDK_PLATFORM}/android.jar
 ENV RUSTUP_HOME=/opt/rustup PATH=/opt/cargo/bin:$PATH
-# rustup-init pinned by version and SHA-256 (matches static.rust-lang.org's published .sha256), not piped from sh.rustup.rs
 ARG RUSTUP_VERSION=1.29.3
 ARG RUSTUP_INIT_SHA256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
 RUN curl -sSfL "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init" -o /tmp/rustup-init \

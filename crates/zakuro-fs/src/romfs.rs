@@ -1,9 +1,6 @@
-//! RomFS, the read-only filesystem holding a game's assets.
-
 use crate::reader::Reader;
 use crate::FsError;
 
-/// offsets into the RomFS image of the four metadata tables.
 #[derive(Debug, Clone, Copy)]
 pub struct Level3Header {
     pub dir_hash_offset: u32,
@@ -17,7 +14,6 @@ pub struct Level3Header {
     pub file_data_offset: u32,
 }
 
-/// marker used by the metadata tables for "no such entry".
 pub const INVALID: u32 = 0xFFFF_FFFF;
 
 #[derive(Debug, Clone)]
@@ -33,16 +29,13 @@ pub struct DirEntry {
 pub struct FileEntry {
     pub parent: u32,
     pub next_sibling: u32,
-    /// offset from the start of the file-data region.
     pub data_offset: u64,
     pub data_size: u64,
     pub name: String,
 }
 
-/// a parsed RomFS.
 #[derive(Debug, Clone)]
 pub struct RomFs {
-    /// offset of the level-3 image from the start of the backing file.
     pub base: u64,
     pub header: Level3Header,
     dir_meta: Vec<u8>,
@@ -50,8 +43,6 @@ pub struct RomFs {
 }
 
 impl RomFs {
-    /// walks the IVFC header to find where the level-3 image (the actual
-    /// directory tree) starts, relative to the IVFC header.
     pub fn level3_offset(data: &[u8]) -> Result<u64, FsError> {
         let r = Reader::new(data);
         r.magic(0x00, b"IVFC")?;
@@ -59,8 +50,6 @@ impl RomFs {
             return Err(FsError::BadRomFs("unexpected IVFC version"));
         }
         let master_hash_size = r.u32(0x08)? as u64;
-        // levels start at 0x0C with a 0x18 stride, +0x10 within a level is its
-        // block size as a power of two.
         let lvl3_block_log2 = r.u32(0x0C + 2 * 0x18 + 0x10)?;
         if lvl3_block_log2 > 31 {
             return Err(FsError::BadRomFs("absurd level 3 block size"));
@@ -68,16 +57,12 @@ impl RomFs {
         Ok(align_up(0x60 + master_hash_size, 1u64 << lvl3_block_log2))
     }
 
-    /// data is the whole backing image, romfs_offset points at the IVFC
-    /// header inside it.
     pub fn parse(data: &[u8], romfs_offset: u64) -> Result<RomFs, FsError> {
         let ivfc = Reader::new(data).at(romfs_offset as usize)?;
         let level3_rel = Self::level3_offset(ivfc.bytes(0, ivfc.len().min(0x1000))?)?;
         Self::parse_level3(data, romfs_offset + level3_rel)
     }
 
-    /// parses an image that is already the level-3 directory structure, with no
-    /// IVFC hash tree in front of it.
     pub fn parse_level3(data: &[u8], base: u64) -> Result<RomFs, FsError> {
         let r = Reader::new(data).at(base as usize)?;
         let header_len = r.u32(0x00)?;
@@ -116,11 +101,7 @@ impl RomFs {
         Ok(fs)
     }
 
-    /// walks the tree once as its readers do, taking each entry's bytes out of
-    /// its table's size. links that loop or share an entry run out of it, so
-    /// every walk after this one ends.
     fn check_links(&self) -> Result<(), FsError> {
-        /// the entry at, and its size, none where dir_at or file_at fail.
         fn entry(table: &[u8], at: u32, header: usize) -> Option<(Reader<'_>, usize)> {
             let r = Reader::new(table).at(at as usize).ok()?;
             let name_len = r.u32(header - 4).ok()? as usize;
@@ -179,7 +160,6 @@ impl RomFs {
         })
     }
 
-    /// children of dir, as (offset, entry) pairs.
     pub fn subdirs(&self, dir: &DirEntry) -> Vec<(u32, DirEntry)> {
         let mut out = Vec::new();
         let mut cursor = dir.first_child;
@@ -212,12 +192,8 @@ impl RomFs {
         out
     }
 
-    /// resolves a /-separated path to a file entry.
     pub fn lookup(&self, path: &str) -> Result<FileEntry, FsError> {
         let mut dir = self.root()?;
-        // an image's contents normally hang off a nameless directory under
-        // the root rather than off the root itself, and a path never spells
-        // that level out, so step through it.
         if let Some((_, nameless)) = self
             .subdirs(&dir)
             .into_iter()
@@ -244,12 +220,10 @@ impl RomFs {
             .ok_or_else(|| FsError::PathNotFound(path.to_owned()))
     }
 
-    /// absolute offset of a file's bytes in the backing image.
     pub fn file_data_offset(&self, file: &FileEntry) -> u64 {
         self.base + self.header.file_data_offset as u64 + file.data_offset
     }
 
-    /// number of entries, for logging and sanity checks.
     pub fn count_entries(&self) -> (usize, usize) {
         let mut dirs = 0usize;
         let mut files = 0usize;
@@ -281,8 +255,6 @@ fn align_up(value: u64, align: u64) -> u64 {
 mod tests {
     use super::*;
 
-    /// a level-3 image of the two tables, a directory as (next sibling, first
-    /// child, first file), a file as its next sibling, all without names.
     fn image(dirs: &[(u32, u32, u32)], files: &[u32]) -> Vec<u8> {
         let (dir_size, file_size) = (dirs.len() as u32 * 0x18, files.len() as u32 * 0x20);
         let mut words = vec![0x28, 0x28, 0, 0x28, dir_size, 0x28, 0, 0x28 + dir_size, file_size, 0x28 + dir_size + file_size];
@@ -300,7 +272,6 @@ mod tests {
         let tree = [(INVALID, 0x18, 0), (0x30, INVALID, INVALID), (INVALID, INVALID, INVALID)];
         let romfs = RomFs::parse_level3(&image(&tree, &[0x20, INVALID]), 0).unwrap();
         assert_eq!(romfs.count_entries(), (3, 2));
-        // a file its own sibling, a directory its own, and one inside itself
         for (dirs, files) in [
             (&tree[..], &[0x20, 0][..]),
             (&[(INVALID, 0x18, INVALID), (0x18, INVALID, INVALID)][..], &[][..]),

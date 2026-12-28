@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-/// Android key code -> the spot on the bottom screen, 320x240, its button touches.
 pub type TouchBindings = std::collections::BTreeMap<i32, [u16; 2]>;
 
-/// The spots in a JSON object {"96": [x, y], ...}: a bad key or spot is left out, at most 64 are kept.
 fn spots(value: serde_json::Value) -> TouchBindings {
     value.as_object().into_iter().flatten().filter_map(|(key, spot)| {
         let code = key.parse::<i32>().ok().filter(|code| (0..=1024).contains(code))?;
@@ -41,7 +39,6 @@ fn valid_chord(chord: &str) -> bool {
     chord_codes(chord).is_some()
 }
 
-/// Game.nativeTouchBindings' JSON, None when it is too long or not an object.
 pub fn parse_touch_bindings(json: &str) -> Option<TouchBindings> {
     if json.len() > 8 * 1024 {
         return None;
@@ -84,7 +81,6 @@ choice!(RoomMode, Off, Off, Join, Host);
 choice!(MicrophoneSource, Off, Off, Device);
 
 impl Layout {
-    /// The Cycle layout hotkey's order, wrapping back to Stacked.
     pub fn next(self) -> Self {
         match self {
             Self::Stacked => Self::SideBySide,
@@ -97,7 +93,6 @@ impl Layout {
             Self::BottomOnly => Self::Stacked,
         }
     }
-    /// SettingsDialog's label for the layout, shown when the hotkey switches to it.
     pub fn label(self) -> &'static str {
         match self {
             Self::Stacked => "Top over bottom",
@@ -170,7 +165,6 @@ impl Binding {
             _ => 0,
         }
     }
-    /// A key held as a full push of the Circle Pad (stick 0) or C-stick (1), as the desktop's circle_*/c_* keys: (stick, x, y), up is +y.
     pub fn stick_push(self) -> Option<(usize, f32, f32)> {
         match self {
             Self::CircleUp => Some((0, 0.0, 1.0)),
@@ -184,7 +178,6 @@ impl Binding {
             _ => Option::None,
         }
     }
-    /// The Game.runHotkey name for a key that acts once per press instead of holding a button.
     pub fn hotkey(self) -> Option<&'static str> {
         match self {
             Self::QuickSave => Some("quick_save"),
@@ -212,61 +205,43 @@ impl ChordMatch {
     }
 }
 
-/// Highest rendering resolution, times the console's; GameSettings.MAX_RESOLUTION in Java.
 pub const MAX_RESOLUTION: u32 = 5;
 
-/// The `resolution` Intent extra as a scale, 1 to MAX_RESOLUTION, or 0 for 0.5x.
 pub fn resolution(extra: i32) -> u32 {
     if extra == 0 { 0 } else { extra.clamp(1, MAX_RESOLUTION as i32) as u32 }
 }
 
-/// Stable Intent `advanced` JSON contract, shared with the Java settings editor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Advanced {
-    /// where the on-screen console shows the screens, see geometry::console; never a setting.
     #[serde(skip)]
     pub console: Option<[[f32; 3]; 2]>,
     pub layout: Layout,
     pub filter: Filter,
     pub integer_scale: bool,
     pub top_width: f32,
-    /// 3D drawn wider for a wide top screen rather than stretched.
     pub widen_3d: bool,
-    /// how much of the scene the top screen's 3D shows, percent of the game's own view.
     pub field_of_view: i32,
-    /// corners and contacts of the top screen's 3D darkened, and how much in percent. from the
-    /// start of a game on, with the hardware renderer.
     pub ambient_occlusion: AmbientOcclusion,
     pub occlusion_strength: i32,
-    /// console pixels between the screens, stacked or side by side.
     pub screen_gap: i32,
-    /// the bottom screen's size in large top, percent of the console's.
     pub small_screen: i32,
-    /// the Custom layout's places, percent of the window: left, top and width
-    /// of the top screen (its height follows its shape) and of the bottom one.
     pub top_x: i32,
     pub top_y: i32,
     pub top_size: i32,
     pub bottom_x: i32,
     pub bottom_y: i32,
     pub bottom_size: i32,
-    /// the Inset layout's small screen: its corner, width in percent of the
-    /// window's, and opacity in percent.
     pub inset_corner: InsetCorner,
     pub inset_size: i32,
     pub inset_opacity: i32,
-    /// the picture effect over the screens, and its strength in percent.
     pub picture_effect: PictureEffect,
     pub effect_strength: i32,
-    /// the picture shader file in the shaders folder that Custom draws with.
     pub custom_shader: String,
-    /// the colour around the screens, and its #RRGGBB for Custom.
     pub background: Background,
     pub background_hex: String,
     pub stretch: bool,
     pub swap_screens: bool,
-    /// both screens turned inside the window, to hold the handheld sideways.
     pub screen_rotation: ScreenRotation,
     pub dual_display: bool,
     pub external_stretch: bool,
@@ -274,9 +249,7 @@ pub struct Advanced {
     pub hardware_renderer: bool,
     pub gpu_readback: bool,
     pub late_screens: bool,
-    /// Adds the vertex helpers to Android's performance hint session.
     pub performance_hints_helpers: bool,
-    /// Gives that session a quarter of the frame time as its target.
     pub performance_hints_tight: bool,
     pub shader_mode: ShaderMode,
     pub shader_execution: ShaderExecution,
@@ -298,13 +271,10 @@ pub struct Advanced {
     pub reverse_tilt_x: bool,
     pub reverse_tilt_y: bool,
     pub button_mapping: ButtonMapping,
-    /// Android keycode or canonical + joined chord -> guest button; explicit bindings override the face preset.
     pub controller_bindings: std::collections::BTreeMap<String, Binding>,
-    /// keys that touch a spot of the bottom screen while held, instead of anything else they do.
     #[serde(deserialize_with = "touch_spots")]
     pub touch_bindings: TouchBindings,
     pub left_stick: LeftStick,
-    /// what the physical D-pad drives: the 3DS D-pad, or the Circle Pad at full tilt.
     pub dpad_mode: DpadMode,
     pub right_stick: RightStick,
     pub cursor_speed: f32,
@@ -312,129 +282,88 @@ pub struct Advanced {
     pub volume: f32,
     pub mute: bool,
     pub show_fps: bool,
-    /// -1 retains the loader's automatic title region.
     pub region: i32,
-    /// -1 follows device_language, see cfg::language_for.
     pub language: i32,
-    /// the device's language tag, sent with each launch; never a setting.
     pub device_language: String,
     pub new_3ds: bool,
     pub skip_idle_loops: bool,
     #[serde(alias = "recompiled")]
-    /// low-performance mode: the launcher starts lowpower/ instead, this engine never sees it on
     pub low_power: bool,
     pub aot: bool,
     pub native_mods: bool,
     pub speed_limit: i32,
     pub fast_forward_speed: i32,
     pub frame_cap: i32,
-    /// the speed while the SlowMotion key is held, percent.
     pub slow_motion_speed: i32,
-    /// Java keeps where the game was left and offers to continue there; command 15 writes it.
     pub resume_state: bool,
-    /// Speculate one frame ahead to reduce game input latency.
     pub run_ahead: bool,
-    /// Keeps points to go back to, as far back as rewind_seconds.
     pub rewind: bool,
     pub rewind_seconds: i32,
     pub slider_3d: f32,
     pub stereo: StereoMode,
     pub stereo_swap: bool,
     pub interpolate: bool,
-    /// the panel's refresh rate to ask for, Auto leaves it to Android.
     pub display_refresh: DisplayRefresh,
-    /// Pictures generated between the game's own by lsfg-vk from the user's Lossless.dll.
     pub frame_generation: bool,
-    /// Pictures shown per game picture: 4 needs 120 Hz, 2 stays at 60 Hz.
     pub frame_generation_multiplier: i32,
-    /// The motion search's share of the picture size, percent.
     pub frame_generation_flow: i32,
-    /// Make no pictures in scenes the game draws at 60 FPS.
     pub frame_generation_rest: bool,
-    /// Build the frame generation graph while the game loads, not at its first picture.
     pub frame_generation_prebuild: bool,
-    /// FIFO at normal speed and the 60 FPS cap, mailbox otherwise; off keeps mailbox (0.1.8).
     pub vsync_pacing: bool,
-    /// Stock Qualcomm drivers abort on GPU vertex shaders; fall back to Auto there.
+    pub follow_screen: bool,
     pub safe_gpu_shaders: bool,
-    /// Mesa Turnip `TU_DEBUG=sysmem` for custom drivers (tests the corner artifact).
     pub turnip_sysmem: bool,
-    /// Descriptor sets instead of pushes, whose memory Qualcomm's stock driver writes to after
-    /// freeing it. Auto: on that driver only, by the id Vulkan gives.
     pub stock_driver_descriptor_sets: DescriptorSets,
-    /// HD picture upload fixes for battle-start hitches (0.1.9); each can be turned off to compare.
     pub pooled_uploads: bool,
     pub upload_size_budget: bool,
     pub threaded_picture_copy: bool,
-    /// experimental: leave out the right eye's draws while no 3D is shown.
     pub skip_unseen_right_eye: bool,
+    pub follow_right_eye_copies: bool,
     pub fast_texture_decode: bool,
     pub async_pack_lookup: bool,
-    /// shader warm-up at launch from earlier sessions (0.1.9).
     pub warm_vertex_programs: bool,
     pub warm_pipelines: bool,
-    /// hold the first frame until both warm-ups are done, for 30 s at most.
     pub warm_before_start: bool,
-    /// hold it only until the pipelines draws fall back on are there.
     pub ready_fallbacks: bool,
-    /// upstream 0.2.31: shade a command list's draws ahead on other threads.
+    pub prepare_from_game: bool,
+    pub share_vertex_code: bool,
+    pub exact_ahead: bool,
     pub shade_ahead: bool,
-    /// upstream after 0.2.32: keep unchanged vertex arrays on the GPU across batches.
     pub kept_arrays: bool,
-    /// Fewer, lighter render passes, see zakuro-gpu's RendererOptions.
     pub tile_passes: bool,
-    /// the most samples anisotropic filtering takes: 1 (off), 2, 4, 8 or 16.
     pub anisotropy: i32,
-    /// textures without an HD picture drawn from one of twice their size.
     pub texture_upscale: TextureUpscale,
-    /// Draw the letters of the game's text from their outlines.
     pub redraw_text: bool,
-    /// save each new texture as a PNG in the data folder's dump/textures/<title id>, for packs.
     pub dump_textures: bool,
-    /// the desktop queue (~125 ms target, drift trim, time stretch, fades); off is 0.2.0's.
     pub audio_queue_managed: bool,
-    /// AAudio FAST track: allocated session (no RAW flag) and Game usage. Off: the Thor's
-    /// global software equalizer denies FAST to every track anyway.
     pub low_latency_audio: bool,
-    /// a press and release between two frames still counts as pressed for one frame.
     pub latch_short_presses: bool,
-    /// nice -8 for the emulation thread and rayon's workers.
     pub raised_thread_priority: bool,
-    /// under vsync, the surface's minimum swapchain images instead of one more. Off: Turnip
-    /// shows frames 57 -> 40 ms sooner, but the stock driver gains nothing and hitches more.
     pub short_vsync_queue: bool,
-    /// a request to a system service sleeps its thread even when no other thread is ready, as
-    /// before. Off: the reply is there at once, the idle core no longer waits on the GPU.
     pub request_wait_idle: bool,
-    /// what the game's microphone hears: off is silence, device the handheld's microphone while
-    /// the game samples. The Blow binding blows over either.
     pub microphone: MicrophoneSource,
-    /// local wireless through a room (off unless the launcher allows rooms): join
-    /// room_address (host:port), or host one on room_address's port, else room::DEFAULT_PORT.
     pub room_mode: RoomMode,
     pub room_address: String,
     pub room_nickname: String,
-    /// the hosted room's name, empty for "<nickname>'s room" as on the desktop.
     pub room_name: String,
     pub room_password: String,
-    /// compile, decode and lookup threads run a little below the game's, on any core.
     pub helper_threads_give_way: bool,
     pub enhancements: Vec<String>,
     pub game_mods: String,
-    /// after a hitch under vsync, catch up by three frames instead of one, so the display's queue is full again.
     pub refill_vsync_queue: bool,
-    /// interpolation and frame generation pause while the game runs slow with them.
     pub rest_added_pictures: bool,
-    /// the game's own textures share memory blocks as HD pictures do, see zakuro-gpu's
-    /// RendererOptions. Off: an earlier try made no difference at battle start.
     pub pooled_textures: bool,
-    /// the sound output stays open over a menu, a state and a rewind (output.rs). Off: opened anew.
     pub keep_audio_stream: bool,
-    /// a slot's state is packed and written beside the game, which is held for a copy of its
-    /// memory only. Off: the game waits for all of it.
     pub background_state_save: bool,
-    /// large ROM reads and the recompiled code asked of the storage ahead of use; off until measured.
     pub read_ahead: bool,
+    pub gpu_timing: bool,
+    pub third_frame_in_flight: bool,
+    pub pre_rotate: bool,
+    pub fit_resolution: bool,
+    pub half_step_resolution: bool,
+    pub lean_passes: bool,
+    pub cull_first: bool,
+    pub lean_helpers: bool,
 }
 impl Default for Advanced {
     fn default() -> Self {
@@ -473,7 +402,7 @@ impl Default for Advanced {
             hardware_renderer: true,
             gpu_readback: false,
             late_screens: false,
-            performance_hints_helpers: false, // not measured on a device yet
+            performance_hints_helpers: false,
             performance_hints_tight: false,
             shader_mode: ShaderMode::Auto,
             shader_execution: ShaderExecution::Compiled,
@@ -529,9 +458,10 @@ impl Default for Advanced {
             frame_generation: false,
             frame_generation_multiplier: 4,
             frame_generation_flow: 100,
-            frame_generation_rest: true, // measured on the Thor: 4x intro 89-93% -> 100%, no change at 30 FPS
-            frame_generation_prebuild: true, // moves the ~465 ms graph build out of the intro on the Thor; A/B pending
+            frame_generation_rest: true,
+            frame_generation_prebuild: true,
             vsync_pacing: true,
+            follow_screen: false,
             safe_gpu_shaders: true,
             turnip_sysmem: false,
             stock_driver_descriptor_sets: DescriptorSets::Auto,
@@ -539,12 +469,16 @@ impl Default for Advanced {
             upload_size_budget: true,
             threaded_picture_copy: true,
             skip_unseen_right_eye: false,
+            follow_right_eye_copies: false,
             fast_texture_decode: true,
             async_pack_lookup: true,
             warm_vertex_programs: true,
             warm_pipelines: true,
             warm_before_start: false,
-            ready_fallbacks: false, // not measured on a device yet
+            ready_fallbacks: false,
+            prepare_from_game: false,
+            share_vertex_code: false,
+            exact_ahead: false,
             shade_ahead: true,
             kept_arrays: true,
             tile_passes: true,
@@ -567,12 +501,20 @@ impl Default for Advanced {
             helper_threads_give_way: true,
             enhancements: Vec::new(),
             game_mods: String::new(),
-            refill_vsync_queue: false, // neither is measured on a device yet
+            refill_vsync_queue: false,
             rest_added_pictures: false,
             pooled_textures: false,
             keep_audio_stream: true,
-            background_state_save: false, // until it has been checked on a device
+            background_state_save: false,
             read_ahead: false,
+            gpu_timing: false,
+            third_frame_in_flight: false,
+            pre_rotate: false,
+            fit_resolution: false,
+            half_step_resolution: false,
+            lean_passes: false,
+            cull_first: false,
+            lean_helpers: false,
         }
     }
 }
@@ -599,7 +541,6 @@ impl Advanced {
             async_pack_lookup: self.async_pack_lookup,
             warm_vertex_programs: self.warm_vertex_programs,
             warm_pipelines: self.warm_pipelines,
-            // upstream 0.2.31's default; no Android setting for it yet
             shade_ahead: self.shade_ahead,
             kept_arrays: self.kept_arrays,
             tile_passes: self.tile_passes,
@@ -613,6 +554,8 @@ impl Advanced {
             },
             frame_generation: self.frame_generation,
             pooled_textures: self.pooled_textures,
+            share_vertex_code: self.share_vertex_code,
+            exact_ahead: self.exact_ahead,
             descriptor_sets: match self.stock_driver_descriptor_sets {
                 DescriptorSets::Auto => None,
                 DescriptorSets::On => Some(true),
@@ -620,7 +563,10 @@ impl Advanced {
             },
         }
     }
-    /// samples a pixel of ambient occlusion, 0 for none.
+    pub fn shader_scan(&self, data: &std::path::Path) -> Option<std::path::PathBuf> {
+        let folder = data.join("vertex");
+        (self.prepare_from_game && is_finished_scan(&folder.join("scan.txt"))).then_some(folder)
+    }
     pub fn occlusion_samples(&self) -> u32 {
         match self.ambient_occlusion {
             AmbientOcclusion::Off => 0,
@@ -628,13 +574,15 @@ impl Advanced {
             AmbientOcclusion::High => 12,
         }
     }
-    /// the refresh rate the player chose, none for Auto.
     pub fn wanted_refresh(&self) -> Option<f32> {
         match self.display_refresh {
             DisplayRefresh::Auto => None,
             DisplayRefresh::Hz60 => Some(60.0),
             DisplayRefresh::Hz120 => Some(120.0),
         }
+    }
+    pub fn follows_screen(&self) -> bool {
+        self.follow_screen && self.vsync_pacing && self.frame_cap == 60
     }
     pub fn interpolate_on_main(&self, split: bool) -> bool {
         self.interpolate
@@ -652,7 +600,17 @@ impl Advanced {
         settings.validate();
         Ok(settings)
     }
-    /// the colour around the screens as 8-bit RGB; a Custom that is not exactly # and six hex digits is black.
+    pub fn perf_switches(&self) -> zakuro_gpu::perf::Switches {
+        zakuro_gpu::perf::Switches {
+            third_frame_in_flight: self.third_frame_in_flight,
+            pre_rotate: self.pre_rotate,
+            fit_resolution: self.fit_resolution,
+            half_step_resolution: self.half_step_resolution,
+            lean_passes: self.lean_passes,
+            cull_first: self.cull_first,
+            lean_helpers: self.lean_helpers,
+        }
+    }
     pub fn background_rgb(&self) -> [u8; 3] {
         match self.background {
             Background::Black => [0, 0, 0],
@@ -690,9 +648,7 @@ impl Advanced {
         self.effect_strength = self.effect_strength.clamp(0, 100);
         self.inset_size = self.inset_size.clamp(15, 50);
         self.inset_opacity = self.inset_opacity.clamp(30, 100);
-        // down to the power of two below
         self.anisotropy = 1 << self.anisotropy.clamp(1, 16).ilog2();
-        // a file name in the shaders folder, as picture_shader::valid_name allows: no path
         let name = &self.custom_shader;
         if name.len() > 64 || name.starts_with('.') || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_')) {
             self.custom_shader.clear();
@@ -713,7 +669,6 @@ impl Advanced {
         self.enhancements.truncate(64);
         self.enhancements
             .retain(|s| !s.is_empty() && s.len() <= 128);
-        // Button combinations are off: a stored one is not set here; the file keeps it.
         self.controller_bindings
             .retain(|chord, _| !chord.contains('+') && valid_chord(chord));
     }
@@ -724,7 +679,6 @@ impl Advanced {
         if let Some(binding) = self.controller_bindings.get(&code.to_string()) {
             return Some(*binding);
         }
-        // Older saves may have padded a single code with zeroes.
         if let Some((_, binding)) = self.controller_bindings.iter().find(|(chord, _)| !chord.contains('+') && chord.parse::<i32>() == Ok(code)) {
             return Some(*binding);
         }
@@ -759,9 +713,7 @@ impl Advanced {
             binding
         })
     }
-    /// Resolves independent chords, longest first. An active overlap survives partial release until all its keys are up.
     pub fn resolve_chords(&self, down: &std::collections::BTreeSet<i32>, active: &mut std::collections::BTreeSet<String>) -> Vec<ChordMatch> {
-        // validate drops every combination, so this is each call there is, several a frame
         if !self.controller_bindings.keys().any(|chord| chord.contains('+')) {
             active.clear();
             return Vec::new();
@@ -787,7 +739,6 @@ impl Advanced {
             codes.iter().all(|code| down.contains(code)).then(|| ChordMatch { name: chord.clone(), codes, binding })
         }).collect()
     }
-    /// Pending or shadowed chord constituents never fall through to their single/default bindings.
     pub fn binding_resolved(&self, code: i32, resolved: &[ChordMatch]) -> Option<Binding> {
         if self.touch_bindings.contains_key(&code) {
             return None;
@@ -799,14 +750,12 @@ impl Advanced {
         }
         if self.uses_chord(code) { None } else { self.binding(code) }
     }
-    /// Stable press-edge identity: nested chords do not share an edge merely because they share a key.
     pub fn binding_token(&self, code: i32, resolved: &[ChordMatch]) -> Option<String> {
         for chord in resolved {
             if chord.dispatches(code) { return Some(chord.name.clone()); }
         }
         if self.uses_chord(code) || self.touch_bindings.contains_key(&code) { None } else { Some(code.to_string()) }
     }
-    /// Constituents must reach Input even before their whole chord is down.
     pub fn uses_chord(&self, code: i32) -> bool {
         self.controller_bindings.keys().any(|chord| chord.contains('+') && chord_codes(chord).is_some_and(|codes| codes.contains(&code)))
     }
@@ -847,11 +796,9 @@ impl Advanced {
     }
 }
 
-/// What a running game takes without a restart; GameSettings.LIVE in Java, less JAVA_LIVE.
 macro_rules! live_settings {
     ($($key:ident),* $(,)?) => {
         impl Advanced {
-            /// Copies the listed keys the JSON object names; the rest of it, and of the running settings, stays.
             pub fn apply_live(&mut self, json: &str) -> bool {
                 let Ok(named) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json) else { return false };
                 let Ok(new) = Self::parse(json) else { return false };
@@ -863,16 +810,18 @@ macro_rules! live_settings {
         }
     };
 }
-/// Whether changed live settings may put the bottom screen elsewhere, so a finger on it must come down again.
-/// Only what surely has nothing to do with the picture's place is left out.
+fn is_finished_scan(summary: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(summary) else { return false };
+    let mut lines = text.lines();
+    lines.next() == Some("zakuro-scan 1") && (0..3).all(|_| lines.next().is_some_and(|line| line.parse::<u64>().is_ok()))
+}
 #[cfg(any(test, target_os = "android"))]
 pub fn moves_touch(json: &str) -> bool {
     const STILL: [&str; 6] = ["volume", "mute", "speed_limit", "show_fps", "show_clock", "show_battery"];
     serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json).map_or(true, |named| named.keys().any(|key| !STILL.contains(&key.as_str())))
 }
-// The controls among them: input.rs reads them each frame, and the menu that changes them starts input afresh.
 live_settings!(
-    volume, mute, vsync_pacing, short_vsync_queue, speed_limit, fast_forward_speed, slow_motion_speed, frame_cap, show_fps,
+    volume, mute, vsync_pacing, follow_screen, short_vsync_queue, speed_limit, fast_forward_speed, slow_motion_speed, frame_cap, show_fps,
     layout, swap_screens, inset_corner, inset_size, inset_opacity, external_stretch, late_screens, screen_rotation,
     filter, integer_scale, stretch, screen_gap, small_screen, background, background_hex,
     top_x, top_y, top_size, bottom_x, bottom_y, bottom_size, picture_effect, effect_strength, custom_shader,
@@ -907,6 +856,46 @@ mod tests {
         assert!(!running.apply_live("[]"));
     }
     use super::*;
+    #[test]
+    fn preparing_shaders_from_the_game_is_off_by_default() {
+        let settings = Advanced::parse("{}").unwrap();
+        assert!(!settings.prepare_from_game && !settings.share_vertex_code && !settings.exact_ahead);
+        let options = settings.renderer_options();
+        assert!(!options.share_vertex_code && !options.exact_ahead);
+        let shared = Advanced::parse(r#"{"share_vertex_code":true}"#).unwrap().renderer_options();
+        assert!(shared.share_vertex_code && !shared.exact_ahead);
+        let exact = Advanced::parse(r#"{"exact_ahead":true}"#).unwrap().renderer_options();
+        assert!(exact.exact_ahead && !exact.share_vertex_code);
+    }
+    #[test]
+    fn only_a_finished_scan_is_used_and_only_when_asked() {
+        let data = std::env::temp_dir().join(format!("zakuro-scan-setting-{}", std::process::id()));
+        let folder = data.join("vertex");
+        std::fs::create_dir_all(&folder).unwrap();
+        let on = Advanced::parse(r#"{"prepare_from_game":true}"#).unwrap();
+        assert_eq!(on.shader_scan(&data), None);
+        for unusable in ["", "zakuro-scan 1", "zakuro-scan 1\n1000\n9", "zakuro-scan 2\n1000\n9\n0\n", "zakuro-scan 1\n1000\nnine\n0\n"] {
+            std::fs::write(folder.join("scan.txt"), unusable).unwrap();
+            assert_eq!(on.shader_scan(&data), None, "{unusable:?}");
+        }
+        std::fs::write(folder.join("scan.txt"), "zakuro-scan 1\n1000\n9\n0\n").unwrap();
+        assert_eq!(on.shader_scan(&data), Some(folder));
+        assert_eq!(Advanced::default().shader_scan(&data), None);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+    #[test]
+    fn following_the_screen_is_off_by_default_and_changes_in_play() {
+        let mut running = Advanced::parse("{}").unwrap();
+        assert!(!running.follow_screen && !running.follows_screen());
+        assert!(running.apply_live(r#"{"follow_screen":true}"#));
+        assert!(running.follow_screen && running.follows_screen());
+        assert!(running.apply_live(r#"{"volume":0.5}"#) && running.follow_screen);
+        assert!(running.apply_live(r#"{"follow_screen":false}"#) && !running.follows_screen());
+        for off in [r#"{"follow_screen":true,"vsync_pacing":false}"#, r#"{"follow_screen":true,"frame_cap":30}"#, r#"{"follow_screen":true,"frame_cap":120}"#] {
+            let settings = Advanced::parse(off).unwrap();
+            assert!(settings.follow_screen && !settings.follows_screen(), "{off}");
+        }
+    }
     #[test]
     fn cycle_layout_visits_all_eight_and_wraps() {
         let mut seen = vec![Layout::Stacked];
@@ -943,13 +932,11 @@ mod tests {
         assert_eq!(Advanced::parse(r#"{"touch_bindings":[1]}"#).unwrap().touch_bindings, TouchBindings::new());
         let many = (0..200).map(|code| format!("\"{code}\":[1,1]")).collect::<Vec<_>>().join(",");
         assert_eq!(parse_touch_bindings(&format!("{{{many}}}")).unwrap().len(), 64);
-        // a key that touches does nothing else
         assert_eq!(Advanced::parse(r#"{"touch_bindings":{"96":[1,1]}}"#).unwrap().binding(96), None);
     }
     #[test]
     fn stored_combinations_are_gone_and_nothing_is_resolved_for_them() {
         let settings = Advanced::parse(r#"{"controller_bindings":{"96+97":"quick_save","98":"turbo"}}"#).unwrap();
-        // one left active from anywhere goes at once, keys down or not
         let mut active = std::collections::BTreeSet::from(["96+97".to_string()]);
         assert!(settings.resolve_chords(&[96, 97].into(), &mut active).is_empty());
         assert!(active.is_empty());
@@ -971,7 +958,6 @@ mod tests {
     }
     #[test]
     fn resolution_extra_clamps_to_half_through_5() {
-        // 0 is 0.5x
         assert_eq!([-1, 0, 1, 3, 4, 5, 6, i32::MAX].map(resolution), [1, 0, 1, 3, 4, 5, 5, 5]);
     }
     #[test]
@@ -1021,7 +1007,6 @@ mod tests {
         assert!(running.apply_live(r#"{"controller_bindings":{}}"#) && running.controller_bindings.is_empty());
         let settings = Advanced::parse("{}").unwrap();
         assert!(!settings.late_screens && !settings.native_mods);
-        // Java's Auto, On or Off comes as true or false; never the words
         assert!(!settings.dual_display && Advanced::parse(r#"{"dual_display":true}"#).unwrap().dual_display);
         assert!(Advanced::parse(r#"{"dual_display":"auto"}"#).is_err());
         let enabled = Advanced::parse(r#"{"late_screens":true,"native_mods":true}"#).unwrap();
@@ -1031,6 +1016,7 @@ mod tests {
         assert!(hints.performance_hints_helpers && hints.performance_hints_tight);
         assert!(settings.vsync_pacing && settings.safe_gpu_shaders && !settings.turnip_sysmem);
         assert!(!settings.skip_unseen_right_eye && Advanced::parse(r#"{"skip_unseen_right_eye":true}"#).unwrap().skip_unseen_right_eye);
+        assert!(!settings.follow_right_eye_copies && Advanced::parse(r#"{"follow_right_eye_copies":true}"#).unwrap().follow_right_eye_copies);
         let off = Advanced::parse(r#"{"vsync_pacing":false,"safe_gpu_shaders":false,"turnip_sysmem":true}"#).unwrap();
         assert!(!off.vsync_pacing && !off.safe_gpu_shaders && off.turnip_sysmem);
         for (json, sets) in [("{}", None), (r#"{"stock_driver_descriptor_sets":"on"}"#, Some(true)), (r#"{"stock_driver_descriptor_sets":"off"}"#, Some(false))] {
@@ -1289,7 +1275,6 @@ mod tests {
         assert_eq!((Binding::Turbo.bits(), Binding::Blow.hotkey()), (0, None));
         assert_eq!(Advanced::default().binding(96), Some(Binding::A));
         let chords = Advanced::parse(r#"{"controller_bindings":{"96+97":"quick_save","97+96":"a","96+96":"b","96+":"x","2048+1":"y"}}"#).unwrap();
-        // combinations are off: nothing of one is left, and no button loses its own action
         assert!(chords.controller_bindings.is_empty());
         assert_eq!((chords.binding(96), chords.binding(97)), (Some(Binding::A), Some(Binding::B)));
         assert_eq!(
@@ -1338,8 +1323,24 @@ mod tests {
         assert!(!Advanced::parse(r#"{"keep_audio_stream":false}"#).unwrap().keep_audio_stream);
     }
     #[test]
+    fn each_perf_switch_is_off_until_asked_for() {
+        assert_eq!(Advanced::parse("{}").unwrap().perf_switches(), zakuro_gpu::perf::Switches::default());
+        let keys = ["third_frame_in_flight", "pre_rotate", "fit_resolution", "half_step_resolution", "lean_passes", "cull_first", "lean_helpers"];
+        let named: Vec<String> = keys.iter().map(|key| format!("{:?}", Advanced::parse(&format!(r#"{{"{key}":true}}"#)).unwrap().perf_switches())).collect();
+        for (key, switches) in keys.iter().zip(&named) {
+            assert!(switches.contains(&format!("{key}: true")) && switches.matches("true").count() == 1, "{key}: {switches}");
+        }
+    }
+    #[test]
+    fn settings_saved_with_removed_switches_still_load() {
+        let saved = r#"{"sampled_surfaces":true,"structured_gpu_vertices":true,"cull_first":true}"#;
+        let expected = zakuro_gpu::perf::Switches { cull_first: true, ..Default::default() };
+        assert_eq!(Advanced::parse(saved).unwrap().perf_switches(), expected);
+    }
+    #[test]
     fn read_ahead_is_off_until_asked_for() {
         assert!(!Advanced::parse("{}").unwrap().read_ahead);
+        assert!(!Advanced::parse("{}").unwrap().gpu_timing && Advanced::parse(r#"{"gpu_timing":true}"#).unwrap().gpu_timing);
         assert!(Advanced::parse(r#"{"read_ahead":true}"#).unwrap().read_ahead);
     }
 }

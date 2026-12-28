@@ -1,9 +1,3 @@
-//! fragment lighting. per pixel, the lights set up in the lighting registers
-//! shade the surface whose orientation the vertex shader hands over as a
-//! quaternion, and the combiners read the result as the primary (diffuse)
-//! and secondary (specular) fragment colors. how each term comes out of the
-//! lookup tables follows what Citra worked out.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const REG_ENABLE: usize = 0x08F;
@@ -21,8 +15,6 @@ const REG_TABLE_INPUT: usize = 0x1D1;
 const REG_TABLE_SCALE: usize = 0x1D2;
 const REG_LIGHT_SLOTS: usize = 0x1D9;
 
-/// the tables, the specular distributions, fresnel, the reflections and a
-/// spotlight and a distance attenuation for each light.
 const DISTRIBUTION0: usize = 0;
 const DISTRIBUTION1: usize = 1;
 const FRESNEL: usize = 3;
@@ -33,18 +25,10 @@ const SPOTLIGHT: usize = 8;
 const DISTANCE: usize = 16;
 pub(crate) const TABLES: usize = 24;
 
-/// the lookup tables, each entry decoded as it arrives into its value and
-/// the step to the next entry, which interpolates between them.
 pub struct Tables {
     entries: Box<[[[f32; 2]; 256]; TABLES]>,
-    /// goes up with every write that changes an entry, so a copy elsewhere
-    /// knows it is stale. titles send the same tables over and over.
     generation: u64,
-    /// the generation each table last changed at, so a copy elsewhere can
-    /// tell which of its tables to look at again.
     changed: [u64; TABLES],
-    /// which tables these are, so that a generation noted for these is
-    /// never taken for one of another set's.
     id: u64,
 }
 
@@ -61,12 +45,10 @@ impl Default for Tables {
 }
 
 impl Tables {
-    /// every entry, table after table, for a saved state.
     pub(crate) fn saved(&self) -> Vec<[f32; 2]> {
         self.entries.iter().flatten().copied().collect()
     }
 
-    /// the entries a saved state had, false when they do not fit.
     pub(crate) fn restore(&mut self, entries: &[[f32; 2]]) -> bool {
         if entries.len() != TABLES * 256 {
             return false;
@@ -79,19 +61,10 @@ impl Tables {
         true
     }
 
-    /// takes a write to the table data registers, into the table and entry
-    /// the index register names, which then moves on to the next entry.
     pub fn write(&mut self, registers: &mut [u32], value: u32) {
         self.write_all(registers, [&[value], &[]]);
     }
 
-    /// takes writes to the table data registers one after another, as
-    /// write does, the index register read and moved on once for all of
-    /// them. titles send whole tables, thousands of entries a frame, a
-    /// command's first word and the burst after it, plain loops over each,
-    /// whose count and entry stay in registers. an iterator's fold the
-    /// compiler sometimes left out of line kept them in memory, each entry
-    /// waiting on the last one's store.
     pub fn write_all(&mut self, registers: &mut [u32], parts: [&[u32]; 2]) {
         let index = registers[REG_TABLE_INDEX];
         let number = ((index >> 8) & 0x1F) as usize;
@@ -101,8 +74,6 @@ impl Tables {
                 let mut changes = 0;
                 for part in parts {
                     for &value in part {
-                        // a 0.12 value and the step to the next one, an
-                        // 11-bit magnitude with the sign above it
                         let step = STEPS[((value >> 12) & 0x7FF) as usize];
                         let step = if value & (1 << 23) != 0 { -step } else { step };
                         let decoded = [VALUES[(value & 0xFFF) as usize], step];
@@ -122,7 +93,6 @@ impl Tables {
         registers[REG_TABLE_INDEX] = (index & !0xFF) | entry as u32;
     }
 
-    /// every entry as a value and a step, table after table.
     pub(crate) fn entries(&self) -> &[[[f32; 2]; 256]; TABLES] {
         &self.entries
     }
@@ -131,12 +101,10 @@ impl Tables {
         self.generation
     }
 
-    /// the generation each table last changed at.
     pub(crate) fn changed(&self) -> &[u64; TABLES] {
         &self.changed
     }
 
-    /// which tables these are.
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -147,7 +115,6 @@ impl Tables {
     }
 }
 
-/// each 0.12 value of a table entry, as a float.
 static VALUES: [f32; 4096] = {
     let mut values = [0.0; 4096];
     let mut i = 0;
@@ -158,7 +125,6 @@ static VALUES: [f32; 4096] = {
     values
 };
 
-/// each magnitude of a step to the next entry, as a float.
 static STEPS: [f32; 2048] = {
     let mut steps = [0.0; 2048];
     let mut i = 0;
@@ -169,8 +135,6 @@ static STEPS: [f32; 2048] = {
     steps
 };
 
-/// a PICA float with the given mantissa and exponent widths, where a zero
-/// exponent is not denormal but just the smallest one.
 fn pica_float(bits: u32, mantissa: u32, exponent: u32) -> f32 {
     let width = mantissa + exponent + 1;
     let sign = (bits >> (mantissa + exponent)) << 31;
@@ -182,12 +146,10 @@ fn pica_float(bits: u32, mantissa: u32, exponent: u32) -> f32 {
     f32::from_bits(sign | ((bits & ((1 << mantissa) - 1)) << (23 - mantissa)) | (biased << 23))
 }
 
-/// a light color, three 10-bit fields where 255 stands for one.
 fn color(value: u32) -> [f32; 3] {
     [(value >> 20) & 0x3FF, (value >> 10) & 0x3FF, value & 0x3FF].map(|c| c as f32 / 255.0)
 }
 
-/// a component of a spotlight direction, a signed 1.11 fixed point number.
 fn fixed(value: u32) -> f32 {
     (((value & 0x1FFF) as i32) << 19 >> 19) as f32 / 2047.0
 }
@@ -205,7 +167,6 @@ fn normalized(v: [f32; 3]) -> [f32; 3] {
     v.map(|c| c / length)
 }
 
-/// v turned by the unit quaternion q.
 fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     let axis = [q[0], q[1], q[2]];
     let inner = cross(axis, v);
@@ -213,7 +174,6 @@ fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|i| v[i] + 2.0 * turn[i])
 }
 
-/// which tables a lighting configuration has room for.
 fn supported(config: u32, table: usize) -> bool {
     match table {
         DISTRIBUTION0 => config != 1,
@@ -225,8 +185,6 @@ fn supported(config: u32, table: usize) -> bool {
     }
 }
 
-/// how a table is read, the dot product it takes, whether that is taken as
-/// its absolute value, and the scale on the result.
 #[derive(Debug, Clone, Copy)]
 struct Lookup {
     input: u32,
@@ -241,26 +199,21 @@ struct Light {
     diffuse: [f32; 3],
     ambient: [f32; 3],
     position: [f32; 3],
-    /// the unit vector toward a directional light.
     direction: [f32; 3],
-    /// the inverse spotlight direction.
     spot: [f32; 3],
     directional: bool,
     two_sided: bool,
     geometric0: bool,
     geometric1: bool,
-    /// bias and scale into the light's distance table, when it has one.
     distance: Option<(f32, f32)>,
     spotlight: bool,
     shadowed: bool,
-    /// which light it is, which picks its spotlight and distance tables.
     number: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Bump {
     None,
-    /// the texture unit holding the normals, and whether to rebuild z.
     Normal(usize, bool),
     Tangent(usize),
 }
@@ -274,14 +227,8 @@ struct Shadow {
     alpha: bool,
 }
 
-/// the registers Lighting::read can take, the enable bit, the lights up to
-/// the configuration, the disable bit, how the tables are read and which
-/// light each slot holds.
 const REGISTERS_READ: usize = 1 + (REG_CONFIG1 + 1 - REG_LIGHTS) + 1 + 3 + 1;
 
-/// the lighting the last draw decoded, and the registers it came from,
-/// which draws mostly keep, and comparing those costs less than decoding
-/// the lights again.
 #[derive(Default)]
 pub(crate) struct LastLighting {
     read: Option<[u32; REGISTERS_READ]>,
@@ -289,8 +236,6 @@ pub(crate) struct LastLighting {
 }
 
 impl LastLighting {
-    /// the lighting set up in the registers, or None when it is off, the
-    /// one kept rather than a copy.
     pub(crate) fn read(&mut self, registers: &[u32]) -> Option<&Lighting> {
         let read = Lighting::registers_read(registers);
         if self.read != Some(read) {
@@ -301,22 +246,18 @@ impl LastLighting {
     }
 }
 
-/// whether lighting takes a texture unit's texture as its shadow.
 pub(crate) fn shadow_unit(registers: &[u32], unit: usize) -> bool {
     let config = registers[REG_CONFIG0];
     registers[REG_ENABLE] & 1 != 0 && registers[REG_DISABLE] & 1 == 0 && config & 1 != 0 && (config >> 24) & 3 == unit as u32
 }
 
-/// whether lighting bends the surface by a texture unit's texture.
 pub(crate) fn bump_unit(registers: &[u32], unit: usize) -> bool {
     let config = registers[REG_CONFIG0];
     registers[REG_ENABLE] & 1 != 0 && registers[REG_DISABLE] & 1 == 0 && (config >> 28) & 3 != 0 && (config >> 22) & 3 == unit as u32
 }
 
-/// the lighting of a draw, decoded from the registers once.
 #[derive(Debug, Clone)]
 pub struct Lighting {
-    /// the lights on, the first light_count of them.
     lights: [Light; 8],
     light_count: usize,
     global_ambient: [f32; 3],
@@ -326,12 +267,9 @@ pub struct Lighting {
     fresnel: Option<Lookup>,
     reflect: [Option<Lookup>; 3],
     spotlight: Lookup,
-    /// whether fresnel replaces the primary and the secondary alpha.
     fresnel_primary: bool,
     fresnel_secondary: bool,
     clamp_highlights: bool,
-    /// whether anything reads the half vector, or the unit vector toward
-    /// the viewer, most draws need neither and skip normalizing them.
     needs_half: bool,
     needs_view: bool,
     bump: Bump,
@@ -343,7 +281,6 @@ impl Lighting {
         &self.lights[..self.light_count]
     }
 
-    /// the lighting set up in the registers, or None when it is off.
     pub fn read(registers: &[u32]) -> Option<Lighting> {
         if registers[REG_ENABLE] & 1 == 0 || registers[REG_DISABLE] & 1 != 0 {
             return None;
@@ -354,8 +291,6 @@ impl Lighting {
         let absolute = registers[REG_TABLE_ABSOLUTE];
         let inputs = registers[REG_TABLE_INPUT];
         let scales = registers[REG_TABLE_SCALE];
-        // each table's input, abs and scale sit four bits apart, abs being
-        // a disable bit one above
         let lookup = |field: u32| Lookup {
             input: (inputs >> (field * 4)) & 7,
             absolute: (absolute >> (field * 4 + 1)) & 1 == 0,
@@ -420,7 +355,6 @@ impl Lighting {
         let reflect = [table(REFLECT_RED, 20, 6), table(REFLECT_GREEN, 21, 5), table(REFLECT_BLUE, 22, 4)];
         let spotlight = lookup(2);
 
-        // the dot products the tables that get read take
         let (mut half_input, mut view_input) = (false, false);
         for input in [distribution0, distribution1, fresnel]
             .into_iter()
@@ -455,8 +389,6 @@ impl Lighting {
         })
     }
 
-    /// the registers read takes, of all the lights whichever it decodes,
-    /// in their order.
     fn registers_read(registers: &[u32]) -> [u32; REGISTERS_READ] {
         const LIGHTS: usize = REG_CONFIG1 + 1 - REG_LIGHTS;
         let mut read = [0; REGISTERS_READ];
@@ -468,9 +400,6 @@ impl Lighting {
         read
     }
 
-    /// the tables the GPU reads for the lighting, a bit each, as the shader
-    /// goes through them: the lookups on, and each light's spotlight and
-    /// distance tables where it has them. the rest the ring need not hold.
     pub(crate) fn tables_read(&self) -> u32 {
         let lookups = [
             (self.distribution0, DISTRIBUTION0),
@@ -492,8 +421,7 @@ impl Lighting {
         read
     }
 
-    /// the lighting as the words of the hardware renderer's uniform block,
-    /// in the order its shader declares them.
+    // word order must match the uniform block in raster.frag
     pub(crate) fn pack(&self, words: &mut Vec<u32>) {
         let bump = match self.bump {
             Bump::None => 0,
@@ -547,9 +475,6 @@ impl Lighting {
         }
     }
 
-    /// the primary and secondary fragment colors of a fragment whose
-    /// surface quaternion and view vector the vertices interpolated,
-    /// textures being what the texture units sampled there.
     pub fn shade(&self, tables: &Tables, quaternion: [f32; 4], view: [f32; 3], textures: &[[f32; 4]; 4]) -> ([f32; 4], [f32; 4]) {
         let length = quaternion.iter().map(|c| c * c).sum::<f32>().sqrt();
         let quaternion = if length > 0.0 { quaternion.map(|c| c / length) } else { [0.0, 0.0, 0.0, 1.0] };
@@ -571,7 +496,6 @@ impl Lighting {
             Bump::Tangent(unit) => ([0.0, 0.0, 1.0], std::array::from_fn(|i| textures[unit][i] * 2.0 - 1.0)),
         };
         let normal = rotate(quaternion, surface_normal);
-        // only the last configuration has a table that reads the tangent
         let tangent = if self.config == 8 { rotate(quaternion, surface_tangent) } else { surface_tangent };
         let norm_view = if self.needs_view { normalized(view) } else { [0.0; 3] };
 
@@ -615,7 +539,6 @@ impl Lighting {
                     let entry = (result * 256.0).floor().clamp(0.0, 255.0);
                     (entry as u8, result * 256.0 - entry)
                 } else {
-                    // the signed index wraps into the upper half of the table
                     let entry = (result * 128.0).floor().clamp(-128.0, 127.0);
                     (entry as i8 as u8, result * 128.0 - entry)
                 };
@@ -634,7 +557,6 @@ impl Lighting {
             let mut specular0 = light.specular0.map(|c| c * distribution0);
             let mut specular1: [f32; 3] = std::array::from_fn(|i| distribution1 * reflect[i] * light.specular1[i]);
 
-            // only the last light applies fresnel
             if slot == self.light_count - 1 {
                 if let Some(lookup) = self.fresnel {
                     let fresnel = value(lookup, FRESNEL);
@@ -685,7 +607,6 @@ impl Lighting {
         for (sum, ambient) in diffuse_sum.iter_mut().zip(self.global_ambient) {
             *sum += ambient;
         }
-        // the unit hands the combiners 8-bit colors
         let quantize = |c: f32| ((c.clamp(0.0, 1.0) * 255.0) as u8) as f32 / 255.0;
         (diffuse_sum.map(quantize), specular_sum.map(quantize))
     }
@@ -695,19 +616,13 @@ impl Lighting {
 mod tests {
     use super::*;
 
-    /// the tables the GPU reads for a draw are the lookups it has on and
-    /// the spotlight and distance tables of the lights it lights with.
     #[test]
     fn a_draw_reads_the_tables_of_its_lookups_and_lights() {
         let mut registers = vec![0u32; 0x200];
         registers[REG_ENABLE] = 1;
-        // the configuration with every lookup
         registers[REG_CONFIG0] = 8 << 4;
-        // two lights, 5 and 2, of the eight
         registers[REG_LIGHT_COUNT] = 1;
         registers[REG_LIGHT_SLOTS] = 0x25;
-        // the second distribution, fresnel and blue off, light 5's
-        // spotlight off and light 2's distance
         registers[REG_CONFIG1] = 1 << 17 | 1 << 19 | 1 << 22 | 1 << (8 + 5) | 1 << (24 + 2);
         let lighting = Lighting::read(&registers).expect("lighting on");
         let expected = 1 << DISTRIBUTION0 | 1 << REFLECT_RED | 1 << REFLECT_GREEN | 1 << (SPOTLIGHT + 2) | 1 << (DISTANCE + 5);
@@ -727,15 +642,12 @@ mod tests {
         registers[REG_TABLE_INDEX] = 3 << 8;
         let mut tables = Tables::default();
         tables.write(&mut registers, 4095);
-        // half of the way down, the sign sits above the step
         tables.write(&mut registers, 2048 | ((0x800 | 0x400) << 12));
         assert_eq!(tables.entries[3][0], [1.0, 0.0]);
         assert_eq!(tables.entries[3][1][1], -1024.0 / 2047.0);
         assert_eq!(registers[REG_TABLE_INDEX], (3 << 8) | 2);
     }
 
-    /// titles send the same tables again and again, which leaves what the
-    /// GPU has of them as it is, and only a changed entry makes it stale.
     #[test]
     fn writes_in_one_go_leave_what_writes_one_at_a_time_do() {
         let mut seed = 7u32;
@@ -746,8 +658,6 @@ mod tests {
         let (mut one, mut all) = (Tables::default(), Tables::default());
         let (mut ones, mut alls) = (vec![0u32; 0x200], vec![0u32; 0x200]);
         for round in 0..200 {
-            // past the end of a table, into one there is not, and the same
-            // entries again
             let index = (random() >> 8) & 0x1FFF;
             let values: Vec<u32> = (0..random() % 300).map(|i| if round % 3 == 0 { i * 0x1001 } else { random() }).collect();
             ones[REG_TABLE_INDEX] = index | 0xABC0_0000;
@@ -759,7 +669,6 @@ mod tests {
             assert_eq!((all.generation(), all.changed()), (one.generation(), one.changed()), "round {round}");
             assert!(all.saved().iter().zip(one.saved()).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "round {round}");
         }
-        // and the table decodes as it did with divisions
         let mut registers = vec![0u32; 0x200];
         for value in [0, 1, 0xFFF, 0x7FF000, 0x800000, 0xFFFFFF, 0x123456, 0xABCDEF] {
             registers[REG_TABLE_INDEX] = 2 << 8;
@@ -786,7 +695,6 @@ mod tests {
         let changed = *tables.changed();
         tables.write(&mut registers, 2048);
         assert_ne!(tables.generation(), sent);
-        // and only its own table is noted as changed
         let mut expected = changed;
         expected[5] = tables.generation();
         assert_eq!(*tables.changed(), expected);
@@ -795,20 +703,15 @@ mod tests {
         assert_ne!(Tables::default().id(), tables.id());
     }
 
-    /// the lighting kept from the last draw is the one the registers set
-    /// up, through changes to any register it can be decoded from and to
-    /// ones it is not.
     #[test]
     fn kept_lighting_follows_the_registers() {
         let mut seed = 3u32;
-        // the high bits, the low ones of the sequence repeat soon
         let mut random = move || {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             seed >> 8
         };
         let mut registers = vec![0u32; 0x200];
         registers[REG_ENABLE] = 1;
-        // all eight lights on, each slot a different one
         registers[REG_LIGHT_COUNT] = 7;
         registers[REG_LIGHT_SLOTS] = 0x7654_3210;
         let read: Vec<usize> = [REG_ENABLE, REG_DISABLE, REG_LIGHT_SLOTS]
@@ -821,7 +724,6 @@ mod tests {
         for step in 0..4000 {
             let register = match random() % 8 {
                 0 => (random() % 0x200) as usize,
-                // the switches and the slots often, they decide the rest
                 1 => [REG_ENABLE, REG_DISABLE, REG_LIGHT_COUNT, REG_LIGHT_SLOTS][(random() % 4) as usize],
                 _ => read[(random() as usize) % read.len()],
             };
@@ -835,7 +737,6 @@ mod tests {
 
     #[test]
     fn a_quaternion_turns_a_vector() {
-        // a quarter turn about z takes x to y
         let half = std::f32::consts::FRAC_1_SQRT_2;
         let turned = rotate([0.0, 0.0, half, half], [1.0, 0.0, 0.0]);
         assert!((turned[0]).abs() < 1e-6 && (turned[1] - 1.0).abs() < 1e-6);

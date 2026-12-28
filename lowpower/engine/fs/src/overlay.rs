@@ -1,7 +1,3 @@
-//! a game's RomFS with mods laid over it, served without a copy: the header
-//! and tables are built anew, the game's own file data is read from the ROM
-//! where it is, and the mods' files come after it.
-
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -11,19 +7,14 @@ use crate::romfs::RomFs;
 use crate::romfs_build::{lay_out, Dir, File};
 
 pub struct Overlay {
-    /// the header and tables, up to where the file data starts.
     head: Vec<u8>,
-    /// where the game's file data starts in the ROM image, and how long it is.
     rom_start: u64,
     rom_len: u64,
-    /// the mods' files: offset in the file data, size, path.
     files: Vec<(u64, u64, PathBuf)>,
     size: u64,
-    /// the mod file read last, a game reads one file in pieces.
     open: Mutex<Option<(usize, std::fs::File)>>,
     pub replaced: usize,
     pub added: usize,
-    /// the modules a mod brings its own of, by name, with their files.
     modules: Vec<(String, PathBuf)>,
 }
 
@@ -35,12 +26,10 @@ fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || (!a.is_ascii() || !b.is_ascii()) && a.to_lowercase() == b.to_lowercase()
 }
 
-/// what a PC or Mac leaves in a folder, never the game's.
 fn junk(name: &str) -> bool {
     name == ".DS_Store" || name.starts_with("._") || name.eq_ignore_ascii_case("thumbs.db") || name.eq_ignore_ascii_case("desktop.ini")
 }
 
-/// a folder's entries, files and folders, in name order, junk left out.
 fn entries(dir: &Path) -> Vec<(String, PathBuf, bool)> {
     let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out: Vec<_> = read
@@ -56,9 +45,6 @@ fn entries(dir: &Path) -> Vec<(String, PathBuf, bool)> {
 }
 
 impl Overlay {
-    /// the game's RomFS with each folder in mods laid over it in turn, a
-    /// later one's files over an earlier one's. Names match whatever their
-    /// case, as on the console's SD card. None when the mods hold no files.
     pub fn new(romfs: &RomFs, mods: &[PathBuf]) -> Option<Overlay> {
         let mut dirs: Vec<Dir> = Vec::new();
         let mut files: Vec<File> = Vec::new();
@@ -81,7 +67,6 @@ impl Overlay {
         let mut from: Vec<Option<PathBuf>> = vec![None; files.len()];
         let mut replaced = 0;
         let mut added = 0;
-        // an image whose root holds only a nameless folder keeps its files in that
         let top = match dirs[0].children[..] {
             [only] if dirs[0].files.is_empty() && dirs[only].name.is_empty() => only,
             _ => 0,
@@ -121,8 +106,6 @@ impl Overlay {
                 files[index].data_size = size;
                 from[index] = Some(path);
             }
-            // a later mod's files go over an earlier one's: the stack takes
-            // the folders of one mod before the next mod's
             pending.splice(pending.len()..pending.len(), deeper.into_iter().rev());
         }
         if replaced + added == 0 {
@@ -157,7 +140,6 @@ impl Overlay {
         })
     }
 
-    /// the file of the module called name, when a mod brings its own.
     pub fn module_file(&self, name: &str) -> Option<&Path> {
         self.modules.iter().find(|(module, _)| module.eq_ignore_ascii_case(name)).map(|(_, path)| path.as_path())
     }
@@ -166,8 +148,6 @@ impl Overlay {
         self.size
     }
 
-    /// fills out from offset in the image, rom reading the ROM image at an
-    /// offset into a buffer. Returns how much was read.
     pub fn read(&self, offset: u64, out: &mut [u8], rom: &mut dyn FnMut(u64, &mut [u8])) -> usize {
         let end = (offset + out.len() as u64).min(self.size);
         if offset >= end {
@@ -175,7 +155,6 @@ impl Overlay {
         }
         let out = &mut out[..(end - offset) as usize];
         out.fill(0);
-        // the part of [start, start + len) inside what's asked, as a range of out
         let part = |start: u64, len: u64| {
             let from = start.max(offset);
             let to = (start + len).min(end);
@@ -239,7 +218,6 @@ mod tests {
 
     fn read_all(overlay: &Overlay, image: &[u8], base: u64) -> Vec<u8> {
         let mut out = vec![0; overlay.size() as usize];
-        // in odd pieces, as a game reads
         let mut at = 0;
         while at < out.len() {
             let end = (at + 37).min(out.len());

@@ -5,7 +5,6 @@ import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 
-/** A reference identifies an installed title, never paths, settings or executable code. */
 final class FrontendReference {
     static final String MAGIC = "ZAKURO-LAUNCH-1\n";
     static String validId(String id) throws IOException {

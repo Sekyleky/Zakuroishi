@@ -5,11 +5,6 @@
    E5903024 E2811001 E1530001 8AFFFFE6 E590101C E580202C E5A01028 E5802008 E8BD0FF0 E12FFF1E */
 #include "overrides.h"
 
-/* a pool's free list rebuilt (pool): its 16 byte nodes at +28 linked both
-   ways over the items at +24, the words at +32 cleared, without the
-   original's loop up to the count at +48 that works out a number it then
-   drops. it reads the pool's fields again after each store, as the
-   original does, and leaves the registers as it does */
 RECOMP_OVERRIDE(ADDRESS) {
     uint32_t pool = ctx->r[0], count = mem_read32(ctx, pool + 36), items = mem_read32(ctx, pool + 24), i = 0;
     if (count) {

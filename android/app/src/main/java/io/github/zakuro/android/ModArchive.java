@@ -8,22 +8,15 @@ import java.security.NoSuchAlgorithmException;
 import java.util.*;
 import java.util.zip.*;
 
-/**
- * Mods installed from ZIP files: data/mods/ID/NAME/ each, holding romfs/, romfs_ext/, code.bin|ips|bps, exheader.bin and
- * textures/, with a file called off when the mod is switched off. The engines lay them over the game in name order, a later
- * one winning (crates/zakuro-core/src/mods.rs). Plain Java, so it is checked on a PC.
- */
 final class ModArchive {
     static final long MAX_FILE = 2L << 30, MAX_TOTAL = 4L << 30, MARGIN = 200L << 20;
     static final int MAX_ENTRIES = 65534;
     static final String OFF = "off";
-    /** What is known about an installed mod: name, installed (ms), and source and version when a downloader gave them. */
     static final String INFO = "mod.properties";
     private static final List<String> CODE = Arrays.asList("code.bin", "code.ips", "code.bps", "exheader.bin");
     static final String UNKNOWN = "No mod found in this ZIP. It needs a romfs or romfs_ext folder, a code.bin, code.ips or code.bps "
             + "patch, or a texture pack. Nothing was installed.";
 
-    /** What a downloader knows about the archive; every part is optional. size and md5 are checked before unpacking. */
     static final class Origin {
         final long size; final String md5, source, version;
         Origin(long size, String md5, String source, String version) { this.size = size; this.md5 = md5; this.source = source; this.version = version; }
@@ -40,13 +33,12 @@ final class ModArchive {
             File file = new File(dir, INFO);
             if (file.isFile() && file.length() < 65536)
                 try (InputStream in = new FileInputStream(file)) { info.load(in); }
-                catch (IOException | IllegalArgumentException unreadable) { info.clear(); } // the mod works without it
+                catch (IOException | IllegalArgumentException unreadable) { info.clear(); }
             source = info.getProperty("source"); version = info.getProperty("version");
             code = changes; textures = new File(dir, "textures").isDirectory(); bytes = size(dir);
         }
     }
 
-    /** Copies in to archive, never past limit, and checks it against what origin expects. in is not closed. */
     static void receive(InputStream in, File archive, long limit, Origin origin) throws IOException {
         MessageDigest md5;
         try { md5 = MessageDigest.getInstance("MD5"); } catch (NoSuchAlgorithmException e) { throw new IOException(e); }
@@ -72,14 +64,12 @@ final class ModArchive {
         return total;
     }
 
-    /** Whether a folder of data/mods/ID is an installed mod, not a part of a folder import or a leftover. Same rule as mods.rs. */
     static boolean modName(String name) {
         String lower = name.toLowerCase(Locale.ROOT);
         return !name.startsWith(".") && !lower.contains(".previous-") && !CODE.contains(lower)
                 && !lower.equals("romfs") && !lower.equals("romfs_ext") && !lower.equals("exefs") && !lower.equals("textures");
     }
 
-    /** The game's installed mods, in the order they are applied. */
     static List<Mod> list(File mods) {
         List<Mod> found = new ArrayList<>();
         File[] dirs = mods.listFiles();
@@ -89,7 +79,6 @@ final class ModArchive {
         return found;
     }
 
-    /** Whether a mod that is on brings a texture pack. */
     static boolean textured(File mods) {
         for (Mod mod : list(mods)) if (mod.on && mod.textures) return true;
         return false;
@@ -101,14 +90,12 @@ final class ModArchive {
         else if (!Files.exists(off)) Files.createFile(off);
     }
 
-    /** Gone at once from the list and the game: renamed to a hidden name first, so a cut-off delete leaves no half mod. */
     static void delete(File dir) throws IOException {
         Path gone = dir.toPath().resolveSibling(".deleting-" + UUID.randomUUID());
         Files.move(dir.toPath(), gone, StandardCopyOption.ATOMIC_MOVE);
         SaveArchive.deleteTree(gone);
     }
 
-    /** A folder name from the archive's name, safe and not taken in mods, in any letter case. */
     static String folderName(File mods, String displayName) {
         String name = displayName == null ? "" : displayName.trim();
         if (name.toLowerCase(Locale.ROOT).endsWith(".zip")) name = name.substring(0, name.length() - 4);
@@ -127,11 +114,6 @@ final class ModArchive {
         return free;
     }
 
-    /**
-     * Unpacks archive into its own new folder of mods and returns that folder. Everything is written under stage (a new
-     * empty folder on the same filesystem as mods; the caller removes it) and moved into place in one rename, so a failure
-     * installs nothing. usable is the free space there.
-     */
     static File install(File archive, File stage, File mods, String titleId, String displayName, Origin origin, long usable) throws IOException {
         List<SaveArchive.CentralEntry> entries = SaveArchive.entries(archive.toPath(), MAX_ENTRIES, MAX_FILE, MAX_TOTAL);
         List<String> files = new ArrayList<>();
@@ -176,7 +158,6 @@ final class ModArchive {
         try (OutputStream file = Files.newOutputStream(out.resolve(INFO), StandardOpenOption.CREATE_NEW)) { info.store(file, null); }
         Files.createDirectories(mods.toPath());
         File installed = new File(mods, folderName(mods, displayName));
-        // without REPLACE_EXISTING a folder that appeared meanwhile is never written over
         Files.move(out, installed.toPath());
         return installed;
     }
@@ -189,10 +170,6 @@ final class ModArchive {
         return false;
     }
 
-    /**
-     * Which files of the archive to unpack, and where in the mod's folder. The mod is found at the top, under a wrapper
-     * folder, a title-id folder or Luma's luma/titles/ID; folders of other games are never taken.
-     */
     static Map<String, String> layout(List<String> files, String titleId) throws IOException {
         Set<String> roots = new TreeSet<>(), packs = new TreeSet<>(), dumped = new TreeSet<>();
         boolean otherGame = false;
@@ -213,7 +190,6 @@ final class ModArchive {
             (marker >= 0 ? roots : pack ? packs : dumped).add(prefix(parts, depth));
         }
         String mod = choose(roots, titleId);
-        // a pack says where it starts with pack.json; without one it starts where all its pictures meet
         String textures = null;
         if (!packs.isEmpty()) textures = choose(packs, titleId);
         else if (!dumped.isEmpty()) {
@@ -235,7 +211,6 @@ final class ModArchive {
             }
             if (to == null && textures != null && file.startsWith(textures)) {
                 String rest = file.substring(textures.length()), lower = rest.toLowerCase(Locale.ROOT);
-                // not the mod's own files again, when both start in the same folder
                 boolean part = mod != null && (lower.startsWith("romfs/") || lower.startsWith("romfs_ext/") || lower.startsWith("exefs/") || CODE.contains(lower));
                 if (!part && (lower.endsWith(".png") || lower.equals("pack.json") || lower.endsWith("/pack.json")))
                     to = "textures/" + (lower.startsWith("textures/") ? rest.substring(9) : rest);
@@ -261,7 +236,6 @@ final class ModArchive {
         return path.toString();
     }
 
-    /** The one folder the mod starts in: the shallowest, the one named for the game among several, or none at all. */
     private static String choose(Set<String> found, String titleId) throws IOException {
         if (found.isEmpty()) return null;
         int best = Integer.MAX_VALUE;

@@ -1,5 +1,3 @@
-//! how busy each thread and the GPU were between two log lines.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -8,16 +6,12 @@ use std::time::Instant;
 pub struct Busy {
     ticks: HashMap<String, (String, u64)>,
     since: Instant,
-    /// the GPU's load summed, how many reads, and its clock summed in MHz,
-    /// and whether there is a load, the H700's giving only the clock.
     gpu: Option<(Arc<(AtomicU64, AtomicU64, AtomicU64)>, bool)>,
-    /// the waits on the GPU at the last report, which only grow.
     waits: [u64; 3],
 }
 
 impl Busy {
     pub fn start() -> Busy {
-        // the GPU's devfreq load, "NN@FREQHz", averaged from a read every 100 ms
         let load = std::fs::read_dir("/sys/class/devfreq").ok().and_then(|dirs| {
             dirs.flatten().map(|dir| dir.path()).find(|path| path.to_string_lossy().contains("gpu") && (path.join("load").exists() || path.join("cur_freq").exists()))
         });
@@ -26,8 +20,6 @@ impl Busy {
             let samples = Arc::new((AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)));
             let taken = samples.clone();
             let _ = std::thread::Builder::new().name("gpu-load".into()).spawn(move || loop {
-                // the load is of the clock the GPU runs at then, which the
-                // part after the @ says: a GPU held at a low clock reads busy
                 let sample = if loads {
                     std::fs::read_to_string(dir.join("load")).ok().and_then(|text| {
                         let (load, hz) = text.trim().split_once('@').unwrap_or((text.trim(), ""));
@@ -50,8 +42,6 @@ impl Busy {
         busy
     }
 
-    /// the busiest threads' share of a core and the GPU's load since the
-    /// last report.
     pub fn report(&mut self) -> String {
         let seconds = std::mem::replace(&mut self.since, Instant::now()).elapsed().as_secs_f64().max(0.001);
         let mut used = Vec::new();
@@ -80,12 +70,9 @@ impl Busy {
                 } else if mhz > 0 { format!("GPU {load}% at {mhz} MHz") } else { format!("GPU {load}%") });
             }
         }
-        // what the game holds of the memory and what the system has left,
-        // the driver's memory counted in the first on a handheld
         let resident = std::fs::read_to_string("/proc/self/statm").ok().and_then(|statm| statm.split_whitespace().nth(1)?.parse::<u64>().ok());
         let available = std::fs::read_to_string("/proc/meminfo").ok().and_then(|info| info.lines().find_map(|line| line.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()));
         if let (Some(pages), Some(kib)) = (resident, available) {
-            // SAFETY: a plain query
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
             out.push(format!("memory {} MiB, {} MiB free", (pages * page) >> 20, kib >> 10));
         }

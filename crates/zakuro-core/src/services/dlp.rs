@@ -1,11 +1,3 @@
-//! dlp:SRVR, the host's side of Download Play. a game offers its child, the
-//! small program its card carries for others, takes in guests, sends them
-//! the child and then the passphrase of the network it puts up for them.
-//! guests are Zakuro's own Download Play, see download_play, in the room
-//! local wireless goes through. the child on a card is encrypted, so it goes
-//! to guests only when the host has it decrypted, see Config::dlp_child,
-//! and a guest without it needs its own.
-
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -17,7 +9,6 @@ use crate::room::{Mac, BROADCAST};
 use crate::services::uds::Wireless;
 use crate::System;
 
-// the server's states, as GetServerState reports them
 const NOT_INITIALIZED: u8 = 0;
 const INITIALIZED: u8 = 1;
 const ACCEPTING: u8 = 2;
@@ -26,23 +17,17 @@ const DISTRIBUTING: u8 = 7;
 const NEED_TO_SEND_PASSPHRASE: u8 = 8;
 const COMPLETE: u8 = 9;
 
-/// where each guest is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Stage {
-    /// waiting for the game to take it in.
     NeedsAuth,
     Accepted,
-    /// told distribution starts, waiting to hear whether it needs the child.
     NeedsDistributeAck,
-    /// being sent the child.
     NeedsContent,
-    /// has the child, waiting for the game to begin.
     DistributeDone,
     SentPassphrase,
 }
 
 impl Stage {
-    /// GetClientState's view of it, the client's own state.
     fn reported(self) -> u32 {
         match self {
             Stage::NeedsAuth => 64,
@@ -58,28 +43,22 @@ impl Stage {
     }
 }
 
-/// a guest of the session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Guest {
     node_id: u16,
     mac: Mac,
     node: Vec<u8>,
     stage: Stage,
-    /// how much of the child has gone to it.
     sent: u64,
 }
 
-/// what a host offers, which guests see in their list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Offer {
-    /// the child's title id.
     pub child: u64,
-    /// its SMDH, titles and icon, empty when the card has none.
     pub smdh: Vec<u8>,
     pub size: u64,
     pub guests: u8,
     pub most: u8,
-    /// whether the host can send the child, having it decrypted.
     pub sends_child: bool,
 }
 
@@ -89,19 +68,14 @@ pub struct DlpState {
     most: u8,
     manual: bool,
     guests: Vec<Guest>,
-    /// the child the card carries.
     child: Option<(u64, Vec<u8>, u64)>,
     next_offer: Option<u64>,
-    /// the child decrypted, read when it is first sent.
     #[serde(skip)]
     decrypted: Option<Arc<Vec<u8>>>,
 }
 
-/// the child goes in pieces this large.
 pub const PIECE: usize = 32 * 1024;
-/// and this many at a time to each guest, so a room keeps up.
 const PIECES_A_TICK: usize = 8;
-/// an offer goes out this often.
 const OFFER_NANOS: u64 = 1_000_000_000;
 
 pub(super) fn result(description: u32, summary: Summary, level: Level) -> u32 {
@@ -110,35 +84,26 @@ pub(super) fn result(description: u32, summary: Summary, level: Level) -> u32 {
 
 pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bool {
     let command = header.command_id();
-    // with no room wireless is off, as local wireless has it, unless the
-    // game already started on it in one. IsChild queries launch metadata and
-    // works even with wireless off; titles use it during ordinary startup.
     if command != 0x000E && system.services.dlp.state == NOT_INITIALIZED && system.room.as_ref().is_none_or(|room| !room.open()) {
         return false;
     }
     let word = |system: &mut System, index: u32| buffer.get(&mut system.memory, index);
     match command {
-        // Initialize(shared memory size, most guests, process, ...) and
-        // InitializeWithName(..., name), the child read from the card
         0x0001 | 0x000F => {
             let most = word(system, 2) as u8;
             initialize(system, most);
             buffer.reply(&mut system.memory, command, &[]);
         }
-        // Finalize
         0x0002 => {
             tell_guests(system, &Wireless::DlpLeave);
             system.services.dlp = DlpState::default();
             buffer.reply(&mut system.memory, command, &[]);
         }
-        // GetServerState
         0x0003 => {
             let state = system.services.dlp.state as u32;
             buffer.reply(&mut system.memory, command, &[state]);
         }
-        // GetEventDescription, nothing to describe
         0x0004 => buffer.reply(&mut system.memory, command, &[0; 6]),
-        // StartAccepting(manual, channel)
         0x0005 => {
             let (manual, channel) = (word(system, 1) & 0xFF != 0, word(system, 2) & 0xFF);
             if ![0, 1, 6, 11].contains(&channel) {
@@ -153,14 +118,12 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             log::info!("dlp: offering the child to guests");
             buffer.reply(&mut system.memory, command, &[]);
         }
-        // EndAccepting
         0x0006 => {
             let dlp = &mut system.services.dlp;
             dlp.state = INITIALIZED;
             dlp.next_offer = None;
             buffer.reply(&mut system.memory, command, &[]);
         }
-        // StartDistribution
         0x0007 => {
             let dlp = &mut system.services.dlp;
             dlp.state = WAITING_FOR_DISTRIBUTION;
@@ -176,8 +139,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             settle(system);
             buffer.reply(&mut system.memory, command, &[]);
         }
-        // SendWirelessRebootPassphrase(passphrase), the network the game puts
-        // up next
         0x0008 => {
             let passphrase: Vec<u8> = (1..4).flat_map(|i| word(system, i).to_le_bytes()).take(9).collect();
             let guests = &system.services.dlp.guests;
@@ -197,7 +158,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             log::info!("dlp: the guests have the passphrase, the game begins");
             buffer.reply(&mut system.memory, command, &[]);
         }
-        // AcceptClient(node)
         0x0009 => {
             let node_id = word(system, 1) as u16;
             let found = system.services.dlp.guests.iter_mut().find(|guest| guest.node_id == node_id).map(|guest| {
@@ -214,7 +174,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 None => buffer.reply_error(&mut system.memory, command, result(1018, Summary::NotFound, Level::Status)),
             }
         }
-        // DisconnectClient(node)
         0x000A => {
             let node_id = word(system, 1) as u16;
             let dlp = &mut system.services.dlp;
@@ -228,7 +187,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 None => buffer.reply_error(&mut system.memory, command, result(1018, Summary::NotFound, Level::Status)),
             }
         }
-        // GetConnectingClients(count, buffer), the guests' nodes
         0x000B => {
             let (room, pointer) = (word(system, 1) as usize, word(system, 3));
             let nodes: Vec<u16> = system.services.dlp.guests.iter().map(|guest| guest.node_id).collect();
@@ -241,7 +199,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.set(&mut system.memory, 3, descriptor);
             buffer.set(&mut system.memory, 4, pointer);
         }
-        // GetClientInfo(node), its name and its number
         0x000C => {
             let node_id = word(system, 1) as u16;
             match system.services.dlp.guests.iter().find(|guest| guest.node_id == node_id) {
@@ -256,7 +213,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 None => buffer.reply_error(&mut system.memory, command, result(1007, Summary::NotFound, Level::Status)),
             }
         }
-        // GetClientState(node), where it is and how much it has
         0x000D => {
             let node_id = word(system, 1) as u16;
             let dlp = &system.services.dlp;
@@ -274,19 +230,16 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 None => buffer.reply_error(&mut system.memory, command, result(1007, Summary::NotFound, Level::Status)),
             }
         }
-        // IsChild(process), whether the title running is a Download Play child
         0x000E => {
             let child = system.title.as_ref().is_some_and(|title| title.program_id() >> 32 == 0x0004_0001);
             buffer.reply(&mut system.memory, command, &[child as u32]);
         }
-        // GetDupNoticeNeed
         0x0010 => buffer.reply(&mut system.memory, command, &[0]),
         _ => return false,
     }
     true
 }
 
-/// starts the service, the child read off the card.
 fn initialize(system: &mut System, most: u8) {
     let child = system.title.as_ref().and_then(|title| {
         let image = title.image().data();
@@ -317,7 +270,6 @@ fn tell_guests(system: &System, message: &Wireless) {
     }
 }
 
-/// the server's state follows its guests once distribution started.
 fn settle(system: &mut System) {
     let dlp = &mut system.services.dlp;
     if !matches!(dlp.state, WAITING_FOR_DISTRIBUTION | DISTRIBUTING) {
@@ -333,7 +285,6 @@ fn settle(system: &mut System) {
     };
 }
 
-/// the child decrypted, read once, none when there is none to send.
 fn decrypted(system: &mut System) -> Option<Arc<Vec<u8>>> {
     if let Some(bytes) = &system.services.dlp.decrypted {
         return Some(bytes.clone());
@@ -352,7 +303,6 @@ fn decrypted(system: &mut System) -> Option<Arc<Vec<u8>>> {
     }
 }
 
-/// what a guest sent the host.
 pub(crate) fn take(system: &mut System, from: Mac, message: Wireless) {
     if super::dlp_client::take(system, from, &message) {
         return;
@@ -386,7 +336,6 @@ pub(crate) fn take(system: &mut System, from: Mac, message: Wireless) {
             let dlp = &mut system.services.dlp;
             let Some(guest) = dlp.guests.iter_mut().find(|guest| guest.mac == from && guest.stage == Stage::NeedsDistributeAck) else { return };
             if needs && !has {
-                // nothing to send it, the guest has to go
                 let mac = guest.mac;
                 dlp.guests.retain(|guest| guest.mac != mac);
                 send(system, mac, &Wireless::DlpRefused);
@@ -410,7 +359,6 @@ pub(crate) fn take(system: &mut System, from: Mac, message: Wireless) {
     }
 }
 
-/// forgets the host and the guests no longer in the room.
 pub(crate) fn keep(system: &mut System, here: &[Mac]) {
     if let Some(host) = system.services.dlp_client.host.filter(|host| !here.contains(host)) {
         super::dlp_client::take(system, host, &Wireless::DlpLeave);
@@ -423,7 +371,6 @@ pub(crate) fn keep(system: &mut System, here: &[Mac]) {
     }
 }
 
-/// the offer due, and the pieces of the child due to guests getting it.
 pub fn tick(system: &mut System) {
     if system.room.is_none() || system.services.dlp.state == NOT_INITIALIZED {
         return;
@@ -479,8 +426,6 @@ mod tests {
         (buffer.get(&mut system.memory, 1), (2..7).map(|i| buffer.get(&mut system.memory, i)).collect())
     }
 
-    /// a host offers its child, a guest joins, gets the child in pieces and
-    /// then the passphrase, ending up with what the child runs with.
     #[test]
     fn a_guest_gets_the_child_and_the_passphrase() {
         let (host_link, guest_link) = Link::pair();
@@ -492,11 +437,9 @@ mod tests {
         std::fs::write(&path, &child).unwrap();
         host.config.dlp_child = Some(path.clone());
 
-        // Initialize(size, four guests, process, ...), the child as a card has it
         assert_eq!(request(&mut host, &buffer, &[0x0001_0183, 0x1000, 4, 0, 0, 0, 0, 0, 0, 0]).0, 0);
         host.services.dlp.child = Some((0x0004_0001_0010_BF00, vec![0x53; 0x36C0], child.len() as u64));
         assert_eq!(request(&mut host, &buffer, &[0x0003_0000]).1[0], INITIALIZED as u32);
-        // StartAccepting(automatic, channel 1)
         assert_eq!(request(&mut host, &buffer, &[0x0005_0080, 0, 1]).0, 0);
 
         let mut guest = Visitor::new(guest_link);
@@ -519,18 +462,15 @@ mod tests {
         assert_eq!(guest.phase(), Some(&Phase::Waiting));
         let (code, words) = request(&mut host, &buffer, &[0x000D_0040, 2]);
         assert_eq!((code, words[0]), (0, 5 << 24 | 1 << 16 | 2), "node 2, joined");
-        // GetClientInfo(node 2), the guest's number and name
         let (code, words) = request(&mut host, &buffer, &[0x000C_0040, 2]);
         assert_eq!((code, words[0], words[3]), (0, 7, u32::from_le_bytes(*b"G\0u\0")));
 
-        // StartDistribution, the child goes in pieces
         assert_eq!(request(&mut host, &buffer, &[0x0007_0000]).0, 0);
         settle(&mut host, &mut guest);
         settle(&mut host, &mut guest);
         assert_eq!(guest.phase(), Some(&Phase::Ready));
         assert_eq!(request(&mut host, &buffer, &[0x0003_0000]).1[0], NEED_TO_SEND_PASSPHRASE as u32);
 
-        // SendWirelessRebootPassphrase("abcdef12", padded)
         let passphrase = *b"abcdef12\0\0\0\0";
         let words: Vec<u32> = passphrase.chunks(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
         assert_eq!(request(&mut host, &buffer, &[0x0008_00C0, words[0], words[1], words[2]]).0, 0);
@@ -547,7 +487,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// a guest that vanished does not hold up the distribution.
     #[test]
     fn a_guest_gone_from_the_room_is_forgotten() {
         let (mut system, _) = system_with_thread();
@@ -558,7 +497,6 @@ mod tests {
         assert_eq!(system.services.dlp.state, NEED_TO_SEND_PASSPHRASE);
     }
 
-    /// with no room, wireless is off, as local wireless has it.
     #[test]
     fn no_room_is_wireless_off() {
         let (mut system, buffer) = system_with_thread();

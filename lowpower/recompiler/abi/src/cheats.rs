@@ -1,12 +1,5 @@
-//! the cheat files Citra and Azahar keep, as the host runs them and as a
-//! build reads them for the cheats that write into the code.
-
-/// what marks a cheat that is on in its file.
 pub const ENABLED: &str = "*citra_enabled";
 
-/// a cheat from the file: its name, whether the file has it on, its notes,
-/// its lines as the file has them, and the two words of each that reads as
-/// a code.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Cheat {
     pub name: String,
@@ -17,7 +10,6 @@ pub struct Cheat {
 }
 
 impl Cheat {
-    /// the same cheat but for being on or off.
     pub fn same(&self, other: &Cheat) -> bool {
         (&self.name, &self.notes, &self.codes) == (&other.name, &other.notes, &other.codes)
     }
@@ -28,10 +20,6 @@ fn words(line: &str) -> Option<(u32, u32)> {
     Some((u32::from_str_radix(first, 16).ok()?, u32::from_str_radix(second.trim(), 16).ok()?))
 }
 
-/// the cheats in a file, read as Azahar reads them: "[name]", then
-/// "*citra_enabled" for one that is on, "*" and a note, and a code a line,
-/// two words in hex. a line that isn't one is kept, and skipped when it
-/// runs, and a cheat with no lines is left out.
 pub fn parse(text: &str) -> Vec<Cheat> {
     let mut cheats = Vec::new();
     let mut cheat = Cheat::default();
@@ -59,7 +47,6 @@ pub fn parse(text: &str) -> Vec<Cheat> {
     cheats
 }
 
-/// the file of the cheats, as Azahar writes one.
 pub fn file(cheats: &[Cheat]) -> String {
     let mut text = String::new();
     for cheat in cheats {
@@ -80,8 +67,6 @@ pub fn file(cheats: &[Cheat]) -> String {
     text
 }
 
-/// adds the cheats whose names the list doesn't have, on or off as they
-/// come, and gives how many.
 pub fn merge(into: &mut Vec<Cheat>, from: Vec<Cheat>) -> usize {
     let before = into.len();
     for cheat in from {
@@ -92,11 +77,7 @@ pub fn merge(into: &mut Vec<Cheat>, from: Vec<Cheat>) -> usize {
     into.len() - before
 }
 
-/// the writes a cheat makes whatever the game's memory holds, which a
-/// build can put in the code: codes 0, 1 and 2 outside any condition or
-/// loop, with no offset set, as the line, the address and the bytes.
 pub fn fixed_writes(lines: &[(u32, u32)]) -> Vec<(usize, u32, Vec<u8>)> {
-    // conditions open, whether in a loop, whether the offset is still 0
     let (mut depth, mut looping, mut zero) = (0usize, false, true);
     let mut writes = Vec::new();
     let mut at = 0;

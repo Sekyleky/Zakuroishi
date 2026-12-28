@@ -1,5 +1,3 @@
-//! software rasterization of PICA200 draw calls.
-
 use serde::{Deserialize, Serialize};
 
 use std::ops::Range;
@@ -30,7 +28,6 @@ pub(crate) use vertices::*;
 pub use textures::*;
 pub use pixels::*;
 
-/// what draws keep from one to the next.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Resources {
     #[serde(skip)]
@@ -40,19 +37,13 @@ pub struct Resources {
     pub light_tables: Tables,
     pub proctex_tables: crate::proctex::Tables,
     pub fog_table: crate::fog::Table,
-    /// counts changes to the registers the fragment stages read, a draw's
-    /// colour words and program stay the last one's while it holds.
     #[serde(skip)]
     pub(crate) fragment_state: u64,
-    /// the host GPU, when draws go to it rather than to the software path.
     #[cfg(feature = "gles")]
     #[serde(skip)]
     pub(crate) hardware: Option<HostRenderer>,
-    /// the colour buffers the top screen's last pictures came from.
     #[cfg(feature = "gles")]
     pub(crate) shown_top: [u32; 4],
-    /// what the bottom screen was last shown from, while the title draws it
-    /// again for every picture.
     #[cfg(feature = "gles")]
     pub(crate) redrawn_bottom: Option<(u32, u32)>,
     #[serde(skip)]
@@ -60,9 +51,6 @@ pub struct Resources {
 }
 
 impl Resources {
-    /// a loaded state's in place of before: the host's GPU and the texture
-    /// pack kept, what was read from memory let go of, and the counts the
-    /// host's GPU keeps copies by moved past any before had.
     pub(crate) fn take_host(&mut self, before: &mut Resources) {
         self.textures = std::mem::take(&mut before.textures);
         self.textures.forget();
@@ -77,51 +65,25 @@ impl Resources {
     }
 }
 
-/// in fast mode, index buffers and vertex arrays as draws read them, kept
-/// for a few command lists before they are read again, the scenery's meshes
-/// stay the same from frame to frame.
 #[derive(Default)]
 struct MeshCache {
-    /// the indices, their range, the indices counted from the lowest, and
-    /// those as the bytes a GPU reads, 16 bits each where they fit.
     indices: rustc_hash::FxHashMap<(u32, u32, bool), (Checked, Arc<[u32]>, (u32, u32), Arc<[u32]>, Arc<[u8]>)>,
     arrays: rustc_hash::FxHashMap<(u32, usize), (Checked, Arc<[u8]>)>,
     bytes: usize,
-    /// meshes found changed, by address, the list they were last found in
-    /// and how many times running.
     changed: rustc_hash::FxHashMap<u32, (u64, u32)>,
-    /// meshes found changed with nothing written over them since they were
-    /// read, the list, stamp, address and length, judged a while later as a
-    /// title flushing everything each frame may flush just after, none
-    /// trusted meanwhile
     suspects: Vec<(u64, u64, u32, u32)>,
-    /// the 64 KiB blocks those still unwritten then were in, a title writing
-    /// meshes without a flush, none trusted past the third
     unflushed: Vec<u32>,
 }
 
-/// the list a mesh was read in, the journal's stamp when it was last
-/// checked, and whether a flush of everything went over it since it was
-/// read.
 type Checked = (u64, u64, bool);
 
-/// how many command lists a mesh nothing wrote over is trusted for, and
-/// one only a flush of everything went over.
 const MESH_TRUSTED_LISTS: u64 = 600;
 const MESH_FLUSHED_LISTS: u64 = 64;
-/// how many bytes of meshes are kept before the cache starts over.
 const MESH_BYTES: usize = 32 << 20;
-/// how many command lists a changed mesh stays untrusted.
 const MESH_DOUBTED_LISTS: u64 = 1024;
-/// meshes and textures of this many bytes or fewer are read whole all the
-/// same, a title flushing everything rewrites those each frame.
 const SMALL_BYTES: usize = 1024;
 
 impl MeshCache {
-    /// the journal's stamp of now when a mesh read in the list and at the
-    /// stamp of checked is still what it was: nothing wrote over it since,
-    /// it was read in the last few hundred lists and is not one found
-    /// changed lately.
     fn trusted(&self, addr: u32, len: u32, (checked, stamp, flushed): Checked, list: u64) -> Option<Checked> {
         if self.unflushed.len() >= 3 || !self.suspects.is_empty() || list - checked >= MESH_TRUSTED_LISTS || self.changed.get(&addr).is_some_and(|&(at, _)| list - at < MESH_DOUBTED_LISTS) {
             return None;
@@ -160,8 +122,6 @@ impl MeshCache {
         self.changed.insert(addr, (list, times));
     }
 
-    /// whether a mesh at this address was found changed again and again of
-    /// late, most likely rewritten every frame.
     fn rewritten(&self, addr: u32, list: u64) -> bool {
         self.changed.get(&addr).is_some_and(|&(at, times)| times > 1 && list - at < MESH_DOUBTED_LISTS)
     }
@@ -176,7 +136,6 @@ impl MeshCache {
     }
 }
 
-/// a draw as the same draw of the picture before has it: shader, layout, vertices and targets
 pub(crate) fn draw_key(registers: &[u32], vertex_shader: &ShaderUnit, indexed: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = rustc_hash::FxHasher::default();
@@ -196,8 +155,6 @@ pub(crate) fn draw_key(registers: &[u32], vertex_shader: &ShaderUnit, indexed: b
     hasher.finish()
 }
 
-/// executes a draw call, fetches vertices, shades them, assembles triangles
-/// and fills them. Returns the number of vertices processed.
 pub fn draw<M: GpuMemory>(
     registers: &[u32],
     vertex_shader: &ShaderUnit,
@@ -220,9 +177,6 @@ pub fn draw<M: GpuMemory>(
     }
     let layout = &resources.layout.layout;
 
-    // resolve each of the vertex_count draw indices to an actual vertex
-    // array index, sequential for DrawArrays, looked up in the index buffer
-    // for DrawElements.
     let index_config = registers[REG_INDEX_ARRAY];
     let index_short = index_config & 0x8000_0000 != 0;
     let index_base = memory.translate(attribute_base + (index_config & 0x0FFF_FFFF));
@@ -230,7 +184,6 @@ pub fn draw<M: GpuMemory>(
     let fetches = resources.hardware.as_ref().is_some_and(|hardware| hardware.fetches());
 
 
-    // shade every vertex once.
     log::trace!(
         "array draw: {vertex_count} vertices from 0x{attribute_base:08X}, indexed {indexed}, formats \
          0x{:08X}{:08X}, loaders {:?}",
@@ -238,8 +191,6 @@ pub fn draw<M: GpuMemory>(
         registers[REG_ATTRIBUTE_FORMAT_LOW],
         layout.loaders.iter().map(|l| (l.offset, l.stride, l.size)).collect::<Vec<_>>(),
     );
-    // an index buffer names most vertices several times, fetch and shade
-    // each of them once.
     let list = resources.textures.list;
     let key = (index_base, vertex_count, index_short);
     let meshes = &mut resources.meshes;
@@ -248,8 +199,6 @@ pub fn draw<M: GpuMemory>(
     let trusted = meshes.indices.get(&key).filter(|_| index_bytes as usize > SMALL_BYTES).and_then(|entry| meshes.trusted(index_base, index_bytes, entry.0, list));
     let cached = match meshes.indices.get_mut(&key) {
         Some((checked, indices, range, rebased, bytes)) if indexed && crate::fast_with(crate::speedup::MESHES) => {
-            // trusted while nothing writes over it, then kept as long as the
-            // bytes stay the same
             if let Some(now) = trusted {
                 *checked = now;
             }
@@ -278,7 +227,6 @@ pub fn draw<M: GpuMemory>(
         Some(found) => found,
         None => {
             let indices: Arc<[u32]> = if indexed {
-                // the whole index buffer at once, a read per index costs far more
                 let size = if index_short { 2 } else { 1 };
                 let len = (vertex_count * size) as usize;
                 let mut bytes = vec![0u8; len];
@@ -311,7 +259,6 @@ pub fn draw<M: GpuMemory>(
             (indices, range, rebased)
         }
     };
-    // a game's first draw in perspective that would widen tells it is 3D
     if !crate::drew_in_perspective() && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 && widens(registers) {
         if let Some(&first) = indices.first() {
             if in_perspective(registers, vertex_shader, fetch_vertex(registers, memory, attribute_base, &resources.layout.layout, fixed_attributes, first)) {
@@ -337,8 +284,6 @@ pub fn draw<M: GpuMemory>(
         }
     }
     let (unique, order) = if indexed {
-        // each vertex's place among the unique ones, by a table as long as
-        // the indices go, they are 16 bits at most
         let last = indices.iter().copied().max().unwrap_or(0) as usize;
         let mut places = vec![u32::MAX; last + 1];
         let mut unique = Vec::new();
@@ -366,17 +311,12 @@ pub fn draw<M: GpuMemory>(
     vertex_count
 }
 
-/// whether a draw widens: one the top screen's shape that tests depth, the
-/// scenery, where fades and bars over it drawn in perspective don't and keep
-/// to the screen's edges.
 fn widens(registers: &[u32]) -> bool {
     let (width, height) = (read_float24(registers, REG_VIEWPORT_WIDTH) * 2.0, read_float24(registers, REG_VIEWPORT_HEIGHT) * 2.0);
     let depth = registers[REG_DEPTH_COLOR_MASK];
     depth & 1 != 0 && depth >> 4 & 7 != 1 && crate::top_shaped(width, height).is_some()
 }
 
-/// draws vertices a title sent one attribute at a time through the fixed
-/// attribute registers ("immediate mode") instead of from arrays in memory.
 pub fn draw_immediate<M: GpuMemory>(
     registers: &[u32],
     vertex_shader: &ShaderUnit,
@@ -385,7 +325,6 @@ pub fn draw_immediate<M: GpuMemory>(
     resources: &mut Resources,
     vertices: &[[Vec4; 16]],
 ) -> u32 {
-    // immediate mode sizes its vertices by GPUREG_VSH_NUM_ATTR.
     let count = ((registers[REG_VS_ATTRIBUTE_COUNT] & 0xF) + 1) as usize;
     log::trace!("immediate draw: {} vertices of {count} attributes", vertices.len());
     let inputs: Vec<_> = vertices
@@ -396,8 +335,6 @@ pub fn draw_immediate<M: GpuMemory>(
     rasterize(registers, memory, resources, vertices)
 }
 
-/// the vertices of each triangle out of count of them, for a list, a strip
-/// (1) or a fan (2).
 fn assemble(topology: u32, count: usize) -> Vec<(usize, usize, usize)> {
     match topology {
         1 => (2..count).map(|i| if i % 2 == 0 { (i - 2, i - 1, i) } else { (i - 1, i - 2, i) }).collect(),
@@ -406,16 +343,9 @@ fn assemble(topology: u32, count: usize) -> Vec<(usize, usize, usize)> {
     }
 }
 
-/// the vertices up to which a draw waits for its own program, as Azahar's
-/// Vulkan renderer has draws of six or fewer wait while larger ones go
-/// without: two triangles, a quad, are the screens' panels, fades and HUD
-/// pieces, missed at once when left out, and their programs build quickly.
 #[cfg(feature = "gles")]
 const SMALL_DRAW: usize = 6;
 
-/// on Android, ZAKURO_NO_SMALL_WAIT turning it off, elsewhere only with
-/// ZAKURO_SMALL_WAIT: the R36S's Mali builds a program for seconds on the GL
-/// thread, MK7's first 2400 frames taking 130 s with the waits and 81 without.
 #[cfg(feature = "gles")]
 fn small_draws_wait() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -425,26 +355,17 @@ fn small_draws_wait() -> bool {
     })
 }
 
-/// ZAKURO_STAND_INS: a draw into a picture a screen shows goes on with the
-/// generic stand-in while its own program builds, rather than being left
-/// out, so nothing pops in late, at the cost of slower frames meanwhile.
 #[cfg(feature = "gles")]
 pub(crate) fn stand_ins() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch("ZAKURO_STAND_INS", "draws stand in while their shaders build, none left out"))
 }
 
-/// assembles shaded vertices into triangles the way the primitive configuration
-/// says, and fills them with the current back-end state.
 fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Resources, vertices: Vertices) -> u32 {
     let vertex_count = vertices.len();
-    // the offset is two signed 10-bit fields.
     let signed10 = |value: u32| (((value & 0x3FF) << 22) as i32 >> 22) as f32;
     let viewport_x = signed10(registers[REG_VIEWPORT_XY]);
     let viewport_y = signed10(registers[REG_VIEWPORT_XY] >> 16);
-    // the viewport registers hold *half* the extent, because what the hardware
-    // actually wants is the scale factor that maps clip space (-1..1) onto the
-    // target.
     let viewport_width = read_float24(registers, REG_VIEWPORT_WIDTH) * 2.0;
     let viewport_height = read_float24(registers, REG_VIEWPORT_HEIGHT) * 2.0;
     if viewport_width <= 0.0 || viewport_height <= 0.0 {
@@ -455,7 +376,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
 
     let color_buffer_raw = loc_register(registers, REG_COLOR_BUFFER_ADDRESS);
     let target_addr = memory.translate(color_buffer_raw);
-    // a draw of a quad or two waits for its program, never left out
     #[cfg(feature = "gles")]
     let small = vertex_count <= SMALL_DRAW && small_draws_wait();
     #[cfg(feature = "gles")]
@@ -463,15 +383,11 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         && !small
         && (viewport_height == 400.0 && resources.shown_top.contains(&target_addr)
             || viewport_height == 320.0 && resources.redrawn_bottom.is_some_and(|(start, end)| start < target_addr.saturating_add(240 * 320 * 4) && target_addr < end));
-    // the format sits in bits 16-18 of the register, not the low bits, the low
-    // half holds how many bytes a pixel takes.
     let target_format = ColorFormat::from_color_buffer((registers[REG_COLOR_BUFFER_FORMAT] >> 16) & 7);
     let viewport_right = (viewport_x + viewport_width).round() as i32;
     let viewport_top = (viewport_y + viewport_height).round() as i32;
     let (buffer_width, buffer_height) = buffer_size(registers);
     let (target_width, target_height) = (buffer_width, buffer_height);
-    // drawing stays inside the viewport, its rows turned over on a buffer
-    // upside down
     let flip = upside_down(registers).then_some(buffer_height as f32);
     if flip.is_some() && first_time("a buffer drawn upside down") {
         log::info!("a buffer drawn upside down, its dimensions' bit 24 clear, at {:08X}", registers[REG_COLOR_BUFFER_ADDRESS] << 3);
@@ -482,9 +398,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         None => (bottom, top),
     };
 
-    // draws are far more frequent than fills or transfers (thousands per
-    // second versus dozens), so this stays at trace level to keep debug
-    // usable for spotting the rarer GX commands.
     if log::log_enabled!(log::Level::Trace) {
         log::trace!(
             "draw: {vertex_count} vertices, topology reg 0x{:X}, viewport \
@@ -498,15 +411,9 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         );
     }
 
-    // color writes need the buffer to allow them at all, then each
-    // channel's bit in GPUREG_DEPTH_COLOR_MASK.
     let color_writable = registers[REG_COLOR_BUFFER_WRITE] != 0;
     let color_mask = registers[REG_DEPTH_COLOR_MASK] >> 8;
-    // a texture can be a buffer the GPU drew into, guest memory has to have
-    // it before it is read
-    // one the GPU still holds it copies there
     let mut drawn: [Option<DrawnTexture>; 3] = [None; 3];
-    // the GPU samples textures packed, the software path decodes them
     #[cfg(feature = "gles")]
     let packs = resources.hardware.is_some();
     #[cfg(not(feature = "gles"))]
@@ -514,7 +421,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     #[cfg(feature = "gles")]
     if let Some(hardware) = resources.hardware.as_mut() {
         for (unit, drawn) in drawn.iter_mut().enumerate() {
-            // a cube map's faces are read from memory, the GPU's drawings there written back
             let cube = unit == 0 && registers[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 1;
             *drawn = drawn_texture(registers, memory, unit).filter(|texture| !cube && hardware.holds(texture));
             if drawn.is_some() {
@@ -555,7 +461,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         textures: &textures,
         texture2_uses_coord1: registers[REG_TEXTURE_CONFIG] & (1 << 13) != 0,
         texture0_projected: registers[TEXTURE_UNIT_BASES[0] + 2] >> 28 & 7 == 3,
-        // the lighting only matters to a draw whose combiners read it.
         lighting: tex_env.reads_lighting().then(|| Lighting::read(registers)).flatten(),
         tables: &resources.light_tables,
         proctex: crate::proctex::ProcTex::read(registers, &resources.proctex_tables),
@@ -564,24 +469,16 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         fog_table: &resources.fog_table,
         fragment_state: resources.fragment_state,
     };
-    // what the draw writes, which the textures of later draws in the list
-    // may be
     let pixels = buffer_width * buffer_height;
     resources.textures.wrote(target_addr, pixels * target_format.bytes_per_pixel() as u32);
     if let Some(depth) = &state.depth_stencil {
         resources.textures.wrote(depth.addr, pixels * depth.bytes);
     }
 
-    // GPUREG_PRIMITIVE_CONFIG bits [9:8], 0 = triangle list, 1 = strip,
-    // 2 = fan, 3 = whatever the geometry shader emitted, which is a list.
     let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 0x3;
 
-    // GPUREG_FACECULLING_CONFIG, 0 keeps everything, 1 keeps triangles
-    // wound clockwise and 2 counter-clockwise, as seen with y pointing up.
     let cull_mode = registers[REG_FACE_CULLING] & 0x3;
 
-    // the GPU runs the vertex shader itself, unless a geometry shader
-    // comes after it
     #[cfg(feature = "gles")]
     let unshaded = match vertices {
         Vertices::Unshaded { vertex_shader, inputs, order, .. } => Some((vertex_shader, inputs, order, None)),
@@ -600,14 +497,12 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
                 None => order.map_or(i, |order| order[i]) as u32,
             };
             let listed = vertex_count / 3 * 3;
-            // a fetched list's indices go as they are
             let indices: std::borrow::Cow<[u32]> = match (topology, order, fetched) {
                 (0 | 3, _, Some((_, counted, _))) => std::borrow::Cow::Borrowed(&counted[..listed]),
                 (0 | 3, Some(order), None) => order[..listed].iter().map(|&i| i as u32).collect(),
                 (0 | 3, None, None) => (0..listed as u32).collect(),
                 _ => assemble(topology, vertex_count).into_iter().flat_map(|(a, b, c)| [vertex(a), vertex(b), vertex(c)]).collect(),
             };
-            // the GPU's bytes do for a whole list
             let prepared = match fetched {
                 Some((_, counted, prepared)) if topology == 0 || topology == 3 => prepared.filter(|_| listed == counted.len()),
                 _ => None,
@@ -660,10 +555,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         &widened[..]
     };
     let triangle_indices = assemble(topology, shaded.len());
-    // RUST_LOG=zakuro_gpu::inspect=trace, drawing in software: each draw's
-    // place on its target and the state it draws with, and with
-    // ZAKURO_DUMP_TEX naming a unit 0 address register's value, that
-    // texture's bytes now and then
     if log::log_enabled!(target: "zakuro_gpu::inspect", log::Level::Trace) {
         inspect(registers, memory, shaded, viewport);
     }
@@ -675,8 +566,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     let mut triangles = Vec::new();
     for (ia, ib, ic) in triangle_indices {
         let polygon = clip_triangle([shaded[ia], shaded[ib], shaded[ic]]);
-        // on a buffer upside down the window's rows run from its top, and the
-        // triangles that turns over cull as they would the right way up
         let to_window = |vertex: &Vertex| {
             to_screen(*vertex, viewport).map(|screen| match flip {
                 Some(height) => Screen { y: height - screen.y, ..screen },
@@ -704,7 +593,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     #[cfg(feature = "gles")]
     if let Some(hardware) = resources.hardware.as_mut() {
         let target = &state.target;
-        // tiles are whole in any buffer a title really draws into
         if target.buffer_width.is_multiple_of(8) && target.buffer_height.is_multiple_of(8) {
             let mut draw = state.hardware(registers, host::Geometry::Triangles(&triangles));
             draw.stand_in = compiling;
@@ -716,14 +604,9 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
                 Err(_) => {}
             }
         }
-        // the software path works on guest memory, which has to hold what
-        // the GPU drew
         if let Err(error) = hardware.flush(memory) {
             log::error!("the GPU could not write back its buffers, {error}");
         }
-        // and on textures read from it, which the ones the GPU was to copy
-        // were not, and decoded rather than packed for the GPU or let go of
-        // once it held them
         if drawn.iter().any(Option::is_some) || state.textures.iter().flatten().any(|texture| texture.texels.is_empty()) {
             let hardware = resources.hardware.take();
             let drawn = rasterize(registers, memory, resources, Vertices::Shaded(shaded));
@@ -732,8 +615,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         }
     }
 
-    // the rows the triangles can reach, as window rows and then as rows of
-    // the buffer, which counts from the other end.
     let target = &state.target;
     let low = triangles.iter().map(|t| t.iter().map(|v| v.y).fold(f32::MAX, f32::min).floor() as i32).min();
     let high = triangles.iter().map(|t| t.iter().map(|v| v.y).fold(f32::MIN, f32::max).ceil() as i32).max();
@@ -792,8 +673,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     stats.written
 }
 
-/// whether an error is new, to be logged the first time only: a draw that
-/// could not go to the GPU fails the same way every frame.
 pub(crate) fn first_time(error: &str) -> bool {
     static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -809,8 +688,6 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    /// guest memory seen the way the GPU sees it, physical VRAM and FCRAM
-    /// translate to different virtual windows.
     #[derive(Default, Clone)]
     struct ConsoleMemory(HashMap<u32, u8>);
 
@@ -822,7 +699,6 @@ mod tests {
         }
 
         fn write(&mut self, addr: u32, data: &[u8]) {
-            // as the guest's memory, which tells the journal
             crate::journal::note(addr, data.len() as u32);
             for (i, byte) in data.iter().enumerate() {
                 self.0.insert(addr + i as u32, *byte);
@@ -838,18 +714,15 @@ mod tests {
         }
     }
 
-    /// titles point the attribute base at the start of VRAM and reach their
-    /// vertex data in FCRAM through each loader's offset.
     #[test]
     fn a_loader_offset_can_reach_another_memory_region() {
         let mut memory = ConsoleMemory::default();
-        // vertex data at physical 0x20000100, virtual 0x14000100.
         for (i, value) in [1.5f32, -2.0, 0.25, 1.0].iter().enumerate() {
             memory.write(0x1400_0100 + i as u32 * 4, &value.to_le_bytes());
         }
 
         let mut registers = vec![0u32; 0x300];
-        registers[REG_ATTRIBUTE_FORMAT_LOW] = 0xF; // attribute 0, four floats
+        registers[REG_ATTRIBUTE_FORMAT_LOW] = 0xF;
         registers[REG_ATTRIBUTE_LOADER] = 0x0800_0100;
         registers[REG_ATTRIBUTE_LOADER + 2] = (1 << 28) | (16 << 16);
         let layout = VertexLayout::read(&registers);
@@ -861,7 +734,6 @@ mod tests {
     const COLOR: u32 = 0x1000;
     const DEPTH: u32 = 0x3000;
 
-    /// the inverse of decode_float24, for normal values.
     fn float24(value: f32) -> u32 {
         if value == 0.0 {
             return 0;
@@ -871,7 +743,6 @@ mod tests {
         ((bits >> 31) << 23) | (exponent << 16) | ((bits >> 7) & 0xFFFF)
     }
 
-    /// an 8x8 RGBA8 target with color writes on and a D24S8 buffer beside it.
     fn rasterize_shaded<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Resources, shaded: &[Vertex]) -> u32 {
         rasterize(registers, memory, resources, Vertices::Shaded(shaded))
     }
@@ -891,7 +762,6 @@ mod tests {
         registers
     }
 
-    /// a triangle covering the whole target at clip-space depth z.
     fn cover(z: f32, color: Vec4) -> Vec<Vertex> {
         [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]]
             .into_iter()
@@ -913,13 +783,9 @@ mod tests {
     const GREEN: Vec4 = [0.0, 1.0, 0.0, 1.0];
     const BLUE: Vec4 = [0.0, 0.0, 1.0, 1.0];
 
-    /// with bit 0 of GPUREG_STENCIL_TEST clear the test passes always, but
-    /// its operations still change the stencil, as Star Fox 64 3D's shadow
-    /// volumes need: a draw marks where a later one testing it fills.
     #[test]
     fn the_stencil_changes_with_its_test_off() {
         let vertex = |x: f32, y: f32| Vertex { clip: [x, y, -0.5, 1.0], color: RED, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 4] };
-        // the lower left, its long edge through no pixel's center
         let triangle = [vertex(-1.0, -1.0), vertex(1.1, -1.0), vertex(-1.0, 1.1)];
         let mut alone = ConsoleMemory::default();
         rasterize_shaded(&target_registers(), &mut alone, &mut Resources::default(), &triangle);
@@ -927,29 +793,21 @@ mod tests {
         assert!(expected.contains(&[0; 4]) && expected.contains(&[255, 0, 0, 255]));
 
         let mut memory = ConsoleMemory::default();
-        // the triangle with no colors and the test off, replacing the
-        // stencil with 1 where it draws
         let mut marking = target_registers();
         marking[REG_DEPTH_COLOR_MASK] = 0;
         marking[REG_STENCIL_TEST] = (1 << 4) | (0xFF << 8) | (1 << 16);
         marking[REG_STENCIL_OP] = 2 << 8;
         rasterize_shaded(&marking, &mut memory, &mut Resources::default(), &triangle);
-        // then all of the target where the stencil is 1
         let mut testing = target_registers();
         testing[REG_STENCIL_TEST] = 1 | (2 << 4) | (1 << 16) | (0xFF << 24);
         rasterize_shaded(&testing, &mut memory, &mut Resources::default(), &cover(-0.5, RED));
         assert_eq!(pixels(&mut memory), expected);
     }
 
-    /// a buffer upside down, bit 24 of its dimensions clear, gets in its
-    /// first rows what the same draw puts in its last ones, and the same
-    /// triangles cull.
     #[test]
     fn a_buffer_upside_down_has_the_drawing_turned_over() {
         let vertex = |x: f32, y: f32| Vertex { clip: [x, y, -0.5, 1.0], color: RED, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 4] };
-        // the lower left of the window, wound counter-clockwise
         let triangle = [vertex(-1.0, -1.0), vertex(0.5, -1.0), vertex(-1.0, 0.25)];
-        // which pixels it covers, row after row of memory
         let drawn = |flag: u32, cull: u32| {
             let mut registers = target_registers();
             registers[REG_FRAMEBUFFER_DIMENSIONS] = 8 | (7 << 12) | flag;
@@ -964,20 +822,15 @@ mod tests {
         assert!(upright[7].iter().any(|&on| on) && !upright[0].iter().any(|&on| on), "drawn at the bottom of the window");
         let turned: Vec<Vec<bool>> = upright.iter().rev().cloned().collect();
         assert_eq!(drawn(0, 0), turned);
-        // keeping the counter-clockwise ones keeps it either way up, keeping
-        // the clockwise ones drops it
         assert_eq!(drawn(1 << 24, 2), upright);
         assert_eq!(drawn(0, 2), turned);
         assert!(drawn(1 << 24, 1).iter().flatten().all(|&on| !on));
         assert!(drawn(0, 1).iter().flatten().all(|&on| !on));
     }
 
-    /// a viewport wider and taller than the buffer leaves the buffer its own
-    /// rows, with what it draws past them cut off.
     #[test]
     fn a_viewport_past_the_buffer_is_cut_off_there() {
         let vertex = |x: f32, y: f32| Vertex { clip: [x, y, -0.5, 1.0], color: RED, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 4] };
-        // the lower left 8x8 of a 16x16 viewport, then the same of an 8x8 one
         let drawn = |viewport: f32, edge: f32| {
             let mut registers = target_registers();
             registers[REG_VIEWPORT_WIDTH] = float24(viewport);
@@ -994,14 +847,11 @@ mod tests {
         assert_eq!(drawn(8.0, -0.35), alone);
     }
 
-    /// titles map depth with a scale of -1, so near is 1, and keep the
-    /// nearer surface with a GREATER test against a buffer cleared to 0.
     #[test]
     fn reversed_depth_keeps_the_nearer_surface() {
         let mut registers = target_registers();
         registers[REG_VIEWPORT_DEPTH_RANGE] = float24(-1.0);
         registers[REG_DEPTHMAP_ENABLE] = 1;
-        // test enabled, GREATER, with writes.
         registers[REG_DEPTH_COLOR_MASK] |= 1 | (6 << 4) | (1 << 12);
 
         let mut memory = ConsoleMemory::default();
@@ -1014,10 +864,8 @@ mod tests {
     #[test]
     fn the_stencil_test_masks_pixels() {
         let mut registers = target_registers();
-        // stencil, enabled, EQUAL, write mask 0xFF, reference 1, compare 0xFF.
         registers[REG_STENCIL_TEST] = 1 | (2 << 4) | (0xFF << 8) | (1 << 16) | (0xFF << 24);
         let mut memory = ConsoleMemory::default();
-        // half the samples hold a stencil of 1.
         for sample in 0..32 {
             memory.write(DEPTH + sample * 4 + 3, &[1]);
         }
@@ -1025,8 +873,6 @@ mod tests {
         assert_eq!(written, 32);
     }
 
-    /// a floor-like triangle with its far corner behind the camera, the part in
-    /// front of the camera covers everything above its near edge.
     #[test]
     fn a_triangle_crossing_the_camera_is_clipped_not_dropped() {
         let registers = target_registers();
@@ -1044,7 +890,7 @@ mod tests {
     #[test]
     fn the_color_mask_keeps_channels_it_does_not_write() {
         let mut registers = target_registers();
-        registers[REG_DEPTH_COLOR_MASK] = 1 << 8; // red only
+        registers[REG_DEPTH_COLOR_MASK] = 1 << 8;
         let mut memory = ConsoleMemory::default();
         for i in 0..64 {
             let mut raw = [0u8; 4];
@@ -1055,8 +901,6 @@ mod tests {
         assert!(pixels(&mut memory).iter().all(|&p| p == [255, 20, 30, 40]));
     }
 
-    /// the two triangles of a quad cover each pixel exactly once, including
-    /// along the diagonal they share.
     #[test]
     fn a_quad_covers_every_pixel_once() {
         let registers = target_registers();
@@ -1073,8 +917,6 @@ mod tests {
         assert_eq!(rasterize_shaded(&registers, &mut memory, &mut Resources::default(), &quad), 64);
     }
 
-    /// a draw big enough to be split over threads covers the same pixels,
-    /// each once, that it would on one.
     #[test]
     fn a_big_draw_split_over_threads_covers_every_pixel_once() {
         const BIG_COLOR: u32 = 0x10_0000;
@@ -1103,11 +945,9 @@ mod tests {
         }
     }
 
-    /// culling keeps the winding the register asks for and drops the other.
     #[test]
     fn face_culling_keeps_one_winding() {
         let vertex = |x: f32, y: f32| Vertex { clip: [x, y, -0.5, 1.0], color: RED, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0, 0.0, 0.0, 1.0] };
-        // counter-clockwise with y up.
         let triangle = [vertex(-1.0, -1.0), vertex(3.0, -1.0), vertex(-1.0, 3.0)];
         for (mode, expected) in [(0, 64), (1, 0), (2, 64)] {
             let mut registers = target_registers();
@@ -1117,9 +957,6 @@ mod tests {
         }
     }
 
-    /// window y counts up from the bottom of the buffer, whose rows are
-    /// stored top first, a viewport over the upper half of an 8x8 buffer
-    /// fills its first four rows in memory and leaves the rest alone.
     #[test]
     fn a_viewport_offset_places_the_image_from_the_bottom() {
         let mut registers = target_registers();
@@ -1163,8 +1000,6 @@ mod tests {
         assert_eq!(texture(Wrap::ClampToEdge).texel(-1, 3), white);
     }
 
-    /// a texture is checked once, and again after a draw or a flush over it,
-    /// or outside fast mode in the next list.
     #[test]
     fn textures_are_checked_once_a_list_unless_written_over() {
         let mut cache = TextureCache::default();
@@ -1210,8 +1045,6 @@ mod tests {
         assert_eq!(texels.len(), 64, "decoded again once the gpu let go");
     }
 
-    /// a texture's smaller sizes follow it as the unit's largest level of
-    /// detail allows, none under 8 texels a side, each half the last.
     #[test]
     fn a_texture_has_as_many_sizes_as_its_unit_allows() {
         let mut registers = vec![0u32; 0x300];
@@ -1224,9 +1057,6 @@ mod tests {
         assert_eq!(levels, [(64, 32, 0), (32, 16, 1024), (16, 8, 1280)]);
     }
 
-    /// a projected texture divides its coordinates by set 0's w: a quad with
-    /// u and v twice over and a w of 2 samples as the plain quad does, and
-    /// the same quad unprojected does not.
     #[test]
     fn a_projected_texture_divides_by_set_0s_w() {
         const TEXTURE: u32 = 0x5000;
@@ -1234,7 +1064,6 @@ mod tests {
         registers[REG_TEXTURE_CONFIG] = 1;
         registers[REG_TEXTURE0_ADDRESS] = TEXTURE >> 3;
         registers[REG_TEXTURE0_DIMENSIONS] = 8 << 16 | 8;
-        // stage 0 takes unit 0's color, the rest pass it on
         registers[0xC0] = 0x0003_0003;
         for stage in [0xC8, 0xD0, 0xD8, 0xF0, 0xF8] {
             registers[stage] = 0x000F_000F;
@@ -1273,8 +1102,6 @@ mod tests {
         assert_ne!(unprojected, plain);
     }
 
-    /// a pixel centered on an edge goes to the triangle on its right, or
-    /// above a flat edge, and a corner a hair off a center counts as on it.
     #[test]
     fn edges_through_pixel_centers_follow_the_pica() {
         let registers = target_registers();
@@ -1289,7 +1116,6 @@ mod tests {
             let quad = [(left, 1.5), (right, 1.5), (right, 3.5), (left, 1.5), (right, 3.5), (left, 3.5)];
             let mut memory = ConsoleMemory::default();
             rasterize_shaded(&registers, &mut memory, &mut Resources::default(), &quad.map(|(x, y)| corner(x, y)));
-            // the rows as the window counts them, from the bottom
             let covered: Vec<(u32, u32)> = (0..8)
                 .flat_map(|y| (0..8).map(move |x| (x, y)))
                 .filter(|&(x, y)| {
@@ -1302,8 +1128,6 @@ mod tests {
         }
     }
 
-    /// a pixel whose center sits on an edge, or just beside a steep one,
-    /// goes to the same triangle on the GPU as in software.
     #[cfg(feature = "gles")]
     #[test]
     fn the_gpu_covers_the_same_pixels() {
@@ -1319,8 +1143,6 @@ mod tests {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 8) % range
         };
-        // corners on a sixteenth of a pixel, which every GPU places exactly,
-        // half of them on pixel centers
         let mut coordinate = || {
             let sixteenths = random(SIZE * 16 + 1);
             let sixteenths = if random(2) == 0 { sixteenths / 8 * 8 + 8 } else { sixteenths };
@@ -1330,7 +1152,6 @@ mod tests {
         let mut gpu = ConsoleMemory::default();
         let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
         let mut differing = 0;
-        // one at a time over a cleared buffer, so that every edge shows
         for _ in 0..200 {
             let triangle: Vec<Vertex> = (0..3)
                 .map(|_| Vertex {
@@ -1359,9 +1180,6 @@ mod tests {
         assert_eq!(differing, 0);
     }
 
-    /// a buffer the CPU wrote over after the GPU drew into it keeps what the
-    /// CPU wrote, a title may have freed the buffer and kept something else
-    /// there.
     #[cfg(feature = "gles")]
     #[test]
     fn a_write_back_leaves_memory_the_cpu_wrote_since() {
@@ -1398,12 +1216,8 @@ mod tests {
         assert_ne!(drawn, [0; 16]);
     }
 
-    /// vertices the GPU shades come out as the CPU shades them, clipped and
-    /// culled the same, through a program with a loop, a call, both kinds
-    /// of if, indexed uniforms and an output past a gap in the mask.
     #[cfg(feature = "gles")]
     #[test]
-    #[ignore = "OpenGL ES writes back zero depth when every triangle is culled"]
     fn the_gpu_shades_like_the_cpu() {
         let Ok(hardware) = HostRenderer::new() else { return };
         const SIZE: u32 = 32;
@@ -1415,12 +1229,9 @@ mod tests {
             0x4 | IDENTITY,
             0x2 | IDENTITY,
             0x1 | IDENTITY,
-            // w, a.w times b.x plus c.y
             0x1 | 0x1B << 5 | 0x55 << 23,
-            // x, the first source's z
             0x8 | 0xAA << 5,
             0xE | IDENTITY,
-            // the second source's x everywhere
             0xF | 0x1B << 5,
         ];
         unit.descriptors[..descriptors.len()].copy_from_slice(&descriptors);
@@ -1432,19 +1243,16 @@ mod tests {
         };
         let program = [
             op(0x12, 0, 0x02, 0, 0, 1),
-            // the matrix at c1 through a0.x, which v2 sets to one
             op(0x02, 0, 0x20, 0x00, 1, 1),
             op(0x02, 0, 0x21, 0x00, 1, 2),
             op(0x02, 0, 0x22, 0x00, 1, 3),
             op(0x02, 0, 0x23, 0x00, 1, 4),
             op(0x13, 0x10, 0x2A, 0, 0, 0),
-            // r0 is c5 + c6 + c7
             flow(0x29, 0, 7, 0),
             op(0x00, 0x10, 0x25, 0x10, 3, 0),
             flow(0x27, 0, 10, 1),
             op(0x08, 2, 0x01, 0x10, 0, 0),
             op(0x13, 2, 0x01, 0, 0, 0),
-            // c8.x < v1.x and c8.y > v1.y
             0x2E << 26 | 2 << 24 | 4 << 21 | 0x28 << 12 | 0x01 << 7,
             flow(0x28, 0b1010, 14, 0),
             0x38 << 26 | 2 << 24 | 0x01 << 17 | 0x29 << 10 | 0x10 << 5 | 5,
@@ -1495,9 +1303,6 @@ mod tests {
         let (mut differing, mut drawn, mut deepest) = (0, 0, 0);
         for case in 0..36 {
             let (topology, cull) = (case % 3, case / 3 % 3);
-            // half the cases reach past the near and far planes, where the
-            // CPU places the vertices clipping makes on a sixteenth of a
-            // pixel and the GPU the ones it clipped, which moves depth a bit
             let clipped = case >= 18;
             let (near, depth_range) = if clipped { (-1.3, 1.6) } else { (-0.7, 0.6) };
             registers[REG_PRIMITIVE_CONFIG] = topology << 8;

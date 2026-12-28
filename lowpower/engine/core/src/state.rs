@@ -1,11 +1,6 @@
-//! save states, experimental: the whole console between two frames, kept
-//! as a header, the JSON of everything but memory, then the memory's pages
-//! that aren't all zeros, compressed.
-
 mod bits;
 
 use std::io::{Read, Write};
-use std::sync::OnceLock;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -22,11 +17,11 @@ use bits::Bits;
 
 const MAGIC: &[u8; 8] = b"PNSTATE\n";
 const FORMAT: u32 = 1;
+// Change this, and only then, when a type a state holds changes: states of another layout must be refused
+const LAYOUT: &str = "0.7.1";
 const PAGE: usize = zakuro_common::memory_map::PAGE_SIZE as usize;
-/// the most pages compressed together, so that every core has some.
 const BLOCK_PAGES: usize = 256;
 
-/// what a state keeps of the system itself.
 #[derive(Serialize, Deserialize)]
 struct Clock {
     frames: u64,
@@ -65,47 +60,10 @@ struct Loading {
     gpu: Gpu,
 }
 
-/// the version and a hash of the program or library this is in, which
-/// tells builds of one version apart.
-fn engine() -> &'static str {
-    static ENGINE: OnceLock<String> = OnceLock::new();
-    ENGINE.get_or_init(|| match build() {
-        Some(hash) => format!("{} {hash:016x}", env!("CARGO_PKG_VERSION")),
-        None => env!("CARGO_PKG_VERSION").to_owned(),
-    })
-}
-
-fn build() -> Option<u64> {
-    use std::hash::Hasher;
-    let mut paths = Vec::new();
-    #[cfg(unix)]
-    {
-        // SAFETY: dladdr fills info for an address in a loaded object, the
-        // name it gives lives as long as the object
-        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
-        if unsafe { libc::dladdr(build as *const libc::c_void, &mut info) } != 0 && !info.dli_fname.is_null() {
-            let name = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy().into_owned();
-            // a library loaded from inside an APK goes by the APK
-            paths.push(std::path::PathBuf::from(name.split_once("!/").map_or(name.as_str(), |(apk, _)| apk)));
-        }
-    }
-    paths.extend(std::env::current_exe().ok());
-    let mut file = paths.into_iter().find_map(|path| std::fs::File::open(path).ok())?;
-    let (mut hasher, mut chunk) = (rustc_hash::FxHasher::default(), vec![0u8; 1 << 20]);
-    loop {
-        match file.read(&mut chunk) {
-            Ok(0) => return Some(hasher.finish()),
-            Ok(read) => hasher.write(&chunk[..read]),
-            Err(_) => return None,
-        }
-    }
-}
-
 fn zeros(page: &[u8]) -> bool {
     page.chunks(64).all(|chunk| chunk.iter().fold(0, |any, &byte| any | byte) == 0)
 }
 
-/// reads a state's parts in order.
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -130,7 +88,6 @@ impl<'a> Reader<'a> {
 const DAMAGED: &str = "The state is damaged";
 
 impl System {
-    /// why a state can't be saved or loaded now, none when it can.
     pub fn state_refused(&self) -> Option<&'static str> {
         if dual::enabled(1) || dual::enabled(2) {
             return Some("Not with the second or third core on");
@@ -148,9 +105,6 @@ impl System {
         None
     }
 
-    /// the console as it is between two frames, for load_state to go back
-    /// to. what the host's GPU drew is written back first, so that memory
-    /// holds the pictures.
     pub fn save_state(&mut self) -> Result<Vec<u8>, String> {
         if let Some(refused) = self.state_refused() {
             return Err(refused.into());
@@ -162,8 +116,8 @@ impl System {
 
         let mut out = MAGIC.to_vec();
         out.extend(FORMAT.to_le_bytes());
-        out.extend((engine().len() as u32).to_le_bytes());
-        out.extend(engine().as_bytes());
+        out.extend((LAYOUT.len() as u32).to_le_bytes());
+        out.extend(LAYOUT.as_bytes());
         out.extend(self.kernel.program_id.to_le_bytes());
         for (_, store) in self.memory.phys.stores() {
             out.extend((store.len() as u32).to_le_bytes());
@@ -189,7 +143,6 @@ impl System {
         let json = (out.len() - length - 8) as u64;
         out[length..length + 8].copy_from_slice(&json.to_le_bytes());
 
-        // the pages with anything in them, in runs of at most BLOCK_PAGES
         let stores: Vec<&[u8]> = self.memory.phys.stores().into_iter().map(|(_, store)| &**store).collect();
         let mut blocks = Vec::new();
         for (index, store) in stores.iter().enumerate() {
@@ -223,8 +176,6 @@ impl System {
         Ok(out)
     }
 
-    /// goes back to a state save_state made, of this game and this build,
-    /// between two frames.
     pub fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
         if let Some(refused) = self.state_refused() {
             return Err(refused.into());
@@ -237,7 +188,7 @@ impl System {
             return Err("It was made by another version of Zakuroishi".into());
         }
         let len = reader.u32()? as usize;
-        if reader.take(len)? != engine().as_bytes() {
+        if reader.take(len)?.split(|&byte| byte == b' ').next() != Some(LAYOUT.as_bytes()) {
             return Err("It was made by another version of Zakuroishi".into());
         }
         if reader.u64()? != self.kernel.program_id {
@@ -276,7 +227,6 @@ impl System {
             return Err(DAMAGED.into());
         }
 
-        // nothing in flight past here, the GPU's work and the sound's done
         self.wait_gpu();
         services::dsp::collect(self);
         let Loading { clock, cpu, memory, kernel, mut services, cro, mut gpu } = loading;
@@ -324,8 +274,8 @@ impl System {
 
 #[cfg(test)]
 mod tests {
-    /// a state made while the game writes its save would bring the second
-    /// half of that save back over a later one, and one loaded then cuts it.
+    use super::*;
+
     #[test]
     fn no_state_is_saved_or_loaded_while_the_game_saves() {
         let (mut system, _) = crate::services::tests::system_with_thread();
@@ -335,5 +285,72 @@ mod tests {
         assert_eq!(system.load_state(&[]).err().as_deref(), refused);
         system.game_saving = false;
         assert_eq!(system.state_refused(), None);
+    }
+
+    const RELEASED: &str = include_str!("state/released/0.9.0.hex");
+    const PROGRAM: u64 = 0x0004_0000_0000_0001;
+    const FILLED: std::ops::Range<u32> = 0x2000_0000..0x2000_3000;
+
+    fn released() -> Vec<u8> {
+        let digits: Vec<u8> = RELEASED.chars().filter_map(|digit| digit.to_digit(16)).map(|digit| digit as u8).collect();
+        let packed: Vec<u8> = digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]).collect();
+        let mut state = Vec::new();
+        flate2::read::DeflateDecoder::new(packed.as_slice()).read_to_end(&mut state).unwrap();
+        state
+    }
+
+    fn stamped(state: &[u8], stamp: &str) -> Vec<u8> {
+        let mut reader = Reader(state);
+        let start = reader.take(MAGIC.len() + 4).unwrap();
+        let len = reader.u32().unwrap() as usize;
+        reader.take(len).unwrap();
+        [start, &(stamp.len() as u32).to_le_bytes(), stamp.as_bytes(), reader.0].concat()
+    }
+
+    fn console(state: &[u8]) -> serde_json::Value {
+        let state = stamped(state, "");
+        let mut reader = Reader(&state);
+        reader.take(MAGIC.len() + 4 + 4 + 8 + 4 * 4).unwrap();
+        let len = reader.u64().unwrap() as usize;
+        let mut console: serde_json::Value = serde_json::from_slice(reader.take(len).unwrap()).unwrap();
+        zero_numbers(&mut console["gpu"]);
+        console
+    }
+
+    fn zero_numbers(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Number(number) => *number = 0.into(),
+            serde_json::Value::Array(values) => values.iter_mut().for_each(zero_numbers),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(zero_numbers),
+            _ => {}
+        }
+    }
+
+    fn system_of_the_released_state() -> System {
+        let (mut system, _) = crate::services::tests::system_with_thread();
+        system.kernel.program_id = PROGRAM;
+        system
+    }
+
+    #[test]
+    fn a_released_state_loads_as_it_was() {
+        let mut system = system_of_the_released_state();
+        assert_eq!(system.load_state(&released()), Ok(()));
+        assert_eq!(system.frames, 1234);
+        let memory = system.memory.phys.host_slice_mut(FILLED.start, FILLED.len() as u32).unwrap();
+        assert!(memory.iter().enumerate().all(|(at, &byte)| byte == (at / 7) as u8));
+        let saved = system.save_state().unwrap();
+        assert!(console(&saved) == console(&released()), "what a state holds changed, LAYOUT must change with it");
+        assert_eq!(system.load_state(&saved), Ok(()));
+    }
+
+    #[test]
+    fn a_state_of_another_layout_is_refused() {
+        let mut system = system_of_the_released_state();
+        for stamp in ["", "0.7", "0.7.10", "0.7.0 087366ac0c314e1e", "0.7.2 087366ac0c314e1e", " 0.7.1"] {
+            let refused = Err("It was made by another version of Zakuroishi".to_owned());
+            assert_eq!(system.load_state(&stamped(&released(), stamp)), refused, "{stamp:?}");
+        }
+        assert_eq!(system.frames, 0);
     }
 }

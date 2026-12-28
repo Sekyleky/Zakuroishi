@@ -1,5 +1,3 @@
-//! cargo run -p zakuro-fs --example romdump -- <rom>
-
 use zakuro_fs::Title;
 
 fn main() {

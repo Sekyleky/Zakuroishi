@@ -1,4 +1,3 @@
-//! Download Play client discovery and sessions for titles that already have the game.
 use serde::{Deserialize, Serialize};
 use zakuro_common::result::{Level, Summary};
 use crate::{kernel::ipc::{CommandBuffer, Descriptor, Header}, room::{Mac, BROADCAST}, services::{dlp::{self, Offer}, uds::Wireless}, System};
@@ -101,9 +100,6 @@ fn title_info(system: &System, mac: Mac, offer: &Offer) -> Vec<u8> {
 
 pub(super) fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bool {
     let command = header.command_id();
-    // with wireless off what stays on the console still works, as it did
-    // before there was a client here: setting up, taking down and asking
-    // after its own state.
     let local = matches!(command, 0x0001..=0x0004 | 0x0006 | 0x000A | 0x000C | 0x0010 | 0x0011);
     if !local && system.room.as_ref().is_none_or(|room| !room.open()) {
         return false;
@@ -321,9 +317,6 @@ mod tests {
         }
     }
 
-    /// the client goes after everything else a state holds, so that the
-    /// services are written as they were before it, and run-ahead rolls it
-    /// back with them.
     #[test]
     fn the_client_is_kept_apart_from_the_services_older_states_hold() {
         let (mut system, _) = system_with_thread();

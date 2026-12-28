@@ -6,7 +6,6 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.zip.*;
 
-/** Mods added from ZIPs: the layouts taken, every safety rule (one hostile ZIP each, built here) and the list. */
 public final class ModArchiveCheck {
     private static final String ID = "0004000000055D00", OTHER = "0004000000030800";
     private static Path top, mods;
@@ -49,7 +48,6 @@ public final class ModArchiveCheck {
         refused("twice", "romfs/a", "romfs/A");
     }
 
-    /** name, bytes pairs; a name ending in / is a folder. */
     private static File zip(String... entries) throws IOException {
         File file = Files.createTempFile(top, "mod", ".zip").toFile();
         try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(file))) {
@@ -77,7 +75,6 @@ public final class ModArchiveCheck {
         throw new AssertionError("Installed: " + rule);
     }
 
-    /** Overwrites a field of the first central directory entry. */
     private static File patched(File archive, int offset, long value, int bytes) throws IOException {
         byte[] data = Files.readAllBytes(archive.toPath());
         for (int i = 0; i + 4 <= data.length; i++)
@@ -90,7 +87,6 @@ public final class ModArchiveCheck {
     }
 
     private static void hostile() throws Exception {
-        // every name sits beside a good file, so only the rule under test can refuse it
         for (String name : new String[]{"/romfs/abs", "romfs/../../escape", "..\\romfs\\up", "romfs\\..\\..\\up", "C:/romfs/drive", "romfs/C:x",
                 "romfs/nul\0x", "romfs//empty", "romfs/dot.", "romfs/con", "\\\\server\\share"})
             rejected(name.replace("\0", "NUL"), zip("romfs/good", "g", name, "x"));
@@ -147,7 +143,6 @@ public final class ModArchiveCheck {
         check(!plain.exists() && ModArchive.list(mods.toFile()).size() == 3 && mods.toFile().list().length == 5, "delete");
     }
 
-    /** Changing a mod drops the game's kept spot, and while a game holds its saves nothing changes. */
     private static void spots() throws Exception {
         File files = Files.createTempDirectory("mod-spots").toFile(); String id = "0004000000123400";
         try {
@@ -161,7 +156,6 @@ public final class ModArchiveCheck {
                 check(stopped && mod.isDirectory() && Files.exists(spot), "nothing changes under a running game");
             }
             GameImport.deleteMod(files, id, mod); check(!Files.exists(spot) && !mod.exists(), "spot after deleting");
-            // what a killed update import left goes at the next start, the add-ons stay
             Path addons = files.toPath().resolve("addons/" + id); Files.createDirectories(addons);
             Files.write(addons.resolve(".import-1"), new byte[1]); Files.write(addons.resolve("update.cia"), new byte[1]);
             GameImport.sweep(files);
@@ -170,7 +164,6 @@ public final class ModArchiveCheck {
         } finally { SaveArchive.deleteTree(files.toPath()); }
     }
 
-    /** The downloader's path: size and MD5 checked before unpacking, source and version kept with the mod. */
     private static void origins() throws Exception {
         File out = top.resolve("got.zip").toFile();
         byte[] bytes = "abc".getBytes(StandardCharsets.UTF_8);

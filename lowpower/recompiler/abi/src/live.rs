@@ -1,28 +1,18 @@
-//! what a library says of its functions for a host to change the game's
-//! code while it runs: the code each of them came from, and how to take
-//! one out, so that the interpreter runs what changed in its place.
-
 use std::collections::BTreeSet;
 use std::ops::Range;
 
 use crate::Code;
 
-/// on a function's address, whether it was translated to AArch64 assembly,
-/// see [Library::ways_in](crate::Library::ways_in).
 pub const TRANSLATED: u32 = 2;
 
-/// a function's address as the entry points have it, bit 0 set for Thumb.
 pub fn entry(home: u32) -> u32 {
     if translated(home) { home & !TRANSLATED } else { home }
 }
 
-/// ARM's addresses go by four, Thumb's by two with bit 0 set.
 fn translated(home: u32) -> bool {
     home & 3 == TRANSLATED
 }
 
-/// a function written by hand: the address it runs at, the function that
-/// has the code there, and what was generated for that.
 #[repr(C)]
 pub struct Replaced {
     pub address: u32,
@@ -30,9 +20,6 @@ pub struct Replaced {
     pub original: Option<Code>,
 }
 
-/// the C a library carries the code of its functions in, from, to and the
-/// function for each piece, which [Library::homes](crate::Library::homes)
-/// reads back.
 pub fn source(ranges: &[[u32; 3]]) -> String {
     let mut source = format!("#include \"recomp.h\"\n\n#ifdef __ELF__\nRECOMP_EXPORT const uint32_t recomp_range_count = {};\n", ranges.len());
     source.push_str("RECOMP_EXPORT const uint8_t recomp_ranges[] __attribute__((aligned(4))) =\n");
@@ -44,7 +31,6 @@ pub fn source(ranges: &[[u32; 3]]) -> String {
     source + "\"\";\n#endif\n"
 }
 
-/// the functions with code in changed, which is in order.
 pub(crate) fn homes(ranges: &[[u32; 3]], changed: &[Range<u32>]) -> BTreeSet<u32> {
     ranges
         .iter()
@@ -56,27 +42,16 @@ pub(crate) fn homes(ranges: &[[u32; 3]], changed: &[Range<u32>]) -> BTreeSet<u32
         .collect()
 }
 
-/// where code goes on into a function, for the host to lead away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WayIn {
-    /// a [Code], which the context has r15 for.
     Code(usize),
-    /// the one translated functions call each other through: it goes to
-    /// out with the address, the guest's, in w22.
     Inner { at: usize, address: u32, out: usize },
 }
 
-/// the ways into the function home, whose code the entry points have.
-///
-/// # Safety
-///
-/// code has to be home's, in a library that says what its functions are.
 pub(crate) unsafe fn ways_in(home: u32, code: Code, out: usize) -> Vec<WayIn> {
     let at = code as usize;
     let mut ways = vec![WayIn::Code(at)];
     if translated(home) {
-        // before it, the C beside it and the way in from other translated
-        // functions, from where each is, see a64.rs
         let beside = |back: usize| {
             let place = at - back;
             match unsafe { (place as *const i32).read_unaligned() } {

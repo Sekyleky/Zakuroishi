@@ -1,11 +1,5 @@
-//! Gateway (Action Replay) codes, as Citra's and Azahar's cheat files hold
-//! them, run against the game's memory once a frame.
-
 pub use recomp_abi::cheats::{file, fixed_writes, merge, parse, Cheat, ENABLED};
 
-/// whether a cheat writes into code, the game's own: what a recompiled game
-/// never reads again. an offset from a pointer can't be known before it
-/// runs, writes after one are left out.
 pub fn writes_into(lines: &[(u32, u32)], code: &std::ops::Range<u32>) -> bool {
     let (mut offset, mut at) = (Some(0u32), 0);
     while at < lines.len() {
@@ -47,8 +41,6 @@ pub fn writes_into(lines: &[(u32, u32)], code: &std::ops::Range<u32>) -> bool {
     false
 }
 
-/// the game's memory as cheats see it: unmapped reads as zero, writes there
-/// go nowhere, read-only pages are written.
 pub trait Space {
     fn read(&mut self, addr: u32, out: &mut [u8]);
     fn write(&mut self, addr: u32, data: &[u8]);
@@ -74,15 +66,11 @@ fn write<const N: usize>(space: &mut dyn Space, addr: u32, value: u32) {
     space.write(addr, &value.to_le_bytes()[..N]);
 }
 
-/// the most lines one cheat runs a frame, loops and all.
 const MOST: usize = 100_000;
 
-/// runs a cheat's codes once, pad the buttons held as HID gives them.
 pub fn run(lines: &[(u32, u32)], space: &mut dyn Space, pad: u32) {
     let (mut offset, mut data) = (0u32, 0u32);
-    // each condition met or not, the codes running while all are
     let mut ifs: Vec<bool> = Vec::new();
-    // where the loop goes back to and how many times more
     let mut repeat: Option<(usize, u32)> = None;
     let (mut at, mut ran) = (0, 0);
     while at < lines.len() && ran < MOST {
@@ -136,7 +124,6 @@ pub fn run(lines: &[(u32, u32)], space: &mut dyn Space, pad: u32) {
             _ => {}
         }
         if !running {
-            // a patch's bytes are skipped as one
             if code >> 28 == 0xE {
                 at += (value as usize).div_ceil(8);
             }
@@ -228,9 +215,6 @@ mod tests {
         assert_eq!((cheats[1].name.as_str(), cheats[1].enabled, cheats[1].codes.len(), cheats[1].lines.len()), ("Moon jump", false, 4, 3));
     }
 
-    /// what Azahar writes reads back the same, CRLF, blank lines, a byte
-    /// order mark and stray spaces read as it does, and written again as it
-    /// writes them.
     #[test]
     fn a_file_reads_and_writes_back_as_azahar_does() {
         let azahar = "[Max money]\n*citra_enabled\n*first note\n*second note\n00123456 0098967F\n\n[Moon jump (hold L)]\nDD000000 00000200\n10001000 0000FFFF\nnot a code\nD0000000 00000000\n\n";
@@ -242,7 +226,6 @@ mod tests {
         assert_eq!(parse(&file(&cheats)), cheats);
     }
 
-    /// new names come in as their file has them, ones the list has stay.
     #[test]
     fn a_merge_adds_only_new_names() {
         let mut have = parse("[Max money]\n*citra_enabled\n00123456 0098967F\n[Moon jump]\nDD000000 00000002\n");
@@ -315,7 +298,6 @@ mod tests {
     fn a_pointer_loads_the_offset_and_a_loop_stores_on() {
         let mut space = Flat(vec![0; 0x1000]);
         write::<4>(&mut space, 0x40, 0x300);
-        // offset from the pointer, then four words of 9 stored on from it
         let codes = [(0xB000_0040, 0), (0xD500_0000, 9), (0xC000_0000, 3), (0xD600_0000, 0), (0xD100_0000, 0), (0xD200_0000, 0)];
         run(&codes, &mut space, 0);
         assert_eq!([0x300, 0x304, 0x308, 0x30C, 0x310].map(|addr| word(&mut space, addr)), [9, 9, 9, 9, 0]);

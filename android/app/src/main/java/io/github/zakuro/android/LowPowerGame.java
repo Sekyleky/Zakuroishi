@@ -4,12 +4,14 @@ import android.app.NativeActivity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Display;
+import android.view.SurfaceHolder;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -17,43 +19,47 @@ import android.widget.Toast;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
-/**
- * A game in low-performance mode, in a process of its own: Pocket Native's engine (lowpower/) with the activity it had there
- * (MIT, lowpower/LICENSE), fitted to this app's imports and saves. GameLaunch puts the files in the intent, android_main reads them.
- */
+/* Pocket Native's engine (lowpower/) with the activity it had there (MIT, lowpower/LICENSE), fitted to this app's imports and saves. */
 public final class LowPowerGame extends NativeActivity {
+    private volatile LowPowerUi ui;
+
     @Override
     protected void onCreate(Bundle state) {
         String orientation = getIntent().getStringExtra("orientation"), id = getIntent().getStringExtra("game_id");
-        // with a second screen built in, the sensor is in the other half
         boolean hinged = SecondScreen.pick(this, SecondScreen.AUTO) != null;
         setRequestedOrientation("portrait".equals(orientation) ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                 : hinged ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
                 : "landscape".equals(orientation) ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        // before super.onCreate, which starts the native side: it opens the save files
         try {
-            SaveExport.forGame(getCacheDir(), () -> SaveArchive.hold(getFilesDir(), id)); // until the process ends, which is how every game of this activity ends
+            SaveExport.forGame(getCacheDir(), () -> SaveArchive.hold(getFilesDir(), id));
             SaveArchive.recover(getFilesDir(), id);
-            SaveArchive.copyAtStart(getFilesDir(), id); // never throws
+            SaveArchive.copyAtStart(getFilesDir(), id);
             SaveArchive.shareSaves(getFilesDir(), id, new java.io.File(getIntent().getStringExtra("root")),
                     new java.io.File(getIntent().getStringExtra("data")));
             if (SaveArchive.lowMayAsk(getFilesDir(), id, SaveArchive.addonsUsed(GameImport.addonsDir(this, id)))) {
-                // here without the question (recreated from Recents, or the save changed since): to it, once this process ends
                 startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("zakuro://game/" + id), this, FrontendLaunch.class).putExtra("again", true));
                 getIntent().removeExtra("rom");
             }
         } catch (Exception e) {
             Toast.makeText(this, "Cannot open saves. " + e.getMessage(), Toast.LENGTH_LONG).show();
-            getIntent().removeExtra("rom"); // the native side ends the process without a game
+            getIntent().removeExtra("rom");
         }
         if (getIntent().getBooleanExtra("unchecked_code", false))
             Toast.makeText(this, "This game code is from an older build and cannot be checked against the game. If it misbehaves, use Build on device again.", Toast.LENGTH_LONG).show();
+        boolean hosted = LowPowerUi.present();
+        if (hosted) LowPowerBridge.nativeHosted(true);
         super.onCreate(state);
+        if (hosted) {
+            ui = LowPowerUi.attach(this);
+            if (ui == null) LowPowerBridge.nativeHosted(false);
+        }
+        unbuffered(getWindow().getDecorView());
         hideBars();
     }
 
-    /** Another game chosen while one plays: this one stays, its progress may be unsaved. */
+    static void unbuffered(android.view.View view) { view.post(() -> view.requestUnbufferedDispatch(android.view.InputDevice.SOURCE_CLASS_JOYSTICK)); }
+
     @Override
     protected void onNewIntent(Intent next) {
         super.onNewIntent(next);
@@ -61,10 +67,8 @@ public final class LowPowerGame extends NativeActivity {
             Toast.makeText(this, "Quit this game from its menu first.", Toast.LENGTH_LONG).show();
     }
 
-    /** when the play time not yet recorded began, 0 while not in front. */
     private long playStart;
     private final Handler playClock = new Handler(Looper.getMainLooper());
-    // a game that is killed loses at most the last minute of play time
     private final Runnable playCheckpoint = new Runnable() {
         @Override
         public void run() {
@@ -73,7 +77,6 @@ public final class LowPowerGame extends NativeActivity {
         }
     };
 
-    /** Play time and last played for the library, in a file only this process writes: the normal game's "played" has its own. */
     private void recordPlay(boolean now) {
         String id = getIntent().getStringExtra("game_id");
         if (id == null || playStart == 0) return;
@@ -88,13 +91,15 @@ public final class LowPowerGame extends NativeActivity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (getIntent().getStringExtra("rom") == null) return; // no game started
+        if (ui != null) ui.resumed(true);
+        if (getIntent().getStringExtra("rom") == null) return;
         playStart = SystemClock.elapsedRealtime();
         playClock.postDelayed(playCheckpoint, 60_000);
     }
 
     @Override
     protected void onPause() {
+        if (ui != null) ui.resumed(false);
         playClock.removeCallbacks(playCheckpoint);
         recordPlay(true);
         playStart = 0;
@@ -119,6 +124,55 @@ public final class LowPowerGame extends NativeActivity {
         if (focused) {
             hideBars();
         }
+        if (ui != null) {
+            LowPowerScreen.takeTouch(focused);
+            ui.focus(focused);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration next) {
+        super.onConfigurationChanged(next);
+        if (ui != null) ui.moved();
+    }
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        super.surfaceChanged(holder, format, width, height);
+        if (ui != null) ui.surface(holder, width, height);
+    }
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        if (ui != null) ui.surface(null, 0, 0);
+        super.surfaceDestroyed(holder);
+    }
+
+    @Override
+    protected void onDestroy() {
+        LowPowerUi closing = ui;
+        ui = null;
+        if (closing != null) closing.destroy();
+        super.onDestroy();
+    }
+
+    void screensMoved() {
+        if (ui != null) ui.moved();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (!openMenu()) super.onBackPressed();
+    }
+
+    public boolean openMenu() {
+        if (ui == null) return false;
+        runOnUiThread(() -> { if (ui != null && !isFinishing()) ui.open(); });
+        return true;
+    }
+
+    public void engineEvent(int kind, int value, String text) {
+        runOnUiThread(() -> { if (ui != null) ui.event(kind, value, text); });
     }
 
     private void hideBars() {
@@ -129,12 +183,6 @@ public final class LowPowerGame extends NativeActivity {
         }
     }
 
-    /**
-     * the display's mode at its size refreshing at least so many times a
-     * second, the fastest where none does, from the game's thread; 0 for the
-     * one the system picks. A rate the window only asks for, some displays
-     * keep at 60.
-     */
     public void refreshAt(float rate) {
         runOnUiThread(() -> {
             Display display = getDisplay();
@@ -163,7 +211,6 @@ public final class LowPowerGame extends NativeActivity {
         });
     }
 
-    /** from the game's thread: off while its menu holds the game, so a handheld put down there can sleep. */
     public void keepScreenOn(boolean on) {
         runOnUiThread(() -> {
             if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -172,20 +219,12 @@ public final class LowPowerGame extends NativeActivity {
         });
     }
 
-    /**
-     * ends the game, from the game's thread, its exit code 3 asking for it
-     * again: waits until the activity is finishing, so that the process may
-     * end right after.
-     */
     public void finishWith(int code) {
         CountDownLatch done = new CountDownLatch(1);
         runOnUiThread(() -> {
-            recordPlay(true); // the process ends right after, maybe before onPause
-            // 1: the engine stopped on an error of its own
+            recordPlay(true);
             if (code == 1) Toast.makeText(this, "The game stopped because of an error. Unsaved progress is lost.", Toast.LENGTH_LONG).show();
-            // FrontendLaunch, in the app's own process, waits for this one to let go of the saves
             if (code == 3) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("zakuro://game/" + getIntent().getStringExtra("game_id")), this, FrontendLaunch.class).putExtra("again", true));
-            // the engine found the code is for another version of the game
             if (code == 4) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("zakuro://game/" + getIntent().getStringExtra("game_id")), this, FrontendLaunch.class).putExtra("stale", true));
             if (code != 3 && code != 4) SaveAutoExport.gameEnded(this);
             finish();

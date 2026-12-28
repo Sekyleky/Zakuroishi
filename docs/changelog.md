@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.12.0 — Follow the screen, and one menu for both modes (2026-12-28)
+
+Release notes: [0.12.0](releases/android-0.12.0.md). Installs over 0.11.2 and keeps games, settings and saves. Quick Resume spots are cleared, as with every update. Checked with automated tests on a PC, and in part with test builds on an AYN Thor.
+
+- **Follow the screen** (Settings, Display; off by default): runs the game in step with the screen so motion is more even, using 120 Hz where the screen has it. Game speed changes by less than 1 %. On an AYN Thor at 120 Hz, no picture was repeated in 3 minutes, at 99.7 % speed. Known limit: at 60 Hz it does not remove the repeated pictures of a 60 FPS game on a device whose two screens run on different clocks.
+- **Shaders before play** (Advanced; all off by default, experimental): prepare them from the game's files, share matching vertex programs, and build pipelines from the game's materials. Not tried on a device yet.
+- **Low-performance mode, menu and settings:** during play it now opens the same pause card, quick menu and Settings page as the normal mode, with its own options sorted into the usual tabs, an on-screen console, on-screen info (the clock is off until you turn it on), a game speed limit and Mute. The mode draws with OpenGL ES only. The other menu stays reachable from the last row of the Settings page.
+- **Low-performance mode, save states:** states made by version 0.9.0 or later load again. Two earlier updates refused them although nothing in them had changed. On an AYN Thor, a state made by a test build from before this change loaded; one made by 0.9.0 was checked on a PC only.
+- **Low-performance mode:** leaving a game no longer ends in a crash.
+- **Low-performance mode:** when leaving a game, an older background save can no longer hide a newer one still being written.
+- **Slow above 1x:** when a game stays below full speed at a resolution above 1x, the app says once that a lower resolution may help. It changes no setting.
+- **Measure graphics chip time** (Advanced, off): adds `gpu_ms`, the graphics chip's busy time per frame, to the benchmark line in the log.
+- **Speed experiments** (Advanced): seven new switches for testing, all off. **Queue a third frame**, **Leaner render passes** and **Fewer helper threads on small processors**: no gain measured in a light scene on an AYN Thor. The others are not measured yet.
+- **Add half a resolution step** (Advanced, Speed experiments; off by default): draws at 1.5x instead of 1x, or 2.5x instead of 2x, for graphics chips where the next whole step is too slow. Text or edges may shift by a pixel. On an AYN Thor the picture was whole on both screens at 1.5x; the speed is not measured.
+- **Low-performance mode, depth fix:** with its OpenGL ES renderer, a depth buffer that a game reads back could come back as all zeros after some drawing. Found and fixed by a test on a PC; which games it affected is not known.
+- **Low-performance mode, Follow the screen** (its in-game menu, Speed; off by default): runs the game in step with a 60 or 120 Hz screen for more even motion. Speed changes by less than 1 %. On an AYN Thor at 60 Hz with the 30 FPS frame cap, 0.6 pictures a minute were repeated, against 45.7 without it, and none in a later 3-minute run; at 120 Hz none in 3 minutes, at 99 % speed. At a full 60 FPS it has the same known limit as above.
+- **Low-performance mode, shaders before play** (Prepare shaders from the game's files; off by default, experimental): this mode can use the setting too. After 60 seconds of preparing, the game starts and the next start does the rest. Not tried on a device yet.
+- **Low-performance mode, Game threads first** (same place; off by default): keeps the game's main threads off the slowest cores and builds shaders in fewer threads during play. New effects may appear later. No gain measured in a light scene.
+- **Low-performance mode, Draw display copies** (the game's Advanced settings, Graphics; off by default): for Mali graphics chips with OpenGL ES, another way to copy finished pictures. Untested on a device.
+- **Vertex work** on the processor is lighter: on a PC a test frame took 16% less time, with the same output. It uses up to about 10 MB more memory. Not measured on a device.
+- **Vertex programs** run as shorter machine code with the same results: on a PC, 6 to 10% less time a vertex in long draws and 16 to 28% in short ones. Not measured on a device.
+- **Skip the unseen right eye** (Advanced, off by default, experimental), picture fix: in a game that never clears its drawing buffer, some pictures came out slightly wrong with it on. It now turns itself off for the session in such games, and when a game reads or copies the right eye's picture. It also stays off with run-ahead on. It helps in fewer games than before: in PC runs, the game measured for 0.11.2 now leaves out nothing, and another went from 49% of its draws to 1.5%.
+- **Skip the unseen right eye: follow copies** (Advanced, off by default, experimental): with the setting above on, a game may copy the right eye's picture without ending the skip, as long as only the right eye uses the copy. In PC runs of 13 games, one gained from it, with 49% of its draws left out and no differing picture. Not measured on a device.
+- **On-screen buttons:** a tap shorter than a frame now counts, as it already did for gamepad buttons.
+- **Touch controls** hide only for a real gamepad: one with A and B buttons and a stick or d-pad. A short message names the gamepad and says how to show them again.
+- **Gamepads:** a gamepad that disconnects lets go of everything it held. A very quick trigger or d-pad tap is no longer missed. The right stick also works on gamepads that report it on other axes. Stick movement is read as it arrives, not once a display frame; what that does to the delay is not measured.
+- **Guide:** which resolution to start with, by graphics chip.
+- **Adding a game again** now frees the earlier copy of the game and its native code once the new one is in place. Save states, mods and textures of the earlier copy stay until you delete them in **Storage**, and in-game saves are not touched. If the new copy has no native code, the old code stays too.
+- **Building native code on the device** no longer keeps the previous library, also not one you imported yourself. Keep your own copy of an imported library.
+- **Storage** shows what each game takes and can clear its shader cache.
+- **Native code** is built without its symbol table, which makes it a little smaller.
+- After you add a game, the app says that it keeps its own copy, so it no longer needs the files you added it from.
+
 ## 0.11.2 — Driver workaround and safer storage (2026-12-27)
 
 Release notes: [0.11.2](releases/android-0.11.2.md). Installs over 0.11.1 and keeps games, settings and saves. Checked with automated tests on a PC. A test build was run on an AYN Thor: six games start, saves load in three games, save states made by the previous version load, and a save survived a forced stop.

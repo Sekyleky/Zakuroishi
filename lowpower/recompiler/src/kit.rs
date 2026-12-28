@@ -1,8 +1,3 @@
-//! the kit's build of a game for the handhelds without a container, what
-//! scripts/container/inside.sh does: the game unpacked when it is a Z3DS
-//! one, recompiled, its shaders found, and Pocket Native put together
-//! around it in the output folder from the kit's own files.
-
 use std::path::{Path, PathBuf};
 
 use crate::abi::folders::{self, Folders, DOWNLOAD_PLAY};
@@ -10,47 +5,28 @@ use crate::build::{self, Event};
 use crate::decrypt::{self, Keys};
 use zakuro_fs::extras::{self as beside, Extra, Kind};
 
-/// where the system font and the Mii placeholder come from, Azahar's
-/// open-source archives as C headers.
 const FONT_URL: &str = "https://raw.githubusercontent.com/azahar-emu/azahar/c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/shared_font.app.romfs.h";
 const MII_URL: &str = "https://raw.githubusercontent.com/azahar-emu/azahar/c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/mii.app.romfs.h";
 
 pub struct Kit<'a> {
     pub rom: &'a Path,
-    /// the folder the card's "Pocket Native" folder goes in, whose layout
-    /// from before is moved into today's first.
     pub out: &'a Path,
-    /// the kit's files: titles, scripts/device, the licences, and the
-    /// handheld's engine at bin/aarch64/pocket-native.
     pub kit: &'a Path,
-    /// where the build keeps what it makes along the way.
     pub work: &'a Path,
     pub precache: bool,
-    /// the console's aes_keys.txt, for a game still encrypted and its Mii
-    /// parts.
     pub keys: Option<&'a Path>,
-    /// only the game's own folder, as the Android app takes it, without
-    /// the handheld's engine, scripts and titles around it.
     pub game_only: bool,
-    /// how to download a file, where curl isn't there to: an app's or a
-    /// page's own way.
     pub fetch: Option<&'a (dyn Fn(&str) -> Result<Vec<u8>, String> + Sync)>,
-    /// the updates and mods picked for the games, or none given to take the
-    /// ones beside the ROM that start ticked.
     pub extras: Option<&'a [Extra]>,
 }
 
 impl Kit<'_> {
-    /// the file at url, or a copy put in the work folder beforehand under
-    /// its last name, as a web page does, having no curl.
     fn get(&self, url: &str) -> Result<Vec<u8>, String> {
         if let Ok(kept) = std::fs::read(self.work.join(url.rsplit('/').next().unwrap_or_default())) {
             return Ok(kept);
         }
         let download = |url: &str| self.fetch.map_or_else(|| fetch(url), |fetch| fetch(url));
         download(url).or_else(|error| {
-            // a network that can't reach GitHub's raw files often reaches
-            // jsDelivr's copy of the same commit
             let mut parts = url.strip_prefix("https://raw.githubusercontent.com/").map(|rest| rest.splitn(4, '/'));
             let Some((Some(owner), Some(repo), Some(commit), Some(path))) = parts.as_mut().map(|parts| (parts.next(), parts.next(), parts.next(), parts.next())) else {
                 return Err(error);
@@ -60,7 +36,6 @@ impl Kit<'_> {
     }
 }
 
-/// the build, saying how it goes through events as build::build does.
 pub fn run(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
     crate::compile::check()?;
     migrate(kit.out, &|line| events(Event::Note(line)));
@@ -79,8 +54,6 @@ fn build(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
     let (most, gave_way) = (crate::compile::MOST_AT_ONCE.load(std::sync::atomic::Ordering::Relaxed), crate::compile::GAVE_WAY.load(std::sync::atomic::Ordering::Relaxed));
     events(Event::Note(format!("compiled in {} s, at most {most} at once, {gave_way} gave way for memory", start.elapsed().as_secs())));
     events(Event::Built { library: prepared.library.clone(), took: start.elapsed() });
-    // what the game hands out through Download Play, built after it as a
-    // game of its own
     let keys = kit.keys.map(decrypt::load_keys).transpose()?;
     let child = if folders::is_child(&prepared.id) { Ok(None) } else { child_of(&prepared.game, kit.work, keys.as_ref()) };
     finish(kit, &prepared, events)?;
@@ -98,21 +71,16 @@ fn build(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
     Ok(())
 }
 
-/// an output folder's Pocket Native folder from before 0.7.0 moved into
-/// the layout of now.
 pub fn migrate(out: &Path, say: &dyn Fn(String)) {
     crate::migrate::migrate(&out.join(folders::FOLDER), say);
 }
 
 impl Kit<'_> {
-    /// the card's Pocket Native folder in the output folder.
     pub fn folders(&self) -> Folders {
         Folders::new(self.out.join(folders::FOLDER))
     }
 }
 
-/// the child a card hands out through Download Play, decrypted into the
-/// work folder.
 pub fn child_of(game: &Path, work: &Path, keys: Option<&Keys>) -> Result<Option<PathBuf>, String> {
     let Some(cia) = child_cia(game)? else { return Ok(None) };
     let (packed, child) = (work.join("child.cia"), work.join("child.cci"));
@@ -125,7 +93,6 @@ pub fn child_of(game: &Path, work: &Path, keys: Option<&Keys>) -> Result<Option<
     decrypted.map(|()| Some(child))
 }
 
-/// the .cia in the RomFS of a card's third partition, Download Play's child.
 fn child_cia(game: &Path) -> Result<Option<Vec<u8>>, String> {
     use std::io::{Read, Seek, SeekFrom};
     let at = |error: std::io::Error| format!("{}, {error}", game.display());
@@ -157,11 +124,8 @@ fn child_cia(game: &Path) -> Result<Option<Vec<u8>>, String> {
     Ok(romfs_files(&data).into_iter().find(|(name, _)| name.to_ascii_lowercase().ends_with(".cia")).map(|(_, cia)| cia.to_vec()))
 }
 
-/// what prepare leaves for the compile and finish: the game unpacked, its
-/// title id, and its C, in dir, with the library it compiles to.
 pub struct Prepared {
     pub game: PathBuf,
-    /// the game's update, decrypted, the code built from it.
     pub update: Option<PathBuf>,
     pub id: String,
     pub dir: PathBuf,
@@ -170,7 +134,6 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    /// kept in the work folder, for a host that compiles between two runs.
     fn path(work: &Path) -> PathBuf {
         work.join("prepared.txt")
     }
@@ -202,12 +165,10 @@ impl Prepared {
     }
 }
 
-/// the game unpacked and recompiled to C, up to its compile.
 pub fn prepare(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<Prepared, String> {
     let at = |path: &Path, error: std::io::Error| format!("{}, {error}", path.display());
     let say = |text: String| events(Event::Note(text));
     std::fs::create_dir_all(kit.work).map_err(|e| at(kit.work, e))?;
-    // zig's cache in work, cleared for each game rather than growing
     let cache = kit.work.join("zig-cache");
     let _ = std::fs::remove_dir_all(&cache);
     std::env::set_var("ZIG_GLOBAL_CACHE_DIR", &cache);
@@ -225,14 +186,11 @@ pub fn prepare(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<Prepared, S
     let update = extras(kit, &id, &root, keys.as_ref(), &say)?;
 
     say("== recompiling the game for the handheld".to_owned());
-    // the places the handheld ran the interpreter at, for the build to take,
-    // and none of this PC's own
     let played = root.game(&id).join("title.hints");
     std::env::set_var("RECOMP_HINTS", &played);
     if std::fs::metadata(&played).is_ok_and(|meta| meta.len() > 0) {
         say("== with the places the handheld interpreted".to_owned());
     }
-    // what a build of another game cut short left, this game's kept for it
     for entry in std::fs::read_dir(kit.work.join("recomp")).into_iter().flatten().flatten() {
         if entry.file_name() != id.as_str() {
             let _ = std::fs::remove_dir_all(entry.path());
@@ -251,16 +209,11 @@ pub fn prepare(kit: &Kit, events: &(dyn Fn(Event) + Sync)) -> Result<Prepared, S
     Ok(prepared)
 }
 
-/// the updates and mods step alone, for the container's build, which does
-/// the rest itself: the update decrypted, when there is one.
 pub fn take(kit: &Kit, id: &str, say: &dyn Fn(String)) -> Result<Option<PathBuf>, String> {
     let keys = kit.keys.map(decrypt::load_keys).transpose()?;
     extras(kit, id, &kit.folders(), keys.as_ref(), say)
 }
 
-/// the game's update and mods picked, or without a pick the ones beside
-/// its ROM that start ticked: the mods put in its mods folder, on, and the
-/// update decrypted for the build, the newest of them.
 fn extras(kit: &Kit, id: &str, root: &Folders, keys: Option<&Keys>, say: &dyn Fn(String)) -> Result<Option<PathBuf>, String> {
     let number = u64::from_str_radix(id, 16).map_err(|_| format!("{id} is no title id"))?;
     let picked: Vec<Extra> = match kit.extras {
@@ -275,7 +228,6 @@ fn extras(kit: &Kit, id: &str, root: &Folders, keys: Option<&Keys>, say: &dyn Fn
             say(format!("== the mod {} is in mods already, on", extra.name));
         } else {
             say(format!("== putting in the mod {}", extra.name));
-            // hidden from the engine till it's all there
             let part = root.mods(id).join(format!(".{}.part", name.trim()));
             let _ = std::fs::remove_dir_all(&part);
             beside::install(extra, &part)?;
@@ -295,8 +247,6 @@ fn extras(kit: &Kit, id: &str, root: &Folders, keys: Option<&Keys>, say: &dyn Fn
     unpacked(&update.path, &work, keys, say).map(Some)
 }
 
-/// what comes after the compile: the shaders, the font, and Pocket Native
-/// put together around the game.
 pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -> Result<(), String> {
     let at = |path: &Path, error: std::io::Error| format!("{}, {error}", path.display());
     let say = |text: String| events(Event::Note(text));
@@ -308,9 +258,6 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     let games = root.game(id);
 
     say("== finding the game's shaders".to_owned());
-    // the title's own list first, with what the handheld built while it
-    // played, then every other title's, whose lines count for the shaders
-    // this one shares
     let titles = kit.kit.join("titles");
     let mut lists = Vec::new();
     if kit.precache {
@@ -357,7 +304,6 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         let titles = engine.join("titles");
         let _ = std::fs::remove_dir_all(&titles);
         copy_tree(&kit.kit.join("titles"), &titles)?;
-        // what engine/run checks the engine against after a crash
         let sum = kit.kit.join("bin").join("aarch64").join("pocket-native.sha256");
         let _ = std::fs::remove_file(engine.join("pocket-native.sha256"));
         if sum.is_file() {
@@ -384,11 +330,6 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         say("== no icon or banner taken from the game".to_owned());
     }
 
-    // the handheld's ports list shows the game by its launcher beside
-    // Pocket Native, named as its profile, else its HOME Menu name, which
-    // FAT cards and Windows take, and with nothing a frontend's quoting
-    // trips on: Adventure Time's "DON'T KNOW!" opened and closed on ROCKNIX
-    // with no log
     let name = std::fs::read_to_string(kit.kit.join("titles").join(id).join("profile.toml"))
         .ok()
         .and_then(|profile| profile.lines().find_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"').map(str::to_owned)))
@@ -396,8 +337,6 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         .unwrap_or_default();
     let named: String = name.replace(": ", " - ").chars().filter(|c| !"\\/:*?\"<>|'!$`".contains(*c)).collect();
     let named = if named.trim().is_empty() { id.clone() } else { named.trim().to_owned() };
-    // a child has no launcher of its own, Download Play starts it, which every
-    // build puts beside the games: a host hands its child to one with none
     let shown = root.download_play();
     std::fs::create_dir_all(&shown).and_then(|()| std::fs::write(shown.join("name.txt"), "Download Play\n")).map_err(|e| at(&shown, e))?;
     let mut launchers = vec![("Download Play".to_owned(), DOWNLOAD_PLAY.to_owned())];
@@ -406,13 +345,11 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
     }
     for (named, target) in launchers {
         let script = folders::launcher(&target);
-        // two games of one name, a USA and a European copy, each keep their own
         let mut launcher = top.join(format!("{named}.sh"));
         if std::fs::read(&launcher).is_ok_and(|other| !String::from_utf8_lossy(&other).contains(&format!("\" {target}\n"))) {
             launcher = top.join(format!("{named} ({target}).sh"));
         }
         std::fs::write(&launcher, &script).map_err(|e| at(&launcher, e))?;
-        // the one an earlier build named by the title id
         let by_id = top.join(format!("{id}.sh"));
         if by_id != launcher && std::fs::read(&by_id).is_ok_and(|old| old == script.as_bytes()) {
             let _ = std::fs::remove_file(&by_id);
@@ -426,14 +363,11 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
 
     let size = trimmed_size(&game).map_err(|e| at(&game, e))?;
     let target = root.rom(id);
-    // one the same as before is left as it is, its time with it, for a copy
-    // to the card to skip
     if std::fs::metadata(&target).is_ok_and(|meta| meta.len() == size) && same_start(&game, &target, size) {
         say("== the game is in roms already".to_owned());
     } else {
         say("== copying the game".to_owned());
         let mut from = std::fs::File::open(&game).map_err(|e| at(&game, e))?;
-        // beside it first, a build from the copy in roms reading it whole
         let part = target.with_extension("3ds.part");
         std::fs::create_dir_all(root.roms()).map_err(|e| at(&root.roms(), e))?;
         {
@@ -443,8 +377,6 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         drop(from);
         std::fs::rename(&part, &target).map_err(|e| at(&target, e))?;
     }
-    // the update beside the game, which the engine takes when it's there:
-    // gone with the game built without one
     let beside = target.with_extension("update.3ds");
     match &prepared.update {
         Some(update) if *update != beside => {
@@ -460,7 +392,6 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         }
         None => {}
     }
-    // the unpacked and decrypted copies, up to a card's size each
     for name in ["game.cci", "game.cia", "game.3ds", "game.decrypted.3ds"] {
         let _ = std::fs::remove_file(kit.work.join(name));
     }
@@ -477,13 +408,10 @@ pub fn finish(kit: &Kit, prepared: &Prepared, events: &(dyn Fn(Event) + Sync)) -
         }
     }
     let _ = std::fs::remove_dir_all(kit.work.join("zig-cache"));
-    // the game's sources, objects and unstripped library, never read again:
-    // 2.2 GB of them for smash
     let _ = std::fs::remove_dir_all(kit.work.join("recomp").join(id));
     Ok(())
 }
 
-/// whether the first size bytes of a are all of b.
 fn same_start(a: &Path, b: &Path, size: u64) -> bool {
     use std::io::Read;
     if a == b {
@@ -503,10 +431,6 @@ fn same_start(a: &Path, b: &Path, size: u64) -> bool {
     }
 }
 
-/// the game's HOME Menu look beside its build for frontends, as
-/// tools/banner.py puts it: icon.png and name.txt from its SMDH, and from
-/// its banner banner.bin as it is, the 3D models as .cgfx and the jingle as
-/// banner.bcwav and banner.wav.
 fn home_menu(game: &Path, folder: &Path) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(game)?;
@@ -540,8 +464,6 @@ fn home_menu(game: &Path, folder: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// name.txt, the English name, else the Japanese one, the long name where
-/// the short one is cut off, and the large icon as icon.png.
 fn icon(smdh: &[u8], folder: &Path) -> std::io::Result<()> {
     if smdh.len() < 0x36C0 || &smdh[..4] != b"SMDH" {
         return Ok(());
@@ -559,7 +481,6 @@ fn icon(smdh: &[u8], folder: &Path) -> std::io::Result<()> {
             break;
         }
     }
-    // 48x48 RGB565, in 8x8 tiles, each in Morton order
     let mut rgb = vec![0u8; 48 * 48 * 3];
     for (index, color) in smdh[0x24C0..0x24C0 + 48 * 48 * 2].chunks_exact(2).enumerate() {
         let (tile, inside) = (index / 64, index % 64);
@@ -575,7 +496,6 @@ fn icon(smdh: &[u8], folder: &Path) -> std::io::Result<()> {
     std::fs::write(folder.join("icon.png"), png(48, &rgb))
 }
 
-/// an RGB picture as a PNG, width pixels a line.
 fn png(width: usize, rgb: &[u8]) -> Vec<u8> {
     let crc32 = |bytes: &[u8]| !bytes.iter().fold(!0u32, |crc, &byte| (0..8).fold(crc ^ byte as u32, |crc, _| crc >> 1 ^ (crc & 1) * 0xEDB8_8320));
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -598,8 +518,6 @@ fn png(width: usize, rgb: &[u8]) -> Vec<u8> {
 const REGIONS: [&str; 13] = ["eur-english", "eur-french", "eur-german", "eur-italian", "eur-spanish", "eur-dutch", "eur-portuguese",
     "eur-russian", "jpn-japanese", "usa-english", "usa-french", "usa-spanish", "usa-portuguese"];
 
-/// banner.bin, the 3D models in it, the common one and each region's, and
-/// its jingle.
 fn banner(cbmd: &[u8], folder: &Path) -> std::io::Result<()> {
     std::fs::write(folder.join("banner.bin"), cbmd)?;
     if cbmd.get(..4) != Some(b"CBMD") {
@@ -624,7 +542,6 @@ fn banner(cbmd: &[u8], folder: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// the jingle as 16-bit PCM: DSP-ADPCM, PCM16 or PCM8.
 fn wav(cwav: &[u8]) -> Option<Vec<u8>> {
     let half = |at: usize| cwav.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
     let word = |at: usize| cwav.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
@@ -690,14 +607,11 @@ fn adpcm(data: &[u8], coefficients: &[i64], count: usize) -> Vec<i16> {
     samples
 }
 
-/// the library without its symbol table, through zig's objcopy or the
-/// llvm-strip beside the compiler, which keep the symbols the engine looks up.
 fn stripped(from: &Path, to: &Path) -> Result<(), String> {
     let compiler = PathBuf::from(std::env::var_os("CC").unwrap_or_default());
     let llvm = compiler.with_file_name(if cfg!(windows) { "llvm-strip.exe" } else { "llvm-strip" });
     let mut strip = crate::compile::program(&compiler);
     if compiler.file_stem().is_some_and(|stem| stem == "zig") {
-        // zig builds its objcopy first, which newer macOS can't link
         strip.args(["objcopy", "--strip-all"]).args([from, to]).stderr(std::process::Stdio::null());
     } else if llvm.is_file() {
         strip = crate::compile::program(&llvm);
@@ -711,15 +625,11 @@ fn stripped(from: &Path, to: &Path) -> Result<(), String> {
     if strip.status().is_ok_and(|s| s.success()) { Ok(()) } else { copy(from, to) }
 }
 
-/// the game itself, decrypted into work when it is a .cia or still
-/// encrypted, and unpacked first when it is a Z3DS one.
 fn unpacked(rom: &Path, work: &Path, keys: Option<&Keys>, say: &dyn Fn(String)) -> Result<PathBuf, String> {
     let extension = rom.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
     let mut game = rom.to_path_buf();
     if extension == "zcci" || extension == "zcia" {
         say(format!("== decompressing the .{extension} (Z3DS)"));
-        // read as it goes, a game being up to 4 GiB and a phone or a page
-        // not having that to spare
         use std::io::{BufRead, Read, Seek};
         use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
         let mut data = std::fs::File::open(rom).map_err(|e| format!("{}, {e}", rom.display()))?;
@@ -732,7 +642,6 @@ fn unpacked(rom: &Path, work: &Path, keys: Option<&Keys>, say: &dyn Fn(String)) 
         game = work.join(format!("game.{}", &extension[1..]));
         let mut file = std::fs::File::create(&game).map_err(|e| format!("{}, {e}", game.display()))?;
         let failed = |e: std::io::Error| format!("decompressing, {e}");
-        // zstd's seekable format: a frame for each piece, the seek table in a frame to skip
         let mut written = 0;
         while !data.fill_buf().map_err(failed)?.is_empty() {
             let skipped = match ruzstd::decoding::StreamingDecoder::new(&mut data) {
@@ -764,8 +673,6 @@ fn unpacked(rom: &Path, work: &Path, keys: Option<&Keys>, say: &dyn Fn(String)) 
     Ok(game)
 }
 
-/// whether a card image's first partition lacks the no-crypto flag, as one
-/// encrypted or decrypted by an older tool that left the flag set.
 fn encrypted(game: &Path) -> Result<bool, String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(game).map_err(|e| format!("{}, {e}", game.display()))?;
@@ -779,7 +686,6 @@ fn encrypted(game: &Path) -> Result<bool, String> {
     Ok(flags[0] & 4 == 0)
 }
 
-/// the image's title id, refusing one still encrypted.
 fn title_id(game: &Path) -> Result<String, String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(game).map_err(|e| format!("{}, {e}", game.display()))?;
@@ -789,8 +695,6 @@ fn title_id(game: &Path) -> Result<String, String> {
         return Err(format!("{} is not a .3ds/.cci image", game.display()));
     }
     let id = u64::from_le_bytes(header[0x108..0x110].try_into().unwrap());
-    // an update or DLC alone has the code but little of the game's files:
-    // white screens and nothing on the bottom one
     match id >> 32 {
         0x0004_000E => return Err(format!("{id:016X} is an update, not the game: build from the game's own .3ds/.cia")),
         0x0004_008C => return Err(format!("{id:016X} is DLC, not the game: build from the game's own .3ds/.cia")),
@@ -808,8 +712,6 @@ fn title_id(game: &Path) -> Result<String, String> {
     Ok(format!("{id:016X}"))
 }
 
-/// the image without the card's padding: up to the end of its last
-/// partition, as the card's table gives them.
 fn trimmed_size(game: &Path) -> std::io::Result<u64> {
     use std::io::Read;
     let size = std::fs::metadata(game)?.len();
@@ -826,7 +728,6 @@ fn trimmed_size(game: &Path) -> std::io::Result<u64> {
     Ok(if end > 0 && end * unit < size { end * unit } else { size })
 }
 
-/// the file at url, through curl, which Windows and Linux both have.
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
     let output = std::process::Command::new("curl").args(["-sSfL", "--connect-timeout", "30", url]).output().map_err(|e| format!("could not run curl, {e}"))?;
     if !output.status.success() {
@@ -835,13 +736,11 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
-/// the bytes of an archive written out as a C header.
 fn header_bytes(text: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(text);
     text.split("0x").skip(1).filter_map(|hex| u8::from_str_radix(hex.get(..2)?, 16).ok()).collect()
 }
 
-/// the files of a level 3 RomFS, by name.
 fn romfs_files(data: &[u8]) -> Vec<(String, &[u8])> {
     let word = |at: usize| data.get(at..at + 4).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize);
     let quad = |at: usize| data.get(at..at + 8).map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()) as usize);
@@ -862,7 +761,6 @@ fn romfs_files(data: &[u8]) -> Vec<(String, &[u8])> {
     files
 }
 
-/// LZ11, as the system archives keep their files.
 fn lz11(source: &[u8]) -> Option<Vec<u8>> {
     if source.first() != Some(&0x11) {
         return None;
@@ -911,8 +809,6 @@ fn lz11(source: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// shared_font.bin, the 0x80-byte APT header and the BCFNT unrelocated,
-/// from Azahar's open-source font archive.
 fn shared_font(archive_header: &[u8]) -> Result<Vec<u8>, String> {
     let romfs = header_bytes(archive_header);
     let compressed = romfs_files(&romfs).into_iter().find(|(name, _)| name == "cbf_std.bcfnt.lz").ok_or("the font archive has no cbf_std.bcfnt.lz")?.1;
@@ -924,22 +820,15 @@ fn shared_font(archive_header: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// whether data is the console's Mii parts: their version, then the twenty
-/// parts' offsets in order, the first just past them, inside the file.
 fn is_mii_parts(data: &[u8]) -> bool {
     let words: Vec<u32> = data.chunks_exact(4).take(21).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap())).collect();
     words.len() == 21 && words[0] == 0x0509_0014 && words[1] == 0x54 && words[1..].windows(2).all(|pair| pair[0] <= pair[1]) && (words[20] as usize) < data.len()
 }
 
-/// the Mii parts in data, itself or a file of its RomFS.
 fn mii_parts(data: &[u8]) -> Option<Vec<u8>> {
     std::iter::once(data).chain(romfs_files(data).into_iter().map(|(_, file)| file)).find(|found| is_mii_parts(found)).map(<[u8]>::to_vec)
 }
 
-/// the console's Mii parts in every game's sysdata, from the kit's folder,
-/// a game that carries them (Animal Crossing: New Leaf does) or Nintendo's
-/// servers with the keys' common key, kept in work for the builds after,
-/// else Azahar's placeholder.
 fn mii_parts_everywhere(kit: &Kit, keys: Option<&Keys>, recomp: &Path, root: &Folders, say: &dyn Fn(String)) -> Result<(), String> {
     let write = |path: &Path, data: &[u8]| std::fs::write(path, data).map_err(|e| format!("{}, {e}", path.display()));
     let kept = kit.work.join("mii_parts.dat");
@@ -959,7 +848,6 @@ fn mii_parts_everywhere(kit: &Kit, keys: Option<&Keys>, recomp: &Path, root: &Fo
         }
     }
     let (parts, placeholder) = (std::fs::read(&kept).ok(), std::fs::read(&placeholder).ok());
-    // Download Play's children draw the console's Miis too
     let folders = [root.download_play(), root.games()];
     for sysdata in folders.iter().flat_map(std::fs::read_dir).flatten().flatten().map(|entry| entry.path().join("sysdata")).filter(|dir| dir.is_dir()) {
         if let Some(parts) = &parts {
@@ -972,9 +860,6 @@ fn mii_parts_everywhere(kit: &Kit, keys: Option<&Keys>, recomp: &Path, root: &Fo
     Ok(())
 }
 
-/// the console's Mii parts from Nintendo's update servers, the way a 3DS gets
-/// its system data: the Mii data title's ticket, metadata and content, the
-/// title key opened with the keys' common key.
 fn mii_parts_from_nintendo(kit: &Kit, keys: &Keys, say: &dyn Fn(String)) -> Option<Vec<u8>> {
     const CDN: &str = "http://nus.cdn.c.shop.nintendowifi.net/ccs/download/0004009b00010202/";
     let (ticket, tmd) = match kit.get(&format!("{CDN}cetk")).and_then(|ticket| Ok((ticket, kit.get(&format!("{CDN}tmd"))?))) {
@@ -998,8 +883,6 @@ fn mii_parts_from_nintendo(kit: &Kit, keys: &Keys, say: &dyn Fn(String)) -> Opti
         decrypt::ncch(&mut std::io::Cursor::new(&content), 0, &mut plain, 0, content.len() as u64, Some(keys), true).ok()?;
         let ncch = plain.into_inner();
         let word = |at: usize| ncch.get(at..at + 4).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize);
-        // the RomFS's level 3, past the IVFC header and master hash, on a
-        // block of its own
         let romfs = word(0x1B0)? * 0x200;
         let block = 1usize.checked_shl(word(romfs + 0x4C)? as u32)?;
         let level3 = ncch.get(romfs + (0x60 + word(romfs + 0x08)?).div_ceil(block) * block..)?;
@@ -1011,13 +894,10 @@ fn mii_parts_from_nintendo(kit: &Kit, keys: &Keys, say: &dyn Fn(String)) -> Opti
     None
 }
 
-/// copies a file, its permissions with it, the folder it goes in made.
 fn copy(from: &Path, to: &Path) -> Result<(), String> {
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}, {e}", parent.display()))?;
     }
-    // the bytes, then the permissions where the file system takes them: an
-    // SD card under Android refuses them, which fails std's copy whole
     let failed = |e: std::io::Error| format!("copying {} to {}, {e}", from.display(), to.display());
     std::io::copy(&mut std::fs::File::open(from).map_err(failed)?, &mut std::fs::File::create(to).map_err(failed)?).map_err(failed)?;
     if let Ok(metadata) = std::fs::metadata(from) {
@@ -1055,8 +935,6 @@ mod tests {
         assert_eq!(asked.lock().unwrap()[1], "https://cdn.jsdelivr.net/gh/azahar-emu/azahar@c9e1e946a0b5d30a58ae14dee83c1f203a49622d/externals/open_source_archives/include/shared_font.app.romfs.h");
     }
 
-    /// a card's Download Play child is the .cia in its third partition's
-    /// RomFS, and a child goes in Download Play's folder.
     #[test]
     fn a_cards_child_comes_out_of_its_third_partition() {
         let dir = std::env::temp_dir().join(format!("child-{}", std::process::id()));
@@ -1088,8 +966,6 @@ mod tests {
         assert_eq!(kit.folders().game("0004000000012300"), Path::new("/out/Pocket Native/games/0004000000012300"));
     }
 
-    /// the console's Mii parts go to every game's sysdata, Download Play's
-    /// children's too.
     #[test]
     fn mii_parts_go_to_the_children_too() {
         let dir = std::env::temp_dir().join(format!("mii-{}", std::process::id()));
@@ -1111,7 +987,6 @@ mod tests {
 
     #[test]
     fn lz11_takes_literals_and_back_references() {
-        // "ab", then three bytes from two back: "ababa"
         assert_eq!(lz11(&[0x11, 5, 0, 0, 0b0010_0000, b'a', b'b', 0x20, 0x01]).unwrap(), b"ababa");
     }
 

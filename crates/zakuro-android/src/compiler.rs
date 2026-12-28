@@ -11,14 +11,11 @@ fn generate(rom: &Path, work: &Path) -> Result<Vec<String>, String> {
 }
 
 fn headers(work: &Path) -> Result<(), String> {
-    // The freestanding LLVM kit has no libc headers. The pinned ABI uses
-    // only these intrinsics, all lowered to instructions on AArch64.
     fs::write(work.join("math.h"), "#define sqrt __builtin_sqrt\n#define sqrtf __builtin_sqrtf\n#define fabs __builtin_fabs\n#define fabsf __builtin_fabsf\n")
         .and_then(|_| fs::write(work.join("string.h"), "#define memcpy __builtin_memcpy\n"))
         .map_err(|e| e.to_string())
 }
 
-// Only the SHA-256 pinned, uncompressed ustar members from the APK are accepted.
 fn unpack(reader: impl std::io::Read, work: &Path) -> std::io::Result<()> {
     use std::io::{self, Read};
     let mut tar = ruzstd::decoding::StreamingDecoder::new(reader)
@@ -68,7 +65,6 @@ mod android {
     };
     use std::{io::BufReader, os::unix::fs::symlink, path::PathBuf};
 
-    /// Unpacks the bundled LLVM into work, for either engine's build.
     #[no_mangle]
     pub extern "system" fn Java_io_github_zakuro_android_DeviceCompiler_unpack(
         mut env: JNIEnv,
@@ -156,8 +152,7 @@ mod android {
                 let (rom, work) = (path(&rom)?, path(&work)?);
                 let sources = if let Some((selected, assets)) = mods {
                     let selected = String::from(env.get_string(&selected).map_err(|e| e.to_string())?);
-                    // SAFETY: Java passes its AssetManager as a local reference,
-                    // kept alive until this synchronous JNI call returns.
+                    // SAFETY: Java passes its AssetManager as a local reference, kept alive until this synchronous JNI call returns.
                     let assets = unsafe {
                         let ptr = ndk_sys::AAssetManager_fromJava(env.get_native_interface(), assets.as_raw());
                         ndk::asset::AssetManager::from_ptr(std::ptr::NonNull::new(ptr).ok_or("Missing app assets")?)

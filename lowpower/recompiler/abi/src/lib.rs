@@ -1,11 +1,3 @@
-//! the interface between the code 3dsrecomp generates and the programs that
-//! run it. recomp.h is the C side and this is the same thing in Rust, which
-//! a test holds to the header's layout. docs/interface.md describes it.
-//! mods has the code mods a library is built with and carries, layout the
-//! folders a game's files are in, and cheats
-//! the cheat files that some of them come from, found the patches that
-//! find their place by the game's code.
-
 pub mod cheats;
 pub mod found;
 pub mod folders;
@@ -20,21 +12,17 @@ use std::ffi::{c_char, c_void, CStr};
 use std::path::Path;
 use std::path::PathBuf;
 
-/// recomp.h, which the generated code includes.
 pub const HEADER: &str = include_str!("../recomp.h");
 
-/// the interface version, which code has to match to be run.
+// must match RECOMP_ABI in recomp.h; bump on any layout change
 pub const ABI: u32 = 8;
 
-/// the version a library built with code mods says it is, which engines
-/// from before code mods refuse rather than run it on the code without them.
+// must match LOW_ABI in NativeLibrary.java
 pub const ABI_MODS: u32 = 9;
 
-/// the oldest version the host still runs, whose code stops at every svc
-/// and never reaches the host's.
+// must match LOW_OLDEST_ABI in NativeLibrary.java
 pub const OLDEST_ABI: u32 = 5;
 
-/// why the code gave control back.
 pub const EXIT_NONE: u32 = 0;
 pub const EXIT_SVC: u32 = 1;
 pub const EXIT_BUDGET: u32 = 2;
@@ -42,8 +30,6 @@ pub const EXIT_UNWIND: u32 = 3;
 
 pub type Code = unsafe extern "C" fn(*mut Context);
 
-/// where 3dsrecomp build installs libraries for hosts to find, one per
-/// title, in the system's place for a program's data.
 pub fn library_dir() -> Option<PathBuf> {
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
     let dir = if cfg!(windows) {
@@ -56,15 +42,11 @@ pub fn library_dir() -> Option<PathBuf> {
     dir.map(|dir| dir.join("3dsrecomp"))
 }
 
-/// the file a title's library goes by, named after its title id, with the
-/// system's extension for them, so, dll or dylib.
 pub fn library_name(program_id: u64) -> String {
-    // a library built for another machine, RECOMP_TARGET, is named as it
     let extension = std::env::var("RECOMP_TARGET").ok().filter(|target| !target.is_empty()).map_or(std::env::consts::DLL_EXTENSION, |target| if target.contains("windows") { "dll" } else { "so" });
     format!("{program_id:016X}.{extension}")
 }
 
-/// the library installed for a title, if there is one.
 pub fn installed(program_id: u64) -> Option<PathBuf> {
     let path = library_dir()?.join(library_name(program_id));
     path.is_file().then_some(path)
@@ -116,7 +98,6 @@ pub struct Entry {
     pub code: Code,
 }
 
-/// a module's code, whose entries are offsets from where it gets loaded.
 #[repr(C)]
 pub struct Module {
     name: *const c_char,
@@ -128,18 +109,14 @@ pub struct Module {
 
 impl Module {
     pub fn name(&self) -> &str {
-        // SAFETY: the generated table holds string literals
         unsafe { CStr::from_ptr(self.name) }.to_str().unwrap_or_default()
     }
 
     pub fn entries(&self) -> &[Entry] {
-        // SAFETY: the table lives as long as the code does
         unsafe { std::slice::from_raw_parts(self.entries, self.count as usize) }
     }
 }
 
-/// the tables of code linked into the program itself rather than loaded
-/// from a library, which is how a program 3dsrecomp port made runs.
 #[derive(Debug, Clone, Copy)]
 pub struct Linked {
     program_id: u64,
@@ -151,10 +128,6 @@ pub struct Linked {
 }
 
 impl Linked {
-    /// # Safety
-    ///
-    /// the pointers and counts have to be the recomp_ symbols of code that
-    /// 3dsrecomp generated, linked into this program.
     pub unsafe fn new(
         program_id: u64,
         abi: u32,
@@ -166,59 +139,38 @@ impl Linked {
         Linked { program_id, abi, entries, count, modules, module_count }
     }
 
-    /// the title the code was recompiled from.
     pub fn program_id(&self) -> u64 {
         self.program_id
     }
 }
 
-// SAFETY: the tables live as long as the program and are read only, apart
-// from the module bases, which only the thread running the code touches.
+// SAFETY: the tables are static and read only; module bases are only touched by the thread running the code
 unsafe impl Send for Linked {}
 unsafe impl Sync for Linked {}
 
-/// code 3dsrecomp generated, from a library or linked in.
 pub struct Library {
     entries: *const Entry,
     count: usize,
     modules: *const Module,
     module_count: usize,
-    /// the modules placed somewhere, as base, size and index, which a core
-    /// may look in while another places one.
     placed: std::sync::RwLock<Vec<(u32, u32, usize)>>,
-    /// built with RECOMP_FASTMEM, so the host has to give it Context::fastmem.
     fastmem: bool,
-    /// its recomp_shared, none in a library from before it.
     shared: Option<*mut u8>,
-    /// the code mods it was built with: their stamp, and the bytes they
-    /// changed as an IPS32 patch of the code.
     mods: Option<(u64, *const u8, usize)>,
-    /// the modules it was translated from, by name, with their hashes, none
-    /// in a library from before the list.
     module_hashes: Option<Vec<(String, u64)>>,
-    /// the program id and code hash it was translated from, none in a
-    /// library from before them.
     identity: Option<(u64, u64)>,
-    /// the code its functions came from, see [live], none in a library from
-    /// before that, those written by hand, and the way out of translated
-    /// ones.
     ranges: Option<(*const [u32; 3], usize)>,
     replaced: *const live::Replaced,
     taken_out: usize,
-    /// the library the tables are in, none when they are linked in.
     #[cfg(feature = "load")]
     _library: Option<libloading::Library>,
 }
 
-// SAFETY: as for Linked
 unsafe impl Send for Library {}
 
 impl Library {
-    /// a library 3dsrecomp build made.
     #[cfg(feature = "load")]
     pub fn open(path: &Path) -> Result<Library, String> {
-        // SAFETY: a library 3dsrecomp built, whose symbols have the types
-        // recomp.h gives them, which the version check makes sure of
         unsafe {
             let library = libloading::Library::new(path).map_err(|e| e.to_string())?;
             let symbol = |name: &[u8]| -> Result<*const c_void, String> {
@@ -260,65 +212,45 @@ impl Library {
         }
     }
 
-    /// whether the code reads and writes memory through Context::fastmem,
-    /// which the host then has to set.
     pub fn needs_fastmem(&self) -> bool {
         self.fastmem
     }
 
-    /// whether another core's code may run beside this one, its strex and
-    /// swp atomic then; set before any of it runs.
     pub fn set_shared(&self, shared: bool) {
         if let Some(flag) = self.shared {
-            // SAFETY: the library's own byte for this, nothing running yet
             unsafe { *flag = shared as u8 }
         }
     }
 
-    /// the stamp of the code mods it was built with and the patch of what
-    /// they changed in the code, none for a library built with none.
     pub fn code_mods(&self) -> Option<(u64, &[u8])> {
-        // SAFETY: the patch lives as long as the library does
         self.mods.map(|(stamp, patch, size)| (stamp, if size == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(patch, size) } }))
     }
 
-    /// whether it was made from this game's code, see [mods::made_for].
     pub fn made_for(&self, program_id: u64, code: &[u8]) -> bool {
         mods::made_for(self.identity, program_id, code)
     }
 
-    /// whether the library lists the modules it was translated from.
     pub fn knows_modules(&self) -> bool {
         self.module_hashes.is_some()
     }
 
-    /// the hash of the module called name the library was translated from,
-    /// see [mods::module_hash].
     pub fn module_hash(&self, name: &str) -> Option<u64> {
         self.module_hashes.as_ref()?.iter().find(|(module, _)| module == name).map(|&(_, hash)| hash)
     }
 
-    /// whether the library says which code its functions came from, so that
-    /// the host can change it while the game runs.
     pub fn knows_code(&self) -> bool {
         self.ranges.is_some()
     }
 
-    /// the functions with code in changed, the guest's addresses in order.
     pub fn homes(&self, changed: &[std::ops::Range<u32>]) -> std::collections::BTreeSet<u32> {
-        // SAFETY: the table lives as long as the library does
         self.ranges.map(|(ranges, count)| live::homes(unsafe { std::slice::from_raw_parts(ranges, count) }, changed)).unwrap_or_default()
     }
 
-    /// every way into a function that homes gave, those written by hand for
-    /// code of it too.
     pub fn ways_in(&self, home: u32) -> Vec<live::WayIn> {
         let code = |address: u32| self.entries().binary_search_by_key(&address, |entry| entry.address).ok().map(|i| self.entries()[i].code);
-        // SAFETY: home is the library's, and its entry point the function
         let mut ways = code(live::entry(home)).map_or_else(Vec::new, |code| unsafe { live::ways_in(home, code, self.taken_out) });
         let mut at = self.replaced;
         while !at.is_null() {
-            // SAFETY: the table ends with one that has no code
             let (replaced, next) = unsafe { (&*at, at.add(1)) };
             let Some(original) = replaced.original else { break };
             if replaced.home == live::entry(home) {
@@ -332,7 +264,6 @@ impl Library {
         ways
     }
 
-    /// the code linked into the program.
     pub fn linked(linked: &Linked) -> Result<Library, String> {
         if !(OLDEST_ABI..=ABI_MODS).contains(&linked.abi) {
             return Err(format!("it was built for version {} of the interface, this is {ABI_MODS}", linked.abi));
@@ -357,22 +288,17 @@ impl Library {
     }
 
     pub fn entries(&self) -> &[Entry] {
-        // SAFETY: the table lives as long as the code does
         unsafe { std::slice::from_raw_parts(self.entries, self.count) }
     }
 
     pub fn modules(&self) -> &[Module] {
-        // SAFETY: as above
         unsafe { std::slice::from_raw_parts(self.modules, self.module_count) }
     }
 
-    /// how many functions and modules there is code for.
     pub fn describe(&self) -> String {
         format!("{} entry points, {} modules", self.count, self.module_count)
     }
 
-    /// the code that can run from address, bit 0 set for Thumb, in the
-    /// executable or in a module that is placed.
     pub fn lookup(&self, address: u32) -> Option<Code> {
         let find = |entries: &[Entry], address: u32| {
             entries.binary_search_by_key(&address, |entry| entry.address).ok().map(|i| entries[i].code)
@@ -384,17 +310,12 @@ impl Library {
         })
     }
 
-    /// the module called name.
     pub fn module_index(&self, name: &str) -> Option<usize> {
         self.modules().iter().position(|module| module.name() == name)
     }
 
-    /// tells the code of module index where it was loaded, zero when it goes
-    /// away.
     pub fn place(&self, index: usize, base: u32) {
         let module = &self.modules()[index];
-        // SAFETY: base points at the module's variable beside the code, which
-        // the code only reads on entry
         unsafe { *module.base = base };
         let size = module.size;
         let mut placed = self.placed.write().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -411,7 +332,6 @@ mod tests {
     use std::mem::{offset_of, size_of};
     use std::process::Command;
 
-    /// prints the header's layout, the way the lines below expect it.
     const LAYOUT: &str = r#"
 #include <stddef.h>
 #include <stdio.h>
@@ -448,15 +368,12 @@ int main(void) {
         };
     }
 
-    /// recomp.h and the structs here describe the same memory, which a C
-    /// program built from the header reports on.
     #[test]
     fn the_header_has_the_same_layout() {
         let dir = std::env::temp_dir().join(format!("recomp-abi-layout-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("recomp.h"), HEADER).unwrap();
         std::fs::write(dir.join("layout.c"), LAYOUT).unwrap();
-        // CC, else the first compiler there is, which on Windows is rarely cc
         let compilers = std::env::var("CC").map_or_else(|_| vec!["cc".to_owned(), "gcc".to_owned(), "clang".to_owned()], |cc| vec![cc]);
         let math: &[&str] = if cfg!(unix) { &["-lm"] } else { &[] };
         let built = compilers.iter().any(|compiler| {
@@ -468,6 +385,7 @@ int main(void) {
                 .is_ok_and(|status| status.success())
         });
         if !built {
+            assert!(std::env::var_os("ZAKURO_TESTS_SKIP_NOTHING").is_none(), "no C compiler here");
             eprintln!("no C compiler to build the header with, its layout went unchecked");
             return;
         }
@@ -490,8 +408,6 @@ int main(void) {
         assert_eq!(header, lines);
     }
 
-    /// a library built with code mods gives back their stamp and patch, one
-    /// built with none gives none.
     #[cfg(all(unix, feature = "load"))]
     #[test]
     fn a_library_carries_its_code_mods() {
@@ -508,13 +424,13 @@ int main(void) {
             Command::new(&compiler).args(["-w", "-shared", "-fPIC", "-o", name]).args(sources).current_dir(&dir).status().is_ok_and(|status| status.success())
         };
         if !build("with.so", &["entries.c", "mods.c", "modules.c"]) || !build("without.so", &["entries.c"]) {
+            assert!(std::env::var_os("ZAKURO_TESTS_SKIP_NOTHING").is_none(), "no C compiler here");
             eprintln!("no C compiler to build a library with, its code mods went unchecked");
             return;
         }
         let with = Library::open(&dir.join("with.so")).unwrap();
         assert_eq!(with.code_mods(), Some((0x0123_4567_89AB_CDEF, &patch[..])));
         assert_eq!((with.module_hash("DllField"), with.module_hash("DllBag")), (Some(0xFEDC_BA98_7654_3210), None));
-        // a name that would close the C string comes back whole
         assert_eq!(with.module_hash("a\"b\\c"), Some(1));
         let without = Library::open(&dir.join("without.so")).unwrap();
         assert_eq!((without.code_mods(), without.knows_modules()), (None, false));

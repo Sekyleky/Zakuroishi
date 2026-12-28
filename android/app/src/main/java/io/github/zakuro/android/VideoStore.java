@@ -11,12 +11,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
-/** Moves the finished videos in files/videos into Movies/Zakuroishi; needs no permission for the app's own entries. */
 final class VideoStore {
-    // ponytail: one thread is the guard against moving a file twice; only the game's process calls this
     private static final ExecutorService ONE = Executors.newSingleThreadExecutor();
 
-    /** Every finished video that is still here; the native side's *.part files are not finished. */
     static void moveAll(ContentResolver resolver, File folder, Consumer<String> say) {
         File[] found = folder.listFiles((dir, name) -> name.endsWith(".mp4"));
         if (found != null) for (File file : found) move(resolver, file, say);
@@ -24,7 +21,7 @@ final class VideoStore {
 
     static void move(ContentResolver resolver, File file, Consumer<String> say) {
         ONE.execute(() -> {
-            if (!file.isFile()) return; // already moved
+            if (!file.isFile()) return;
             ContentValues values = new ContentValues();
             values.put(MediaStore.MediaColumns.DISPLAY_NAME, file.getName());
             values.put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4");

@@ -1,7 +1,3 @@
-//! The screenshot picture: the top screen above the bottom screen, each centred, as RGBA.
-
-/// Both screens' RGBA pictures (width, height) in one buffer as wide as the wider one and as tall as both;
-/// the margins beside the narrower screen are transparent black.
 pub fn both_screens(top: (&[u8], u32, u32), bottom: (&[u8], u32, u32)) -> (Vec<u8>, u32, u32) {
     let width = top.1.max(bottom.1);
     let height = top.2 + bottom.2;
@@ -29,7 +25,6 @@ mod tests {
         assert_eq!((w, h, out.len()), (400, 480, 400 * 480 * 4));
         let px = |x: usize, y: usize| out[(y * 400 + x) * 4];
         assert_eq!((px(0, 0), px(399, 239)), (1, 1));
-        // 40 transparent columns each side of the bottom screen
         assert_eq!((px(39, 240), px(40, 240), px(359, 479), px(360, 479)), (0, 2, 2, 0));
         assert_eq!(out[(240 * 400 + 39) * 4 + 3], 0);
     }

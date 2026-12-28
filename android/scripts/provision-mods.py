@@ -11,24 +11,22 @@ from urllib.request import urlopen
 REVISION = "c6b535df8e9e157a91fa0f82ff7ab5872749cd73"
 REPOSITORY = "https://github.com/rfandango/azahar-rf"
 ASSET_PATH = "src/android/app/src/main/assets/bundled_mods/"
-# Digest of sorted paths and SHA-256 blob hashes from the pinned git tree.
 ASSET_DIGEST = "7dd0498ef4238517be95f4d0ff88b7df914f2fa69431fd7c5bdb18cdedd9cd19"
 
-# The 13 games listed in the upstream README, including regional releases.
 TITLE_IDS = {"00040000" + suffix for group in (
-    "0015CD00 0018F100 0018F200",  # Dragon Quest VIII
-    "00072000 0009F100 000A0500",  # Fire Emblem: Awakening
-    "00030100 00030200",          # Kid Icarus: Uprising
-    "0017C600 00183600",          # Kirby: Planet Robobot (Korea and worldwide)
-    "00030600 00030700 00030800 00030A00 0008B400",  # Mario Kart 7
-    "001BB200 001BFB00 001BFC00",  # Metroid: Samus Returns
-    "0007AD00 0007AE00 0007AF00 000B8900",  # New Super Mario Bros. 2
-    "00053F00 00054000 00054100 00089D00 00089E00",  # Super Mario 3D Land
-    "000EC300 000EC400",          # Zelda: A Link Between Worlds
-    "00125500 00125600 00185D00",  # Zelda: Majora's Mask 3D
-    "00033500 00033600 0008F800",  # Zelda: Ocarina of Time 3D
-    "000FD500",                   # Theatrhythm Final Fantasy: Curtain Call
-    "0F700000 0F700200",          # Xenoblade Chronicles 3D
+    "0015CD00 0018F100 0018F200",
+    "00072000 0009F100 000A0500",
+    "00030100 00030200",
+    "0017C600 00183600",
+    "00030600 00030700 00030800 00030A00 0008B400",
+    "001BB200 001BFB00 001BFC00",
+    "0007AD00 0007AE00 0007AF00 000B8900",
+    "00053F00 00054000 00054100 00089D00 00089E00",
+    "000EC300 000EC400",
+    "00125500 00125600 00185D00",
+    "00033500 00033600 0008F800",
+    "000FD500",
+    "0F700000 0F700200",
 ) for suffix in group.split()}
 MOD_IDS = {"fps60", "fps120", "wide169", "widefade", "freecam", "nolod"}
 
@@ -72,7 +70,6 @@ def provision(output, source):
     files = read_local(source) if source else fetch()
     digest = hashlib.sha256()
     for name, data in sorted(files.items()):
-        # A Windows checkout may have translated upstream LF text to CRLF.
         if name.endswith((".txt", ".ini")):
             data = files[name] = data.replace(b"\r\n", b"\n")
         digest.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
@@ -92,8 +89,6 @@ def provision(output, source):
         f"Corresponding upstream source: {REPOSITORY}/tree/{REVISION}\n"
         f"Original assets: {REPOSITORY}/tree/{REVISION}/{ASSET_PATH}\n"
     ).encode()
-    # This directory contains generated assets only. Unexpected files indicate a wrong path
-    # or an older asset layout and should be removed by the build's normal clean step.
     unexpected = [path for path in output.rglob("*") if path.is_file()
                   and path.relative_to(output).as_posix() not in files]
     if unexpected:

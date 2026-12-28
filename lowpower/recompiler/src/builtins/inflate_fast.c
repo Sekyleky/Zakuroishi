@@ -48,13 +48,6 @@
    6574696C 2F6C6172 676E656C 63206874 0065646F */
 #include "overrides.h"
 
-/* zlib 1.2.8's inflate_fast (stream, start), done natively. the stream's
-   next_in and avail_in at +0, next_out and avail_out at +12, msg at +24,
-   its state at +28, whose mode is a byte at +0, wsize, whave, wnext,
-   window, hold and bits from +0x28, lencode, distcode, lenbits and
-   distbits from +0x4C and sane at +0x1BC0. the messages are in the
-   routine's own words. it leaves r1 the space left, r2 a byte short of
-   next_out, r3 the bits and r12 the hold, as the original does */
 RECOMP_OVERRIDE(ADDRESS) {
     uint32_t strm = ctx->r[0], start = ctx->r[1], state = mem_read32(ctx, strm + 28);
     uint32_t in = mem_read32(ctx, strm) - 1, last = in + (mem_read32(ctx, strm + 4) - 5);

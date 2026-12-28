@@ -1,7 +1,3 @@
-//! serde for what it has no way of its own for: arrays past 32 elements and
-//! arrays of those, and maps keyed by more than a number or a name.
-
-/// fixed arrays of any length, nested or boxed, as one list of words.
 pub mod big {
     use serde::de::{Deserialize, Deserializer, Error};
     use serde::ser::{Serialize, Serializer};
@@ -99,7 +95,6 @@ pub mod big {
     }
 }
 
-/// a map as a list of key and value pairs, for keys JSON can't have.
 pub mod pairs {
     use serde::de::{Deserialize, Deserializer};
     use serde::ser::{Serialize, Serializer};
@@ -125,7 +120,6 @@ pub mod pairs {
     }
 }
 
-/// bitflags as their bits.
 pub mod flags {
     use bitflags::Flags;
     use serde::de::{Deserialize, Deserializer};

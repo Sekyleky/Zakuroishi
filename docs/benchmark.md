@@ -51,9 +51,16 @@ benchmark frames=300 fps=60.10 core_ms=5.6 present_ms=10.7 worst_core_ms=20.4 wo
   disables the game-clock timer; the presentation cap remains independent.
   At normal speed the guest refresh is about 59.83 Hz, so 3×/4× speed corresponds
   to about 179.5/239.3 emulation FPS. None of these is a unique-image FPS count.
+- `gpu_ms`: time per frame the graphics chip was busy with the renderer's finished
+  batches, from a timestamp at each batch's start and end (two per batch, read when it
+  is retired, no wait added). Overlapping batches count once. Presenting and frame
+  generation are not in it. Only there with **Measure graphics chip time** (`gpu_timing`,
+  Advanced, off by default) on, and where the graphics chip can count time. Near the frame's time (16.7 ms at 60), the graphics chip is the limit.
 - `present_ms`: presenting, including the wait for vsync when `vsync=true`. A
   high value with low `core_ms` is idle time, not a problem. `slow` counts frames
   over 16 ms *including* that wait, so it is only meaningful when `vsync=false`.
+- `present_fence_ms`/`present_image_ms`: the parts of `present_ms` spent waiting for the
+  graphics chip to finish an earlier frame, and for a free screen picture. Main screen only.
 - `cpu_top`/`cpu_bottom`: frames whose screen the CPU copied because the GPU did
   not draw it. `gpu_*`, `readbacks` and `wb[…]`: renderer waits on the GPU, by
   caller, totals over the window.

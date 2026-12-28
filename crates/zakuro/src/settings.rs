@@ -1,6 +1,3 @@
-//! what the user chose, kept between runs in the system's place for
-//! settings.
-
 use std::path::{Path, PathBuf};
 
 use gilrs::Button;
@@ -17,7 +14,6 @@ pub enum Renderer {
     OpenGl,
 }
 
-/// how the screens are arranged in the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Screens {
@@ -52,13 +48,11 @@ impl Screens {
         }
     }
 
-    /// the one after it, going round.
     pub fn next(self) -> Screens {
         let at = Screens::ALL.iter().position(|&layout| layout == self).unwrap_or(0);
         Screens::ALL[(at + 1) % Screens::ALL.len()]
     }
 
-    /// with one screen showing, the other one alone, else the same.
     pub fn other_screen(self) -> Screens {
         match self {
             Screens::TopOnly => Screens::BottomOnly,
@@ -100,7 +94,6 @@ impl Orientation {
     }
 }
 
-/// how the screens' pixels look scaled up to the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Filter {
@@ -130,9 +123,6 @@ impl Filter {
     }
 }
 
-/// the top screen's shape. a game draws into 400x240 whatever this is, so
-/// anything but the console's own only looks right with a widescreen code
-/// on, which makes the game draw a wider scene into those pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TopShape {
@@ -153,7 +143,6 @@ impl TopShape {
         }
     }
 
-    /// the top screen's width at its height of 240.
     pub fn width(self) -> f32 {
         match self {
             TopShape::Console => 400.0,
@@ -163,11 +152,9 @@ impl TopShape {
     }
 }
 
-/// how the top screen's 3D shows, for games that draw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stereo3d {
-    /// games draw flat, as with the console's 3D slider down.
     #[default]
     Off,
     Anaglyph,
@@ -200,8 +187,6 @@ impl Stereo3d {
     }
 }
 
-/// the console's system language, which a title reads from cfg:u and picks
-/// its localised text and files by, the codes the console numbers them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
@@ -253,7 +238,6 @@ impl Language {
         }
     }
 
-    /// the number the console's blocks give the language.
     pub fn code(self) -> u8 {
         match self {
             Language::Japanese => 0,
@@ -272,15 +256,11 @@ impl Language {
     }
 }
 
-/// what the console's cameras see.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CameraSource {
-    /// the computer's camera, on only while a game takes pictures.
     #[default]
     Webcam,
-    /// a picture from a file, a QR code's say.
     Picture,
-    /// nothing, black.
     Nothing,
 }
 
@@ -296,14 +276,9 @@ impl CameraSource {
     }
 }
 
-/// what the console's microphone hears.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MicrophoneSource {
-    /// the computer's microphone, open only while a game listens.
     Computer,
-    /// nothing, but for the blowing key. the default, as some games listen
-    /// all the time, Super Mario 3D Land from its start, and the computer's
-    /// microphone would stay open with them.
     #[default]
     Nothing,
 }
@@ -319,7 +294,6 @@ impl MicrophoneSource {
     }
 }
 
-/// the keys the console's buttons, circle pad and C-stick are on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Keys {
@@ -377,12 +351,10 @@ impl Default for Keys {
 }
 
 impl Keys {
-    /// whether a console button is on key.
     pub fn binds(&self, key: KeyCode) -> bool {
         self.clone().all_mut().into_iter().any(|(_, bound)| *bound == key)
     }
 
-    /// every binding with the name it goes by, to show and change them.
     pub fn all_mut(&mut self) -> [(&'static str, &mut KeyCode); 22] {
         [
             ("A", &mut self.a),
@@ -411,9 +383,6 @@ impl Keys {
     }
 }
 
-/// the controller buttons the console's buttons are on, the face buttons
-/// where the 3DS has them rather than by their letters. the circle pad is
-/// the left stick and the C-stick the right one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PadButtons {
@@ -455,7 +424,6 @@ impl Default for PadButtons {
 }
 
 impl PadButtons {
-    /// every binding with the name it goes by, to show and change them.
     pub fn all_mut(&mut self) -> [(&'static str, &mut Button); 14] {
         [
             ("A", &mut self.a),
@@ -475,7 +443,6 @@ impl PadButtons {
         ]
     }
 
-    /// each of the console's buttons and the controller button it is on.
     pub fn map(&self) -> [(PadState, Button); 14] {
         [
             (PadState::A, self.a),
@@ -496,8 +463,6 @@ impl PadButtons {
     }
 }
 
-/// what a game has of its own, over the general settings. each one left
-/// out follows them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameSettings {
@@ -526,73 +491,46 @@ pub struct GameSettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// the folder the library lists games from.
     pub games: Option<PathBuf>,
-    /// the console's system language, which titles pick their localised
-    /// text and files by.
     #[serde(deserialize_with = "or_default")]
     pub language: Language,
     #[serde(deserialize_with = "or_default")]
     pub renderer: Renderer,
-    /// draw the 3D on the GPU rather than in software.
     pub hardware_rasterizer: bool,
-    /// how many times the console's resolution the GPU draws the 3D at.
     pub resolution: u32,
-    /// draw the texture packs put in games' mods folders.
     pub texture_packs: bool,
-    /// draw a picture in between each two of a game at 30 frames a second.
     pub frame_interpolation: bool,
-    /// run a game's recompiled code when it has some, rather than
-    /// interpreting everything.
     pub recompiled: bool,
-    /// window size, times the console's.
     pub scale: u32,
     #[serde(deserialize_with = "or_default")]
     pub layout: Screens,
     #[serde(deserialize_with = "or_default")]
     pub orientation: Orientation,
-    /// how the screens' pixels look scaled up.
     #[serde(deserialize_with = "or_default")]
     pub filter: Filter,
-    /// scale the screens by whole numbers only, leaving a border.
     pub integer_scale: bool,
-    /// how wide the top screen shows.
     #[serde(deserialize_with = "or_default")]
     pub top_shape: TopShape,
-    /// how the 3D shows.
     #[serde(deserialize_with = "or_default")]
     pub stereo: Stereo3d,
-    /// how deep games draw the 3D, the console's slider, 0 to 100.
     pub depth_3d: u32,
-    /// each eye gets the other's picture.
     pub swap_eyes: bool,
-    /// 0 to 1.
     pub volume: f32,
     pub mute: bool,
     pub show_fps: bool,
-    /// a picture behind the library.
     pub background: Option<PathBuf>,
-    /// how much of it shows, 0 to 1.
     pub background_opacity: f32,
     pub keys: Keys,
     pub pad: PadButtons,
-    /// the enhancements turned on, by name, for each game by its title id.
     pub enhancements: std::collections::BTreeMap<String, Vec<String>>,
-    /// what each game has of its own, by its title id.
     pub per_game: std::collections::BTreeMap<String, GameSettings>,
-    /// what the console's cameras see, and the picture when it is one.
     #[serde(deserialize_with = "or_default")]
     pub camera: CameraSource,
     pub camera_picture: Option<PathBuf>,
-    /// what the console's microphone hears.
     #[serde(deserialize_with = "or_default")]
     pub microphone: MicrophoneSource,
-    /// the name the player goes by in rooms, the console's own too.
     pub nickname: String,
-    /// the number that tells this console apart over local wireless, made
-    /// once.
     pub console_id: u64,
-    /// the room last joined, and the one opened, its name and port.
     pub room_address: String,
     pub room_name: String,
     pub room_port: u16,
@@ -639,9 +577,6 @@ impl Default for Settings {
     }
 }
 
-/// a setting's value, or its default when the file holds one this build
-/// does not know, a newer Zakuro's say, so that one value does not lose all
-/// the others.
 fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -652,7 +587,6 @@ where
 }
 
 impl GameSettings {
-    /// the settings with these over them.
     fn over(&self, settings: &mut Settings) {
         settings.hardware_rasterizer = self.hardware_rasterizer.unwrap_or(settings.hardware_rasterizer);
         settings.resolution = self.resolution.unwrap_or(settings.resolution);
@@ -671,13 +605,11 @@ impl GameSettings {
     }
 }
 
-/// what a game goes by in the settings file, its title id.
 pub fn game_key(program_id: u64) -> String {
     format!("{program_id:016X}")
 }
 
 impl Settings {
-    /// the settings a game plays with, or the general ones without a game.
     pub fn for_game(&self, program_id: Option<u64>) -> Settings {
         let mut settings = self.clone();
         if let Some(own) = program_id.and_then(|id| self.per_game.get(&game_key(id))) {
@@ -686,13 +618,10 @@ impl Settings {
         settings
     }
 
-    /// whether a game has anything of its own.
     pub fn has_own(&self, program_id: u64) -> bool {
         self.per_game.contains_key(&game_key(program_id))
     }
 
-    /// where the console's 3D slider is, down while the 3D is off, so games
-    /// do not draw a picture nobody sees.
     pub fn slider_3d(&self) -> f32 {
         if self.stereo == Stereo3d::Off {
             0.0
@@ -701,17 +630,14 @@ impl Settings {
         }
     }
 
-    /// the 3D the presenter shows.
     pub fn stereo(&self) -> zakuro_gpu::Stereo {
         zakuro_gpu::Stereo { mode: self.stereo.mode(), swap: self.swap_eyes }
     }
 
-    /// the saved settings, or the defaults when there are none.
     pub fn load() -> Settings {
         let Some(path) = path() else { return Settings::default() };
         match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str(&text).unwrap_or_else(|error| {
-                // kept aside, the next save would write over it
                 let aside = path.with_extension("toml.bad");
                 let _ = std::fs::copy(&path, &aside);
                 log::warn!("could not read {}, {error}, using the defaults, it is kept as {}", path.display(), aside.display());
@@ -739,7 +665,6 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
-/// the system's place for a program's settings.
 fn path() -> Option<PathBuf> {
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
     let dir = if cfg!(windows) {
@@ -784,8 +709,6 @@ mod tests {
         assert_eq!(settings.layout, Screens::Stacked);
     }
 
-    /// a game plays with what it has of its own, and with the general
-    /// settings in everything else, and no other game is touched.
     #[test]
     fn a_game_has_its_own_settings_over_the_general_ones() {
         let mut settings = Settings { resolution: 2, layout: Screens::SideBySide, ..Settings::default() };
@@ -819,8 +742,6 @@ mod tests {
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), settings);
     }
 
-    /// a value of a newer Zakuro leaves the game following the general
-    /// setting, and takes nothing else with it.
     #[test]
     fn a_value_this_build_does_not_know_follows_the_general_setting() {
         let text = "[per_game.0004000000123400]\nlayout = \"three_screens\"\nresolution = 4\n";

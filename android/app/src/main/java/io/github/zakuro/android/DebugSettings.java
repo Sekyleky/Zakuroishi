@@ -8,13 +8,6 @@ import java.util.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/**
- * Developer settings access over adb, guarded by the DUMP permission (adb shell/system only):
- * {@code adb shell am broadcast -n io.github.zakuro.android/.DebugSettings --es game ID [--es set '{"resolution":2}']}
- * or {@code --ez list true}. Result data is JSON with code 0, an error text with code 1 (invalid input, nothing written)
- * or code 2 (unknown game). Changes are stored like the UI does and apply at the next game launch: the game runs in
- * the separate :game process and reads its settings only when it starts.
- */
 public final class DebugSettings extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
         if (!isOrderedBroadcast()) return;
@@ -52,7 +45,6 @@ public final class DebugSettings extends BroadcastReceiver {
         }
         return out.toString();
     }
-    /** One-line JSON of the settings a script can change. */
     static String json(GameSettings s) {
         StringBuilder out = new StringBuilder("{\"resolution\":").append(s.resolution).append(",\"textures\":").append(s.textures)
             .append(",\"driver\":\"").append(s.driver).append("\",\"game_mods\":\"")
@@ -66,7 +58,6 @@ public final class DebugSettings extends BroadcastReceiver {
         }
         return out.append("}}").toString();
     }
-    /** Validates every change first and only then mutates settings; on any problem throws IllegalArgumentException and leaves them untouched. */
     static void apply(GameSettings s, Map<String, Object> changes) {
         Map<String, Object> staged = new LinkedHashMap<>();
         for (Map.Entry<String, Object> change : changes.entrySet()) {
@@ -88,13 +79,13 @@ public final class DebugSettings extends BroadcastReceiver {
                     if (!(value instanceof String) || !(((String) value).isEmpty() || ((String) value).matches("[0-9a-fA-F-]{36}")))
                         throw new IllegalArgumentException("driver must be an imported driver id or empty");
                     staged.put(key, value); break;
-                case "controller_bindings": // replaces the whole set, like the Button mapping page's Save
+                case "controller_bindings":
                     if (!(value instanceof Map)) throw new IllegalArgumentException("controller_bindings must be an object of key code to target");
                     for (Map.Entry<?, ?> binding : ((Map<?, ?>) value).entrySet())
                         if (!ButtonChord.valid(String.valueOf(binding.getKey())) || !Arrays.asList(GameSettings.BINDING_TARGETS).contains(binding.getValue()))
                             throw new IllegalArgumentException("controller_bindings maps a key code or + joined chord to one of " + String.join("|", GameSettings.BINDING_TARGETS));
                     staged.put(key, value); break;
-                case "touch_bindings": { // {"<Android key code>":[x,y]}, the whole set; SettingsTransfer imports through here too
+                case "touch_bindings": {
                     if (!(value instanceof Map)) throw new IllegalArgumentException("touch_bindings must be an object");
                     Map<String, List<Integer>> spots = new LinkedHashMap<>();
                     for (Map.Entry<?, ?> spot : ((Map<?, ?>) value).entrySet()) {
@@ -139,7 +130,7 @@ public final class DebugSettings extends BroadcastReceiver {
     }
     private static Object typed(GameSettings.Setting setting, Object value) {
         String key = setting.key;
-        if (key.equals("dual_display") && value instanceof Boolean) return setting.normalize(value); // files and scripts from when it was a switch
+        if (key.equals("dual_display") && value instanceof Boolean) return setting.normalize(value);
         if (setting.initial instanceof Boolean) {
             if (!(value instanceof Boolean)) throw new IllegalArgumentException(key + " must be true or false");
             return value;

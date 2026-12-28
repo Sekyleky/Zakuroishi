@@ -6,8 +6,6 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# the shared library the game's NativeActivity loads, libzakuro_lowpower.so,
-# empty anywhere but Android
 [lib]
 name = "zakuro_lowpower"
 crate-type = ["cdylib"]

@@ -1,15 +1,9 @@
-//! Download Play as a guest, what the console's Download Play does: the
-//! offers of the hosts in the room, taking part in one, getting the child
-//! when the host sends it, and the passphrase of the network the host puts
-//! up next. the child then runs with that, see Config::wireless_reboot.
-
 use std::time::{Duration, Instant};
 
 use crate::room::{Link, Mac};
 use crate::services::dlp::Offer;
 use crate::services::uds::Wireless;
 
-/// an offer heard from a host, and when last.
 #[derive(Debug, Clone)]
 pub struct Heard {
     pub host: Mac,
@@ -17,44 +11,31 @@ pub struct Heard {
     pub at: Instant,
 }
 
-/// where the guest is.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Phase {
-    /// asked to take part, no answer yet.
     Asking,
-    /// taken in, waiting for the host's game to start sending.
     Waiting,
-    /// getting the child, so much of it.
     Receiving { got: u64, total: u64 },
-    /// has the child, waiting for the game to begin.
     Ready,
-    /// the game begins: the child, none when the guest had it, and what it
-    /// runs with.
     Begun { child: Option<Vec<u8>>, reboot: [u8; 16] },
-    /// it went wrong, and why.
     Failed(String),
 }
 
 struct Session {
     host: Mac,
-    /// the guest has the child already, and needs none sent.
     has_child: bool,
     received: Vec<u8>,
     phase: Phase,
 }
 
-/// a guest of Download Play in a room.
 pub struct Guest {
     link: Link,
     heard: Vec<Heard>,
     session: Option<Session>,
 }
 
-/// an offer not heard again in this long is gone.
 const FORGET: Duration = Duration::from_secs(4);
 
-/// the node a guest takes part as, what the host's game shows of it: the
-/// console's number and the player's name.
 pub fn node(console_id: u64, nickname: &str) -> Vec<u8> {
     let mut node = vec![0u8; 0x28];
     node[..8].copy_from_slice(&console_id.to_le_bytes());
@@ -69,7 +50,6 @@ impl Guest {
         Guest { link, heard: Vec::new(), session: None }
     }
 
-    /// the offers in the room, in the order first heard.
     pub fn offers(&self) -> &[Heard] {
         &self.heard
     }
@@ -78,16 +58,12 @@ impl Guest {
         self.session.as_ref().map(|session| &session.phase)
     }
 
-    /// asks the host to take part, as node, with the child already at hand
-    /// when has_child.
     pub fn join(&mut self, host: Mac, node: Vec<u8>, has_child: bool) {
         self.leave();
         self.send(host, &Wireless::DlpJoin { node });
         self.session = Some(Session { host, has_child, received: Vec::new(), phase: Phase::Asking });
     }
 
-    /// ends the session once it is over, the game begun or it failed, and
-    /// gives how it ended.
     pub fn end(&mut self) -> Option<Phase> {
         let over = matches!(self.phase(), Some(Phase::Begun { .. } | Phase::Failed(_)));
         self.session.take_if(|_| over).map(|session| session.phase)
@@ -107,7 +83,6 @@ impl Guest {
         }
     }
 
-    /// takes in what the room brought.
     pub fn poll(&mut self) {
         for (from, body) in self.link.receive() {
             let Ok(message) = postcard::from_bytes::<Wireless>(&body) else { continue };

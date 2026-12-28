@@ -12,7 +12,6 @@ import java.util.List;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
 
-/** Builds into an unpublished staging directory. GameImport validates the result before use. */
 final class DeviceCompiler {
     private static final String ASSET = "llvm-18.1.8-android.tar.zst";
     private static final String SHA256 = "4231acf7da2a290502cf2296f16fb27bb45531be0f692c9a91536a595b6b0116";
@@ -29,7 +28,6 @@ final class DeviceCompiler {
         return new File(context.getCacheDir(), low ? "native-build-low" : "native-build");
     }
 
-    /** low builds low-performance mode's game code, as tools/build-low-title.ps1 does on a PC. */
     static synchronized boolean build(Context context, File rom, File output, GameSettings settings, boolean modsOnly, Consumer<String> progress) throws IOException {
         clearScratch(context);
         boolean weak = DeviceSpecs.slow(context);
@@ -84,7 +82,7 @@ final class DeviceCompiler {
     private static void link(File work, File output, boolean weak, Consumer<String> progress) throws IOException {
         progress.accept("Linking native code…");
         ArrayList<String> link = new ArrayList<>();
-        Collections.addAll(link, "-shared", "--no-undefined", "--eh-frame-hdr", "-z",
+        Collections.addAll(link, "-shared", "--strip-all", "--no-undefined", "--eh-frame-hdr", "-z",
             "max-page-size=16384", "@objects.rsp", "-o", output.getAbsolutePath());
         if (weak) link.add("--threads=1");
         run(work, "ld.lld", link.toArray(new String[0]));
@@ -106,10 +104,9 @@ final class DeviceCompiler {
         }
     }
 
-    /** One source into its object i.o, in steps of one clang job each: its driver cannot start programs of its own here. */
     static List<String[]> compileSteps(boolean low, String source, int i) {
         ArrayList<String> flags = new ArrayList<>();
-        // low-performance mode: the target and flags of Pocket Native's compile.rs, with memory reached through its view
+        // Flags must match lowpower/recompiler/src/compile.rs.
         Collections.addAll(flags, "--target=" + (low ? "aarch64-linux-android30" : "aarch64-linux-gnu"), "-O2", "-ffp-contract=off",
             "-fno-math-errno", "-ffreestanding", "-nostdlibinc", "-isystem", "include", "-I.", "-fPIC", "-fvisibility=hidden", "-w");
         if (low) Collections.addAll(flags, "-fno-stack-protector", "-mno-outline-atomics", "-DRECOMP_FASTMEM");
@@ -132,7 +129,6 @@ final class DeviceCompiler {
         for (int n = 0; n < steps.size(); n++) {
             String failed = attempt(work, "clang", steps.get(n));
             if (failed == null) continue;
-            // As compile.rs does: a conditional branch out of reach goes over a plain one, from the assembly.
             if (!low || !failed.contains("fixup value out of range")) throw failure("clang", failed);
             if (!source.endsWith(".S")) {
                 String[] assembly = steps.get(n).clone();
@@ -153,7 +149,6 @@ final class DeviceCompiler {
         if (low) Files.deleteIfExists(new File(work, i + ".s").toPath());
     }
 
-    /** The build's progress line: once Cancel is chosen the last count must not stay up while the running step ends. */
     static String pill(String message, boolean cancelling) { return cancelling ? "Cancelling build…" : message; }
 
     static int weakWorkers(int workers, long ram) {
@@ -199,8 +194,6 @@ final class DeviceCompiler {
         }
     }
 
-    // Let Android spawn the process. Forking from translated ARM code can crash
-    // before exec on emulators, where the system linker itself is x86_64.
     private static void run(File work, String tool, String... args) throws IOException {
         String failed = attempt(work, tool, args);
         if (failed != null) throw failure(tool, failed);
@@ -210,7 +203,6 @@ final class DeviceCompiler {
         return new IOException(tool + " failed " + output.substring(0, Math.min(400, output.length())).trim());
     }
 
-    /** Null on success, else the exit status and what the tool said, bounded. */
     private static String attempt(File work, String tool, String... args) throws IOException {
         ArrayList<String> command = new ArrayList<>();
         File bridge = new File("/system/bin/arm64/linker64");
@@ -222,7 +214,7 @@ final class DeviceCompiler {
         Process process = builder.start();
         try (InputStream stream = process.getInputStream()) {
             process.getOutputStream().close();
-            String said = output(stream, 1 << 18); // every out-of-reach branch is a line
+            String said = output(stream, 1 << 18);
             int status = process.waitFor();
             return status == 0 ? null : exited(status, said);
         } catch (InterruptedException e) {
@@ -234,7 +226,6 @@ final class DeviceCompiler {
     }
 
     static String exited(int status, String said) { return "(" + status + "): " + said; }
-    /** The tool's own lines again: farBranches reads each from its start. */
     static String said(String failed) { return failed.substring(failed.indexOf("): ") + 3); }
 
     static String diagnostics(InputStream stream) throws IOException {
@@ -245,14 +236,13 @@ final class DeviceCompiler {
     private static String output(InputStream stream, int limit) throws IOException {
         byte[] prefix = GameImport.readUpTo(stream, limit);
         byte[] discard = new byte[8192];
-        while (stream.read(discard) != -1) { /* drain without retaining unbounded output */ }
+        while (stream.read(discard) != -1) { }
         return new String(prefix, StandardCharsets.UTF_8);
     }
 
     private static native void unpack(String work) throws IOException;
     private static native String[] generate(String rom, String work) throws IOException;
     private static native String[] generateMods(String rom, String work, String selected, android.content.res.AssetManager assets) throws IOException;
-    /** generateLow and farBranches are in libzakuro_lowpower.so. */
     private static native String[] generateLow(String rom, String work) throws IOException;
     private static native boolean farBranches(String assembly, String named, String errors, int round);
 }

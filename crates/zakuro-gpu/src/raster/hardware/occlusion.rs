@@ -1,55 +1,28 @@
-//! ambient occlusion, an option titles know nothing of: corners and contacts
-//! of the top screen's 3D scene darken, once a frame, after the scene and
-//! before what is drawn flat over it.
-//!
-//! a scene is the draws in perspective that test depth in a viewport the top
-//! screen's shape, into one color and one depth buffer. it ends at the first
-//! draw into the same colors that is none of those, at a fill of its depth,
-//! where a draw reads it as a texture or where a display transfer takes it.
-//! wherever that is not certain the frame goes without: a depth buffer that
-//! was not cleared since its last scene, by a fill or by a draw that writes
-//! it whatever it holds, which could darken a picture twice, two depth maps in
-//! one scene, a w-buffer.
-
 use super::*;
 
-/// samples around each pixel in the high byte and the strength in percent,
-/// 0 for off.
 static WANTED: AtomicU32 = AtomicU32::new(0);
 
-/// see raster::set_ambient_occlusion.
 pub(in crate::raster) fn set_ambient_occlusion(samples: u32, strength: u32) {
     WANTED.store(samples.min(32) << 8 | strength.min(100), Ordering::Relaxed);
 }
 
 const SPIRV: &[u8] = include_bytes!("../../../shaders/occlusion.comp.spv");
-/// the push constants, words.
 const WORDS: usize = 14;
-/// the fog table's bytes.
 const HAZE: u64 = (fog::ENTRIES * 8) as u64;
 
-/// the scene being drawn into a color buffer.
 struct Scene {
-    /// the color and the depth buffer, their address, width and height.
     color: (u32, u32, u32),
     depth: (u32, u32, u32),
-    /// a depth's nearness is it times the first plus the second.
     nearness: [f32; 2],
-    /// which way it keeps the nearer surface.
     compare: u32,
-    /// the pixels it is drawn in, left, bottom, right and top, and those as
-    /// rows of memory.
     area: [i32; 4],
     rows: (u32, u32),
     fog: Option<Fog>,
-    /// it has its occlusion or goes without, until the frame's end.
     done: bool,
 }
 
-/// the fog a scene's draws mixed in.
 struct Fog {
     color: u32,
-    /// the table is read from the far end.
     flip: bool,
     table: [[f32; 2]; fog::ENTRIES],
 }
@@ -68,28 +41,20 @@ pub(super) struct Occlusion {
     samples: u32,
     strength: f32,
     compute: Option<Compute>,
-    /// how open each point is, for the largest buffer so far.
     open: Option<(Image, u32, u32)>,
     scenes: Vec<Scene>,
-    /// memory filled, or depth drawn over, and not drawn a scene's depth into
-    /// since, as address and length.
     filled: Vec<(u32, u32)>,
-    /// transfers since a scene last had it.
     idle: u32,
-    /// views and images batches up to the one named may still read.
     retired: Vec<(u64, vk::ImageView, Option<Image>)>,
-    /// how many times it ran and the scene transferred last, for the tests.
     ran: u32,
     #[cfg(test)]
     last: Option<Scene>,
 }
 
 impl Occlusion {
-    /// when the option is on and the GPU samples the depth format.
     pub(super) fn wanted(instance: &ash::Instance, device: vk::PhysicalDevice, depth_format: vk::Format) -> Option<Occlusion> {
         let wanted = WANTED.load(Ordering::Relaxed);
         (wanted >> 8 != 0 && wanted & 0xFF != 0).then(|| Occlusion::new(wanted >> 8, wanted & 0xFF)).filter(|_| {
-            // SAFETY: the physical device came from this instance
             let features = unsafe { instance.get_physical_device_format_properties(device, depth_format) }.optimal_tiling_features;
             features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
         })
@@ -111,7 +76,6 @@ impl Occlusion {
         }
     }
 
-    /// memory holds nothing of an earlier picture's depth any more.
     fn cleared(&mut self, addr: u32, len: u32) {
         self.filled.retain(|&entry| entry != (addr, len));
         if self.filled.len() >= 32 {
@@ -120,20 +84,16 @@ impl Occlusion {
         self.filled.push((addr, len));
     }
 
-    /// memory is not what it was, no scene goes on.
     pub(super) fn forget(&mut self) {
         self.scenes.clear();
         self.filled.clear();
     }
 }
 
-/// the depth map and the compare of a scenery draw as what makes nearness of
-/// a depth, 1 near and 0 far, none where they do not tell.
 fn nearness(map: DepthMap, compare: u32) -> Option<[f32; 2]> {
     if map.w_buffer || !map.scale.is_finite() || map.scale.abs() < 1e-3 {
         return None;
     }
-    // z over w runs from -1 to 0, and the draws keep the nearer surface
     let greater = match compare {
         4 | 5 => false,
         6 | 7 => true,
@@ -146,8 +106,6 @@ fn nearness(map: DepthMap, compare: u32) -> Option<[f32; 2]> {
     })
 }
 
-/// whether a draw is in perspective, going by its first vertex, which the
-/// GPU's vertex shader tells flat draws by too: their w is 1.
 fn in_perspective<M: GpuMemory>(memory: &mut M, geometry: &Geometry) -> bool {
     let shading = match geometry {
         Geometry::Placed { vertices, .. } => return vertices.first().is_some_and(|vertex| vertex.inv_w != 1.0),
@@ -178,7 +136,6 @@ fn in_perspective<M: GpuMemory>(memory: &mut M, geometry: &Geometry) -> bool {
 }
 
 impl Hardware {
-    /// what the images of scenes are used for besides, when the option is on.
     pub(super) fn occlusion_usage(&self, kind: Kind) -> vk::ImageUsageFlags {
         match kind {
             Kind::Depth(_) if self.occlusion.is_some() => vk::ImageUsageFlags::SAMPLED,
@@ -186,16 +143,11 @@ impl Hardware {
         }
     }
 
-    /// a draw is about to be recorded, into rows of the buffers of a height
-    /// raised by that many: a scene begins, goes on or ends with it.
     pub(super) fn occlude_before<M: GpuMemory>(&mut self, memory: &mut M, draw: &Draw, (height, raise): (u32, i32), rows: (u32, u32)) {
-        // the draw in between is part of what its own draw was
         if self.pass == Pass::Twin {
             return;
         }
         let Some(mut occlusion) = self.occlusion.take() else { return };
-        // a scene the draw reads is done, what it makes of it goes on from
-        // the finished one
         for drawn in draw.textures.iter().flatten().filter_map(|bound| bound.drawn) {
             self.finish_scenes(&mut occlusion, |scene| scene.color.0 != draw.target && within(drawn.addr, scene.color, 4));
         }
@@ -208,22 +160,16 @@ impl Hardware {
         let writes_color = draw.registers[REG_COLOR_BUFFER_WRITE] != 0 && draw.registers[REG_DEPTH_COLOR_MASK] >> 8 & 0xF != 0;
         match (at, draw.depth.filter(|_| scenery)) {
             (Some(at), _) if occlusion.scenes[at].done => {}
-            // a scene goes on
             (Some(at), Some((addr, _))) => {
                 let scene = &mut occlusion.scenes[at];
-                // some test the other way for a few draws, as Super Mario 3D
-                // Land does, the depths mean what they did
                 let same = match nearness(draw.depth_map, compare).and(nearness(draw.depth_map, scene.compare)) {
                     Some([factor, step]) => (factor / scene.nearness[0] - 1.0).abs() < 0.01 && (step - scene.nearness[1]).abs() < 0.02,
-                    // those that only draw where others did
                     None => !draw.depth_map.w_buffer,
                 };
                 scene.done |= addr != scene.depth.0 || !same;
                 scene.fog = scene.fog.take().or_else(|| Fog::of(draw));
             }
-            // one ends, but for draws that change no colors
             (Some(_), None) if writes_color => self.finish_scenes(&mut occlusion, |scene| scene.color == color),
-            // one begins, over depth cleared since the last
             (None, Some((addr, bytes))) => {
                 let row = draw.width * bytes;
                 let (start, end) = (addr + rows.0 * row, addr + rows.1 * row);
@@ -243,9 +189,6 @@ impl Hardware {
                     });
                 }
             }
-            // titles also start their depth afresh by drawing over it, a quad
-            // as Ocarina of Time 3D does or the sky as Mario Kart 7, which
-            // passes always, and so is never scenery
             (None, None) => {
                 let mask = draw.registers[REG_DEPTH_COLOR_MASK];
                 if let Some((addr, bytes)) = draw.depth.filter(|_| compare == 1 && mask & 1 != 0 && mask >> 12 & 1 != 0) {
@@ -258,20 +201,15 @@ impl Hardware {
         self.occlusion = Some(occlusion);
     }
 
-    /// memory was filled, the images over it not yet: scenes whose depth it
-    /// was are done, those whose colors it was are gone.
     pub(super) fn occlude_filled(&mut self, addr: u32, len: u32) {
         let Some(mut occlusion) = self.occlusion.take() else { return };
         let over = |(start, width, height): (u32, u32, u32), bytes: u32| start < addr.saturating_add(len) && addr < start + width * height * bytes;
-        // at the bytes a pixel takes at least, neighbours are left alone
         occlusion.scenes.retain(|scene| !over(scene.color, 2));
         self.finish_scenes(&mut occlusion, |scene| over(scene.depth, 2));
         occlusion.cleared(addr, len);
         self.occlusion = Some(occlusion);
     }
 
-    /// a display transfer takes a color buffer: its scene is done, and the
-    /// next draw into it begins another frame.
     pub(super) fn occlude_transferred(&mut self, input: u32) {
         let Some(mut occlusion) = self.occlusion.take() else { return };
         self.finish_scenes(&mut occlusion, |scene| within(input, scene.color, 4));
@@ -298,7 +236,6 @@ impl Hardware {
         }
     }
 
-    /// multiplies a scene's colors by how open its points are, and its twin's.
     fn occlude(&mut self, occlusion: &mut Occlusion, at: usize) -> Result<(), String> {
         let scene = &occlusion.scenes[at];
         let find = |(addr, width, height): (u32, u32, u32), depth: bool| {
@@ -307,7 +244,6 @@ impl Hardware {
                 .position(|s| (s.addr, s.width, s.height) == (addr, width, height) && s.tiled && matches!(s.kind, Kind::Depth(_)) == depth)
         };
         let (Some(color), Some(depth)) = (find(scene.color, false), find(scene.depth, true)) else { return Ok(()) };
-        // came down to memory meanwhile, or something was put over them
         if [color, depth].iter().any(|&i| self.surfaces[i].dirty.is_none() || self.surfaces[i].stale.is_some()) {
             return Ok(());
         }
@@ -318,7 +254,6 @@ impl Hardware {
         if area[2] <= 0 || area[3] <= 0 {
             return Ok(());
         }
-        // half the pixels each way where there are more than the console's
         let step = if scale2 > 2 { 2 } else { 1 };
         let mut words = [0u32; WORDS];
         for (word, value) in words.iter_mut().zip(area) {
@@ -338,7 +273,7 @@ impl Hardware {
         let rows = scene.rows;
 
         self.begin()?;
-        self.end_rendering();
+        self.end_rendering_to_use(&[color, depth]);
         let oldest = self.in_flight.front().and_then(|frame| frame.pending).unwrap_or(self.batch);
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut occlusion.retired).into_iter().partition(|&(batch, ..)| batch < oldest);
         occlusion.retired = kept;
@@ -369,8 +304,6 @@ impl Hardware {
             let image = surface.twin.as_ref().filter(|_| twin && surface.twinned).unwrap_or(&surface.image).image;
             let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH).level_count(1).layer_count(1);
             let info = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(self.depth_format).subresource_range(range);
-            // SAFETY: a view of the depth alone, of an image made to be
-            // sampled, kept until the batch is done
             let depths = unsafe { self.device.create_image_view(&info, None) }.map_err(vk_error("create an image view"))?;
             occlusion.retired.push((self.batch, depths, None));
             let views = [depths, open, self.surface_view(color, twin)];
@@ -388,8 +321,6 @@ impl Hardware {
                 let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
                 self.unfenced = true;
                 self.barrier();
-                // SAFETY: recording, outside rendering, on images in the
-                // general layout made for what the shader does with them
                 unsafe {
                     self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
                     self.bind(vk::PipelineBindPoint::COMPUTE, layout, set_layout, &mut writes)?;
@@ -409,19 +340,16 @@ impl Hardware {
         Ok(())
     }
 
-    /// turns it on or off before anything is drawn, as the option does.
     #[cfg(test)]
     pub(in crate::raster) fn set_occlusion(&mut self, samples: u32, strength: u32) {
         self.occlusion = (samples != 0).then(|| Occlusion::new(samples, strength));
     }
 
-    /// how many scenes had it.
     #[cfg(test)]
     pub(in crate::raster) fn occluded(&self) -> u32 {
         self.occlusion.as_ref().map_or(0, |occlusion| occlusion.ran)
     }
 
-    /// what the GPU takes to do the last scene over that many times.
     #[cfg(test)]
     pub(in crate::raster) fn occlusion_time(&mut self, times: u32) -> std::time::Duration {
         self.submit().unwrap();
@@ -443,7 +371,6 @@ impl Hardware {
 
     fn destroy_retired(&self, retired: Vec<(u64, vk::ImageView, Option<Image>)>) {
         for (_, view, image) in retired {
-            // SAFETY: the batches that read them are done
             unsafe { self.device.destroy_image_view(view, None) };
             if let Some(image) = image {
                 self.destroy_image(&image);
@@ -451,7 +378,6 @@ impl Hardware {
         }
     }
 
-    /// lets go of all of it, the GPU being done.
     pub(super) fn drop_occlusion(&mut self) {
         let Some(occlusion) = self.occlusion.take() else { return };
         self.destroy_retired(occlusion.retired);
@@ -459,7 +385,6 @@ impl Hardware {
             self.destroy_image(image);
         }
         if let Some(compute) = &occlusion.compute {
-            // SAFETY: the GPU is idle
             unsafe {
                 self.device.destroy_pipeline(compute.pipeline, None);
                 self.device.destroy_pipeline_layout(compute.layout, None);
@@ -470,7 +395,6 @@ impl Hardware {
     }
 }
 
-/// whether an address is in a buffer of pixels of at most that many bytes.
 fn within(addr: u32, (start, width, height): (u32, u32, u32), bytes: u32) -> bool {
     addr >= start && addr - start < width * height * bytes
 }
@@ -491,8 +415,6 @@ mod tests {
         }
     }
 
-    /// a draw the GPU shades is told from a flat one by its first vertex,
-    /// whether the CPU decoded it or its arrays are still in memory.
     #[test]
     fn the_first_vertex_tells_perspective() {
         let mut unit = ShaderUnit::new();
@@ -501,7 +423,6 @@ mod tests {
         unit.prepare();
         let mut semantics = [MISSING; 24];
         semantics[..4].copy_from_slice(&[8, 9, 10, 11]);
-        // three shorts from the third byte on, w coming from the default
         let mut memory = Bytes(vec![0; 64]);
         memory.0[10..18].copy_from_slice(&[1, 0, 2, 0, 3, 0, 1, 0]);
         for (count, w, expected) in [(3, 1.0, false), (3, 5.0, true), (4, 5.0, false)] {
@@ -518,7 +439,6 @@ mod tests {
         }
     }
 
-    /// near is 1 and far 0 for either way titles lay their depth out.
     #[test]
     fn nearness_follows_the_depth_map() {
         let at = |map: DepthMap, compare, z_over_w: f32| nearness(map, compare).map(|[factor, step]| (z_over_w * map.scale + map.offset) * factor + step);
@@ -531,12 +451,9 @@ mod tests {
         assert_eq!(nearness(DepthMap { w_buffer: true, ..map(-1.0, 0.0) }, 6), None);
     }
 
-    /// what telling a draw's perspective costs the CPU, which every scenery
-    /// draw pays while it is on.
     #[test]
     #[ignore = "a measurement"]
     fn perspective_speed() {
-        // a matrix's four rows and a color, as most of a title's draws have
         let mut unit = ShaderUnit::new();
         unit.descriptors[0] = 0xF | 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
         let row = |i: u32| 0x02 << 26 | 0x10 << 21 | (0x20 + i) << 12;

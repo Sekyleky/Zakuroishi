@@ -1,9 +1,3 @@
-//! nfc:u, the reader amiibo are read with. the menu puts a dump on it: the
-//! parts of it that aren't encrypted, its UID and which figure it is, are
-//! read, and it shows as registered to the player under its file's name.
-//! the game data a game keeps on it goes in a file of its own, the dump is
-//! never written.
-
 use serde::{Deserialize, Serialize};
 
 use std::path::{Path, PathBuf};
@@ -13,51 +7,34 @@ use crate::kernel::object::{KObject, ObjectId};
 use crate::kernel::sync::ResetType;
 use crate::System;
 
-/// the reader's states as GetTagState reports them.
 const NOT_INITIALIZED: u32 = 0;
 const NOT_SCANNING: u32 = 1;
 const SCANNING: u32 = 2;
 const IN_RANGE: u32 = 3;
-/// taken off, which scanning again starts over from.
 const OUT_OF_RANGE: u32 = 4;
-/// LoadAmiiboData read it.
 const LOADED: u32 = 5;
 
-/// what CommunicationGetStatus reports once the reader is up.
 const COMMUNICATION_READY: u32 = 2;
 
-/// a command the reader's state is wrong for, OpenAppData on an amiibo no
-/// game set up, and on one another game did.
 const INVALID_STATE: u32 = 0xC8A1_7600;
 const NO_APP_DATA: u32 = 0xC8A1_7620;
 const OTHER_APP: u32 = 0xC8A1_7638;
 
-/// the sizes NTAG215 dumps come in: the tag's 540 bytes, without its two
-/// password pages, or with a signature after them.
 pub const DUMP_SIZES: [usize; 3] = [532, 540, 572];
-/// the game data an amiibo has room for.
 const APP_DATA_SIZE: usize = 0xD8;
 
-/// an amiibo on the reader.
 #[derive(Serialize, Deserialize)]
 pub struct Amiibo {
     uid: [u8; 7],
-    /// the identification block: character, variant, figure type, model
-    /// number, series and format, as the tag has them.
     id: [u8; 8],
-    /// how many times the tag was written, and its figure version.
     writes: u16,
     version: u8,
     nickname: String,
-    /// amiibo/data/<UID>.bin, beside the dumps.
     data_file: PathBuf,
-    /// the game data's app id and the data, as LoadAmiiboData read them and
-    /// writes changed them since.
     app: Option<(u32, Vec<u8>)>,
 }
 
 impl Amiibo {
-    /// a dump, named after its file, None when it isn't the size of one.
     pub fn open(dump: &Path) -> Option<Amiibo> {
         let bytes = std::fs::read(dump).ok()?;
         let nickname = dump.file_stem()?.to_string_lossy().into_owned();
@@ -68,7 +45,6 @@ impl Amiibo {
         if !DUMP_SIZES.contains(&bytes.len()) {
             return None;
         }
-        // the serial's first three bytes and the four after their check byte
         let mut uid = [0; 7];
         uid[..3].copy_from_slice(&bytes[..3]);
         uid[3..].copy_from_slice(&bytes[4..8]);
@@ -84,8 +60,6 @@ impl Amiibo {
         })
     }
 
-    /// the game data kept for it, none before a game made some: the app id
-    /// big endian, as the tag has it, then the data.
     fn read_app(&self) -> Option<(u32, Vec<u8>)> {
         let file = std::fs::read(&self.data_file).ok()?;
         if file.len() != 4 + APP_DATA_SIZE {
@@ -110,16 +84,11 @@ impl Amiibo {
 #[derive(Default, Serialize, Deserialize)]
 pub struct NfcState {
     tag_state: u32,
-    /// the tag in range and out of range events.
     events: Option<[ObjectId; 2]>,
     amiibo: Option<Amiibo>,
-    /// OpenAppData or InitializeWriteAppData opened its game data.
     app_open: bool,
 }
 
-/// puts an amiibo on the reader, or with None takes the one there off. one
-/// taken off while the reader saw it leaves it out of range until the title
-/// scans again, the next one too, as on a console.
 pub fn place(system: &mut System, amiibo: Option<Amiibo>) {
     let nfc = &mut system.services.nfc;
     if let Some(off) = nfc.amiibo.take() {
@@ -145,24 +114,19 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     let command = header.command_id();
     let reply = |system: &mut System, values: &[u32]| buffer.reply(&mut system.memory, command, values);
     let state = system.services.nfc.tag_state;
-    // the commands about the tag the reader sees, and about what it read
     let seen = matches!(state, IN_RANGE | LOADED) && system.services.nfc.amiibo.is_some();
     let loaded = state == LOADED && system.services.nfc.amiibo.is_some();
     let open = loaded && system.services.nfc.app_open;
     match command {
-        // Initialize
         0x0001 => {
             system.services.nfc.tag_state = NOT_SCANNING;
             reply(system, &[]);
         }
-        // Shutdown
         0x0002 => {
             (system.services.nfc.tag_state, system.services.nfc.app_open) = (NOT_INITIALIZED, false);
             reply(system, &[]);
         }
-        // StartCommunication and StopCommunication
         0x0003 | 0x0004 => reply(system, &[]),
-        // StartTagScanning, which sees an amiibo already there at once
         0x0005 => {
             (system.services.nfc.tag_state, system.services.nfc.app_open) = (SCANNING, false);
             if system.services.nfc.amiibo.is_some() {
@@ -171,7 +135,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             }
             reply(system, &[]);
         }
-        // StopTagScanning
         0x0006 => {
             (system.services.nfc.tag_state, system.services.nfc.app_open) = (NOT_SCANNING, false);
             for event in events(system) {
@@ -181,7 +144,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             }
             reply(system, &[]);
         }
-        // LoadAmiiboData, the game data as last kept
         0x0007 if seen => {
             let nfc = &mut system.services.nfc;
             if let Some(amiibo) = nfc.amiibo.as_mut() {
@@ -190,19 +152,16 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             (nfc.tag_state, nfc.app_open) = (LOADED, false);
             reply(system, &[]);
         }
-        // ResetTagScanState, back to before LoadAmiiboData
         0x0008 if loaded => {
             (system.services.nfc.tag_state, system.services.nfc.app_open) = (IN_RANGE, false);
             reply(system, &[]);
         }
-        // UpdateStoredAmiiboData, what WriteAppData changed onto the tag
         0x0009 if loaded => {
             if let Some(amiibo) = &system.services.nfc.amiibo {
                 amiibo.write_app();
             }
             reply(system, &[]);
         }
-        // GetTagInRangeEvent and GetTagOutOfRangeEvent
         0x000B | 0x000C => {
             let object = events(system)[command as usize - 0x000B];
             let handle = system.kernel.handles.create(&mut system.kernel.objects, object, "nfc:u event");
@@ -211,11 +170,8 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.set(&mut system.memory, 2, Descriptor::handles(1));
             buffer.set(&mut system.memory, 3, handle);
         }
-        // GetTagState
         0x000D => reply(system, &[state]),
-        // CommunicationGetStatus
         0x000F => reply(system, &[COMMUNICATION_READY]),
-        // GetTagInfo2 and GetTagInfo, the UID's size, then the UID
         0x0010 | 0x0011 if seen => {
             let uid = system.services.nfc.amiibo.as_ref().map_or([0; 7], |amiibo| amiibo.uid);
             let mut info = vec![0u8; if command == 0x0010 { 0x64 } else { 0x2C }];
@@ -223,10 +179,7 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             info[4..11].copy_from_slice(&uid);
             reply(system, &words(&info));
         }
-        // CommunicationGetResult, how the last attempt to talk to the
-        // reader went
         0x0012 => reply(system, &[0]),
-        // OpenAppData(app id)
         0x0013 if loaded => {
             let wanted = buffer.get(&mut system.memory, 1);
             let nfc = &mut system.services.nfc;
@@ -239,8 +192,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 }
             }
         }
-        // InitializeWriteAppData(app id, size, 0x30 bytes, process id, data),
-        // kept at once
         0x0014 if loaded => {
             let (id, size) = (buffer.get(&mut system.memory, 1), buffer.get(&mut system.memory, 2) as usize);
             let address = buffer.get(&mut system.memory, 18);
@@ -259,7 +210,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             nfc.app_open = true;
             reply(system, &[]);
         }
-        // ReadAppData(size), into the caller's static buffer
         0x0015 if open => {
             let tls = system.kernel.current().map_or(0, |thread| thread.tls);
             let (destination, capacity) = buffer.static_buffer(&mut system.memory, tls, 0);
@@ -273,8 +223,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.set(&mut system.memory, 2, Descriptor::static_buffer(count as u32, 0));
             buffer.set(&mut system.memory, 3, destination);
         }
-        // WriteAppData(size, the tag's UID as GetTagInfo gave it, data), on
-        // the tag once UpdateStoredAmiiboData comes
         0x0016 if open => {
             let size = buffer.get(&mut system.memory, 1) as usize;
             let tag: Vec<u8> = (2..10).flat_map(|i| buffer.get(&mut system.memory, i).to_le_bytes()).collect();
@@ -290,19 +238,15 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             }
             reply(system, &[]);
         }
-        // GetAmiiboSettings, registered to the player under the file's name
         0x0017 if loaded => {
             let info = system.services.nfc.amiibo.as_ref().map(|amiibo| register_info(system, amiibo)).unwrap_or_default();
             reply(system, &words(&info));
         }
-        // GetAmiiboConfig
         0x0018 if loaded => {
             let info = system.services.nfc.amiibo.as_ref().map(|amiibo| common_info(system, amiibo)).unwrap_or_default();
             reply(system, &words(&info));
         }
-        // GetAppDataInitStruct, cleared
         0x0019 => reply(system, &[0; 15]),
-        // GetModelInfo, the common info's part about the figure
         0x001B if loaded => {
             let mut info = vec![0u8; 0x38];
             if let Some(amiibo) = &system.services.nfc.amiibo {
@@ -310,16 +254,12 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             }
             reply(system, &words(&info));
         }
-        // the rest of the tag's commands without a tag, or before it was read
         0x0007..=0x0009 | 0x0010 | 0x0011 | 0x0013..=0x0018 | 0x001B => buffer.reply_error(&mut system.memory, command, INVALID_STATE),
         _ => return false,
     }
     true
 }
 
-/// the 0xA8 bytes of GetAmiiboSettings: the owner's Mii, the player's, the
-/// nickname, set up in amiibo Settings and with game data once a game made
-/// some, set up today.
 fn register_info(system: &System, amiibo: &Amiibo) -> Vec<u8> {
     let mut info = vec![0u8; 0xA8];
     info[..0x60].copy_from_slice(&super::mii_selector::console_mii(&system.config.user_name));
@@ -331,15 +271,11 @@ fn register_info(system: &System, amiibo: &Amiibo) -> Vec<u8> {
     info
 }
 
-/// the 0x40 bytes of GetAmiiboConfig: written last today, the times the tag
-/// was, which figure it is, and the room for game data.
 fn common_info(system: &System, amiibo: &Amiibo) -> Vec<u8> {
     let id = &amiibo.id;
     let mut info = vec![0u8; 0x40];
     info[..4].copy_from_slice(&today(system));
     info[4..6].copy_from_slice(&amiibo.writes.to_le_bytes());
-    // the character's series, the character and the variant, bytes as the
-    // tag has them, then the series, the model number, the figure type
     info[6..9].copy_from_slice(&id[..3]);
     info[9] = id[6];
     info[0xA..0xC].copy_from_slice(&u16::from_be_bytes([id[4], id[5]]).to_le_bytes());
@@ -349,7 +285,6 @@ fn common_info(system: &System, amiibo: &Amiibo) -> Vec<u8> {
     info
 }
 
-/// the console's date, the year, month and day.
 fn today(system: &System) -> [u8; 4] {
     use chrono::Datelike;
     let millis = system.boot_clock + crate::kernel::thread::ticks_to_nanos(system.cpu.cycles) / 1_000_000;
@@ -358,13 +293,10 @@ fn today(system: &System) -> [u8; 4] {
     [year[0], year[1], date.month() as u8, date.day() as u8]
 }
 
-/// bytes as the words of a reply.
 fn words(bytes: &[u8]) -> Vec<u32> {
     bytes.chunks(4).map(|chunk| chunk.iter().rev().fold(0, |word, &byte| word << 8 | byte as u32)).collect()
 }
 
-/// the tag came into range or went out of it: that event signals, the
-/// other's signal from before goes.
 fn signal(system: &mut System, in_range: bool) {
     let [came, went] = events(system);
     let (signaled, cleared) = if in_range { (came, went) } else { (went, came) };
@@ -374,15 +306,12 @@ fn signal(system: &mut System, in_range: bool) {
     system.kernel.signal_event(signaled);
 }
 
-/// the events, made the first time a title asks for one, or a tag comes.
 fn events(system: &mut System) -> [ObjectId; 2] {
     if let Some(events) = system.services.nfc.events {
         return events;
     }
     let events = ["nfc:u:TagInRange", "nfc:u:TagOutOfRange"].map(|name| {
         let object = system.kernel.objects.insert(KObject::Event(crate::kernel::sync::Event::new(ResetType::OneShot, name)));
-        // the service keeps them, a title closing its handles must not take
-        // them away
         system.kernel.objects.add_ref(object);
         object
     });
@@ -398,11 +327,8 @@ mod tests {
     use zakuro_common::memory_map::TLS_IPC_STATIC_BUFFERS;
 
     const UID: [u8; 7] = [0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
-    /// a made up figure: series 0x01, character 0x23, variant 0x45, a card,
-    /// model 0x0678, amiibo series 0x09, format 2.
     const ID: [u8; 8] = [0x01, 0x23, 0x45, 0x01, 0x06, 0x78, 0x09, 0x02];
 
-    /// a dump with nothing but its plain parts, which is all that is read.
     fn dump(folder: &Path, name: &str) -> PathBuf {
         let mut bytes = vec![0u8; 540];
         bytes[..3].copy_from_slice(&UID[..3]);
@@ -422,7 +348,6 @@ mod tests {
         folder
     }
 
-    /// sends a command, the reply's words after the header.
     fn send(system: &mut System, buffer: &CommandBuffer, command: u16, params: &[u32]) -> Vec<u32> {
         buffer.set(&mut system.memory, 0, Header::new(command, params.len() as u32, 0).0);
         for (i, &param) in params.iter().enumerate() {
@@ -441,8 +366,6 @@ mod tests {
         matches!(system.kernel.objects.get(event), Some(KObject::Event(event)) if event.signaled)
     }
 
-    /// only dumps the size of one go on, named after the file, their game
-    /// data beside them by UID.
     #[test]
     fn dumps_are_read_for_their_plain_parts() {
         let folder = folder("open");
@@ -454,10 +377,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// an amiibo put on while scanning comes into range, reads as the
-    /// figure it is, registered to the player, takes game data a title
-    /// makes, keeps what it writes once stored, and goes out of range when
-    /// taken off. the dump stays as it was.
     #[test]
     fn an_amiibo_on_the_reader_reads_and_keeps_game_data() {
         let (mut system, buffer) = system_with_thread();
@@ -474,7 +393,6 @@ mod tests {
         let [came, went] = system.services.nfc.events.unwrap();
         assert_eq!(send(&mut system, &buffer, 0x0005, &[0]), [0]);
         assert_eq!(send(&mut system, &buffer, 0x000D, &[]), [0, SCANNING]);
-        // nothing there yet, nothing to read
         assert_eq!(send(&mut system, &buffer, 0x0007, &[]), [INVALID_STATE]);
 
         place(&mut system, Amiibo::open(&path));
@@ -500,7 +418,6 @@ mod tests {
         let owner: Vec<u16> = settings[0x1A..0x2E].chunks(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
         assert_eq!(String::from_utf16_lossy(&owner).trim_end_matches('\0'), "Player");
 
-        // no game data until a title makes some, then only for its app id
         const APP: u32 = 0x0014_F000;
         assert_eq!(send(&mut system, &buffer, 0x0013, &[APP]), [NO_APP_DATA]);
         assert_eq!(send(&mut system, &buffer, 0x0015, &[0xD8]), [INVALID_STATE]);
@@ -522,7 +439,6 @@ mod tests {
         system.memory.read_bytes(page + 0xC00, &mut read);
         assert_eq!(&read[..7], b"MILLION");
 
-        // a write names the tag, and is kept once stored
         system.memory.write_bytes(page + 0x800, b"WRITTEN");
         let mut tag = [0u8; 0x20];
         tag[..7].copy_from_slice(&UID);
@@ -539,7 +455,6 @@ mod tests {
         assert_eq!(&std::fs::read(&data).unwrap()[4..11], b"WRITTEN");
         assert_eq!(bytes(&send(&mut system, &buffer, 0x0017, &[])[1..])[0x76], 3);
 
-        // taken off, out of range until scanning again
         place(&mut system, None);
         assert!(signaled(&system, went) && !signaled(&system, came));
         assert_eq!(send(&mut system, &buffer, 0x000D, &[]), [0, OUT_OF_RANGE]);

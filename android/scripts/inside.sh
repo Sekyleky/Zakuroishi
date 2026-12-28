@@ -6,7 +6,6 @@ out=${1:?output filename required}
 test -f crates/zakuro-android/Cargo.toml
 test -f Cargo.lock
 mkdir -p /work /keys
-# Serialize access to the shared target directory and signing key.
 exec 9>/work/build.lock
 flock 9
 rustc +1.95.0 --version
@@ -21,9 +20,7 @@ cargo +1.95.0 build --release --locked --target aarch64-linux-android \
 "$NDK_BIN/llvm-strip" -o /work/libzakuro_android.so \
     "$CARGO_TARGET_DIR/aarch64-linux-android/release/libzakuro_android.so"
 bash /src/android/scripts/make_apk.sh /work/libzakuro_android.so /work/signed.apk /keys/test.p12
-# Signing and replacement happen on Linux storage; the bind mount gets a new file.
 test ! -e "/out/$out"
 cp --no-clobber /work/signed.apk "/out/$out"
-# make_apk.sh's umask 077 protects the key, not the APK, and the host reads /out as another user.
 chmod 644 "/out/$out"
 (cd /out && sha256sum "$out" > "$out.sha256")

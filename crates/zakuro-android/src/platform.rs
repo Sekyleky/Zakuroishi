@@ -9,7 +9,6 @@ struct AndroidLog;
 static LOG: AndroidLog = AndroidLog;
 impl log::Log for AndroidLog {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        // cranelift_jit logs each shader's whole IR at info; logcat writes stall frames.
         metadata.level() <= log::Level::Warn
             || (metadata.level() <= log::Level::Info && metadata.target().starts_with("zakuro"))
     }
@@ -17,7 +16,6 @@ impl log::Log for AndroidLog {
         if !self.enabled(record.metadata()) {
             return;
         }
-        // android-activity 0.6 treats normal sensor looper callbacks as errors.
         if record.target().starts_with("android_activity::")
             && record.args().as_str()
                 == Some("Spurious ALOOPER_POLL_CALLBACK from ALooper_pollOnce() (ignored)")
@@ -44,7 +42,6 @@ pub fn init_log() {
     log::set_max_level(log::LevelFilter::Info);
     std::panic::set_hook(Box::new(|info| {
         log::error!("{info}");
-        // for the crash report, if this panic is the one that ends the game
         let _ = LAST_PANIC.try_with(|last| *last.borrow_mut() = info.to_string());
     }));
 }
@@ -53,7 +50,6 @@ thread_local! {
     static LAST_PANIC: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
-/// Has Game write the report of this thread's last panic, the one that ended the game.
 pub fn save_crash_report(app: &AndroidApp) {
     let panic = LAST_PANIC.with(|last| last.borrow().clone());
     java_text(app, "saveCrashReport", &panic);
@@ -63,7 +59,6 @@ fn with_activity<T>(
     app: &AndroidApp,
     f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> jni::errors::Result<T>,
 ) -> Result<T, String> {
-    // android-activity owns the VM and global Activity reference throughout android_main.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.map_err(|e| e.to_string())?;
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
     let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
@@ -81,22 +76,49 @@ pub struct Launch {
     pub data: PathBuf,
     pub texture_packs: bool,
     pub resolution: u32,
+    pub resolution_chosen: bool,
     pub advanced: crate::settings::Advanced,
     pub driver: Option<crate::driver::DriverSpec>,
-    /// the game's name in the library (GameSettings.apply's game_name), what a room shows others it plays.
     pub name: String,
-    /// the game's updates, DLC and Download Play child, and the game's program id to pair them.
     pub addons: Option<(PathBuf, u64)>,
-    /// the picture the game's cameras see (camera.rs), none when none was chosen.
     pub camera: Option<PathBuf>,
-    /// this install's console number (GameLaunch.consoleId), used only in a local wireless room.
     pub console_id: Option<u64>,
-    /// local wireless rooms are allowed: the build has the network permission.
     pub rooms: bool,
-    /// load resume.state once the game has drawn.
     pub resume: bool,
-    /// what a kept spot is taken under, empty when Java did not say: then none is kept or loaded.
     pub app_version: String,
+}
+
+static HELPER_PLAN: std::sync::OnceLock<crate::pacing::HelperPlan> = std::sync::OnceLock::new();
+
+pub fn helper_count(lean: bool) -> usize {
+    let plan = HELPER_PLAN.get_or_init(|| {
+        let listed = (0..libc::CPU_SETSIZE as usize).take_while(|core| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{core}")).exists()).count();
+        let cores = if listed > 0 { listed } else { std::thread::available_parallelism().map_or(0, usize::from) };
+        let read = |file: &str| -> Vec<Option<u32>> { (0..cores).map(|core| core_value(core, file)).collect() };
+        crate::pacing::helper_plan(lean, &read("cpu_capacity"), &read("cpufreq/cpuinfo_max_freq"))
+    });
+    log::info!("helpers: {} (lean {}), {} of {} cores fast by {}, kept to cores {:?} (empty: any)",
+        plan.helpers, if lean { "on" } else { "off" }, plan.fast, plan.cores, plan.judged_by, plan.helper_cores);
+    plan.helpers
+}
+
+fn core_value(core: usize, file: &str) -> Option<u32> {
+    std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{core}/{file}")).ok()?.trim().parse().ok()
+}
+
+fn core_set(cores: impl Iterator<Item = usize>) -> libc::cpu_set_t {
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    cores.for_each(|core| unsafe { libc::CPU_SET(core, &mut set) });
+    set
+}
+
+fn run_on(set: &libc::cpu_set_t) -> bool {
+    unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), set) == 0 }
+}
+
+fn kept_helper_cores() -> Option<libc::cpu_set_t> {
+    let cores = &HELPER_PLAN.get()?.helper_cores;
+    (!cores.is_empty()).then(|| core_set(cores.iter().copied()))
 }
 
 pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
@@ -108,9 +130,8 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         }
     })?;
     if let Some(error) = save_error { return Err(error); }
-    // the save lock is held: link the saves and record the launch before the game opens them
+    // save lock held: link the saves before the game opens them
     let save_error = with_activity(app, |env, activity| {
-        // a native thread only finds the app's classes through the activity's loader
         let loader = env.call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
         let name = env.new_string("io.github.zakuro.android.SaveSafety")?;
         let class = env.call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?.l()?;
@@ -133,6 +154,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         data,
         texture_packs,
         resolution,
+        resolution_chosen,
         advanced_json,
         driver_dir,
         driver_name,
@@ -212,6 +234,10 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
             )?
             .i()?;
         let resolution = crate::settings::resolution(resolution);
+        let key = env.new_string("resolution_chosen")?;
+        let resolution_chosen = env
+            .call_method(&intent, "getBooleanExtra", "(Ljava/lang/String;Z)Z", &[JValue::Object(&key), JValue::Bool(0)])?
+            .z()?;
         let key = env.new_string("advanced")?;
         let value = env
             .call_method(
@@ -232,6 +258,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
             paths.2,
             texture_packs,
             resolution,
+            resolution_chosen,
             advanced_json,
             driver_dir,
             driver_name,
@@ -275,11 +302,9 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
     {
         return Err("game/data must be directories and code must be a .so file".into());
     }
-    // none when the game has no addons folder yet, or the id is not one
     let addons = u64::from_str_radix(&addons.1.to_string_lossy(), 16)
         .ok()
         .and_then(|id| Some((crate::transform::owned_path(&addons.0, &roots[..1]).ok()?, id)));
-    // private storage only, and only a file that is there
     let camera = crate::transform::owned_path(&camera, &roots[..1]).ok().filter(|path| path.is_file());
     let rom = crate::transform::owned_path(&game.join("game.3ds"), &roots)?;
     if !rom.starts_with(&game) || !rom.is_file() {
@@ -291,6 +316,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         data,
         texture_packs,
         resolution,
+        resolution_chosen,
         advanced,
         driver,
         name,
@@ -306,13 +332,9 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
 pub fn stats(app: &AndroidApp, text: &str) {
     java_text(app, "updateNativeStats", text);
 }
-/// ADPF hint session for the calling thread (must be the emulation thread), with the vertex
-/// helpers too under `performance_hints_helpers`. Call again when the pacing changes.
 pub fn start_performance_hints(app: &AndroidApp, settings: &crate::settings::Advanced, interval: std::time::Duration, frame_time: std::time::Duration) {
     let target_nanos = crate::pacing::hint_target(interval, frame_time, settings.performance_hints_tight).as_nanos() as i64;
-    // asked for once: Java takes the threads only when it makes the session
     static HELPERS: std::sync::OnceLock<Vec<i32>> = std::sync::OnceLock::new();
-    // SAFETY: gettid takes nothing and cannot fail.
     let helpers: &[i32] = if settings.performance_hints_helpers { HELPERS.get_or_init(|| rayon::broadcast(|_| unsafe { libc::gettid() })) } else { &[] };
     let result = with_activity(app, |env, activity| {
         let tid = env
@@ -333,46 +355,39 @@ pub fn start_performance_hints(app: &AndroidApp, settings: &crate::settings::Adv
         log::warn!("performance hints: {error}");
     }
 }
-/// Keeps the calling thread and the vertex helpers off the slow cores: a light
-/// game's threads were put there now and then, where a frame takes several
-/// times as long. Android may forget this when the app leaves the screen, so
-/// call it again now and then, it costs one system call when nothing changed.
 pub fn avoid_slow_cores() {
     type Cores = libc::cpu_set_t;
     const SIZE: usize = std::mem::size_of::<Cores>();
+    static PLACED: std::sync::Once = std::sync::Once::new();
+    PLACED.call_once(|| {
+        if let Some(set) = kept_helper_cores() {
+            let moved = rayon::broadcast(move |_| run_on(&set));
+            log::info!("helpers keep off the fastest core: {} of {} threads moved", moved.iter().filter(|&&ok| ok).count(), moved.len());
+        }
+    });
     static CORES: std::sync::OnceLock<Option<(Vec<usize>, Cores)>> = std::sync::OnceLock::new();
     let cores = CORES.get_or_init(|| {
-        let capacity = |core| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{core}/cpu_capacity")).ok()?.trim().parse().ok();
-        let capacities: Vec<u32> = (0..libc::CPU_SETSIZE as usize).map_while(capacity).collect();
+        let capacities: Vec<u32> = (0..libc::CPU_SETSIZE as usize).map_while(|core| core_value(core, "cpu_capacity")).collect();
         let slow = crate::pacing::slow_cores(&capacities);
-        // SAFETY: a zeroed set is an empty one.
-        let mut others: Cores = unsafe { std::mem::zeroed() };
-        (0..capacities.len()).filter(|core| !slow.contains(core)).for_each(|core| unsafe { libc::CPU_SET(core, &mut others) });
+        let others = core_set((0..capacities.len()).filter(|core| !slow.contains(core)));
         (!slow.is_empty()).then_some((slow, others))
     });
     let Some((slow, others)) = cores else { return };
-    // all of the others and not those allowed now, which lack any that sleep.
-    // SAFETY: both calls take a set of this size, of the calling thread.
-    let keep_off = move || unsafe { libc::sched_setaffinity(0, SIZE, others) == 0 };
+    let keep_off = move || run_on(others);
     let on_slow = unsafe {
         let mut allowed: Cores = std::mem::zeroed();
         libc::sched_getaffinity(0, SIZE, &mut allowed) >= 0 && slow.iter().any(|&core| libc::CPU_ISSET(core, &allowed))
     };
     if on_slow && keep_off() {
-        // each helper itself, one that only starts out so may lose it on its own
-        rayon::spawn_broadcast(move |_| _ = keep_off());
+        let helpers = kept_helper_cores().unwrap_or(*others);
+        rayon::spawn_broadcast(move |_| _ = run_on(&helpers));
         log::info!("the emulation keeps off the slow cores {slow:?}");
     }
 }
-/// Nice -8 (Android's "urgent display") for the calling thread and rayon's workers, which help with
-/// each frame. An app may ask this of its own threads; no real-time policy.
 pub fn raise_thread_priority() {
     const NICE: libc::c_int = -8;
     fn raise() -> (bool, libc::c_int) {
-        // Linux's SCHED_RESET_ON_FORK: a thread started from a raised one (shader compiling,
-        // storage) begins at the ordinary priority instead of inheriting this one.
         const RESET_ON_FORK: libc::c_int = 0x4000_0000;
-        // SAFETY: plain calls on the calling thread; a zeroed sched_param is priority 0.
         unsafe {
             let param: libc::sched_param = std::mem::zeroed();
             libc::sched_setscheduler(0, libc::SCHED_NORMAL | RESET_ON_FORK, &param);
@@ -380,7 +395,6 @@ pub fn raise_thread_priority() {
             (set, libc::getpriority(libc::PRIO_PROCESS, 0))
         }
     }
-    // first, so that a pool only now built does not start from the raised thread
     rayon::spawn_broadcast(|context| {
         let (set, nice) = raise();
         if context.index() == 0 {
@@ -405,7 +419,6 @@ pub fn pause_menu(app: &AndroidApp) {
             .map(|_| ())
     });
 }
-/// a bound hotkey went down: Game.runHotkey acts on its Binding::hotkey name.
 pub fn hotkey(app: &AndroidApp, name: &str) {
     java_text(app, "runHotkey", name);
 }
@@ -415,14 +428,12 @@ pub fn close_second_display(app: &AndroidApp) {
             .map(|_| ())
     });
 }
-/// the started game has drawn its first picture, so where it is left can be kept.
 pub fn game_drawn(app: &AndroidApp) {
     let _ = with_activity(app, |env, activity| env.call_method(activity, "gameDrawn", "()V", &[]).map(|_| ()));
 }
 pub fn state_key(app: &AndroidApp, key: &str) {
     java_text(app, "setModStateKey", key);
 }
-/// the state is written, so the slot may get its new picture.
 pub fn state_saved(app: &AndroidApp, slot: u8) {
     let _ = with_activity(app, |env, activity| env.call_method(activity, "stateSaved", "(I)V", &[JValue::Int(slot.into())]).map(|_| ()));
 }
@@ -430,18 +441,15 @@ pub fn message(app: &AndroidApp, text: &str) {
     log::info!("{text}");
     java_text(app, "showNativeMessage", text);
 }
-/// what Game shows about clips: 0 nothing, 1 recording, 2 playing one.
 pub fn clip_state(app: &AndroidApp, state: i32) {
     let _ = with_activity(app, |env, activity| env.call_method(activity, "clipState", "(I)V", &[JValue::Int(state)]).map(|_| ()));
 }
-/// what Game shows about videos: 0 nothing, 1 recording one, 2 saving a clip as one, this many percent of it, 3 this one is done.
 pub fn video_state(app: &AndroidApp, state: i32, percent: i32, path: &str) {
     let _ = with_activity(app, |env, activity| {
         let path = env.new_string(path)?;
         env.call_method(activity, "videoState", "(IILjava/lang/String;)V", &[JValue::Int(state), JValue::Int(percent), JValue::Object(&path)]).map(|_| ())
     });
 }
-/// hands Game the screenshot's RGBA pixels to store in Pictures/Zakuroishi.
 pub fn screenshot(app: &AndroidApp, pixels: &[u8], width: u32, height: u32) {
     let _ = with_activity(app, |env, activity| {
         let pixels = env.byte_array_from_slice(pixels)?;
@@ -467,9 +475,6 @@ fn java_text(app: &AndroidApp, method: &str, text: &str) {
     });
 }
 
-/// asks Game to show the software keyboard: its hint, starting text, longest
-/// length and button labels (one per line, the last confirms), and whether a
-/// confirmed text was refused.
 pub fn show_keyboard(app: &AndroidApp, request: &zakuro_core::services::keyboard::Request, refused: bool) {
     let _ = with_activity(app, |env, activity| {
         let hint = env.new_string(&request.hint)?;
@@ -491,7 +496,6 @@ pub fn show_keyboard(app: &AndroidApp, request: &zakuro_core::services::keyboard
     });
 }
 
-/// Game may show a dialog on the UI thread and finish after dismissal.
 pub fn report_error(app: &AndroidApp, error: &str) -> bool {
     log::error!("{error}");
     with_activity(app, |env, activity| {
@@ -507,7 +511,6 @@ pub fn report_error(app: &AndroidApp, error: &str) -> bool {
     .is_ok()
 }
 
-/// the refresh rates the display offers at its current size.
 pub fn refresh_rates(app: &AndroidApp) -> Vec<f32> {
     with_activity(app, |env, activity| {
         let rates = jni::objects::JFloatArray::from(env.call_method(activity, "refreshRates", "()[F", &[])?.l()?);
@@ -516,7 +519,6 @@ pub fn refresh_rates(app: &AndroidApp) -> Vec<f32> {
         Ok(hz)
     }).unwrap_or_default()
 }
-/// asks for the display mode of this refresh rate.
 pub fn prefer_refresh(app: &AndroidApp, hz: f32) {
     let _ = with_activity(app, |env, activity| env.call_method(activity, "preferRefresh", "(F)V", &[JValue::Float(hz)]).map(|_| ()));
 }
@@ -559,8 +561,6 @@ pub fn finish(app: &AndroidApp) {
 }
 
 pub fn wait_for_destroy(app: &AndroidApp) {
-    // android-activity finishes the Activity when android_main returns, so keep
-    // servicing lifecycle while Java's error dialog waits for dismissal.
     let mut destroyed = false;
     while !destroyed {
         app.poll_events(None, |event| match event {

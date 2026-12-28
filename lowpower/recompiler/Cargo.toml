@@ -11,9 +11,7 @@ name = "3dsrecomp"
 path = "src/main.rs"
 
 [features]
-# loading a recompiled library from Rust
 host = ["recomp-abi/load"]
-# checking recompiled code against Zakuro's interpreter, which it fetches
 verify = ["host", "dep:zakuro-cpu"]
 
 [dependencies]

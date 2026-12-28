@@ -4,7 +4,6 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
-/** Small, bounded display metadata; names never participate in storage paths. */
 public final class GameMetadata {
     private GameMetadata() {}
 
@@ -42,7 +41,6 @@ public final class GameMetadata {
         return clean(new String(bytes, at, end - at, StandardCharsets.UTF_16LE));
     }
 
-    /** Fills `header` with the first NCCH header (partition 0 of an NCSD) and returns {base, partitionSize}; null when absent. */
     private static long[] ncch(RandomAccessFile in, byte[] header) throws IOException {
         long length = in.length(), base = 0, partitionSize = length;
         if (length < 512) return null;
@@ -56,7 +54,6 @@ public final class GameMetadata {
         return magic(header, 0x100, "NCCH") ? new long[] {base, partitionSize} : null;
     }
 
-    /** NCCH product code at 0x150, e.g. "CTR-P-A2BA" (printable ASCII only); "" when absent. */
     static String productCode(File rom) {
         try (RandomAccessFile in = new RandomAccessFile(rom, "r")) {
             byte[] header = new byte[512];
@@ -67,7 +64,6 @@ public final class GameMetadata {
         } catch (IOException e) { return ""; }
     }
 
-    /** Reads at most two container headers, one ExeFS header and the first `bytes` of the SMDH icon file; null when absent. */
     private static byte[] smdh(File rom, int bytes) {
         try (RandomAccessFile in = new RandomAccessFile(rom, "r")) {
             byte[] header = new byte[512];
@@ -96,12 +92,10 @@ public final class GameMetadata {
     static String romTitle(File rom) {
         byte[] icon = smdh(rom, 0x388);
         if (icon == null) return "";
-        // English is language slot 1: short[0x80], long[0x100], publisher[0x80].
         String title = utf16(icon, 0x288, 0x100);
         return title.isEmpty() ? utf16(icon, 0x208, 0x80) : title;
     }
 
-    /** SMDH publisher: English slot (0x388), else the first non-empty language; "" when absent. */
     static String romPublisher(File rom) {
         byte[] s = smdh(rom, 0x2008);
         if (s == null) return "";
@@ -111,12 +105,10 @@ public final class GameMetadata {
     }
 
     static final int ICON = 48;
-    /** The game's 48x48 icon as ARGB pixels, or null. */
     static int[] romIcon(File rom) {
         byte[] smdh = smdh(rom, 0x36c0);
         return smdh == null ? null : icon(smdh, 0x24c0);
     }
-    /** RGB565 in 8x8 tiles, each tile in Z-order (x on even bits, y on odd bits). */
     static int[] icon(byte[] data, int at) {
         int[] out = new int[ICON * ICON];
         for (int i = 0; i < out.length; i++) {
@@ -132,7 +124,6 @@ public final class GameMetadata {
     static String clean(String value) {
         if (value == null) return "";
         StringBuilder text = new StringBuilder();
-        // Bound work even for an unusually large provider display name.
         for (int i = 0, count = 0; i < value.length() && count < 160; count++) {
             int c = value.codePointAt(i); i += Character.charCount(c);
             if (Character.isISOControl(c) || Character.isWhitespace(c) || c == '/' || c == '\\')

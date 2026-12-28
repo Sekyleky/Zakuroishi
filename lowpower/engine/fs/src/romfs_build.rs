@@ -1,25 +1,18 @@
-//! builds a RomFS level-3 image.
-
-/// a file to place in the built image.
 pub struct BuildFile {
-    /// path from the root, e.g. US/country_LZ.bin. Only forward slashes.
     pub path: String,
     pub data: Vec<u8>,
 }
 
 const INVALID: u32 = 0xFFFF_FFFF;
 
-/// one directory while the tree is being assembled.
 pub(crate) struct Dir {
     pub(crate) name: String,
     pub(crate) parent: usize,
     pub(crate) children: Vec<usize>,
     pub(crate) files: Vec<usize>,
-    /// offset in the built metadata table, filled in during layout.
     pub(crate) offset: u32,
 }
 
-/// one file while the tree is being assembled.
 pub(crate) struct File {
     pub(crate) name: String,
     pub(crate) parent: usize,
@@ -28,7 +21,6 @@ pub(crate) struct File {
     pub(crate) offset: u32,
 }
 
-/// builds a level-3 RomFS image containing files.
 pub fn build(files: &[BuildFile]) -> Vec<u8> {
     let mut dirs = vec![
         Dir {
@@ -46,7 +38,6 @@ pub fn build(files: &[BuildFile]) -> Vec<u8> {
             offset: 0,
         },
     ];
-    // everything below is placed under the nameless directory, not the root.
     const CONTENT_ROOT: usize = 1;
     let mut entries: Vec<File> = Vec::new();
     let mut data = Vec::new();
@@ -81,8 +72,6 @@ pub fn build(files: &[BuildFile]) -> Vec<u8> {
             };
         }
 
-        // file data is 16-byte aligned, which is what a real image does and
-        // what keeps a reader's 64-bit offsets from straddling a boundary.
         while data.len() % 16 != 0 {
             data.push(0);
         }
@@ -105,12 +94,7 @@ pub fn build(files: &[BuildFile]) -> Vec<u8> {
     out
 }
 
-/// the header and the four tables for dirs and files whose data is already
-/// placed, padded to where the file data starts. A game's own images keep the
-/// root in the directory hash table, the system archives built here don't.
 pub(crate) fn lay_out(dirs: &mut [Dir], entries: &mut [File], hash_root: bool) -> Vec<u8> {
-    // lay the metadata tables out so every entry knows its own offset before
-    // anything has to write a sibling or child pointer to it.
     let mut dir_meta_size = 0u32;
     for dir in dirs.iter_mut() {
         dir.offset = dir_meta_size;
@@ -170,8 +154,6 @@ pub(crate) fn lay_out(dirs: &mut [Dir], entries: &mut [File], hash_root: bool) -
         write_name(&mut file_meta, &file.name);
     }
 
-    // header, its own size, then (offset, size) for each of the four tables,
-    // then where the file data starts. Every table is 4-byte aligned.
     const HEADER_SIZE: u32 = 0x28;
     let dir_hash_offset = HEADER_SIZE;
     let dir_hash_size = (dir_hash.len() * 4) as u32;
@@ -208,7 +190,6 @@ pub(crate) fn lay_out(dirs: &mut [Dir], entries: &mut [File], hash_root: bool) -
     out
 }
 
-/// the entry after index in its parent's list, if any.
 fn sibling_of(
     dirs: &[Dir],
     parent: usize,
@@ -245,7 +226,6 @@ fn write_name(out: &mut Vec<u8>, name: &str) {
     }
 }
 
-/// the hash a name lands on, as the console's own lookup computes it.
 fn hash(parent: u32, name: &str) -> u32 {
     let mut hash = parent ^ 123_456_789;
     for unit in name.encode_utf16() {
@@ -255,11 +235,7 @@ fn hash(parent: u32, name: &str) -> u32 {
     hash
 }
 
-/// bucket count for a hash table holding entries, using the same shape the
-/// console's own images do, odd, and a little larger than the entry count.
 fn bucket_count(entries: usize) -> usize {
-    // diagnostic, a large prime table makes the bucket a title reads reveal
-    // the hash of the name it is looking for, which is otherwise invisible.
     if let Ok(forced) = std::env::var("ZAKURO_ROMFS_BUCKETS") {
         if let Ok(forced) = forced.parse::<usize>() {
             return forced;
@@ -294,8 +270,6 @@ mod tests {
     use super::*;
     use crate::romfs::RomFs;
 
-    /// a built image has to read back through the parser that reads real
-    /// cartridges, or it is not a RomFS, just bytes shaped like one.
     #[test]
     fn a_built_image_reads_back_through_the_parser() {
         let image = build(&[
@@ -328,8 +302,6 @@ mod tests {
         assert_eq!(&image[start..start + 40], &[9; 40]);
     }
 
-    /// looks a name up the way the console does, hash it, index the bucket
-    /// table, then walk the collision chain.
     fn hash_lookup(image: &[u8], parent_offset: u32, name: &str, files: bool) -> Option<u32> {
         let word = |at: usize| u32::from_le_bytes(image[at..at + 4].try_into().unwrap());
         let (table_offset, table_size, meta_offset) = if files {
@@ -377,8 +349,6 @@ mod tests {
             },
         ]);
 
-        // a title starts by resolving the nameless directory in the root,
-        // exactly as this does, and everything else hangs off that.
         let content_root =
             hash_lookup(&image, 0, "", false).expect("the nameless root should hash-resolve");
 
@@ -393,8 +363,6 @@ mod tests {
         hash_lookup(&image, jp, "country_LZ.bin", true)
             .expect("the JP country table should hash-resolve");
 
-        // a name that is not there must not resolve to a neighbour that
-        // happens to share a bucket.
         assert!(hash_lookup(&image, us, "missing.bin", true).is_none());
     }
 

@@ -1,5 +1,3 @@
-//! One predicted frame. The next input poll either confirms it or restores
-//! the last committed boundary before running with the new input.
 use super::*;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -30,10 +28,9 @@ impl System {
     pub(crate) fn abort_speculation(&mut self) {
         debug_assert!(self.speculating());
         self.prediction_aborted = true;
-        self.broke = true; // also stops a native block returning from an in-place SVC
+        self.broke = true;
     }
 
-    /// Called only after committed sound has been drained, before presentation.
     pub fn predict_frame(&mut self) -> Result<bool, String> {
         if self.speculating()
             || self.clip.is_some()
@@ -92,8 +89,6 @@ impl System {
         Ok(true)
     }
 
-    /// Advances exactly one authoritative frame, even when the predicted
-    /// picture was already presented. Only its committed audio is consumed.
     pub fn advance_frame(&mut self, input: InputState) -> Result<(FrameOutcome, u64), String> {
         if self.clip.is_some() {
             let advanced = self.advance_clip(input);
@@ -140,8 +135,6 @@ impl System {
         services.fs.user_dir = std::mem::take(&mut self.services.fs.user_dir);
         services.fs.files = p.files;
         services.hid.input = p.input;
-        // These host objects are excluded from serialization. Their service
-        // calls abort prediction before they can change.
         std::mem::swap(&mut services.nfc, &mut self.services.nfc);
         std::mem::swap(&mut services.dsp.aac, &mut self.services.dsp.aac);
         self.kernel = kernel;

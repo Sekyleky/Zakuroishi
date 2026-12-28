@@ -1,5 +1,3 @@
-# Builds a game's code for low-performance mode with Pocket Native's recompiler: ARM64 written directly, C for the rest.
-#   pwsh tools/build-low-title.ps1 <decrypted-rom> <new-output-directory> [ndk-directory]
 param([Parameter(Mandatory)][string]$Rom, [Parameter(Mandatory)][string]$Out, [string]$Ndk = "$PSScriptRoot/../build/toolchain/android-ndk-r27c")
 $ErrorActionPreference = 'Stop'
 $Rom = (Resolve-Path -LiteralPath $Rom).Path
@@ -11,7 +9,6 @@ $Out = (New-Item -ItemType Directory $Out).FullName
 $names = 'CC','RECOMP_A64','RECOMP_TARGET','RECOMP_CFLAGS'
 $before = @{}; foreach ($name in $names) { $before[$name] = [Environment]::GetEnvironmentVariable($name) }
 try {
-    # cargo builds the tool first, with this machine's own compiler
     & cargo +1.95.0 build --release --locked --manifest-path "$PSScriptRoot/../lowpower/Cargo.toml" -p recomp3ds --bin 3dsrecomp
     if ($LASTEXITCODE) { throw 'The recompiler did not build' }
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "$PSScriptRoot/../lowpower/target" }

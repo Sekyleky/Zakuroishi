@@ -1,8 +1,3 @@
-//! Frame generation: whole pictures made between the game's own by lsfg-vk 1.0, on the device the
-//! renderer draws on. The shaders come from the user's own Lossless.dll, see
-//! android/third_party/lsfg/README.md. Each new picture is copied into one of two inputs, the graph is
-//! submitted to the queue, then the generated pictures and the new one go up over the next refreshes.
-
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -13,17 +8,13 @@ use ash::vk;
 use super::vulkan::find_memory_type;
 use super::GpuScreen;
 
-/// generated pictures that reached a present.
 pub static GENERATED_SHOWN: AtomicU64 = AtomicU64::new(0);
-/// the game's pictures replaced by a newer one before they went up.
 pub static REAL_DROPPED: AtomicU64 = AtomicU64::new(0);
-/// presents beyond the one per emulated refresh.
 pub static EXTRA_PRESENTS: AtomicU64 = AtomicU64::new(0);
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
 static CPU_NS: AtomicU64 = AtomicU64::new(0);
 static PASSES: AtomicU64 = AtomicU64::new(0);
 
-/// mean GPU and CPU milliseconds per generation pass since the last call, and the passes.
 pub fn take_stats() -> (f64, f64, u64) {
     let passes = PASSES.swap(0, Relaxed);
     let (gpu, cpu) = (GPU_NS.swap(0, Relaxed), CPU_NS.swap(0, Relaxed));
@@ -33,19 +24,13 @@ pub fn take_stats() -> (f64, f64, u64) {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameGenOptions {
-    /// pictures shown per game picture: 2 at a 60 Hz panel rate, 4 at 120 Hz.
     pub multiplier: u32,
-    /// the motion search's share of the picture size, percent.
     pub flow_percent: u32,
-    /// app-private folder holding the import and the translated shaders.
     pub dir: PathBuf,
-    /// make nothing while the game draws a new picture every refresh: there the graph runs twice
-    /// as often for one shown picture, which cost Ultra Moon's intro a fifth of its speed at 4x.
     pub rest_at_refresh_rate: bool,
 }
 
 impl FrameGenOptions {
-    /// presents per emulated refresh of 60 Hz.
     pub fn per_tick(&self) -> usize {
         if self.multiplier == 4 { 2 } else { 1 }
     }
@@ -57,8 +42,6 @@ enum Item {
     Real(usize),
 }
 
-/// what goes up for a new picture, when the last two pictures came `gap` refreshes apart. a game at
-/// the refresh rate has room only for the middle of the generated pictures.
 fn schedule(generated: usize, gap: u32, current: usize) -> VecDeque<Item> {
     let mut items: VecDeque<Item> = if gap >= 2 {
         (0..generated).map(Item::Generated).collect()
@@ -71,28 +54,23 @@ fn schedule(generated: usize, gap: u32, current: usize) -> VecDeque<Item> {
     items
 }
 
-/// a game drawing every refresh leaves no room for more than its own pictures at a 60 Hz rate.
 fn rests(rest: bool, gap: u32) -> bool {
     rest && gap <= 1
 }
 
-/// what goes up next, and whether the graph's last input is too old to blend with.
 #[derive(Default)]
 struct Queue {
     waiting: VecDeque<Item>,
     showing: Option<Item>,
-    /// the graph missed pictures, so its next result is not shown.
     stale: bool,
 }
 
 impl Queue {
-    /// pictures went by the graph.
     fn skipped(&mut self) {
         (self.stale, self.showing) = (true, None);
         self.waiting.clear();
     }
 
-    /// the graph took a picture, its first or a later one.
     fn took(&mut self, first: bool, generated: usize, gap: u32, current: usize) {
         self.waiting = if first || self.stale { [Item::Real(current)].into() } else { schedule(generated, gap, current) };
         self.stale = false;
@@ -118,7 +96,6 @@ fn load_bridge() -> Result<Bridge, String> {
         fn dlsym(handle: *mut std::ffi::c_void, name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
     }
     const RTLD_NOW: i32 = 2;
-    // SAFETY: a library of this app, whose exports have these signatures (bridge.cpp); it stays loaded
     unsafe {
         let library = dlopen(c"liblsfg_bridge.so".as_ptr(), RTLD_NOW);
         if library.is_null() {
@@ -145,7 +122,6 @@ fn load_bridge() -> Result<Bridge, String> {
 const SLOTS: usize = 8;
 const SHADERS: usize = 26;
 
-/// whether the folder holds a whole translated set, written only by the import.
 pub fn shaders_ready(dir: &std::path::Path) -> bool {
     std::fs::read_dir(dir.join("spv")).is_ok_and(|entries| {
         entries.flatten().filter(|entry| entry.path().extension().is_some_and(|extension| extension == "spv")).count() == SHADERS
@@ -170,7 +146,6 @@ pub(super) struct FrameGen {
     queue: vk::Queue,
     bridge: Bridge,
     context: i32,
-    /// the two inputs, then the generated pictures.
     images: Vec<OwnImage>,
     width: u32,
     height: u32,
@@ -188,7 +163,6 @@ pub(super) struct FrameGen {
     resting: bool,
 }
 
-/// what the presenter hands over to make one.
 pub(super) struct Device<'a> {
     pub entry: &'a ash::Entry,
     pub instance: &'a ash::Instance,
@@ -209,8 +183,7 @@ impl FrameGen {
         let device = on.device.clone();
         let generated = options.multiplier.max(2) as usize - 1;
         let flow = 100.0 / options.flow_percent.clamp(25, 100) as f32;
-        // SAFETY: the handles are live and outlive this, which drop() ends first. the graph is only
-        // submitted from the presenting thread, the one that submits everything else on this queue
+        // SAFETY: the handles outlive this, and the graph is only submitted from the presenting thread
         let result = unsafe {
             (bridge.init)(on.entry.static_fn().get_instance_proc_addr, on.instance.handle(), on.physical,
                 device.handle(), on.family, on.queue, flow, generated as u64, dir.as_ptr())
@@ -224,7 +197,6 @@ impl FrameGen {
         }
         let outputs: Vec<vk::Image> = images[2..].iter().map(|i| i.image).collect();
         let started = Instant::now();
-        // SAFETY: images of this device, in the general layout before the graph first runs
         let context = unsafe {
             (bridge.create)(images[0].image, images[1].image, outputs.as_ptr(), outputs.len() as u32, width, height, vk::Format::R8G8B8A8_UNORM)
         };
@@ -233,7 +205,6 @@ impl FrameGen {
         }
         log::info!("frame generation: graph of {generated} pictures at {width}x{height}, flow {}%, built in {:?}", options.flow_percent, started.elapsed());
         let vk_error = |what: &'static str| move |e: vk::Result| format!("{what}: {e}");
-        // SAFETY: plain object creation on a live device
         let (pool, buffers, queries) = unsafe {
             let pool = device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default().queue_family_index(on.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
@@ -250,11 +221,9 @@ impl FrameGen {
         };
         let mut slots = Vec::new();
         for pair in buffers.chunks(2) {
-            // SAFETY: as above
             let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(vk_error("fence"))?;
             slots.push(Slot { copy: pair[0], stamp: pair[1], fence, used: false });
         }
-        // SAFETY: the physical device came from this instance
         let nanos_per_tick = f64::from(unsafe { on.instance.get_physical_device_properties(on.physical) }.limits.timestamp_period);
         Ok(FrameGen {
             device,
@@ -279,7 +248,6 @@ impl FrameGen {
         })
     }
 
-    /// whether this graph makes the pictures the options ask for.
     pub(super) fn follows(&self, options: &FrameGenOptions) -> bool {
         self.per_tick == options.per_tick() && self.rest == options.rest_at_refresh_rate
     }
@@ -288,13 +256,10 @@ impl FrameGen {
         gpu.rect[2] == self.width && gpu.rect[3] == self.height
     }
 
-    /// a refresh went up without the graph, whose last input is old by its next one.
     pub(super) fn skipped(&mut self) {
         self.queue_up.skipped();
     }
 
-    /// one emulated refresh: starts on the screen's picture if it is new, and returns what to present,
-    /// and whether each is a generated picture.
     pub(super) fn tick(&mut self, gpu: GpuScreen) -> Result<Vec<(GpuScreen, bool)>, String> {
         self.ticks_since_new = self.ticks_since_new.saturating_add(1);
         if self.newest != Some((gpu.view, gpu.batch)) {
@@ -314,7 +279,6 @@ impl FrameGen {
             }
         }
         if self.resting {
-            // nothing to present from here: the frame goes up as it is
             return Ok(Vec::new());
         }
         let mut out = Vec::with_capacity(self.per_tick);
@@ -338,7 +302,6 @@ impl FrameGen {
                     rect: [0, 0, self.width, self.height],
                     batch: 0,
                 },
-                // a repeat of the last picture is no new one
                 generated && popped.is_some(),
             ));
         }
@@ -351,9 +314,7 @@ impl FrameGen {
         let device = &self.device;
         let slot = &mut self.slots[index];
         let vk_error = |what: &'static str| move |e: vk::Result| format!("{what}: {e}");
-        // SAFETY: the slot's fence is waited on before its buffers are reused; every image is in the
-        // general layout from the first recording on, and the barriers order the copy after the
-        // renderer's work and before the graph's, all on this one queue
+        // SAFETY: the slot's fence is waited on before its buffers are reused, and all copies run on this one queue
         unsafe {
             if slot.used {
                 device.wait_for_fences(&[slot.fence], true, 2_000_000_000).map_err(vk_error("waiting for a pass"))?;
@@ -421,7 +382,6 @@ impl FrameGen {
 
 impl Drop for FrameGen {
     fn drop(&mut self) {
-        // SAFETY: nothing is in flight after the wait, and the graph goes before what it wraps
         unsafe {
             let _ = self.device.device_wait_idle();
             (self.bridge.finish)();
@@ -441,7 +401,6 @@ impl Drop for FrameGen {
 
 fn make_image(device: &ash::Device, memory: &vk::PhysicalDeviceMemoryProperties, width: u32, height: u32) -> Result<OwnImage, String> {
     let vk_error = |what: &'static str| move |e: vk::Result| format!("{what}: {e}");
-    // SAFETY: plain object creation on a live device
     unsafe {
         let image = device.create_image(
             &vk::ImageCreateInfo::default()
@@ -499,7 +458,6 @@ mod tests {
         queue.took(false, 3, 2, 1);
         assert_eq!(Vec::from(queue.waiting.clone()), [G(0), G(1), G(2), R(1)]);
         queue.showing = queue.waiting.pop_front();
-        // fast-forward, a picture in 3D or one the CPU drew
         queue.skipped();
         assert!(queue.waiting.is_empty() && queue.showing.is_none());
         queue.took(false, 3, 2, 0);

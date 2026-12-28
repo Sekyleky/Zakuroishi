@@ -1,36 +1,23 @@
-//! CIA (.cia) installable archives, the way titles come from the eShop. a
-//! header, a certificate chain, a ticket, the title's metadata (TMD) and the
-//! contents, each section starting on a 64-byte boundary. the content with
-//! index 0 is the executable NCCH, the same as a cartridge's first partition.
-
 use crate::reader::Reader;
 use crate::FsError;
 
-/// the header's size, which is also its first field.
 const HEADER_SIZE: u32 = 0x2020;
 const ALIGN: u64 = 0x40;
-/// where the TMD's content records start past its signature, after the
-/// header and the 64 content info records.
 const CONTENT_RECORDS: usize = 0xC4 + 64 * 0x24;
 const CONTENT_RECORD_SIZE: usize = 0x30;
-/// a content's type flag for being encrypted with the title key.
 const CONTENT_ENCRYPTED: u16 = 0x0001;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Cia {
     pub title_id: u64,
-    /// byte offset and size of the executable content in the file.
     pub executable: (u64, u64),
 }
 
 impl Cia {
-    /// returns true if data starts with a CIA header.
     pub fn detect(data: &[u8]) -> bool {
         data.len() >= HEADER_SIZE as usize && data[..4] == HEADER_SIZE.to_le_bytes()
     }
 
-    /// the title id and version the CIA's TMD names, and where the TMD's
-    /// body starts and the contents.
     fn tmd(data: &[u8]) -> Result<(u64, u16, u64, u64), FsError> {
         let r = Reader::new(data);
         let align = |n: u64| n.next_multiple_of(ALIGN);
@@ -41,7 +28,6 @@ impl Cia {
         let contents_offset = align(tmd_offset + tmd_size);
 
         let tmd = r.at(tmd_offset as usize)?;
-        // the signature's size goes by its type, padded to 64 bytes
         let signature = match tmd.u32_be(0)? & 0xFFFF {
             0x0000 | 0x0003 => 4 + 0x200 + 0x3C,
             0x0001 | 0x0004 => 4 + 0x100 + 0x3C,
@@ -52,7 +38,6 @@ impl Cia {
         Ok((body.u64_be(0x4C)?, body.u16_be(0x9C)?, tmd_offset + signature as u64, contents_offset))
     }
 
-    /// the title id and version of any CIA, an update's or DLC's too.
     pub fn title(data: &[u8]) -> Result<(u64, u16), FsError> {
         Cia::tmd(data).map(|(id, version, ..)| (id, version))
     }
@@ -68,8 +53,6 @@ impl Cia {
             _ => {}
         }
 
-        // the contents follow in the order of their records, those the
-        // header's index bitmap says are in the file
         let present = |index: u16| {
             let byte = r.u8(0x20 + index as usize / 8).unwrap_or(0);
             byte & (0x80 >> (index % 8)) != 0
@@ -98,8 +81,6 @@ impl Cia {
 mod tests {
     use super::*;
 
-    /// a CIA of two contents, the executable and a manual, with sections of
-    /// sizes that need aligning.
     fn cia(title_id: u64, content_type: u16, present: u8) -> Vec<u8> {
         let (certificates, ticket) = (0xA00u32, 0x350u32);
         let tmd_size = 0x140 + CONTENT_RECORDS + 2 * CONTENT_RECORD_SIZE;

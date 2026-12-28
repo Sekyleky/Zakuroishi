@@ -4,7 +4,6 @@ import java.util.Collections;
 import java.util.Set;
 import java.util.TreeSet;
 
-/** Canonical Android key-code chords and the press/release state of one capture. */
 final class ButtonChord {
     private ButtonChord() { }
 
@@ -21,7 +20,6 @@ final class ButtonChord {
 
     static boolean valid(String chord) {
         if (chord == null || chord.length() > 39) return false;
-        // Keep accepting the non-canonical single-code keys older saves allowed.
         if (!chord.contains("+")) return chord.matches("[0-9]{1,4}") && Integer.parseInt(chord) <= 1024;
         Set<Integer> codes = new TreeSet<>();
         for (String part : chord.split("\\+", -1)) {
@@ -34,9 +32,8 @@ final class ButtonChord {
 
     static final class Capture {
         private final Set<Integer> pressed = new TreeSet<>(), released = new TreeSet<>();
-        private int first; // combinations are off: only this button is bound, the others are just waited for
+        private int first;
 
-        /** Returns the completed chord on its last release, otherwise null. */
         String event(int code, boolean up) {
             if (!up) {
                 if (pressed.size() == 8) return null;

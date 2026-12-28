@@ -1,30 +1,18 @@
-//! where a title ran in the interpreter while it had a recompiled library,
-//! code 3dsrecomp did not find. the addresses go in a file next to the
-//! library, which the next build takes as functions.
-
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-/// how often the addresses go to the file, in frames, a minute.
 pub const SAVE_EVERY: u64 = 3600;
 
 pub struct Hints {
     path: PathBuf,
-    /// the executable's code, the only place addresses are the same every
-    /// run.
     text: Range<u32>,
-    /// odd for Thumb.
     seen: BTreeSet<u32>,
     saved: usize,
-    /// the instruction before was interpreted too.
     interpreting: bool,
 }
 
 impl Hints {
-    /// the hints for a library, with those an earlier run wrote down: next
-    /// to it, or where ZAKURO_HINTS says, for a library kept where nobody can
-    /// copy them from, as Android's app keeps its code.
     pub fn new(library: &Path, text: Range<u32>) -> Hints {
         let path = std::env::var_os("ZAKURO_HINTS").filter(|value| !value.is_empty()).map(PathBuf::from).unwrap_or_else(|| library.with_extension("hints"));
         let seen: BTreeSet<u32> = std::fs::read_to_string(&path)
@@ -38,17 +26,10 @@ impl Hints {
         Hints { path, text, seen, saved, interpreting: false }
     }
 
-    /// the library ran some code.
     pub fn library_ran(&mut self) {
         self.interpreting = false;
     }
 
-    /// the interpreter ran an instruction at pc, missing when the library
-    /// has no code for it. where that follows the library's code, missing
-    /// code starts, what it goes on to call the next build finds from there.
-    /// past a block it stepped into for want of budget nothing is missing,
-    /// and a hint there would only split the block in the next build.
-    /// true when the place is new.
     pub fn interpreted(&mut self, pc: u32, thumb: bool, missing: bool) -> bool {
         let at = pc & !1;
         let new = missing && !self.interpreting && self.text.contains(&at) && self.seen.insert(at | thumb as u32);
@@ -56,7 +37,6 @@ impl Hints {
         new
     }
 
-    /// writes the file when there is anything new.
     pub fn save(&mut self) {
         if self.seen.len() == self.saved {
             return;

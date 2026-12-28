@@ -1,13 +1,7 @@
-//! backwards LZSS ("BLZ") decompression, used by the CTR SDK for ExeFS .code
-//! when the exheader sets the CompressExefsCode flag.
-
 use crate::FsError;
 
-/// the most a .code can decompress to: a New 3DS has 256 MiB of memory in all,
-/// and the code has to fit in it. the footer alone could ask for 4 GiB.
 const MOST_CODE: usize = 256 << 20;
 
-/// reads the footer to work out how big the decompressed image is.
 pub fn decompressed_size(compressed: &[u8]) -> Result<usize, FsError> {
     if compressed.len() < 8 {
         return Err(FsError::BadLz77("buffer shorter than the footer"));
@@ -20,15 +14,12 @@ pub fn decompressed_size(compressed: &[u8]) -> Result<usize, FsError> {
         .ok_or(FsError::BadLz77("decompresses to more than the console's memory"))
 }
 
-/// decompresses a BLZ stream.
 pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, FsError> {
     let out_size = decompressed_size(compressed)?;
     let compressed_size = compressed.len();
 
     let footer = read_u32(compressed, compressed_size - 8);
-    // high byte, how many bytes at the end are footer + padding.
     let footer_size = ((footer >> 24) & 0xFF) as usize;
-    // low 24 bits, distance from the end back to where the payload starts.
     let payload_span = (footer & 0x00FF_FFFF) as usize;
 
     if footer_size > compressed_size || payload_span > compressed_size {
@@ -38,8 +29,6 @@ pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, FsError> {
     let mut out = vec![0u8; out_size];
     out[..compressed_size].copy_from_slice(compressed);
 
-    // index walks backwards through the compressed bytes, out_pos walks
-    // backwards through the destination.
     let mut index = compressed_size - footer_size;
     let stop_index = compressed_size - payload_span;
     let mut out_pos = out_size;
@@ -60,20 +49,16 @@ pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, FsError> {
                 index -= 2;
                 let raw = u16::from_le_bytes([compressed[index], compressed[index + 1]]) as usize;
                 let run_len = ((raw >> 12) & 0xF) + 3;
-                // the stored offset is relative to the current output cursor,
-                // biased by 2 because a run is never shorter than that.
                 let run_off = (raw & 0x0FFF) + 2;
 
                 if out_pos < run_len {
                     return Err(FsError::BadLz77("run underflows the output"));
                 }
-                // the first byte copied is the furthest in, the others follow
                 let mut src = out_pos + run_off;
                 if src >= out_size {
                     return Err(FsError::BadLz77("run reads past the output"));
                 }
                 if run_len <= run_off + 1 {
-                    // apart from what it writes, so all at once
                     out.copy_within(src + 1 - run_len..src + 1, out_pos - run_len);
                     out_pos -= run_len;
                 } else {
@@ -109,10 +94,8 @@ fn read_u32(data: &[u8], offset: usize) -> u32 {
 mod tests {
     use super::*;
 
-    /// a stream of literals and runs as `text`'s tokens fall, and what it
-    /// decompresses to, built from the back.
     fn stream(tokens: usize) -> (Vec<u8>, Vec<u8>) {
-        let (mut back, mut out) = (Vec::new(), Vec::new()); // both last byte first
+        let (mut back, mut out) = (Vec::new(), Vec::new());
         let mut seed = 0x9E37_79B9u32;
         let mut next = move || {
             seed ^= seed << 13;
@@ -130,7 +113,6 @@ mod tests {
                     back[at] |= 0x80 >> bit;
                     back.extend(raw.to_le_bytes().into_iter().rev());
                     for _ in 0..len {
-                        // out[src] with src = out_pos + off is off bytes behind the last written
                         let byte = out[out.len() - 1 - off];
                         out.push(byte);
                     }
@@ -165,7 +147,6 @@ mod tests {
         assert!(out[out.len() - expected.len()..] == expected[..]);
     }
 
-    /// cargo test --release -p zakuro-fs --lib code_decompress_speed -- --ignored --nocapture
     #[test]
     #[ignore]
     fn code_decompress_speed() {

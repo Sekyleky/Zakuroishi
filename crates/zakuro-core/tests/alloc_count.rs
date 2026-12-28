@@ -1,6 +1,3 @@
-//! Heap allocations on the service-request and DMA paths, for measuring by hand:
-//! `cargo test -p zakuro-core --test alloc_count -- --ignored --nocapture`
-
 use std::alloc::{GlobalAlloc, Layout, System as Heap};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -39,7 +36,6 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static HEAP: Counting = Counting;
 
-/// A made-up frame: 100 service requests, then 4 DMAs of 0x300 bytes.
 #[test]
 #[ignore]
 fn allocations_per_frame() {
@@ -62,12 +58,11 @@ fn allocations_per_frame() {
         zakuro_core::kernel::svc::dispatch(system, 0x32);
         assert_eq!(system.cpu.regs[0], 0);
     };
-    // FlushDataCache does nothing but reply, so what it costs is the request itself.
     let flush = [Header::new(0x0008, 4, 0).0, 0, 0, 0, 0];
     let dma = [Header::new(0x0007, 3, 0).0, tls + 0x400, tls + 0x800, 0x300];
     let measure = |run: &mut dyn FnMut(&mut System), system: &mut System| {
         for _ in 0..3 {
-            run(system); // warm up
+            run(system);
         }
         let (count, bytes) = (COUNT.load(Relaxed), BYTES.load(Relaxed));
         run(system);

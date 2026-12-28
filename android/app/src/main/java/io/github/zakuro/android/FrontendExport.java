@@ -9,7 +9,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import org.json.*;
 
-/** Explicit SAF export: small launch references only, with no ROM/code/save copies. */
 final class FrontendExport {
     static final String COMPONENT="io.github.zakuro.android/.FrontendLaunch";
     static final String HELP="Zakuro frontend library\n\n"
@@ -41,7 +40,6 @@ final class FrontendExport {
     }
     private static void write(Context context,Uri parent,String name,byte[] bytes) throws IOException {
         Uri file=child(context,parent,name,"application/octet-stream");
-        // Never overwrite an unrelated document, even in the user-selected export folder.
         try(InputStream in=context.getContentResolver().openInputStream(file)) {
             if(in==null) throw new IOException("Cannot check frontend file");
             byte[] current=GameImport.readUpTo(in,65537);
@@ -117,7 +115,6 @@ final class FrontendExport {
         return catalog.toString(2).getBytes(StandardCharsets.UTF_8);
     }
     static int export(Context context,Uri tree) throws Exception {
-        // Validate every installed game before creating anything in the destination.
         File[] pointers=new File(context.getFilesDir(),"imports").listFiles();
         Map<String,String> titles=new TreeMap<>();
         if(pointers!=null) for(File pointer:pointers) if(pointer.getName().matches("[0-9A-F]{16}\\.active(\\.bak)?")) {

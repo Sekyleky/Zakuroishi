@@ -1,5 +1,3 @@
-//! PICA200 GPU emulation.
-
 pub mod backend;
 pub mod blend;
 #[cfg(feature = "vulkan")]
@@ -13,9 +11,11 @@ pub mod format;
 mod interpolation;
 pub mod lighting;
 pub mod pack;
+pub mod perf;
 pub mod raster;
 pub mod registers;
 mod right_eye;
+mod prepare;
 pub mod renderer;
 pub mod shader;
 pub mod state;
@@ -33,40 +33,25 @@ pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
 #[cfg(feature = "vulkan")]
 pub use device::SharedDevice;
 pub use upscale::TextureUpscale;
+pub use prepare::*;
 #[cfg(feature = "vulkan")]
-pub use raster::hardware::{take_caller_stats, take_wait_stats, GPU_WAITING};
+pub use raster::hardware::{take_caller_stats, take_gpu_time, take_wait_stats, GPU_TIMING, GPU_WAITING};
 
-/// shader work since start, GPU pipelines and CPU vertex programs compiled;
-/// the hitch line and the HUD each report the change since they last looked.
 pub static PIPELINES_COMPILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub static PROGRAMS_COMPILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// launch warm-up still to do and how much was queued, for CPU vertex programs [0]
-/// and GPU pipelines [1], and the generic pipelines draws fall back on [2].
-/// a program's left count is 1 while its file is still read.
 pub static WARM_LEFT: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
 pub static WARM_QUEUED: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
 
-/// what draws waited for this session: pipelines compiled on the draw and
-/// their time in ns, then pipelines looked up in the driver's cache and theirs.
 pub static DRAW_PIPELINES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// emulation-thread time this frame, in ns: GPU command lists, texture
-/// decode, vertex processing, texture upload, batch submit, flush, and the
-/// HD pack lookup inside decode. The last is writing what the GPU drew back
-/// to guest memory, with the wait for it. The
-/// runtime clears them each frame and prints them on a hitch line.
 pub static FRAME_NS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 pub const FRAME_PARTS: [&str; 8] = ["gpu", "decode", "vertices", "upload", "submit", "flush", "pack", "readback"];
-/// first-time work this frame, cleared and printed with `FRAME_NS`: textures
-/// decoded, uploaded as they are and as a pack's or an upscaled picture, with
-/// their bytes, and interpreter batches shaded while their program compiled.
 pub static FRAME_WORK: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 pub const FRAME_WORK_NAMES: [&str; 7] = ["decoded", "uploaded", "uploaded_bytes", "replaced", "replaced_bytes", "interpreted_batches", "readbacks"];
 fn count(slot: usize, add: u64) {
     FRAME_WORK[slot].fetch_add(add, std::sync::atomic::Ordering::Relaxed);
 }
-/// adds the time until it drops to one `FRAME_NS` slot.
 pub struct Timed(usize, std::time::Instant);
 pub fn timed(slot: usize) -> Timed { Timed(slot, std::time::Instant::now()) }
 impl Drop for Timed {
@@ -75,45 +60,30 @@ impl Drop for Timed {
     }
 }
 
-/// texture memory work since launch, see `texture_work`: textures uploaded,
-/// images destroyed, sweeps that left some for later, replaced textures gone
-/// early, decoded textures dropped to make room, memory allocated for one
-/// thing alone and the microseconds it took, the same for pooled blocks,
-/// pooled blocks freed, staging buffers made, and pictures copied and ready
-/// that waited for the next refresh.
 pub static TEXTURE_WORK: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 const TEXTURE_WORK_NAMES: [&str; 12] = ["uploaded", "destroyed", "sweeps_capped", "replaced_early", "cache_evicted", "own_allocs", "own_alloc_us", "block_allocs", "block_alloc_us", "block_frees", "staging_made", "copies_put_off"];
 fn tally(slot: usize, add: u64) {
     TEXTURE_WORK[slot].fetch_add(add, std::sync::atomic::Ordering::Relaxed);
 }
-/// the counts above as a log line has them, two lines apart show what was
-/// done between them.
 pub fn texture_work() -> String {
     let counts = TEXTURE_WORK_NAMES.iter().zip(&TEXTURE_WORK);
     counts.map(|(name, n)| format!("{name}={}", n.load(std::sync::atomic::Ordering::Relaxed))).collect::<Vec<_>>().join(" ")
 }
 
-/// what the GPU drew, on its way: waits for it, on any thread, and gives the
-/// bytes guest memory lacks, each at its address.
 pub type Drawn = Box<dyn FnOnce() -> Result<Vec<(u32, Vec<u8>)>, String> + Send>;
 
-/// how the GPU reaches guest memory.
 pub trait GpuMemory {
     fn read(&mut self, addr: u32, out: &mut [u8]);
     fn write(&mut self, addr: u32, data: &[u8]);
 
-    /// the bytes read would find at addr, straight from memory when they
-    /// sit together there, to look at without copying them.
     fn slice(&mut self, _addr: u32, _len: usize) -> Option<&[u8]> {
         None
     }
 
-    /// whether all of a range is there to read and write.
     fn mapped(&mut self, _addr: u32, _len: u32) -> bool {
         true
     }
 
-    /// the same bytes to write in place, where slice finds them.
     fn slice_mut(&mut self, _addr: u32, _len: usize) -> Option<&mut [u8]> {
         None
     }
@@ -124,41 +94,27 @@ pub trait GpuMemory {
         u32::from_le_bytes(buf)
     }
 
-    /// translates a GPU physical address to whatever address read/write
-    /// expect. GX commands and registers all carry physical addresses.
     fn translate(&self, paddr: u32) -> u32 {
         paddr
     }
 
-    /// the host GPU drew over a range that memory gets only when something
-    /// asks for it, so the CPU's reads there have to ask first.
     fn guard(&mut self, _addr: u32, _len: u32) {}
 
-    /// the same for the CPU's writes there.
     fn guard_writes(&mut self, _addr: u32, _len: u32) {}
 
-    /// how many times something wrote memory through write or slice_mut so
-    /// far, for the walk ahead of a command list to tell whether the
-    /// vertices it read are still there. none where nothing counts, which
-    /// keeps that walk off.
     fn writes(&self) -> Option<u64> {
         None
     }
 
-    /// watches a range for writes of anything from now on, the CPU's, a
-    /// service's or the GPU's own, and gives what unchanged takes to tell
-    /// whether one came since. none where nothing watches.
     fn watch(&mut self, _addr: u32, _len: u32) -> Option<u64> {
         None
     }
 
-    /// whether nothing wrote over a range since watch gave watch.
     fn unchanged(&mut self, _addr: u32, _len: u32, _watch: u64) -> bool {
         false
     }
 }
 
-/// what one LCD controller holds.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct FramebufferConfig {
     pub address_a_left: u32,
@@ -167,12 +123,10 @@ pub struct FramebufferConfig {
     pub address_b_right: u32,
     pub stride: u32,
     pub format: u32,
-    /// 0 selects the first pair of addresses, 1 the second.
     pub active: u32,
 }
 
 impl FramebufferConfig {
-    /// address of the buffer currently being scanned out.
     pub fn address_left(&self) -> u32 {
         if self.active == 0 {
             self.address_a_left
@@ -189,114 +143,70 @@ impl FramebufferConfig {
         }
     }
 
-    /// the low three bits of the format register pick the color format, the
-    /// rest configures the controller.
     pub fn color_format(&self) -> ColorFormat {
         ColorFormat::from_raw(self.format & 7)
     }
 
-    /// true when the framebuffer is interleaved for stereoscopic output.
     pub fn is_stereo(&self) -> bool {
         let right = self.address_right();
         right != 0 && right != self.address_left()
     }
 }
 
-/// vertices a title sends one attribute at a time, by selecting fixed attribute
-/// 15 and writing to the fixed attribute data registers.
 #[derive(Default)]
 struct Immediate {
-    /// the vertex being assembled.
     attributes: [shader::Vec4; 16],
     next_attribute: usize,
-    /// finished vertices, drawn together before the next change of state.
     vertices: Vec<[shader::Vec4; 16]>,
 }
 
-/// a screen's picture, upright RGBA, and twice the scale it is at, see
-/// Gpu::scaled.
 pub type Picture = (std::sync::Arc<Vec<u8>>, u32);
 
-/// a screen for a video, RGBA with its width and height.
 pub type FilmedScreen = (std::sync::Arc<Vec<u8>>, u32, u32);
-/// both screens for a video and when they were asked for.
 pub type Filmed = (u64, [FilmedScreen; 2]);
 
-/// the picture a display transfer left for a screen, drawn scaled by the
-/// host's GPU, to be shown once the GPU finishes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenRef {
-    /// the buffer the transfer drew, its address and size.
     pub(crate) addr: u32,
     pub(crate) size: (u32, u32),
     pub(crate) format: ColorFormat,
     pub(crate) batch: u64,
-    /// the rows of it the screen shows, the first and how many, and how
-    /// many pixels of each row, a buffer can have longer rows than the
-    /// screen and start the screen a few rows in.
     pub(crate) rows: (u32, u32),
     pub(crate) columns: u32,
 }
 
 pub struct Gpu {
-    /// external registers, 0x1EF00000 upwards, indexed by word.
     pub external: Box<[u32]>,
-    /// PICA internal registers, written by command lists.
     pub internal: Box<[u32]>,
-    /// the vertex shader unit, its program, uniforms and upload cursors.
     pub vertex_shader: shader::ShaderUnit,
-    /// the unit that runs geometry shaders, when the pipeline uses one.
     pub geometry_shader: shader::ShaderUnit,
-    /// values for attributes no array feeds, set through the fixed
-    /// attribute registers.
     fixed_attributes: [shader::Vec4; 16],
     fixed_attribute_staging: [u32; 3],
     fixed_attribute_words: usize,
-    /// vertices sent through the same registers in immediate mode.
     immediate: Immediate,
-    /// where a command list asked execution to continue, as (physical
-    /// address, size in bytes), taken once the current command finishes.
     pending_jump: Option<(u32, u32)>,
 
-    /// one config per screen, index 0 is the top screen, 1 the bottom.
     pub framebuffers: [FramebufferConfig; 2],
-    /// leave out the right eye's draws while nothing shows the right eye, see right_eye.rs. experimental.
     pub skip_unseen_right_eye: bool,
-    /// whether any 3D output is on, nothing is left out while one is.
     pub right_eye_shown: bool,
-    /// draws left out for the right eye since the start.
     pub right_eye_skipped: u64,
     right_eye: right_eye::RightEye,
-    /// the title is one whose second top picture is not the right eye's.
-    right_eye_listed: bool,
+    right_eye_always_drawn: bool,
 
-    /// counters for the diagnostics overlay.
     pub command_lists: u64,
     pub draw_calls: u64,
     pub fills: u64,
     pub transfers: u64,
-    /// vertices actually rasterized, as opposed to draw calls issued, a
-    /// draw call with a degenerate vertex count still counts as a call.
     pub vertices_drawn: u64,
-    /// host time spent running command lists and display transfers.
     pub busy: std::time::Duration,
-    /// decoded textures and the lighting tables, kept across draws.
     resources: raster::Resources,
-    /// frame interpolation's record of the draws, none while it is off.
     interpolation: Option<interpolation::Interpolation>,
-    /// the copy of the registers and shader units that walks each command
-    /// list ahead of the real walk, see scout.
     scout: Option<Box<Gpu>>,
-    /// whether this is that copy.
     scouting: bool,
-    /// the vertex work of each draw the walk ahead got to, in order, none
-    /// for one it handed out nothing for.
     ahead: std::collections::VecDeque<Option<raster::Handed>>,
 }
 
-/// number of external register words we track (0x1EF00000..0x1EF04000).
 const EXTERNAL_REGISTER_WORDS: usize = 0x1000;
-/// PICA internal register file size.
 const INTERNAL_REGISTER_WORDS: usize = 0x300;
 
 impl Default for Gpu {
@@ -322,7 +232,7 @@ impl Gpu {
             right_eye_shown: true,
             right_eye_skipped: 0,
             right_eye: right_eye::RightEye::default(),
-            right_eye_listed: false,
+            right_eye_always_drawn: false,
             command_lists: 0,
             draw_calls: 0,
             fills: 0,
@@ -337,9 +247,6 @@ impl Gpu {
         }
     }
 
-    // -- external registers -------------------------------------------------
-
-    /// offset is the byte offset GSP uses, where zero means 0x1EB00000.
     pub fn write_external(&mut self, gsp_offset: u32, value: u32) {
         let Some(index) = external_index(gsp_offset) else {
             return;
@@ -363,7 +270,6 @@ impl Gpu {
             .unwrap_or(0)
     }
 
-    /// mirrors the LCD registers into our framebuffer state.
     fn on_external_write(&mut self, byte_offset: usize, value: u32) {
         for (screen, base) in [(0usize, LCD_TOP_BASE), (1, LCD_BOTTOM_BASE)] {
             let relative = byte_offset.wrapping_sub(base);
@@ -381,11 +287,6 @@ impl Gpu {
         }
     }
 
-    /// gsp::SetBufferSwap.
-    /// draws with this view of the 3D, none for the one raster's settings
-    /// ask for. a game reads depth back that was drawn, to tell whether the
-    /// sun is in sight, so the view reaches what it computes, and a clip
-    /// plays with the one it was recorded with.
     pub fn set_view(&mut self, view: Option<raster::View>) {
         self.resources.view = view;
     }
@@ -410,9 +311,8 @@ impl Gpu {
         };
         if self.skip_unseen_right_eye {
             let lines = if screen == 0 { 400 } else { 320 };
-            self.right_eye.given(screen == 0, left, right, stride.saturating_mul(lines));
-            // the picture meant for this buffer was left undrawn: the screen stays on the one it shows
-            if screen == 0 && self.right_eye.holds_no_picture(left) {
+            self.watch_right_eye(|eye| eye.given(screen == 0, left, right, stride.saturating_mul(lines)));
+            if self.right_eye.holds_no_picture(left) {
                 return;
             }
         }
@@ -436,42 +336,88 @@ impl Gpu {
         }
     }
 
-    /// the title running, some have the right eye drawn always.
     pub fn set_right_eye_title(&mut self, program_id: u64) {
-        self.right_eye_listed = right_eye::always_drawn(program_id);
+        self.right_eye_always_drawn = right_eye::always_drawn(program_id);
     }
 
-    /// the title asked where the screens' pictures are, to capture them.
+    pub fn follow_right_eye_copies(&mut self, follow: bool) {
+        self.right_eye.follows_copies = follow;
+    }
+
     pub fn right_eye_captured(&mut self) {
         self.right_eye.pause();
     }
 
-    /// Whether the draw the registers describe is left out for the right eye's.
-    fn skips_draw<M: GpuMemory>(&mut self, memory: &M) -> bool {
+    fn watch_right_eye<R>(&mut self, see: impl FnOnce(&mut right_eye::RightEye) -> R) -> R {
+        let seen = see(&mut self.right_eye);
+        self.right_eye_always_drawn |= self.right_eye.is_off();
+        seen
+    }
+
+    fn skips_draw(&mut self) -> bool {
         if !self.skip_unseen_right_eye {
             return false;
         }
-        // a texture can be a right eye's buffer read back
-        for (unit, base) in [0x081, 0x091, 0x099].into_iter().enumerate() {
+        let target = (self.internal[REG_COLOR_BUFFER_ADDRESS] & 0x0FFF_FFFF) << 3;
+        let skip = self.takes_draw_as_unseen(target);
+        for (unit, (base, format)) in [(0x081, 0x08E), (0x091, 0x096), (0x099, 0x09E)].into_iter().enumerate() {
             if self.internal[REG_TEXTURE_CONFIG] & (1 << unit) != 0 {
                 let size = self.internal[base + 1];
-                let bytes = (size & 0x7FF) * ((size >> 16) & 0x7FF) * 2;
+                let bits = texture::TextureFormat::from_raw(self.internal[format]).bits_per_pixel();
+                let bytes = (size & 0x7FF) * ((size >> 16) & 0x7FF) * bits / 8;
                 let address = (self.internal[base + 4] & 0x0FFF_FFFF) << 3;
-                self.right_eye.read(address..address.saturating_add(bytes));
+                self.watch_right_eye(|eye| eye.sampled_by_draw_into(target, address..address.saturating_add(bytes)));
             }
         }
-        let target = memory.translate((self.internal[REG_COLOR_BUFFER_ADDRESS] & 0x0FFF_FFFF) << 3);
-        let lines = (raster::read_float24(&self.internal, REG_VIEWPORT_HEIGHT) * 2.0).round();
-        // frame interpolation matches draws from one picture to the next, so it needs them all
-        let unshown = !self.right_eye_shown && !self.right_eye_listed && self.interpolation.is_none();
-        let skip = self.right_eye.skips_draw(target, lines, unshown);
+        let skip = skip && !self.right_eye_always_drawn;
         self.right_eye_skipped += u64::from(skip);
         skip
     }
 
-    // -- fill and transfer engines -----------------------------------------
+    fn takes_draw_as_unseen(&mut self, target: u32) -> bool {
+        let dimensions = self.internal[REG_FRAMEBUFFER_DIMENSIONS];
+        let format = ColorFormat::from_color_buffer((self.internal[REG_COLOR_BUFFER_FORMAT] >> 16) & 7);
+        let pixels = (dimensions & 0x7FF) * (((dimensions >> 12) & 0x3FF) + 1);
+        let color = target..target.saturating_add(pixels * format.bytes_per_pixel() as u32);
+        let uses_depth = self.internal[REG_DEPTH_COLOR_MASK] & (1 | 1 << 12) != 0;
+        let depth = uses_depth.then(|| {
+            let start = (self.internal[REG_DEPTH_BUFFER_ADDRESS] & 0x0FFF_FFFF) << 3;
+            start..start.saturating_add(pixels * [2, 3, 3, 4][self.internal[REG_DEPTH_BUFFER_FORMAT] as usize & 3])
+        });
+        let lines = (raster::read_float24(&self.internal, REG_VIEWPORT_HEIGHT) * 2.0).round();
+        let unshown = !self.right_eye_shown && !self.right_eye_always_drawn && self.interpolation.is_none();
+        self.watch_right_eye(|eye| eye.skips_draw(color, depth, lines, unshown))
+    }
 
-    /// MemoryFill, writes a repeating pattern over a physical range.
+    fn put_left_pictures_once_off<M: GpuMemory>(&mut self, memory: &mut M) {
+        if self.right_eye_always_drawn {
+            self.put_left_pictures_in_left_out_ones(memory);
+        }
+    }
+
+    fn guard_right_pictures<M: GpuMemory>(&mut self, memory: &mut M) {
+        for picture in self.right_eye.take_unwatched() {
+            memory.guard(memory.translate(picture.start), picture.end - picture.start);
+        }
+    }
+
+    fn put_left_pictures_in_left_out_ones<M: GpuMemory>(&mut self, memory: &mut M) {
+        for picture in self.right_eye.take_left_out_pictures() {
+            let Some(left) = picture.left_picture else { continue };
+            let length = picture.at.end - picture.at.start;
+            let (from, to) = (memory.translate(left), memory.translate(picture.at.start));
+            self.write_back(memory, from, length);
+            self.write_back(memory, to, length);
+            let width = if picture.rows.width == 0 { length } else { picture.rows.width };
+            let mut row = vec![0; width as usize];
+            for at in (0..length).step_by((width + picture.rows.gap) as usize) {
+                let row = &mut row[..width.min(length - at) as usize];
+                memory.read(from + at, row);
+                memory.write(to + at, row);
+            }
+        }
+    }
+
     pub fn memory_fill<M: GpuMemory>(
         &mut self,
         memory: &mut M,
@@ -482,6 +428,9 @@ impl Gpu {
     ) {
         if end <= start {
             return;
+        }
+        if self.skip_unseen_right_eye {
+            self.right_eye.filled(&(start..end));
         }
         let length = (end - start) as usize;
         let address = memory.translate(start);
@@ -497,8 +446,6 @@ impl Gpu {
         log::debug!(
             "memory fill: 0x{start:08X}..0x{end:08X} with 0x{value:08X} ({width}-byte pattern)"
         );
-        // in place where memory is in one piece, a frame's fills are
-        // megabytes, else over the range in the last fill's buffer
         let mut buffer = std::mem::take(&mut self.resources.fill);
         match memory.slice_mut(address, length) {
             Some(range) => pattern::fill(range, pattern),
@@ -522,8 +469,6 @@ impl Gpu {
         self.resources.fill = buffer;
     }
 
-    /// DisplayTransfer, copies a rectangle between buffers, converting format
-    /// and tiling on the way.
     pub fn display_transfer<M: GpuMemory>(
         &mut self,
         memory: &mut M,
@@ -535,25 +480,19 @@ impl Gpu {
     ) {
         if self.skip_unseen_right_eye {
             let size = |dimensions: u32, format: u32| (dimensions & 0xFFFF) * (dimensions >> 16) * ColorFormat::from_raw(format & 7).bytes_per_pixel() as u32;
-            self.right_eye.read(input_paddr..input_paddr.saturating_add(size(input_dimensions, flags >> 8)));
+            let input = input_paddr..input_paddr.saturating_add(size(input_dimensions, flags >> 8));
             let output = output_paddr..output_paddr.saturating_add(size(output_dimensions, flags >> 12));
-            if self.right_eye.transferred(memory.translate(input_paddr), output) {
+            let left_out = self.watch_right_eye(|eye| eye.transferred(input, output));
+            self.guard_right_pictures(memory);
+            if left_out {
                 log::debug!("display transfer of a picture left undrawn for the right eye's left out");
                 return;
             }
+            self.put_left_pictures_once_off(memory);
         }
         let input_width = input_dimensions & 0xFFFF;
         let input_height = input_dimensions >> 16;
 
-        // flag layout, from the transfer engine's register,
-        //   bit 0      flip the input vertically
-        //   bit 1      linear to tiled, tiled to linear without it
-        //   bit 2      crop the input's lines to the output's width
-        //   bit 3      raw copy, no format conversion
-        //   bit 5      keep the layout, tiled or linear on both sides
-        //   bits 8-10  input color format
-        //   bits 12-14 output color format
-        //   bits 24-25 downscale
         let flip_vertically = flags & 1 != 0;
         let input_linear = flags & (1 << 1) != 0;
         let output_tiled = input_linear != (flags & (1 << 5) != 0);
@@ -569,17 +508,12 @@ impl Gpu {
             2 => (2, 2),
             _ => (1, 1),
         };
-        // the output's size counts input pixels, a downscale shrinks it
         let output_width = (output_dimensions & 0xFFFF) / scale_x;
         let output_height = (output_dimensions >> 16) / scale_y;
 
         let copy_width = output_width.min(input_width / scale_x);
         let copy_height = output_height.min(input_height / scale_y);
 
-        // flipped and cropped, the console starts the output as many bytes
-        // later as the lines cropped off take, all but the last one. titles
-        // count on it, Tales of the Abyss hands it its framebuffers that much
-        // earlier
         let crop = flags & (1 << 2) != 0;
         let skew = if flip_vertically && crop {
             input_width.saturating_sub(output_dimensions & 0xFFFF) * output_height.saturating_sub(1) * output_bpp as u32
@@ -597,7 +531,6 @@ impl Gpu {
             if output_tiled { "tiled" } else { "linear" },
         );
 
-        // what the host GPU drew it transfers itself, keeping the output
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
             let transfer = raster::hardware::Transfer {
@@ -623,9 +556,8 @@ impl Gpu {
                 Err(error) => log::error!("the GPU could not transfer a buffer, {error}"),
             }
         }
-        // four bytes a pixel covers every format either side uses
-        self.sync_memory(memory, input_base, input_width * input_height * 4);
-        self.sync_memory(memory, output_base, output_width * output_height * 4);
+        self.write_back(memory, input_base, input_width * input_height * 4);
+        self.write_back(memory, output_base, output_width * output_height * 4);
         if copy_width == 0 || copy_height == 0 {
             return;
         }
@@ -633,11 +565,8 @@ impl Gpu {
         let mut input = vec![0u8; (input_width * input_height) as usize * input_bpp];
         memory.read(input_base, &mut input);
         let mut output = vec![0u8; (output_width * output_height) as usize * output_bpp];
-        // preserve whatever was already there outside the copied rectangle.
         memory.read(output_base, &mut output);
 
-        // halving a tiled RGBA8 buffer into another, which titles do to a
-        // frame every frame for their effects, goes a tile at a time
         let whole_tiles = [copy_width, copy_height, input_width, output_width].iter().all(|n| n % 8 == 0);
         if input_format == ColorFormat::Rgba8
             && output_format == ColorFormat::Rgba8
@@ -658,8 +587,6 @@ impl Gpu {
         let trace_pixels = std::env::var("ZAKURO_TRACE_PIXELS").is_ok();
         let mut distinct = std::collections::HashSet::new();
 
-        // without a downscale each pixel is converted alone, in a loop for
-        // the pair of formats
         if (scale_x, scale_y) == (1, 1) && !trace_pixels {
             let from = Buffer { width: input_width, tiled: !input_linear, format: input_format };
             let to = Buffer { width: output_width, tiled: output_tiled, format: output_format };
@@ -670,8 +597,6 @@ impl Gpu {
             return;
         }
 
-        // the input's rows are read from the first, a flip writes them from
-        // the output's last row up
         for y in 0..copy_height {
             let out_y = if flip_vertically { output_height - 1 - y } else { y };
             for x in 0..copy_width {
@@ -684,7 +609,6 @@ impl Gpu {
                     continue;
                 }
 
-                // a downscale averages each 2x1 or 2x2 block
                 let mut sum = [0u32; 4];
                 let mut count = 0u32;
                 for dy in 0..scale_y {
@@ -728,7 +652,6 @@ impl Gpu {
         self.transfers += 1;
     }
 
-    /// TextureCopy, a raw byte copy with a stride, no format conversion.
     pub fn texture_copy<M: GpuMemory>(
         &mut self,
         memory: &mut M,
@@ -740,11 +663,14 @@ impl Gpu {
     ) {
         let input_width = (input_gap & 0xFFFF) * 16;
         let input_skip = (input_gap >> 16) * 16;
-        // every line and the gaps between them
         let span = |width: u32, skip: u32| if width == 0 { size } else { size + size.div_ceil(width) * skip };
         if self.skip_unseen_right_eye {
-            self.right_eye.read(input_paddr..input_paddr.saturating_add(span((input_gap & 0xFFFF) * 16, (input_gap >> 16) * 16)));
-            self.right_eye.written(&(output_paddr..output_paddr.saturating_add(span((output_gap & 0xFFFF) * 16, (output_gap >> 16) * 16))));
+            let from = input_paddr..input_paddr.saturating_add(span(input_width, input_skip));
+            let to = output_paddr..output_paddr.saturating_add(span((output_gap & 0xFFFF) * 16, (output_gap >> 16) * 16));
+            let rows = right_eye::Rows::new((output_gap & 0xFFFF) * 16, (output_gap >> 16) * 16);
+            self.watch_right_eye(|eye| eye.copied(&from, &to, rows));
+            self.guard_right_pictures(memory);
+            self.put_left_pictures_once_off(memory);
         }
         let (input, output) = (memory.translate(input_paddr), memory.translate(output_paddr));
         let output_width = (output_gap & 0xFFFF) * 16;
@@ -754,7 +680,6 @@ impl Gpu {
             "texture copy: 0x{input_paddr:08X} -> 0x{output_paddr:08X} size 0x{size:X}"
         );
 
-        // whole tiles of a color buffer the host GPU drew it copies itself, keeping the output (see Hardware::texture_copy)
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
             let copy = raster::hardware::TileCopy {
@@ -773,12 +698,11 @@ impl Gpu {
                 Err(error) => log::error!("the GPU could not copy a texture, {error}"),
             }
         }
-        self.sync_memory(memory, input, span(input_width, input_skip));
-        self.sync_memory(memory, output, span(output_width, output_skip));
+        self.write_back(memory, input, span(input_width, input_skip));
+        self.write_back(memory, output, span(output_width, output_skip));
 
         let (mut src, mut dst) = (input, output);
 
-        // a zero width means one contiguous run.
         if input_width == 0 || output_width == 0 {
             let mut buffer = vec![0u8; size as usize];
             memory.read(src, &mut buffer);
@@ -787,8 +711,6 @@ impl Gpu {
             return;
         }
 
-        // each side has its own lines and gaps, and either can end inside a
-        // line of the other
         let (mut input_left, mut output_left, mut remaining) = (input_width, output_width, size);
         let mut buffer = Vec::new();
         while remaining > 0 {
@@ -808,10 +730,6 @@ impl Gpu {
         self.transfers += 1;
     }
 
-    // -- command lists ------------------------------------------------------
-
-    /// walks a command list, applying its register writes and dispatching any
-    /// draw it triggers to the software rasterizer.
     pub fn process_command_list<M: GpuMemory>(
         &mut self,
         memory: &mut M,
@@ -820,25 +738,18 @@ impl Gpu {
         size: u32,
     ) {
         let start = std::time::Instant::now();
+        if self.right_eye_shown {
+            self.put_left_pictures_in_left_out_ones(memory);
+        }
         self.resources.textures.begin_list();
         if self.resources.hands_out() && memory.writes().is_some() {
             self.scout(memory, paddr, size);
         }
         self.run_command_list(memory, renderer, paddr, size);
-        // work the real walk did not take is left undone, or finishes on
-        // its own where a thread started on it
         self.ahead.clear();
         self.busy += start.elapsed();
     }
 
-    /// walks a command list ahead of the real walk, on a copy of the
-    /// registers, shader units and fixed attributes, reading each draw's
-    /// vertices and handing them to other threads to shade, clip and place
-    /// on the screen. the real walk takes that work at the same draw when
-    /// it finds the draw as the walk ahead saw it, so the threads shade
-    /// while it goes on through the list, see raster::hand_out. the copy
-    /// draws nothing and writes no memory, the tables it keeps only move
-    /// their index registers on as the real ones do.
     fn scout<M: GpuMemory>(&mut self, memory: &mut M, paddr: u32, size: u32) {
         let mut scout = self.scout.take().unwrap_or_else(|| Box::new(Gpu { scouting: true, ..Gpu::new() }));
         scout.internal.copy_from_slice(&self.internal);
@@ -851,19 +762,18 @@ impl Gpu {
         scout.immediate.attributes = self.immediate.attributes;
         scout.immediate.next_attribute = self.immediate.next_attribute;
         scout.immediate.vertices.clear();
+        scout.skip_unseen_right_eye = self.skip_unseen_right_eye;
+        if self.skip_unseen_right_eye {
+            scout.right_eye_shown = self.right_eye_shown || self.interpolation.is_some();
+            scout.right_eye_always_drawn = self.right_eye_always_drawn;
+            scout.right_eye = self.right_eye.rehearsal();
+        }
         scout.run_command_list(memory, &mut SoftwareRenderer::default(), paddr, size);
         std::mem::swap(&mut self.ahead, &mut scout.ahead);
         raster::Handed::start(&self.ahead);
         self.scout = Some(scout);
     }
 
-    /// draws on the host's GPU from now on, rather than in software, and
-    /// says which GPU that is.
-    /// scale is how many times the console's resolution it draws at, for
-    /// sharper pictures. on the device of a Vulkan presenter, when it gives
-    /// one, the screens are shown straight from the images drawn. the
-    /// pipelines compiled are kept for the next time the game with the
-    /// title id given runs.
     #[cfg(feature = "vulkan")]
     pub fn enable_hardware_renderer(
         &mut self,
@@ -886,9 +796,6 @@ impl Gpu {
         Ok(name)
     }
 
-    /// draws the texture pack's pictures in place of the textures they
-    /// replace, or no pack's. only the host's GPU draws them, so a pack
-    /// waits for enable_hardware_renderer, and says whether it is drawn.
     pub fn set_texture_pack(&mut self, pack: Option<std::sync::Arc<pack::Pack>>) -> bool {
         #[cfg(feature = "vulkan")]
         let pack = pack.filter(|_| self.resources.hardware.is_some());
@@ -899,8 +806,6 @@ impl Gpu {
         drawn
     }
 
-    /// whether the 3D is drawn on the host's GPU, enable_hardware_renderer
-    /// having worked, rather than in software.
     pub fn draws_on_gpu(&self) -> bool {
         #[cfg(feature = "vulkan")]
         if self.resources.hardware.is_some() {
@@ -909,8 +814,6 @@ impl Gpu {
         false
     }
 
-    /// whether the screens the host's GPU draws are shown straight from it,
-    /// by a presenter sharing its device, see screen_image.
     pub fn shows_directly(&self) -> bool {
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_ref() {
@@ -919,8 +822,6 @@ impl Gpu {
         false
     }
 
-    /// where a screen's picture is on the GPU, for a presenter sharing the
-    /// device to draw it straight from, the batch that drew it submitted.
     pub fn screen_image(&mut self, screen: ScreenRef) -> Option<GpuScreen> {
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
@@ -934,10 +835,6 @@ impl Gpu {
         None
     }
 
-    /// draws a picture in between each two of the title's own from now on,
-    /// see interpolation, or stops, and says whether it does. the pictures
-    /// in between are shown straight from the host's GPU, by a presenter
-    /// sharing its device.
     pub fn set_interpolation(&mut self, on: bool) -> bool {
         let on = on && self.shows_directly();
         if !on {
@@ -947,13 +844,10 @@ impl Gpu {
         on
     }
 
-    /// whether frame interpolation is on.
     pub fn interpolates(&self) -> bool {
         self.interpolation.is_some()
     }
 
-    /// draws the pictures in between from the next draw on, while the
-    /// title keeps drawing a picture every other refresh, or stops.
     pub fn set_twins(&mut self, twins: bool) {
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
@@ -963,7 +857,6 @@ impl Gpu {
         let _ = twins;
     }
 
-    /// an emulated refresh ended, independently of frame interpolation.
     pub fn refresh_done(&mut self) {
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
@@ -971,14 +864,10 @@ impl Gpu {
         }
     }
 
-    /// the title's frame is done, its draws are the ones the next frame's
-    /// match, and how they matched the frame before's.
     pub fn frame_done(&mut self) -> Option<Matches> {
         self.interpolation.as_mut().map(interpolation::Interpolation::frame_done)
     }
 
-    /// where the picture in between a screen's picture and the one before
-    /// is, as screen_image has the screen's, none when there is none.
     pub fn between_image(&mut self, screen: ScreenRef) -> Option<GpuScreen> {
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
@@ -992,9 +881,6 @@ impl Gpu {
         None
     }
 
-    /// takes both screens for a video, where they are on the GPU or as the
-    /// CPU has them, and gives those of an earlier call once the GPU is done
-    /// with them. it never waits for the GPU.
     pub fn film(&mut self, at: u64, screens: [Result<GpuScreen, FilmedScreen>; 2]) -> Option<Filmed> {
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
@@ -1007,7 +893,6 @@ impl Gpu {
         Some((at, [top, bottom]))
     }
 
-    /// the video is over, what the GPU held for it goes.
     pub fn film_end(&mut self) {
         #[cfg(feature = "vulkan")]
         if let Some(Err(error)) = self.resources.hardware.as_mut().map(|hardware| hardware.film_end()) {
@@ -1015,9 +900,6 @@ impl Gpu {
         }
     }
 
-    /// a screen's picture or the picture in between, upright RGBA the way
-    /// the screen shows it, and the scale it is at, read back from the GPU
-    /// showing the screens for saving it. it waits for the GPU.
     pub fn upright_picture(&mut self, screen: ScreenRef, between: bool) -> Option<Picture> {
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
@@ -1028,14 +910,10 @@ impl Gpu {
         None
     }
 
-    /// how many times the console's resolution the host's GPU draws at, 1
-    /// when drawing in software or at half of it.
     pub fn scale(&self) -> u32 {
         (self.scale2() / 2).max(1)
     }
 
-    /// a size in console pixels as the host's GPU draws it, half of it
-    /// rounded down at 0.5x.
     pub fn scaled(&self, size: u32) -> u32 {
         size * self.scale2() / 2
     }
@@ -1048,10 +926,6 @@ impl Gpu {
         2
     }
 
-    /// the newest picture the host's GPU drew for a screen's buffer, at the
-    /// scale it draws at, while guest memory still holds the same picture.
-    /// size is the pixels of a row the screen shows and its rows, stride the
-    /// pixels a row takes in memory.
     pub fn scaled_screen(&mut self, addr: u32, size: (u32, u32), stride: u32, format: ColorFormat, guest: &[u8]) -> Option<ScreenRef> {
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
@@ -1062,8 +936,6 @@ impl Gpu {
         None
     }
 
-    /// a screen's picture upright, RGBA the way the screen shows it, and the
-    /// scale it is at, once the GPU finished it.
     pub fn scaled_picture(&mut self, screen: ScreenRef) -> Option<Picture> {
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
@@ -1077,10 +949,20 @@ impl Gpu {
         None
     }
 
-    /// makes guest memory right over a range something other than a draw
-    /// is about to read or write, the host GPU keeps what it draws until then.
     #[track_caller]
     pub fn sync_memory<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) {
+        let all_of_memory = len == u32::MAX;
+        if self.skip_unseen_right_eye && !all_of_memory {
+            self.watch_right_eye(|eye| eye.touched_by_cpu(&(addr..addr.saturating_add(len)), |paddr| memory.translate(paddr)));
+        }
+        if all_of_memory || self.right_eye_always_drawn {
+            self.put_left_pictures_in_left_out_ones(memory);
+        }
+        self.write_back(memory, addr, len);
+    }
+
+    #[track_caller]
+    fn write_back<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) {
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
             if let Err(error) = hardware.sync(memory, addr, len) {
@@ -1091,11 +973,12 @@ impl Gpu {
         let _ = (memory, addr, len);
     }
 
-    /// makes guest memory hold what the host GPU drew of the depth buffers
-    /// over a range, for the CPU reading there. the CPU reads color buffers
-    /// as memory holds them.
     #[track_caller]
     pub fn sync_depth<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32) {
+        if self.skip_unseen_right_eye {
+            self.watch_right_eye(|eye| eye.read_by_cpu(&(addr..addr.saturating_add(len)), |paddr| memory.translate(paddr)));
+            self.put_left_pictures_once_off(memory);
+        }
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
             if let Err(error) = hardware.sync_depth(memory, addr, len) {
@@ -1113,12 +996,8 @@ impl Gpu {
         paddr: u32,
         size: u32,
     ) {
-        // into the last list's buffer, a list a few times a frame, large
-        // when draws upload their uniforms, would have a new block each time
         let mut words = std::mem::take(&mut self.resources.words);
         read_command_buffer(memory, paddr, size, &mut words);
-        // buffers jump into each other, and a buffer jumping to itself
-        // would never end, real lists stay far below this.
         let mut jumps = 0u32;
         self.pending_jump = None;
 
@@ -1133,9 +1012,6 @@ impl Gpu {
             let extra = ((header >> 20) & 0xFF) as usize;
             let consecutive = header & 0x8000_0000 != 0;
 
-            // no real PICA register lives anywhere near this index (the whole
-            // internal file is 0x300 words), seeing one would mean a desync in
-            // the parsing above.
             if register >= self.internal.len() {
                 log::debug!(
                     "command list stops at word {}/{}: register 0x{register:04X} is out of range",
@@ -1145,20 +1021,15 @@ impl Gpu {
                 break;
             }
 
-            // a list cut short ends with the words it has
             let burst = &words[index..(index + extra).min(words.len())];
             self.run_command(memory, renderer, register, mask, consecutive, data, burst);
             index += burst.len();
 
-            // each command is padded so its total length (the base pair plus
-            // extra words) is a multiple of two, an odd extra needs one
-            // more word to reach that, an even one is already there.
             if !extra.is_multiple_of(2) {
                 index += 1;
             }
             index = index.min(words.len());
 
-            // a jump replaces the list being executed.
             if let Some((address, size)) = self.pending_jump.take() {
                 jumps += 1;
                 if jumps > 0x10000 {
@@ -1175,11 +1046,6 @@ impl Gpu {
         self.command_lists += 1;
     }
 
-    /// one command, its first word and the burst after it, all to one
-    /// register or on through the ones after it. what titles send most,
-    /// runs of state and runs for one of the ports, goes in one go, anything
-    /// else a write at a time. lists are mostly these, and a write at a time
-    /// took longer than the rest of the list.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn run_command<M: GpuMemory>(
@@ -1192,14 +1058,11 @@ impl Gpu {
         first: u32,
         burst: &[u32],
     ) {
-        // the registers from the first on that only hold state take their
-        // words right here
         let plain = PLAIN_UNTIL[register] as usize - register;
         if plain > 0 {
             self.flush_immediate(memory);
             let bits = BYTE_MASKS[mask as usize];
             if !consecutive {
-                // each word writes the same bytes, the last one's stay
                 let value = burst.last().copied().unwrap_or(first);
                 let slot = &mut self.internal[register];
                 *slot = (*slot & !bits) | (value & bits);
@@ -1211,7 +1074,6 @@ impl Gpu {
             for (slot, &value) in slots[1..].iter_mut().zip(burst) {
                 *slot = (*slot & !bits) | (value & bits);
             }
-            // whatever the burst runs on into a write at a time
             for (i, &value) in burst.iter().enumerate().skip(count - 1) {
                 self.write_internal(memory, renderer, register + 1 + i, value, mask);
             }
@@ -1227,11 +1089,6 @@ impl Gpu {
         }
     }
 
-    /// a command writing whole words that all go to one port, a shader
-    /// unit's float uniforms, program or operand descriptors, or one of the
-    /// tables, taken as one run. false when it is not one. a float uniform
-    /// upload can start at the index register and run on into the data
-    /// registers, and only the last of several words to the index counts.
     fn write_port<M: GpuMemory>(
         &mut self,
         memory: &mut M,
@@ -1268,8 +1125,6 @@ impl Gpu {
                     }
                     SHADER_PROGRAM_DATA..=SHADER_PROGRAM_DATA_END if end <= SHADER_PROGRAM_DATA_END => {
                         self.flush_immediate(memory);
-                        // as in write_internal, the geometry unit takes the
-                        // vertex shader's program and descriptors too
                         let mirror = vertex && self.internal[REG_VS_COM_MODE] & 1 == 0;
                         let (unit, other) = self.units(vertex);
                         for &word in words() {
@@ -1299,15 +1154,27 @@ impl Gpu {
                     _ => return false,
                 }
             }
+            lighting::REG_TABLE_DATA..=lighting::REG_TABLE_DATA_END if last <= lighting::REG_TABLE_DATA_END && self.scouting => {
+                self.flush_immediate(memory);
+                self.pass_table_words(register, 1 + burst.len());
+            }
             lighting::REG_TABLE_DATA..=lighting::REG_TABLE_DATA_END if last <= lighting::REG_TABLE_DATA_END => {
                 self.flush_immediate(memory);
                 self.resources.light_tables.write_all(&mut self.internal, [std::slice::from_ref(&first), burst]);
+            }
+            proctex::REG_TABLE_DATA..=proctex::REG_TABLE_DATA_END if last <= proctex::REG_TABLE_DATA_END && self.scouting => {
+                self.flush_immediate(memory);
+                self.pass_table_words(register, 1 + burst.len());
             }
             proctex::REG_TABLE_DATA..=proctex::REG_TABLE_DATA_END if last <= proctex::REG_TABLE_DATA_END => {
                 self.flush_immediate(memory);
                 for &word in words() {
                     self.resources.proctex_tables.write(&mut self.internal, word);
                 }
+            }
+            fog::REG_TABLE_DATA..=fog::REG_TABLE_DATA_END if last <= fog::REG_TABLE_DATA_END && self.scouting => {
+                self.flush_immediate(memory);
+                self.pass_table_words(register, 1 + burst.len());
             }
             fog::REG_TABLE_DATA..=fog::REG_TABLE_DATA_END if last <= fog::REG_TABLE_DATA_END => {
                 self.flush_immediate(memory);
@@ -1317,8 +1184,6 @@ impl Gpu {
             }
             _ => return false,
         }
-        // the registers keep the last word each took, nothing the ports do
-        // reads them
         if consecutive {
             self.internal[register] = first;
             self.internal[register + 1..=last].copy_from_slice(burst);
@@ -1328,7 +1193,16 @@ impl Gpu {
         true
     }
 
-    /// the vertex shader unit and the geometry one, or the other way round.
+    fn pass_table_words(&mut self, register: usize, count: usize) {
+        let (register, wrapping_bits) = match register {
+            lighting::REG_TABLE_DATA..=lighting::REG_TABLE_DATA_END => (lighting::REG_TABLE_INDEX, 0xFF),
+            proctex::REG_TABLE_DATA..=proctex::REG_TABLE_DATA_END => (proctex::REG_TABLE_INDEX, 0xFF),
+            _ => (fog::REG_TABLE_INDEX, u32::MAX),
+        };
+        let index = &mut self.internal[register];
+        *index = (*index & !wrapping_bits) | (index.wrapping_add(count as u32) & wrapping_bits);
+    }
+
     fn units(&mut self, vertex: bool) -> (&mut shader::ShaderUnit, &mut shader::ShaderUnit) {
         if vertex {
             (&mut self.vertex_shader, &mut self.geometry_shader)
@@ -1337,9 +1211,6 @@ impl Gpu {
         }
     }
 
-    /// decodes the programs a draw runs. the geometry unit gets the vertex
-    /// shader's uploads too, and decoding hashes a whole program, so it is
-    /// left alone while the geometry stage is off.
     fn prepare_shaders(&mut self) {
         self.vertex_shader.prepare();
         if self.internal[REG_GEOSTAGE_CONFIG] & 0x3 == 2 {
@@ -1347,8 +1218,6 @@ impl Gpu {
         }
     }
 
-    /// draws any immediate-mode vertices still waiting. every write but the
-    /// attribute data asks, and there seldom are any.
     #[inline]
     fn flush_immediate<M: GpuMemory>(&mut self, memory: &mut M) {
         if !self.immediate.vertices.is_empty() {
@@ -1356,12 +1225,13 @@ impl Gpu {
         }
     }
 
-    /// draws what the registers describe, the vertices of the arrays in
-    /// order or the ones the index buffer picks. kept out of write_internal,
-    /// where every write paid for the stack a draw needs.
     #[inline(never)]
     fn draw<M: GpuMemory>(&mut self, memory: &mut M, renderer: &mut dyn Renderer, indexed: bool) {
         if self.scouting {
+            if self.skips_draw() {
+                self.ahead.push_back(None);
+                return;
+            }
             self.prepare_shaders();
             let handed = raster::hand_out(
                 &self.internal,
@@ -1375,11 +1245,11 @@ impl Gpu {
             self.ahead.push_back(handed);
             return;
         }
-        if self.skips_draw(memory) {
-            // the walk ahead's work for it is left undone
+        if self.skips_draw() {
             self.ahead.pop_front();
             return;
         }
+        self.put_left_pictures_once_off(memory);
         self.draw_calls += 1;
         renderer.draw(DrawCall {
             indexed,
@@ -1387,7 +1257,6 @@ impl Gpu {
         });
         self.prepare_shaders();
         let handed = self.ahead.pop_front().flatten();
-        // frame interpolation draws it again in between, where it moved
         let geometry = self.internal[REG_GEOSTAGE_CONFIG] & 0x3 == 2;
         let twins = self.resources.twins();
         let between = match self.interpolation.as_mut() {
@@ -1427,23 +1296,17 @@ impl Gpu {
         self.vertices_drawn += vertices as u64;
     }
 
-    /// trades the vertex shader's float uniforms for the ones given, the
-    /// draw in between's, and back.
     fn swap_uniforms(&mut self, uniforms: &mut interpolation::Uniforms) {
         std::mem::swap(&mut *self.vertex_shader.float_uniforms, uniforms);
     }
 
-    /// draws the immediate-mode vertices waiting, see flush_immediate.
     #[inline(never)]
     fn draw_immediate<M: GpuMemory>(&mut self, memory: &mut M) {
         let vertices = std::mem::take(&mut self.immediate.vertices);
-        if self.scouting {
-            // the real walk draws them, nothing is handed out for them
+        if self.skips_draw() || self.scouting {
             return;
         }
-        if self.skips_draw(memory) {
-            return;
-        }
+        self.put_left_pictures_once_off(memory);
         self.draw_calls += 1;
         self.vertices_drawn += vertices.len() as u64;
         self.prepare_shaders();
@@ -1469,27 +1332,19 @@ impl Gpu {
             return;
         }
 
-        // immediate-mode vertices are drawn with the state they were sent
-        // under, so anything else touching a register draws them first.
         if !(REG_FIXED_ATTRIBUTE_DATA..=REG_FIXED_ATTRIBUTE_DATA_END).contains(&register) {
             self.flush_immediate(memory);
         }
 
-        // the mask selects which bytes of the register the write touches, a set
-        // bit writes that byte.
         let write_mask = BYTE_MASKS[mask as usize & 0xF];
         let old = self.internal[register];
         let new = (old & !write_mask) | (value & write_mask);
         self.internal[register] = new;
 
-        // a register given an effect here has to leave plain() too, or the
-        // commands run_command takes in one go skip it
         match register {
             REG_DRAW_ARRAYS | REG_DRAW_ELEMENTS => self.draw(memory, renderer, register == REG_DRAW_ELEMENTS),
 
             REG_CMDBUF_JUMP0 | REG_CMDBUF_JUMP1 => {
-                // every 3D model lives behind one of these jumps. spent way too long
-                // wondering why the professor wasn't there, fml
                 let channel = register - REG_CMDBUF_JUMP0;
                 let size = (self.internal[REG_CMDBUF_SIZE0 + channel] & 0x1F_FFFF) * 8;
                 let address = (self.internal[REG_CMDBUF_ADDR0 + channel] & 0x1FFF_FFFF) * 8;
@@ -1505,8 +1360,6 @@ impl Gpu {
                 self.fixed_attribute_words += 1;
                 if self.fixed_attribute_words == 3 {
                     self.fixed_attribute_words = 0;
-                    // packed like float uniforms, four 24-bit floats in
-                    // three words, w first.
                     let [a, b, c] = self.fixed_attribute_staging;
                     let attribute = [
                         shader::isa::decode_float24(c & 0x00FF_FFFF),
@@ -1517,13 +1370,9 @@ impl Gpu {
                     let index = (self.internal[REG_FIXED_ATTRIBUTE_INDEX] & 0xF) as usize;
                     if index < 15 {
                         self.fixed_attributes[index] = attribute;
-                        // the index moves on so consecutive attributes can
-                        // be set in one burst.
                         self.internal[REG_FIXED_ATTRIBUTE_INDEX] =
                             (self.internal[REG_FIXED_ATTRIBUTE_INDEX] & !0xF) | (index as u32 + 1);
                     } else {
-                        // immediate mode, attributes arrive in order, and
-                        // the last one completes a vertex.
                         let immediate = &mut self.immediate;
                         immediate.attributes[immediate.next_attribute] = attribute;
                         let last = (self.internal[REG_VS_ATTRIBUTE_COUNT] & 0xF) as usize;
@@ -1537,12 +1386,15 @@ impl Gpu {
                 }
             }
 
+            lighting::REG_TABLE_DATA..=lighting::REG_TABLE_DATA_END if self.scouting => self.pass_table_words(register, 1),
             lighting::REG_TABLE_DATA..=lighting::REG_TABLE_DATA_END => {
                 self.resources.light_tables.write(&mut self.internal, new);
             }
+            proctex::REG_TABLE_DATA..=proctex::REG_TABLE_DATA_END if self.scouting => self.pass_table_words(register, 1),
             proctex::REG_TABLE_DATA..=proctex::REG_TABLE_DATA_END => {
                 self.resources.proctex_tables.write(&mut self.internal, new);
             }
+            fog::REG_TABLE_DATA..=fog::REG_TABLE_DATA_END if self.scouting => self.pass_table_words(register, 1),
             fog::REG_TABLE_DATA..=fog::REG_TABLE_DATA_END => {
                 self.resources.fog_table.write(&mut self.internal, new);
             }
@@ -1552,9 +1404,6 @@ impl Gpu {
             REG_VS_BLOCK..=REG_VS_BLOCK_END => {
                 let offset = register - REG_VS_BLOCK;
                 configure_shader(&mut self.vertex_shader, offset, new);
-                // the geometry shader unit takes the vertex shader's program
-                // and descriptors as well, unless the title configures it on
-                // its own.
                 let program = matches!(
                     offset,
                     SHADER_PROGRAM_INDEX..=SHADER_PROGRAM_DATA_END
@@ -1576,8 +1425,6 @@ impl Gpu {
     }
 }
 
-/// pattern over bytes, from the start again each time it ends, the copies
-/// doubling.
 fn repeat(pattern: &[u8], bytes: &mut [u8]) {
     let first = pattern.len().min(bytes.len());
     bytes[..first].copy_from_slice(&pattern[..first]);
@@ -1589,7 +1436,6 @@ fn repeat(pattern: &[u8], bytes: &mut [u8]) {
     }
 }
 
-/// reads a command buffer as words, into words.
 fn read_command_buffer<M: GpuMemory>(memory: &mut M, paddr: u32, size: u32, words: &mut Vec<u32>) {
     let addr = memory.translate(paddr);
     words.clear();
@@ -1606,8 +1452,6 @@ fn read_command_buffer<M: GpuMemory>(memory: &mut M, paddr: u32, size: u32, word
 const REG_GS_BLOCK_END: usize = REG_GS_BLOCK + SHADER_BLOCK_SIZE - 1;
 const REG_VS_BLOCK_END: usize = REG_VS_BLOCK + SHADER_BLOCK_SIZE - 1;
 
-/// the bits of a register each of the sixteen byte masks of a command
-/// writes, a set bit of the mask writing that byte.
 const BYTE_MASKS: [u32; 16] = {
     let mut masks = [0; 16];
     let mut mask = 0;
@@ -1624,8 +1468,6 @@ const BYTE_MASKS: [u32; 16] = {
     masks
 };
 
-/// for each register, the first one from it on that a write does more to
-/// than store the value, the writes of a command up to there only store.
 static PLAIN_UNTIL: [u16; INTERNAL_REGISTER_WORDS] = {
     let mut until = [0; INTERNAL_REGISTER_WORDS];
     let mut end = INTERNAL_REGISTER_WORDS;
@@ -1640,8 +1482,6 @@ static PLAIN_UNTIL: [u16; INTERNAL_REGISTER_WORDS] = {
     until
 };
 
-/// whether a write to a register only stores the value, the ones that do
-/// more are the arms of write_internal and configure_shader.
 const fn plain(register: usize) -> bool {
     match register {
         REG_DRAW_ARRAYS | REG_DRAW_ELEMENTS | REG_CMDBUF_JUMP0 | REG_CMDBUF_JUMP1 => false,
@@ -1655,9 +1495,6 @@ const fn plain(register: usize) -> bool {
     }
 }
 
-/// whether a write to a shader unit's register at an offset changes the
-/// unit, the vertex unit's program and descriptor ones the geometry unit
-/// too.
 const fn configures_shader(offset: usize) -> bool {
     matches!(
         offset,
@@ -1670,7 +1507,6 @@ const fn configures_shader(offset: usize) -> bool {
     )
 }
 
-/// applies a write to one of a shader unit's configuration registers.
 fn configure_shader(unit: &mut shader::ShaderUnit, offset: usize, value: u32) {
     match offset {
         SHADER_BOOL_UNIFORMS => unit.bool_uniforms = (value & 0xFFFF) as u16,
@@ -1697,10 +1533,6 @@ fn morton(x: u32, y: u32, width: u32, bytes_per_pixel: usize) -> usize {
     format::morton_offset(x, y, width, bytes_per_pixel as u32) as usize
 }
 
-/// the top left of a tiled RGBA8 buffer halved each way into another, size
-/// pixels of the output, each the rounded average of four, as the transfer
-/// does it a pixel at a time. the four follow one another in their tile, and
-/// a tile of the input makes a quarter of one of the output.
 fn halve_tiles(input: &[u8], input_width: u32, output: &mut [u8], output_width: u32, (width, height): (u32, u32)) {
     for y in (0..height).step_by(8) {
         for x in (0..width).step_by(8) {
@@ -1721,7 +1553,6 @@ fn halve_tiles(input: &[u8], input_width: u32, output: &mut [u8], output_width: 
     }
 }
 
-/// one side of a transfer.
 #[derive(Clone, Copy)]
 struct Buffer {
     width: u32,
@@ -1740,9 +1571,6 @@ impl Buffer {
     }
 }
 
-/// copies size pixels of input into output, converting each, the input's rows
-/// from the first and a flip writing them from the output's last row, given
-/// as its height, up. pixels outside either buffer are left out.
 fn convert(input: &[u8], from: Buffer, output: &mut [u8], to: Buffer, size: (u32, u32), flip: Option<u32>) {
     fn pixels<const IN: usize, const OUT: usize>(
         (input, from): (&[u8], Buffer),
@@ -1783,10 +1611,7 @@ fn convert(input: &[u8], from: Buffer, output: &mut [u8], to: Buffer, size: (u32
     }
 }
 
-/// converts a GSP register offset to an index into our external register file.
 fn external_index(gsp_offset: u32) -> Option<usize> {
-    // GSP offsets are relative to 0x1EB00000, but the GPU's registers start at
-    // 0x1EF00000, so the first 0x400000 bytes are other hardware.
     let byte_offset = gsp_offset.checked_sub(0x0040_0000)?;
     Some(byte_offset as usize / 4)
 }
@@ -1795,8 +1620,6 @@ fn external_index(gsp_offset: u32) -> Option<usize> {
 mod tests {
     use super::*;
 
-    /// display transfers without a downscale against a pixel at a time, then
-    /// timed: cargo test --release transfer_speed -- --ignored --nocapture
     #[test]
     #[ignore]
     fn transfer_speed() {
@@ -1807,7 +1630,6 @@ mod tests {
         let input: Vec<u8> = (0..width * height * 4).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
         for (from, to) in [(0, 0), (0, 1), (1, 1), (2, 2), (3, 4), (4, 3)] {
             let (input_format, output_format) = (formats[from as usize], formats[to as usize]);
-            // tiled to linear, linear to tiled, and the first flipped
             for flags in [0u32, 2, 1] {
                 let flags = flags | from << 8 | to << 12;
                 let (input_tiled, output_tiled) = (flags & 2 == 0, flags & 2 != 0);
@@ -1839,7 +1661,6 @@ mod tests {
         }
     }
 
-    /// guest memory as one flat block starting at address zero.
     #[derive(Clone)]
     struct FlatMemory(Vec<u8>);
 
@@ -1855,13 +1676,10 @@ mod tests {
         }
     }
 
-    /// lines of 16 bytes into lines of 48: the output goes on along its own
-    /// line, it does not skip on after each line of the input.
     #[test]
     fn a_texture_copy_keeps_each_sides_lines() {
         let before: Vec<u8> = (0..1024).map(|i| if i < 192 { i as u8 } else { 0xEE }).collect();
         let mut memory = FlatMemory(before.clone());
-        // line and gap in units of 16 bytes: 1 and 1 read, 3 and 1 written
         Gpu::new().texture_copy(&mut memory, 0, 256, 96, 1 << 16 | 1, 1 << 16 | 3);
         let mut expected = before;
         for (run, from) in (0..6).map(|run| (run, run * 32)) {
@@ -1871,8 +1689,6 @@ mod tests {
         assert_eq!(memory.0, expected);
     }
 
-    /// as Mario Kart 7 sends it on Luigi Raceway: 128 KiB, read in lines of
-    /// 4 KiB, written as one line, neither with a gap.
     #[test]
     fn a_texture_copy_into_one_long_line_stays_in_it() {
         let before: Vec<u8> = (0..0x44_0000).map(|i| (i % 251) as u8).collect();
@@ -1883,7 +1699,6 @@ mod tests {
         assert!(memory.0 == expected);
     }
 
-    /// the inverse of [shader::isa::decode_float24], for normal values.
     fn float24(value: f32) -> u32 {
         if value == 0.0 {
             return 0;
@@ -1894,7 +1709,6 @@ mod tests {
         (sign << 23) | (exponent << 16) | ((bits >> 7) & 0xFFFF)
     }
 
-    /// packs a vector the way the fixed attribute registers take it.
     fn pack(v: [f32; 4]) -> [u32; 3] {
         let [x, y, z, w] = v.map(float24);
         [(w << 8) | (z >> 16), ((z & 0xFFFF) << 16) | (y >> 8), ((y & 0xFF) << 24) | x]
@@ -1902,8 +1716,6 @@ mod tests {
 
     const COLOR_BUFFER: u32 = 0x1000;
 
-    /// A GPU set up to draw an 8x8 RGBA8 target with a shader that passes
-    /// v0 through as the position and v1 as the color.
     fn gpu_for_immediate_draws(memory: &mut FlatMemory, renderer: &mut dyn Renderer) -> Gpu {
         let mut gpu = Gpu::new();
         let mov = 0x13 << 26;
@@ -1915,15 +1727,14 @@ mod tests {
             gpu.write_internal(memory, renderer, register, value, 0xF)
         };
         write(REG_SHADER_OUTPUT_TOTAL, 2);
-        write(REG_SHADER_OUTPUT_MAP, 0x0302_0100); // o0 = position
-        write(REG_SHADER_OUTPUT_MAP + 1, 0x0B0A_0908); // o1 = color
-        write(REG_VS_INPUT_REGISTER_MAP_LOW, 0x10); // attribute n -> vn
-        write(REG_VS_ATTRIBUTE_COUNT, 1); // two attributes per vertex
+        write(REG_SHADER_OUTPUT_MAP, 0x0302_0100);
+        write(REG_SHADER_OUTPUT_MAP + 1, 0x0B0A_0908);
+        write(REG_VS_INPUT_REGISTER_MAP_LOW, 0x10);
+        write(REG_VS_ATTRIBUTE_COUNT, 1);
         write(REG_VIEWPORT_WIDTH, float24(4.0));
         write(REG_VIEWPORT_HEIGHT, float24(4.0));
         write(REG_COLOR_BUFFER_ADDRESS, COLOR_BUFFER >> 3);
         write(REG_FRAMEBUFFER_DIMENSIONS, 8 | (7 << 12) | 1 << 24);
-        // color writes allowed, all four channels.
         write(REG_COLOR_BUFFER_WRITE, 0xF);
         write(REG_DEPTH_COLOR_MASK, 0xF << 8);
         write(REG_LOGIC_OP, 3);
@@ -1938,8 +1749,6 @@ mod tests {
         }
     }
 
-    /// halving tiled RGBA8 a tile at a time gives what averaging each
-    /// pixel's four from their Morton places does.
     #[test]
     fn halving_tiles_matches_halving_pixels() {
         let (input_width, input_height, output_width) = (64u32, 32u32, 48u32);
@@ -1977,13 +1786,11 @@ mod tests {
 
         gpu.write_internal(&mut memory, &mut renderer, REG_FIXED_ATTRIBUTE_INDEX, 0xF, 0xF);
         let red = [1.0, 0.0, 0.0, 1.0];
-        // one triangle big enough to cover the whole target.
         for position in [[-1.0, -1.0, 0.0, 1.0], [3.0, -1.0, 0.0, 1.0], [-1.0, 3.0, 0.0, 1.0]] {
             send_vertex(&mut gpu, &mut memory, &mut renderer, &[position, red]);
         }
         assert_eq!(gpu.draw_calls, 0, "nothing is drawn until the state moves on");
 
-        // leaving immediate mode is an ordinary register write.
         gpu.write_internal(&mut memory, &mut renderer, 0x245, 1, 0xF);
         assert_eq!(gpu.draw_calls, 1);
         assert_eq!(gpu.vertices_drawn, 3);
@@ -2001,14 +1808,11 @@ mod tests {
         gpu.write_internal(&mut memory, &mut renderer, REG_FIXED_ATTRIBUTE_INDEX, 2, 0xF);
         send_vertex(&mut gpu, &mut memory, &mut renderer, &[[0.5, 0.25, 0.0, 1.0]]);
         assert_eq!(gpu.fixed_attributes[2], [0.5, 0.25, 0.0, 1.0]);
-        // the index moves on to the next attribute.
         assert_eq!(gpu.internal[REG_FIXED_ATTRIBUTE_INDEX] & 0xF, 3);
         gpu.write_internal(&mut memory, &mut renderer, 0x245, 1, 0xF);
         assert_eq!(gpu.draw_calls, 0);
     }
 
-    /// a point goes in, the geometry shader emits a triangle covering the
-    /// whole target from it, the way particle systems expand their points.
     #[test]
     fn a_geometry_shader_expands_a_point() {
         let mut memory = FlatMemory(vec![0; 0x2000]);
@@ -2020,8 +1824,8 @@ mod tests {
         let emit = 0x2A << 26;
         let program = [
             setemit(0, false),
-            mov(0, 0x20), // o0 = c0
-            mov(1, 1),    // o1 = v1, the point's color
+            mov(0, 0x20),
+            mov(1, 1),
             emit,
             setemit(1, false),
             mov(0, 0x21),
@@ -2042,8 +1846,8 @@ mod tests {
         };
         write(REG_GEOSTAGE_CONFIG, 2);
         write(REG_VS_COM_MODE, 1);
-        write(REG_VS_OUTPUT_TOTAL, 1); // two attributes per vertex
-        write(REG_GS_BLOCK + SHADER_INPUT_CONFIG, 1); // one vertex per invocation
+        write(REG_VS_OUTPUT_TOTAL, 1);
+        write(REG_GS_BLOCK + SHADER_INPUT_CONFIG, 1);
         write(REG_GS_BLOCK + SHADER_INPUT_MAP_LOW, 0x10);
         write(REG_PRIMITIVE_CONFIG, 3 << 8);
         write(REG_FIXED_ATTRIBUTE_INDEX, 0xF);
@@ -2057,8 +1861,6 @@ mod tests {
         }
     }
 
-    /// unless the geometry unit is configured separately, it runs the same
-    /// program the vertex shader was given.
     #[test]
     fn the_geometry_unit_mirrors_the_vertex_program_by_default() {
         let mut memory = FlatMemory(vec![0; 0x100]);
@@ -2075,14 +1877,10 @@ mod tests {
         assert_eq!(gpu.geometry_shader.program[..2], [0x1234_5678, 0]);
     }
 
-    /// one register write, as a command list encodes it.
     fn command(register: usize, value: u32) -> [u32; 2] {
         [value, register as u32 | (0xF << 16)]
     }
 
-    /// the main list jumps into a sub-buffer through channel 0, and the
-    /// sub-buffer jumps back to the rest of the main list through
-    /// channel 1, commands on both sides of the jump run.
     #[test]
     fn command_buffers_jump_into_each_other() {
         const MAIN: u32 = 0x100;
@@ -2101,7 +1899,6 @@ mod tests {
             command(REG_CMDBUF_ADDR0 + 1, RETURN >> 3),
             command(REG_CMDBUF_SIZE0 + 1, 8 >> 3),
             command(REG_CMDBUF_JUMP0, 1),
-            // never reached, the jump leaves this list for good.
             command(0x0101, 0xDEAD),
         ]
         .concat();
@@ -2124,8 +1921,6 @@ mod tests {
         assert_eq!(gpu.internal[0x0101], 0, "a jump does not return");
     }
 
-    /// flat memory that hands its bytes out in one piece, and nothing
-    /// else, to see a fill go in place.
     struct WholeMemory(Vec<u8>);
 
     impl GpuMemory for WholeMemory {
@@ -2146,9 +1941,6 @@ mod tests {
         }
     }
 
-    /// a fill repeats its pattern over the range, two and three byte ones
-    /// too, in place where memory is in one piece and through a copy where
-    /// it is not, and leaves the rest alone.
     #[test]
     fn fills_repeat_their_pattern() {
         for (width, pattern) in [(2, &[0x11u8, 0x22][..]), (3, &[0x11, 0x22, 0x33]), (4, &[0x11, 0x22, 0x33, 0x44])] {
@@ -2165,14 +1957,11 @@ mod tests {
         }
     }
 
-    /// float uniforms sent in a burst, to one data register or along all
-    /// of them, land as the words do one at a time.
     #[test]
     fn a_burst_of_uniforms_lands_like_single_writes() {
         let data = REG_VS_BLOCK + SHADER_UNIFORM_DATA;
         let header = |extra: u32, consecutive: bool| data as u32 | (0xF << 16) | (extra << 20) | ((consecutive as u32) << 31);
         let [a, b] = [pack([1.0, 2.0, 3.0, 4.0]), pack([5.0, 6.0, 7.0, 8.0])];
-        // single floats go w first
         let wide = [12.0f32, 11.0, 10.0, 9.0].map(f32::to_bits);
         let list: Vec<u32> = [
             &command(REG_VS_BLOCK + SHADER_UNIFORM_INDEX, 5)[..],
@@ -2193,8 +1982,6 @@ mod tests {
         assert_eq!(gpu.internal[data..data + 4], wide);
     }
 
-    /// a renderer that keeps every call it gets, to hold two runs against
-    /// each other.
     #[derive(Default)]
     struct Recorder(Vec<Call>);
 
@@ -2223,8 +2010,6 @@ mod tests {
         }
     }
 
-    /// the renderer hears whether a draw takes its vertices through the
-    /// index buffer, which the walker below cannot tell apart from a swap.
     #[test]
     fn draw_commands_say_whether_they_are_indexed() {
         let list = [command(REG_DRAW_ARRAYS, 1), command(REG_DRAW_ELEMENTS, 1)].concat();
@@ -2246,8 +2031,6 @@ mod tests {
         assert_eq!(indexed, [false, true]);
     }
 
-    /// a command list run as it was before commands went in one go, a
-    /// write_internal for every word, to hold run_command_list against.
     fn run_word_by_word(gpu: &mut Gpu, memory: &mut FlatMemory, renderer: &mut dyn Renderer, paddr: u32, size: u32) {
         gpu.resources.textures.begin_list();
         let mut words = Vec::new();
@@ -2293,8 +2076,6 @@ mod tests {
         gpu.command_lists += 1;
     }
 
-    /// everything about a GPU a command list can change, and memory, by
-    /// name, floats as their bits.
     fn state(gpu: &Gpu, memory: &FlatMemory) -> Vec<(String, Vec<u64>)> {
         fn floats<'a>(values: impl IntoIterator<Item = &'a f32>) -> Vec<u64> {
             values.into_iter().map(|value| value.to_bits() as u64).collect()
@@ -2362,12 +2143,8 @@ mod tests {
         parts
     }
 
-    /// where the lists of these tests go in memory.
     const LIST: u32 = 0x2000;
 
-    /// runs a list both ways, from GPUs and memory set up the same, and
-    /// asserts they end up the same, the renderer's calls too. the GPU
-    /// that ran it in one go is left over.
     fn run_both(setup: &dyn Fn(&mut FlatMemory, &mut dyn Renderer) -> Gpu, memory: &FlatMemory, list: &[u32], context: &str) -> Gpu {
         let mut ends = Vec::new();
         let mut gpus = Vec::new();
@@ -2400,7 +2177,6 @@ mod tests {
         gpus.swap_remove(0)
     }
 
-    /// a command, its words and the padding after them, a word nothing reads.
     fn push_command(list: &mut Vec<u32>, register: usize, mask: u32, consecutive: bool, words: &[u32]) {
         let (first, rest) = words.split_first().expect("a command has a word");
         let header = register as u32 | (mask << 16) | ((rest.len() as u32) << 20) | ((consecutive as u32) << 31);
@@ -2411,7 +2187,6 @@ mod tests {
         }
     }
 
-    /// a little random number generator, the same numbers every run.
     struct Random(u64);
 
     impl Random {
@@ -2433,12 +2208,8 @@ mod tests {
         }
     }
 
-    /// where a short list for jumps to go to sits, see busy_gpu.
     const TARGET: u32 = 0x800;
 
-    /// a value for a register that keeps draws empty, sends jumps to the
-    /// short list at TARGET and keeps the fixed attributes out of
-    /// immediate mode.
     fn tame(register: usize, value: u32) -> u32 {
         match register {
             REG_VERTEX_COUNT => 0,
@@ -2449,8 +2220,6 @@ mod tests {
         }
     }
 
-    /// a GPU holding all sorts of state from a seed, its shader units part
-    /// way through uploads, with a short list at TARGET for jumps.
     fn busy_gpu(seed: u64, memory: &mut FlatMemory) -> Gpu {
         let mut random = Random(seed);
         memory.0[TARGET as usize..][..8].copy_from_slice(&[0x5555_5555u32, 0x000F_0010].map(u32::to_le_bytes).concat());
@@ -2472,12 +2241,209 @@ mod tests {
         gpu
     }
 
-    /// every register, with every shape of command, alone, in bursts, in
-    /// runs on through the ones after it, with masks, gives what writing
-    /// each word on its own gives, from a GPU holding state.
+    struct Counted(FlatMemory, u64);
+
+    impl GpuMemory for Counted {
+        fn read(&mut self, addr: u32, out: &mut [u8]) {
+            self.0.read(addr, out);
+        }
+
+        fn write(&mut self, addr: u32, data: &[u8]) {
+            self.1 += 1;
+            self.0.write(addr, data);
+        }
+
+        fn slice(&mut self, addr: u32, len: usize) -> Option<&[u8]> {
+            self.0.0.get(addr as usize..addr as usize + len)
+        }
+
+        fn writes(&self) -> Option<u64> {
+            Some(self.1)
+        }
+    }
+
+    fn walk(gpu: &mut Gpu, memory: &mut Counted, paddr: u32, words: usize, ahead: bool) {
+        let size = words as u32 * 4;
+        if ahead {
+            gpu.scout(memory, paddr, size);
+        }
+        gpu.run_command_list(memory, &mut SoftwareRenderer::default(), paddr, size);
+        gpu.ahead.clear();
+    }
+
+    fn scouted_state(gpu: &Gpu, memory: &FlatMemory) -> Vec<(String, Vec<u64>)> {
+        let not_scouted = |name: &str| name.contains("table") || name.ends_with("programs decoded") || ["counts", "memory"].contains(&name);
+        state(gpu, memory).into_iter().filter(|(name, _)| !not_scouted(name)).collect()
+    }
+
+    fn scout_and_compare(gpu: &mut Gpu, memory: FlatMemory, list: &[u32], context: &str) {
+        let mut memory = Counted(memory, 0);
+        memory.write(LIST, &list.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>());
+        walk(gpu, &mut memory, LIST, list.len(), true);
+        let scout = gpu.scout.as_ref().expect("a scout went ahead");
+        for ((name, scouted), (_, walked)) in scouted_state(scout, &memory.0).iter().zip(&scouted_state(gpu, &memory.0)) {
+            assert!(scouted == walked, "{context}: {name} differ after the scout");
+        }
+    }
+
+    #[test]
+    fn a_scout_ends_where_the_list_does() {
+        let mut random = Random(5);
+        for case in 0..4000 {
+            let list = random_list(&mut random);
+            let cut = if random.chance(50) { list.len() } else { random.below(list.len() + 1) };
+            let mut memory = FlatMemory(vec![0; 0x10000]);
+            let mut gpu = gpu_for_immediate_draws(&mut memory, &mut SoftwareRenderer::default());
+            scout_and_compare(&mut gpu, memory, &list[..cut], &format!("list {case} cut to {cut} words"));
+        }
+        for register in 0..INTERNAL_REGISTER_WORDS {
+            for (mask, extra, consecutive) in [(0xF, 0, false), (0x9, 0, false), (0xF, 3, false), (0x6, 2, false), (0xF, 9, true), (0xA, 5, true)] {
+                let words: Vec<u32> =
+                    (0..=extra).map(|i| tame(if consecutive { register + i } else { register }, random.next())).collect();
+                let mut list = Vec::new();
+                push_command(&mut list, register, mask, consecutive, &words);
+                let mut memory = FlatMemory(vec![0; 0x3000]);
+                let mut gpu = busy_gpu(random.next() as u64, &mut memory);
+                scout_and_compare(&mut gpu, memory, &list, &format!("register {register:#05X}, mask {mask:X}, {extra} more"));
+            }
+        }
+    }
+
+    const LIT_VERTICES: u32 = 0x4000;
+
+    fn lit_draws(tables: &[[u32; 256]]) -> Vec<u32> {
+        let mut list = Vec::new();
+        let mut set = |register: usize, value: u32| list.extend(command(register, value));
+        set(0x0C0, 0x0002_0002);
+        [0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8].map(|stage| set(stage, 0x000F_000F));
+        set(lighting::REG_ENABLE, 1);
+        set(0x140, 255 << 20 | 255 << 10 | 255);
+        set(0x145, 0x3C00);
+        set(0x149, 1);
+        set(0x1C4, !(1 << 16));
+        set(0x1D1, 3);
+        set(REG_ATTRIBUTE_BASE, LIT_VERTICES >> 3);
+        set(REG_ATTRIBUTE_FORMAT_LOW, 0xF);
+        set(REG_ATTRIBUTE_FORMAT_HIGH, 1 << 28 | 1 << 17);
+        set(REG_ATTRIBUTE_LOADER, 0);
+        set(REG_ATTRIBUTE_LOADER + 1, 0);
+        set(REG_ATTRIBUTE_LOADER + 2, 1 << 28 | 16 << 16);
+        set(REG_VERTEX_COUNT, 66);
+        for (draw, table) in tables.iter().enumerate() {
+            push_command(&mut list, lighting::REG_TABLE_INDEX, 0xF, false, &[0]);
+            table.chunks(128).for_each(|part| push_command(&mut list, lighting::REG_TABLE_DATA, 0xF, false, part));
+            list.extend(command(REG_VERTEX_OFFSET, draw as u32 * 66));
+            list.extend(command(REG_DRAW_ARRAYS, 1));
+        }
+        list
+    }
+
+    fn lit_picture(tables: &[[u32; 256]], scouted: bool, hardware: bool) -> Option<Vec<u8>> {
+        let mut memory = FlatMemory(vec![0; 0x10000]);
+        let mut gpu = gpu_for_immediate_draws(&mut memory, &mut SoftwareRenderer::default());
+        if hardware {
+            #[cfg(feature = "vulkan")]
+            gpu.enable_hardware_renderer(1, None, None).ok()?;
+            #[cfg(not(feature = "vulkan"))]
+            return None;
+        }
+        for draw in 0..tables.len() {
+            let left = draw as f32 * 2.0 / tables.len() as f32 - 1.0;
+            let corners = [[left, -3.0], [left, 3.0], [left + 6.0, 0.0]];
+            let vertices: Vec<u8> = corners.iter().cycle().take(66).flat_map(|&[x, y]| [x, y, -0.5, 1.0]).flat_map(f32::to_le_bytes).collect();
+            memory.write(LIT_VERTICES + draw as u32 * 66 * 16, &vertices);
+        }
+        let list = lit_draws(tables);
+        memory.write(LIST, &list.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>());
+        if scouted {
+            let mut counted = Counted(memory, 0);
+            walk(&mut gpu, &mut counted, LIST, list.len(), true);
+            memory = counted.0;
+        } else {
+            gpu.process_command_list(&mut memory, &mut SoftwareRenderer::default(), LIST, list.len() as u32 * 4);
+        }
+        gpu.write_back_all(&mut memory);
+        Some(memory.0[COLOR_BUFFER as usize..][..8 * 8 * 4].to_vec())
+    }
+
+    #[test]
+    fn tables_written_between_draws_light_the_same_after_a_scout() {
+        let tables = [[0x400; 256], [0xFFF; 256], [0x400; 256], [0x800; 256]];
+        for hardware in [false, true] {
+            let Some(expected) = lit_picture(&tables, false, hardware) else { continue };
+            let shades: std::collections::BTreeSet<_> = expected.as_chunks::<4>().0.iter().collect();
+            assert!(shades.len() >= 3, "each table shows, on the GPU: {hardware}, {shades:?}");
+            assert!(lit_picture(&tables, true, hardware).unwrap() == expected, "the picture after a scout, on the GPU: {hardware}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn command_walk_speed() {
+        const DRAWS: usize = 150;
+        let frame = |tables: usize, seed: u64, draws: bool| {
+            let mut random = Random(seed);
+            let mut list = Vec::new();
+            for _ in 0..DRAWS {
+                for block in 0..12 {
+                    let words = random.words(8);
+                    push_command(&mut list, 0x0C0 + block * 8, 0xF, true, &words[..6]);
+                }
+                let uniforms = random.words(1 + 40 * 4).iter().map(|word| word >> 4).collect::<Vec<_>>();
+                push_command(&mut list, REG_VS_BLOCK + SHADER_UNIFORM_INDEX, 0xF, false, &[0x8000_0000]);
+                push_command(&mut list, REG_VS_BLOCK + SHADER_UNIFORM_DATA, 0xF, false, &uniforms[1..]);
+                for table in 0..tables {
+                    push_command(&mut list, lighting::REG_TABLE_INDEX, 0xF, false, &[(table as u32) << 8]);
+                    for _ in 0..2 {
+                        push_command(&mut list, lighting::REG_TABLE_DATA, 0xF, false, &random.words(128));
+                    }
+                }
+                if draws {
+                    push_command(&mut list, REG_VERTEX_COUNT, 0xF, false, &[64]);
+                    push_command(&mut list, REG_DRAW_ARRAYS, 0xF, false, &[1]);
+                }
+            }
+            list
+        };
+        for (name, ahead, frames) in [
+            ("no tables", true, vec![frame(0, 1, false)]),
+            ("no tables, with draws", true, vec![frame(0, 1, true)]),
+            ("tables as before", true, vec![repeat_first_draw(frame(2, 1, false), DRAWS)]),
+            ("tables new every draw", true, vec![frame(2, 1, false), frame(2, 2, false)]),
+            ("tables as before, one walk", false, vec![repeat_first_draw(frame(2, 1, false), DRAWS)]),
+            ("tables new every draw, one walk", false, vec![frame(2, 1, false), frame(2, 2, false)]),
+        ] {
+            let mut memories: Vec<_> = frames
+                .iter()
+                .map(|list| {
+                    let mut memory = Counted(FlatMemory(vec![0; 0x100_0000]), 0);
+                    memory.write(LIST, &list.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>());
+                    memory
+                })
+                .collect();
+            let mut gpu = Gpu::new();
+            let mut times: Vec<_> = (0..201)
+                .map(|run| {
+                    let at = run % frames.len();
+                    let start = std::time::Instant::now();
+                    walk(&mut gpu, &mut memories[at], LIST, frames[at].len(), ahead);
+                    start.elapsed()
+                })
+                .collect();
+            times.sort();
+            eprintln!("command_walk_speed, {name}: {:?} a frame, median of 201, {:?} the tenth best", times[100], times[10]);
+        }
+    }
+
+    fn repeat_first_draw(mut list: Vec<u32>, draws: usize) -> Vec<u32> {
+        let stride = list.len() / draws;
+        let (first, rest) = list.split_at_mut(stride);
+        rest.chunks_mut(stride).for_each(|draw| draw.copy_from_slice(first));
+        list
+    }
+
     #[test]
     fn every_register_takes_commands_as_single_writes() {
-        // mask, extra words, consecutive
         let shapes = [
             (0xF, 0, false),
             (0x9, 0, false),
@@ -2503,8 +2469,6 @@ mod tests {
         }
     }
 
-    /// a word for the program port that keeps the program harmless, moves
-    /// into the first outputs, no-ops and ends.
     fn instruction(random: &mut Random) -> u32 {
         match random.below(4) {
             0 => 0x21 << 26,
@@ -2513,8 +2477,6 @@ mod tests {
         }
     }
 
-    /// words for a run of registers in a shader unit's block from an
-    /// offset, harmless instructions where they land on the program port.
     fn block_words(random: &mut Random, offset: usize, count: usize, consecutive: bool) -> Vec<u32> {
         (0..count)
             .map(|i| {
@@ -2528,8 +2490,6 @@ mod tests {
             .collect()
     }
 
-    /// a command list of the shapes titles send, the ones that go in one
-    /// go and others, with immediate-mode vertices between them.
     fn random_list(random: &mut Random) -> Vec<u32> {
         let mut list = Vec::new();
         for _ in 0..1 + random.below(24) {
@@ -2537,8 +2497,6 @@ mod tests {
             let block = if random.chance(70) { REG_VS_BLOCK } else { REG_GS_BLOCK };
             let consecutive = random.chance(40);
             match random.below(12) {
-                // state no draw here reads, alone, in bursts and in runs,
-                // some of them past the last register
                 0 => {
                     let (start, end) = [(0x000, 0x03F), (0x200, 0x227), (0x2DE, 0x2FF)][random.below(3)];
                     let register = start + random.below(end - start + 1);
@@ -2547,8 +2505,6 @@ mod tests {
                     let words = random.words(count);
                     push_command(&mut list, register, mask, consecutive, &words);
                 }
-                // float uniforms, the index and then the data, which can
-                // run on past the data registers
                 1 => {
                     let index = random.next() & 0x8000_007F;
                     push_command(&mut list, block + SHADER_UNIFORM_INDEX, 0xF, false, &[index]);
@@ -2557,19 +2513,16 @@ mod tests {
                     let words = block_words(random, offset, count, consecutive);
                     push_command(&mut list, block + offset, mask, consecutive, &words);
                 }
-                // from the index on into the data, and past it
                 2 => {
                     let count = 1 + random.below(14);
                     let words = block_words(random, SHADER_UNIFORM_INDEX, count, true);
                     push_command(&mut list, block + SHADER_UNIFORM_INDEX, mask, true, &words);
                 }
-                // several indices in a row, the last one counts
                 3 => {
                     let count = 1 + random.below(4);
                     let words = random.words(count);
                     push_command(&mut list, block + SHADER_UNIFORM_INDEX, mask, false, &words);
                 }
-                // a program, mirrored to the geometry unit or not
                 4 => {
                     push_command(&mut list, REG_VS_COM_MODE, 0xF, false, &[random.next() & 1]);
                     let start = random.next() & 0xFFF;
@@ -2579,7 +2532,6 @@ mod tests {
                     let words: Vec<u32> = (0..count).map(|_| instruction(random)).collect();
                     push_command(&mut list, block + offset, mask, consecutive, &words);
                 }
-                // operand descriptors the same way, running on past them
                 5 => {
                     push_command(&mut list, REG_VS_COM_MODE, 0xF, false, &[random.next() & 1]);
                     let start = random.next() & 0x7F;
@@ -2588,7 +2540,6 @@ mod tests {
                     let count = if consecutive { 1 + random.below(SHADER_BLOCK_SIZE + 3 - offset) } else { 1 + random.below(40) };
                     push_command(&mut list, block + offset, mask, consecutive, &random.words(count));
                 }
-                // one of the tables, its index and then its data
                 6 => {
                     let (index, data) = [
                         (lighting::REG_TABLE_INDEX, lighting::REG_TABLE_DATA),
@@ -2600,7 +2551,6 @@ mod tests {
                     let count = if consecutive { 1 + random.below(8 - offset) } else { 1 + random.below(130) };
                     push_command(&mut list, data + offset, mask, consecutive, &random.words(count));
                 }
-                // the boolean and integer uniforms, and the entry point
                 7 => {
                     if random.chance(50) {
                         let count = 1 + random.below(5);
@@ -2610,7 +2560,6 @@ mod tests {
                         push_command(&mut list, block + SHADER_ENTRY_POINT, mask, false, &[random.next()]);
                     }
                 }
-                // fixed attributes, the index and then three words each
                 8 => {
                     let mut words = vec![random.below(15) as u32];
                     for _ in 0..random.below(4) {
@@ -2626,18 +2575,15 @@ mod tests {
                         }
                     }
                 }
-                // draws, of no vertices, the renderer still hears of them
                 9 => {
                     let register = if random.chance(50) { REG_DRAW_ARRAYS } else { REG_DRAW_ELEMENTS };
                     push_command(&mut list, register, mask, false, &[random.next()]);
                 }
-                // state running on into a shader unit's uniforms
                 10 => {
                     let count = 1 + random.below(9);
                     let words = random.words(count);
                     push_command(&mut list, REG_VS_BLOCK - 2, mask, true, &words);
                 }
-                // a uniform upload with the data in single commands
                 _ => {
                     push_command(&mut list, block + SHADER_UNIFORM_INDEX, 0xF, false, &[random.next() & 0x8000_007F]);
                     for _ in 0..random.below(9) {
@@ -2645,8 +2591,6 @@ mod tests {
                     }
                 }
             }
-            // vertices sent one attribute at a time, drawn before whatever
-            // comes next, a vertex left half sent now and then
             if random.chance(30) {
                 let mut words = Vec::new();
                 for _ in 0..1 + random.below(6) {
@@ -2656,8 +2600,6 @@ mod tests {
                     words.extend(pack(color));
                 }
                 words.truncate(words.len() - if random.chance(20) { random.below(6) } else { 0 });
-                // without the index again they join the vertices before
-                // unless the command between drew those
                 if random.chance(50) {
                     push_command(&mut list, REG_FIXED_ATTRIBUTE_INDEX, 0xF, false, &[0xF]);
                 }
@@ -2667,9 +2609,6 @@ mod tests {
         list
     }
 
-    /// lists of random commands of every shape, with immediate-mode
-    /// vertices between them, whole and cut short anywhere, give what
-    /// writing each word on its own gives.
     #[test]
     fn random_lists_run_as_single_writes() {
         let mut random = Random(2);
@@ -2683,8 +2622,6 @@ mod tests {
         }
     }
 
-    /// a list with every shape that goes in one go, cut after each word,
-    /// ends as it does a word at a time.
     #[test]
     fn a_list_cut_anywhere_runs_as_single_writes() {
         let mut list = Vec::new();
@@ -2706,20 +2643,15 @@ mod tests {
         }
     }
 
-    /// vertices sent in immediate mode are drawn before each shape of
-    /// command that goes in one go, not with the ones sent after it.
     #[test]
     fn every_shape_draws_the_vertices_waiting_first() {
         let mov = 0x13 << 26;
         let identity = 0xF | (0b00_01_10_11 << 5) | (0b00_01_10_11 << 14);
-        // register, mask, consecutive and the words of a command that
-        // leaves the drawing as it was
         let shapes: [(usize, u32, bool, &[u32]); 17] = [
             (0x0010, 0xF, false, &[1]),
             (0x0010, 0x0, false, &[1]),
             (0x0010, 0x3, false, &[1, 2, 3]),
             (0x0010, 0xF, true, &[1, 2, 3]),
-            // state on into a table
             (lighting::REG_TABLE_DATA - 2, 0xF, true, &[1, 2, 3]),
             (REG_VS_BLOCK + SHADER_UNIFORM_INDEX, 0xF, false, &[2]),
             (REG_VS_BLOCK + SHADER_UNIFORM_INDEX, 0xF, false, &[2, 3]),
@@ -2752,8 +2684,6 @@ mod tests {
         }
     }
 
-    /// a run of state ending at a jump, the way titles call their models,
-    /// takes the jump, and commands of every shape run on both sides of it.
     #[test]
     fn a_run_of_state_ending_in_a_jump_takes_it() {
         const SUB: u32 = 0x2800;
@@ -2761,7 +2691,6 @@ mod tests {
         let mut sub = Vec::new();
         push_command(&mut sub, REG_VS_BLOCK + SHADER_UNIFORM_INDEX, 0xF, true, &[0x8000_0004, 1, 2, 3, 4]);
         push_command(&mut sub, 0x0030, 0xF, true, &[5, 6, 7]);
-        // jumps back through channel 1, a run of state on the way
         push_command(&mut sub, REG_CMDBUF_SIZE0, 0xF, true, &[0, 1, 0, RETURN >> 3, 0, 1]);
         push_command(&mut sub, 0x0031, 0xF, false, &[0xDEAD]);
         let mut back = Vec::new();
@@ -2785,12 +2714,10 @@ mod tests {
         }
         gpu.process_command_list(&mut memory, &mut renderer, LIST, list.len() as u32 * 4);
         assert_eq!(gpu.internal[0x20..0x23], [9, 10, 11]);
-        // the jumps leave the rest of the lists alone
         assert_eq!(gpu.internal[0x30..0x34], [5, 6, 8, 0], "both lists ran");
         assert_eq!(gpu.vertex_shader.float_uniforms[4].map(f32::to_bits), [4, 3, 2, 1]);
     }
 
-    /// the byte masks a command can carry, a set bit for each byte written.
     #[test]
     fn byte_masks_cover_the_bytes_their_bits_name() {
         for (mask, bits) in BYTE_MASKS.iter().enumerate() {
@@ -2800,31 +2727,28 @@ mod tests {
         }
     }
 
-    /// the whole path: draws the GPU gets for a frame of both eyes and the bottom screen.
     fn right_eye_frames(shown: bool, read_back: bool) -> (u64, u64) {
         const LINEAR: [u32; 3] = [0x100_0000, 0x110_0000, 0x120_0000];
         let mut gpu = Gpu::new();
         gpu.skip_unseen_right_eye = true;
         gpu.right_eye_shown = shown;
-        let mut memory = FlatMemory(vec![0; 0x400]);
         gpu.internal[REG_COLOR_BUFFER_ADDRESS] = 0x20_0000;
         gpu.set_framebuffer(0, 0, LINEAR[0], LINEAR[1], 720, 1);
         gpu.set_framebuffer(1, 0, LINEAR[2], 0, 720, 1);
         let target = 0x20_0000 << 3;
         for frame in 0..10 {
             if read_back && frame == 7 {
-                // a draw textures from the right eye's buffer
                 gpu.internal[REG_TEXTURE_CONFIG] = 1;
                 gpu.internal[0x082] = 8 | (8 << 16);
                 gpu.internal[0x085] = LINEAR[1] >> 3;
             }
             for (lines_half, output) in [(200.0f32, LINEAR[0]), (200.0, LINEAR[1]), (160.0, LINEAR[2])] {
                 gpu.internal[REG_VIEWPORT_HEIGHT] = float24(lines_half);
-                if !gpu.skips_draw(&memory) {
+                if !gpu.skips_draw() {
                     gpu.draw_calls += 1;
                 }
-                // one pixel, its output where the screen's buffer is
-                gpu.right_eye.transferred(memory.translate(target), output..output + 0x100);
+                gpu.right_eye.filled(&(target..target + 0x100));
+                gpu.right_eye.transferred(target..target + 0x100, output..output + 0x100);
             }
         }
         (gpu.draw_calls, gpu.right_eye_skipped)
@@ -2841,6 +2765,418 @@ mod tests {
         assert_eq!(right_eye_frames(false, true), (28, 2));
     }
 
+    mod scenes {
+        use super::*;
+
+        const DRAWN: u32 = 0x1_0000;
+        const OWN: u32 = 0x1_4000;
+        const COPY: u32 = 0x1_8000;
+        const LEFT: [u32; 2] = [0x2_0000, 0x2_4000];
+        const RIGHT: [u32; 2] = [0x2_8000, 0x2_C000];
+        const BOTTOM: [u32; 2] = [0x3_0000, 0x3_4000];
+        const LINE: u32 = 8 * 4;
+        const BYTES: u32 = LINE * 400;
+
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Skip {
+            Off,
+            Strict,
+            Following,
+        }
+
+        type Pictures = Vec<[Vec<u8>; 2]>;
+
+        struct Stage {
+            gpu: Gpu,
+            memory: FlatMemory,
+            frame: u32,
+            _shared_queue: Option<std::sync::MutexGuard<'static, ()>>,
+        }
+
+        fn shared_queue() -> std::sync::MutexGuard<'static, ()> {
+            static IN_USE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            IN_USE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        #[cfg(feature = "vulkan")]
+        fn gpu_device() -> Option<std::sync::Arc<SharedDevice>> {
+            static DEVICE: std::sync::OnceLock<Option<std::sync::Arc<SharedDevice>>> = std::sync::OnceLock::new();
+            DEVICE.get_or_init(|| SharedDevice::new().ok().map(std::sync::Arc::new)).clone()
+        }
+
+        impl Stage {
+            fn new(skip: Skip, hardware: bool) -> Option<Stage> {
+                let _shared_queue = hardware.then(shared_queue);
+                let mut memory = FlatMemory(vec![0; 0x4_0000]);
+                let mut gpu = gpu_for_immediate_draws(&mut memory, &mut SoftwareRenderer::default());
+                gpu.skip_unseen_right_eye = skip != Skip::Off;
+                gpu.follow_right_eye_copies(skip == Skip::Following);
+                gpu.right_eye_shown = false;
+                if hardware {
+                    #[cfg(feature = "vulkan")]
+                    gpu.enable_hardware_renderer(1, Some(gpu_device()?), None).ok()?;
+                    #[cfg(not(feature = "vulkan"))]
+                    return None;
+                }
+                Some(Stage { gpu, memory, frame: 0, _shared_queue })
+            }
+
+            fn list(target: u32, lines: f32, colors: &[[f32; 4]]) -> Vec<u32> {
+                let mut list = Vec::new();
+                list.extend(command(REG_COLOR_BUFFER_ADDRESS, target >> 3));
+                list.extend(command(REG_VIEWPORT_HEIGHT, float24(lines / 2.0)));
+                list.extend(command(REG_FRAMEBUFFER_DIMENSIONS, 8 | ((lines as u32 - 1) << 12) | (1 << 24)));
+                for (size, color) in (2..).zip(colors) {
+                    list.extend(command(REG_FIXED_ATTRIBUTE_INDEX, 0xF));
+                    let far = 4.0 / size as f32 - 1.0;
+                    for position in [[-1.0, -1.0, 0.0, 1.0], [far, -1.0, 0.0, 1.0], [-1.0, far, 0.0, 1.0]] {
+                        for (i, word) in [position, *color].map(pack).as_flattened().iter().enumerate() {
+                            list.extend(command(REG_FIXED_ATTRIBUTE_DATA + i % 3, *word));
+                        }
+                    }
+                    list.extend(command(0x245, 1));
+                }
+                list
+            }
+
+            fn write(&mut self, list: &[u32]) {
+                for (word, at) in list.iter().zip(self.memory.0.as_chunks_mut::<4>().0) {
+                    *at = word.to_le_bytes();
+                }
+            }
+
+            fn draw(&mut self, target: u32, lines: f32, seed: u32) {
+                let shade = |n: u32| ((self.frame * 37 + seed * 91 + n * 53) % 256) as f32 / 255.0;
+                let colors: Vec<[f32; 4]> = (0..3).map(|n| [shade(n), shade(n + 5), shade(n + 9), 1.0]).collect();
+                let list = Self::list(target, lines, &colors);
+                self.write(&list);
+                self.gpu.process_command_list(&mut self.memory, &mut SoftwareRenderer::default(), 0, list.len() as u32 * 4);
+            }
+
+            fn send(&mut self, from: u32, to: u32, lines: u32) {
+                let size = 8 | (lines << 16);
+                self.gpu.display_transfer(&mut self.memory, from, to, size, size, 0);
+            }
+
+            fn clear(&mut self, target: u32) {
+                self.gpu.memory_fill(&mut self.memory, target, target + BYTES, 0xFF20_4060, 4);
+            }
+
+            fn top(&mut self, target: u32, seed: u32, to: [u32; 2]) {
+                self.clear(target);
+                self.draw(target, 400.0, seed);
+                self.send(target, to[self.back()], 400);
+            }
+
+            fn bottom(&mut self) {
+                self.clear(DRAWN);
+                self.draw(DRAWN, 320.0, 3);
+                self.send(DRAWN, BOTTOM[self.back()], 320);
+            }
+
+            fn back(&self) -> usize {
+                self.frame as usize % 2
+            }
+
+            fn save_at_once(&mut self) {
+                self.gpu.write_back_all(&mut self.memory);
+            }
+
+            fn save_later(&mut self) {
+                let Some(drawn) = self.gpu.write_back_later(&mut self.memory) else { return };
+                for (at, bytes) in drawn().unwrap() {
+                    self.memory.0[at as usize..at as usize + bytes.len()].copy_from_slice(&bytes);
+                }
+            }
+
+            fn show(&mut self, stereo: bool) -> [Vec<u8>; 2] {
+                self.show_after(stereo, Stage::save_at_once)
+            }
+
+            fn show_after(&mut self, stereo: bool, save: fn(&mut Stage)) -> [Vec<u8>; 2] {
+                let at = self.back();
+                let right = if stereo { RIGHT[at] } else { LEFT[at] };
+                self.gpu.set_framebuffer(0, at as u32, LEFT[at], right, LINE, 0);
+                self.gpu.set_framebuffer(1, at as u32, BOTTOM[at], 0, LINE, 0);
+                save(self);
+                self.frame += 1;
+                [0, 1].map(|screen| {
+                    let shown = self.gpu.framebuffers[screen].address_left() as usize;
+                    self.memory.0[shown..shown + BYTES as usize].to_vec()
+                })
+            }
+        }
+
+        fn shared_buffer(stage: &mut Stage) -> bool {
+            stage.top(DRAWN, 1, LEFT);
+            stage.top(DRAWN, 2, RIGHT);
+            stage.bottom();
+            true
+        }
+
+        fn own_buffer(stage: &mut Stage) -> bool {
+            stage.top(DRAWN, 1, LEFT);
+            stage.top(OWN, 2, RIGHT);
+            stage.bottom();
+            true
+        }
+
+        fn flat_for_a_while(stage: &mut Stage) -> bool {
+            if !(8..14).contains(&stage.frame) {
+                return shared_buffer(stage);
+            }
+            stage.top(DRAWN, 1, LEFT);
+            stage.bottom();
+            false
+        }
+
+        fn bottom_shows_a_copy_of_the_drawn_right_eye(stage: &mut Stage) -> bool {
+            stage.top(DRAWN, 1, LEFT);
+            stage.top(DRAWN, 2, RIGHT);
+            stage.gpu.texture_copy(&mut stage.memory, DRAWN, COPY, BYTES, 0, 0);
+            stage.send(COPY, BOTTOM[stage.back()], 400);
+            true
+        }
+
+        fn bottom_shows_the_right_eyes_buffer(stage: &mut Stage) -> bool {
+            stage.top(DRAWN, 1, LEFT);
+            stage.top(DRAWN, 2, RIGHT);
+            let at = stage.back();
+            stage.send(RIGHT[at], BOTTOM[at], 400);
+            true
+        }
+
+        fn bottom_shows_what_the_cpu_read_from_the_right_eye(stage: &mut Stage) -> bool {
+            stage.top(DRAWN, 1, LEFT);
+            stage.top(DRAWN, 2, RIGHT);
+            let at = stage.back();
+            stage.gpu.sync_depth(&mut stage.memory, RIGHT[at], BYTES);
+            let read = RIGHT[at] as usize..(RIGHT[at] + BYTES) as usize;
+            stage.gpu.sync_memory(&mut stage.memory, BOTTOM[at], BYTES);
+            stage.memory.0.copy_within(read, BOTTOM[at] as usize);
+            true
+        }
+
+        fn right_eye_sent_to_the_left_later(stage: &mut Stage) -> bool {
+            stage.top(DRAWN, 1, LEFT);
+            stage.top(DRAWN, 2, RIGHT);
+            if stage.frame.is_multiple_of(3) {
+                stage.send(DRAWN, LEFT[stage.back()], 400);
+            }
+            stage.bottom();
+            true
+        }
+
+        fn frozen_background(stage: &mut Stage) -> bool {
+            for (seed, to, copy) in [(1, LEFT, COPY), (2, RIGHT, COPY + 0x4000)] {
+                stage.clear(DRAWN);
+                if stage.frame % 8 >= 4 {
+                    stage.gpu.texture_copy(&mut stage.memory, copy, DRAWN, BYTES, 0, 0);
+                }
+                stage.draw(DRAWN, 400.0, seed);
+                stage.gpu.texture_copy(&mut stage.memory, DRAWN, copy, BYTES, 0, 0);
+                stage.send(DRAWN, to[stage.back()], 400);
+            }
+            stage.bottom();
+            true
+        }
+
+        fn never_cleared(stage: &mut Stage) -> bool {
+            for (seed, lines, to) in [(1, 400, LEFT), (2, 400, RIGHT), (3, 320, BOTTOM)] {
+                stage.draw(DRAWN, lines as f32, seed);
+                stage.send(DRAWN, to[stage.back()], lines);
+            }
+            true
+        }
+
+        type Scene = fn(&mut Stage) -> bool;
+
+        const SCENES: [(&str, &[Skip], Scene); 9] = [
+            ("shared buffer", &[Skip::Strict, Skip::Following], shared_buffer),
+            ("own buffer", &[Skip::Strict, Skip::Following], own_buffer),
+            ("flat for a while", &[Skip::Strict, Skip::Following], flat_for_a_while),
+            ("frozen background", &[Skip::Following], frozen_background),
+            ("never cleared", &[], never_cleared),
+            ("copy of the drawn right eye", &[], bottom_shows_a_copy_of_the_drawn_right_eye),
+            ("transfer of the right eye's buffer", &[], bottom_shows_the_right_eyes_buffer),
+            ("CPU read of the right eye's buffer", &[], bottom_shows_what_the_cpu_read_from_the_right_eye),
+            ("right eye sent to the left later", &[], right_eye_sent_to_the_left_later),
+        ];
+
+        fn play(scene: Scene, skip: Skip, hardware: bool) -> Option<(Pictures, u64)> {
+            let mut stage = Stage::new(skip, hardware)?;
+            let pictures = (0..24)
+                .map(|_| {
+                    let stereo = scene(&mut stage);
+                    stage.show(stereo)
+                })
+                .collect();
+            Some((pictures, stage.gpu.right_eye_skipped))
+        }
+
+        fn same_pictures(hardware: bool) {
+            for (name, skips, scene) in SCENES {
+                let Some((drawn, none)) = play(scene, Skip::Off, hardware) else { return };
+                assert_eq!(none, 0);
+                assert!(drawn.windows(2).all(|pair| pair[0] != pair[1]), "{name}: every frame looks different");
+                for skip in [Skip::Strict, Skip::Following] {
+                    let (left_out, skipped) = play(scene, skip, hardware).unwrap();
+                    assert_eq!(skipped > 0, skips.contains(&skip), "{name}, {skip:?}: {skipped} draws left out");
+                    for (frame, (drawn, left_out)) in drawn.iter().zip(&left_out).enumerate() {
+                        assert!(drawn[0] == left_out[0], "{name}, {skip:?}: the top screen of frame {frame}");
+                        assert!(drawn[1] == left_out[1], "{name}, {skip:?}: the bottom screen of frame {frame}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn both_screens_look_the_same_with_the_right_eye_left_out() {
+            same_pictures(false);
+        }
+
+        #[cfg(feature = "vulkan")]
+        #[test]
+        fn both_screens_look_the_same_with_the_right_eye_left_out_on_the_gpu() {
+            same_pictures(true);
+        }
+
+        #[test]
+        fn a_reload_does_not_forget_that_the_right_eye_is_read() {
+            let mut stage = Stage::new(Skip::Following, false).unwrap();
+            let play = |stage: &mut Stage, scene: Scene| {
+                for _ in 0..8 {
+                    let stereo = scene(stage);
+                    stage.show(stereo);
+                }
+                stage.gpu.right_eye_skipped
+            };
+            assert!(play(&mut stage, shared_buffer) > 0);
+            stage.gpu.sync_depth(&mut stage.memory, RIGHT[0], 4);
+            let skipped = stage.gpu.right_eye_skipped;
+            stage.gpu.forget_drawing();
+            assert_eq!(play(&mut stage, shared_buffer), skipped);
+        }
+
+        fn saved_right_pictures_are_the_left_ones(hardware: bool, save: fn(&mut Stage)) {
+            let Some(mut stage) = Stage::new(Skip::Following, hardware) else { return };
+            for _ in 0..9 {
+                let at = stage.back();
+                frozen_background(&mut stage);
+                let [shown, _] = stage.show_after(true, save);
+                let bytes = |start: u32| &stage.memory.0[start as usize..(start + BYTES) as usize];
+                let left_out = stage.gpu.right_eye_skipped > 0;
+                assert!(bytes(LEFT[at]) == shown);
+                assert_eq!(bytes(RIGHT[at]) == bytes(LEFT[at]), left_out);
+                assert_eq!(bytes(COPY + 0x4000) == bytes(COPY), left_out);
+            }
+            assert!(stage.gpu.right_eye_skipped > 0);
+        }
+
+        #[test]
+        fn a_saved_memory_holds_no_picture_left_undrawn() {
+            saved_right_pictures_are_the_left_ones(false, Stage::save_at_once);
+            saved_right_pictures_are_the_left_ones(false, Stage::save_later);
+        }
+
+        #[cfg(feature = "vulkan")]
+        #[test]
+        fn a_saved_memory_holds_no_picture_left_undrawn_on_the_gpu() {
+            saved_right_pictures_are_the_left_ones(true, Stage::save_at_once);
+            saved_right_pictures_are_the_left_ones(true, Stage::save_later);
+        }
+
+        #[test]
+        fn a_3d_output_turned_on_shows_no_picture_left_undrawn() {
+            let mut stage = Stage::new(Skip::Following, false).unwrap();
+            while stage.gpu.right_eye_skipped == 0 {
+                frozen_background(&mut stage);
+                stage.gpu.set_framebuffer(0, stage.back() as u32, LEFT[stage.back()], RIGHT[stage.back()], LINE, 0);
+                stage.frame += 1;
+            }
+            let at = 1 - stage.back();
+            let bytes = |stage: &Stage, start: u32| stage.memory.0[start as usize..(start + BYTES) as usize].to_vec();
+            assert!(bytes(&stage, RIGHT[at]) != bytes(&stage, LEFT[at]));
+            stage.gpu.right_eye_shown = true;
+            stage.write(&[]);
+            stage.gpu.process_command_list(&mut stage.memory, &mut SoftwareRenderer::default(), 0, 0);
+            assert!(bytes(&stage, RIGHT[at]) == bytes(&stage, LEFT[at]));
+        }
+
+        #[test]
+        fn a_game_that_reads_a_picture_left_undrawn_gets_the_left_one() {
+            for write in [false, true] {
+                let mut stage = Stage::new(Skip::Following, false).unwrap();
+                while stage.gpu.right_eye_skipped == 0 {
+                    shared_buffer(&mut stage);
+                    stage.gpu.set_framebuffer(0, stage.back() as u32, LEFT[stage.back()], RIGHT[stage.back()], LINE, 0);
+                    stage.frame += 1;
+                }
+                let at = 1 - stage.back();
+                if write {
+                    stage.gpu.sync_memory(&mut stage.memory, RIGHT[at], 4);
+                } else {
+                    stage.gpu.sync_depth(&mut stage.memory, RIGHT[at], 4);
+                }
+                let bytes = |start: u32| &stage.memory.0[start as usize..(start + BYTES) as usize];
+                assert!(bytes(RIGHT[at]) == bytes(LEFT[at]));
+                assert!(stage.gpu.right_eye_always_drawn);
+            }
+        }
+
+        #[test]
+        fn draws_to_be_left_out_are_not_handed_out() {
+            let mut stage = Stage::new(Skip::Following, false).unwrap();
+            for _ in 0..8 {
+                shared_buffer(&mut stage);
+                stage.show(true);
+            }
+            let mut list = Stage::list(DRAWN, 400.0, &[]);
+            list.extend(command(REG_VERTEX_COUNT, 3000));
+            list.extend(command(REG_DRAW_ARRAYS, 1));
+            list.extend(command(REG_DRAW_ARRAYS, 1));
+            let handed = |stage: &mut Stage| {
+                stage.write(&list);
+                stage.gpu.scout(&mut stage.memory, 0, list.len() as u32 * 4);
+                stage.gpu.ahead.drain(..).map(|handed| handed.is_some()).collect::<Vec<_>>()
+            };
+            assert_eq!(handed(&mut stage), [true, true], "the left eye's");
+            stage.top(DRAWN, 1, LEFT);
+            assert_eq!(handed(&mut stage), [false, false], "the right eye's");
+        }
+    }
+
+    #[test]
+    fn a_right_eyes_buffers_are_guarded_against_cpu_reads() {
+        struct Guarded(FlatMemory, Vec<(u32, u32)>);
+        impl GpuMemory for Guarded {
+            fn read(&mut self, addr: u32, out: &mut [u8]) {
+                self.0.read(addr - 0x100_0000, out);
+            }
+            fn write(&mut self, addr: u32, data: &[u8]) {
+                self.0.write(addr - 0x100_0000, data);
+            }
+            fn translate(&self, paddr: u32) -> u32 {
+                paddr + 0x100_0000
+            }
+            fn guard(&mut self, addr: u32, len: u32) {
+                self.1.push((addr, len));
+            }
+        }
+        let mut memory = Guarded(FlatMemory(vec![0; 0x1000]), Vec::new());
+        let mut gpu = Gpu::new();
+        gpu.skip_unseen_right_eye = true;
+        gpu.set_framebuffer(0, 0, 0x400, 0x800, 1, 0);
+        let size = 8 | (8 << 16);
+        gpu.display_transfer(&mut memory, 0x100, 0x400, size, size, 0);
+        assert!(memory.1.is_empty(), "the left eye's");
+        gpu.display_transfer(&mut memory, 0x100, 0x800, size, size, 0);
+        assert_eq!(memory.1, [(0x100_0800, 0x100)]);
+        gpu.sync_depth(&mut memory, 0x100_0800, 4);
+        gpu.display_transfer(&mut memory, 0x100, 0x800, size, size, 0);
+        assert_eq!(memory.1.len(), 1, "nothing to watch once it is off");
+    }
+
     #[test]
     fn a_downscaling_transfer_averages_each_block() {
         let mut memory = FlatMemory(vec![0; 0x200]);
@@ -2852,30 +3188,22 @@ mod tests {
             }
         }
         let mut gpu = Gpu::new();
-        // linear in and out, RGBA8, 2x2 downscale, the output's size counts
-        // input pixels
         let flags = (1 << 1) | (1 << 5) | (2 << 24);
         gpu.display_transfer(&mut memory, 0x100, 0x180, 4 | (2 << 16), 4 | (2 << 16), flags);
         let red_at = |i: usize| ColorFormat::Rgba8.decode(&memory.0[0x180 + i * 4..0x184 + i * 4])[0];
         assert_eq!([red_at(0), red_at(1)], [50, 100]);
     }
 
-    /// a flipped transfer cropping its input's lines writes its output as
-    /// many bytes later as the cropped lines take but the last, the address
-    /// Tales of the Abyss gives is that far before its framebuffer.
     #[test]
     fn a_flipped_cropped_transfer_starts_its_output_later() {
         let mut memory = FlatMemory(vec![0; 0x400]);
-        // a 4x2 linear RGBA8 input, its first line red, its second green
         for x in 0..4 {
             ColorFormat::Rgba8.encode([255, 0, 0, 255], &mut memory.0[0x100 + x * 4..0x104 + x * 4]);
             ColorFormat::Rgba8.encode([0, 255, 0, 255], &mut memory.0[0x110 + x * 4..0x114 + x * 4]);
         }
         let mut gpu = Gpu::new();
-        // linear in and out, cropped to two pixels a line, flipped, RGB8 out
         let flags = 1 | (1 << 1) | (1 << 2) | (1 << 5) | (1 << 12);
         gpu.display_transfer(&mut memory, 0x100, 0x200, 4 | (2 << 16), 2 | (2 << 16), flags);
-        // two pixels cropped off one line before the last, three bytes each
         let pixel = |at: usize| ColorFormat::Rgb8.decode(&memory.0[at..at + 3]);
         let start = 0x200 + 2 * 3;
         assert_eq!(pixel(start), [0, 255, 0, 255], "the flipped output begins with the input's last line");

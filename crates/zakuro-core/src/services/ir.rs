@@ -1,10 +1,3 @@
-//! ir:USER, the infrared link titles look for the Circle Pad Pro over. a
-//! title asking for one finds one, the C-stick, ZL and ZR standing in for
-//! its stick and buttons as on a New 3DS. it answers the title's requests
-//! and reports as often as asked, in packets put in the receive buffer of
-//! the block the title shares. anything else a title connects to is never
-//! there.
-
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
 use crate::kernel::object::{KObject, ObjectId};
 use crate::kernel::sync::ResetType;
@@ -13,7 +6,6 @@ use crate::services::hid::PadState;
 use crate::System;
 use zakuro_common::result::{Level, Module, ResultCode, Summary};
 
-// where the shared block keeps the link's state
 const CONNECTION_STATUS: u32 = 0x08;
 const TRYING_TO_CONNECT: u32 = 0x09;
 const CONNECTION_ROLE: u32 = 0x0A;
@@ -21,65 +13,44 @@ const MACHINE_ID: u32 = 0x0B;
 const CONNECTED: u32 = 0x0C;
 const NETWORK_ID: u32 = 0x0D;
 const INITIALIZED: u32 = 0x0E;
-/// the header, then where the receive buffer's packets start and end.
 const HEADER_SIZE: usize = 0x20;
-/// where the receive buffer's packets start and end, and the buffer, its
-/// table of packets first, the bytes of the packets after.
 const RECEIVE_INFO: u32 = 0x10;
 const RECEIVE_BUFFER: u32 = 0x20;
 
-/// the device a title connects to for a Circle Pad Pro.
 const CIRCLE_PAD_PRO: u32 = 1;
-/// what a connected link reads in the block's status bytes.
 const STATUS_CONNECTED: u8 = 2;
 const ROLE: u8 = 2;
 
-/// sending with nothing connected.
 const NOT_CONNECTED: ResultCode = ResultCode::new(Level::Status, Summary::InvalidState, Module::Ir, 13);
 
-/// what a Circle Pad Pro is asked, the first byte of a request.
 const READ_INPUT: u8 = 1;
 const READ_CALIBRATION: u8 = 2;
-/// what it answers with, the first byte of a response.
 const INPUT: u8 = 0x10;
 const CALIBRATION: u8 = 0x11;
 
-/// the stick's center, and how far from it a full push goes. the
-/// calibration says to take the center off, scale by 0.625 and divide by
-/// 8, which gives the 0x9C each way the circle pad reports.
 const STICK_CENTER: f32 = 2048.0;
 const STICK_REACH: f32 = 0x9C as f32 * 8.0 / CALIBRATION_SCALE;
 const CALIBRATION_SCALE: f32 = 0.625;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct IrState {
-    /// the block a title shares for the link's state and data.
     pub memory: Option<ObjectId>,
-    /// the receive, send and connection status events.
     events: Option<[ObjectId; 3]>,
-    /// the receive buffer, when the block holds its state too.
     receive: Option<Receive>,
-    /// a Circle Pad Pro is connected.
     connected: bool,
-    /// ticks between its reports, none until a title asks for them, and
-    /// when the next is due.
     period: Option<u64>,
     next_report: u64,
 }
 
-/// the receive buffer's room and the packets in it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Receive {
-    /// its size, the table of packets included, and how many the table holds.
     size: u32,
     slots: u32,
-    /// the first packet in the table, the one past the last, and how many.
     begin: u32,
     end: u32,
     count: u32,
 }
 
-/// the connection status event, after the receive and send ones.
 const RECEIVED: usize = 0;
 const SENT: usize = 1;
 const CONNECTION: usize = 2;
@@ -87,10 +58,6 @@ const CONNECTION: usize = 2;
 pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bool {
     let command = header.command_id();
     match command {
-        // InitializeIrNop / InitializeIrNopShared(sizes and counts, baud
-        // rate, block), the block's handle comes last. only the shared form
-        // keeps the receive buffer's state in the block, where a title reads
-        // what came in
         0x0001 | 0x0018 => {
             let normal = (header.0 >> 6) & 0x3F;
             let handle = buffer.get(&mut system.memory, normal + 2);
@@ -108,7 +75,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // FinalizeIrNop
         0x0002 => {
             let ir = &mut system.services.ir;
             ir.memory = None;
@@ -118,7 +84,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // RequireConnection(device), a Circle Pad Pro is always there
         0x0006 if buffer.get(&mut system.memory, 1) & 0xFF == CIRCLE_PAD_PRO && system.services.ir.receive.is_some() => {
             log::debug!("ir:USER: a Circle Pad Pro is connected");
             system.services.ir.connected = true;
@@ -131,9 +96,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // WaitConnection / RequireConnection / AutoConnection /
-        // AnyConnection, with nothing else to connect to the attempt is
-        // over as soon as it starts, and Disconnect
         0x0005..=0x0009 => {
             log::debug!("ir:USER: command 0x{command:04X}, nothing is connected");
             system.services.ir.connected = false;
@@ -146,7 +108,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // GetReceiveEvent / GetSendEvent / GetConnectionStatusEvent
         0x000A..=0x000C => {
             let object = events(system)[command as usize - 0x000A];
             let handle = system.kernel.handles.create(&mut system.kernel.objects, object, "ir:USER event");
@@ -156,8 +117,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.set(&mut system.memory, 3, handle);
             true
         }
-        // SendIrNop / SendIrNopLarge(size, buffer), a request for the
-        // Circle Pad Pro
         0x000D | 0x000E => {
             if !system.services.ir.connected {
                 buffer.reply_error(&mut system.memory, command, NOT_CONNECTED.0);
@@ -172,7 +131,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // ClearReceiveBuffer
         0x0003 => {
             if let Some(receive) = &mut system.services.ir.receive {
                 *receive = Receive { size: receive.size, slots: receive.slots, ..Receive::default() };
@@ -181,8 +139,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // ReleaseReceivedData(count), the title is done with the oldest
-        // packets
         0x0019 => {
             let count = buffer.get(&mut system.memory, 1);
             if let Some(receive) = &mut system.services.ir.receive {
@@ -194,32 +150,26 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // SetOwnMachineId(id)
         0x001A => {
             let id = buffer.get(&mut system.memory, 1) as u8;
             write(system, &[id], MACHINE_ID);
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // ClearSendBuffer, nothing waits to be sent
         0x0004 => {
             buffer.reply(&mut system.memory, command, &[]);
             true
         }
-        // GetConnectionStatus / GetConnectionRole
         0x0013 | 0x0017 => {
             let connected = system.services.ir.connected;
             let value = if !connected { 0 } else if command == 0x0013 { STATUS_CONNECTED } else { ROLE };
             buffer.reply(&mut system.memory, command, &[value as u32]);
             true
         }
-        // GetLatestReceiveErrorResult / GetLatestSendErrorResult /
-        // GetTryingToConnectStatus
         0x0011 | 0x0012 | 0x0014 => {
             buffer.reply(&mut system.memory, command, &[0]);
             true
         }
-        // GetReceiveSizeFreeAndUsed / GetSendSizeFreeAndUsed
         0x0015 | 0x0016 => {
             buffer.reply(&mut system.memory, command, &[0, 0]);
             true
@@ -228,11 +178,8 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     }
 }
 
-/// what the Circle Pad Pro does with a request.
 fn answer(system: &mut System, request: &[u8]) {
     match request.first() {
-        // ReadInput(period in ms, ?), reports from now on at that period,
-        // a period of zero stops them
         Some(&READ_INPUT) if request.len() >= 2 => {
             let milliseconds = request[1] as u64;
             log::debug!("ir:USER: the Circle Pad Pro reports every {milliseconds} ms");
@@ -240,7 +187,6 @@ fn answer(system: &mut System, request: &[u8]) {
             ir.period = (milliseconds > 0).then_some(milliseconds * CPU_CLOCK_HZ / 1000);
             ir.next_report = system.cpu.cycles + ir.period.unwrap_or(0);
         }
-        // ReadCalibrationData(response time, offset, size), both sixteens
         Some(&READ_CALIBRATION) if request.len() >= 6 => {
             let offset = u16::from_le_bytes([request[2], request[3]]);
             let size = u16::from_le_bytes([request[4], request[5]]);
@@ -261,12 +207,9 @@ fn answer(system: &mut System, request: &[u8]) {
     }
 }
 
-/// the Circle Pad Pro's calibration, four sets alike, the stick's center
-/// and how its values scale, each with its checksum.
 fn calibration() -> [u8; 0x40] {
     let mut data = [0u8; 0x40];
     for set in data.chunks_mut(0x10) {
-        // the center, two twelve bit fields
         let center = 0x800u32 | 0x800 << 12;
         set[1..4].copy_from_slice(&center.to_le_bytes()[..3]);
         set[4..8].copy_from_slice(&CALIBRATION_SCALE.to_le_bytes());
@@ -277,7 +220,6 @@ fn calibration() -> [u8; 0x40] {
     data
 }
 
-/// reports what the stick and the buttons do when a report is due.
 pub fn tick(system: &mut System) {
     let ir = &system.services.ir;
     let (true, Some(period)) = (ir.connected, ir.period) else { return };
@@ -285,20 +227,16 @@ pub fn tick(system: &mut System) {
     if now < ir.next_report {
         return;
     }
-    // one report for however many periods went by
     let next_report = ir.next_report + period * ((now - ir.next_report) / period + 1);
     system.services.ir.next_report = next_report;
     let report = report(&system.services.hid.input);
     receive(system, &report);
 }
 
-/// a report of the Circle Pad Pro, the stick's place in two twelve bit
-/// fields, then the battery and its buttons, set while not held.
 fn report(input: &crate::services::hid::InputState) -> [u8; 6] {
     let axis = |value: f32| (STICK_CENTER + value.clamp(-1.0, 1.0) * STICK_REACH).round().clamp(0.0, 4095.0) as u32;
     let stick = axis(input.c_stick_x) | axis(input.c_stick_y) << 12;
     let [low, middle, high, _] = stick.to_le_bytes();
-    // a full battery, and the Pro's own R, which the New 3DS has none of
     let mut buttons = 0x1F | 1 << 7;
     if !input.buttons.contains(PadState::ZL) {
         buttons |= 1 << 5;
@@ -309,14 +247,11 @@ fn report(input: &crate::services::hid::InputState) -> [u8; 6] {
     [INPUT, low, middle, high, buttons, 0]
 }
 
-/// puts what the Circle Pad Pro sent in the receive buffer as a packet, and
-/// tells the title.
 fn receive(system: &mut System, payload: &[u8]) {
     let Some(mut state) = system.services.ir.receive else { return };
     let mut network = [0u8];
     read(system, &mut network, NETWORK_ID);
     let mut packet = vec![0xA5, network[0]];
-    // the size in a byte below 0x40, in two past it
     if payload.len() < 0x40 {
         packet.push(payload.len() as u8);
     } else {
@@ -333,7 +268,6 @@ fn receive(system: &mut System, payload: &[u8]) {
     let table = state.slots * 8;
     let room = state.size.saturating_sub(table);
     let length = packet.len() as u32;
-    // after the last packet, in the circle the bytes go round
     let offset = if state.count == 0 {
         0
     } else {
@@ -364,7 +298,6 @@ fn receive(system: &mut System, payload: &[u8]) {
     signal(system, RECEIVED);
 }
 
-/// where packet index of the table is in the buffer's bytes, and its length.
 fn slot(system: &mut System, index: u32) -> (u32, u32) {
     let mut entry = [0u8; 8];
     read(system, &mut entry, RECEIVE_BUFFER + index * 8);
@@ -380,14 +313,12 @@ fn write_receive_info(system: &mut System) {
     write(system, &info, RECEIVE_INFO);
 }
 
-/// the CRC-8 the packets and the calibration end with, x^8 + x^2 + x + 1.
 fn crc8(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0u8, |crc, &byte| {
         (0..8).fold(crc ^ byte, |crc, _| if crc & 0x80 != 0 { (crc << 1) ^ 0x07 } else { crc << 1 })
     })
 }
 
-/// the events, made the first time a title asks for one.
 fn events(system: &mut System) -> [ObjectId; 3] {
     if let Some(events) = system.services.ir.events {
         return events;
@@ -395,8 +326,6 @@ fn events(system: &mut System) -> [ObjectId; 3] {
     let names = ["ir:USER:Receive", "ir:USER:Send", "ir:USER:ConnectionStatus"];
     let events = names.map(|name| {
         let object = system.kernel.objects.insert(KObject::Event(crate::kernel::sync::Event::new(ResetType::OneShot, name)));
-        // the service holds on to them, a title closing its handles must
-        // not take them away
         system.kernel.objects.add_ref(object);
         object
     });
@@ -409,7 +338,6 @@ fn signal(system: &mut System, event: usize) {
     system.kernel.signal_event(object);
 }
 
-/// where the shared block's bytes are, when there is one.
 fn block(system: &System) -> Option<(u32, u32)> {
     let object = system.services.ir.memory?;
     match system.kernel.objects.get(object) {
@@ -418,7 +346,6 @@ fn block(system: &System) -> Option<(u32, u32)> {
     }
 }
 
-/// writes into the shared block, when there is one.
 fn write(system: &mut System, bytes: &[u8], offset: u32) {
     let Some((paddr, size)) = block(system) else { return };
     if (offset as usize + bytes.len()) as u32 <= size {
@@ -426,7 +353,6 @@ fn write(system: &mut System, bytes: &[u8], offset: u32) {
     }
 }
 
-/// reads from the shared block, zeroes when there is none.
 fn read(system: &mut System, bytes: &mut [u8], offset: u32) {
     bytes.fill(0);
     let Some((paddr, size)) = block(system) else { return };
@@ -443,7 +369,6 @@ mod tests {
     use crate::services::tests::system_with_thread;
     use crate::services::{handle_request, Target};
 
-    /// the checksum the Circle Pad Pro's calibration data is known with.
     #[test]
     fn the_checksum_is_the_one_the_calibration_has() {
         let set = [0x00, 0x00, 0x08, 0x80, 0x85, 0xEB, 0x11, 0x3F, 0x85, 0xEB, 0x11, 0x3F, 0xFF, 0xFF, 0xFF];
@@ -453,8 +378,6 @@ mod tests {
         assert_eq!(crc8(&other), 0x65);
     }
 
-    /// a full push reads 0x9C each way through the calibration, as the
-    /// circle pad does.
     #[test]
     fn a_full_push_reads_as_far_as_the_circle_pad() {
         let input = InputState { c_stick_x: 1.0, c_stick_y: -1.0, buttons: PadState::ZL, ..InputState::default() };
@@ -463,13 +386,9 @@ mod tests {
         let calibrated = |raw: u32| ((raw as f32 - 2048.0) * CALIBRATION_SCALE / 8.0).round();
         assert_eq!(calibrated(stick & 0xFFF), 156.0);
         assert_eq!(calibrated(stick >> 12), -156.0);
-        // ZL held, ZR and R not
         assert_eq!(report[4] & 0xE0, 0xC0);
     }
 
-    /// a title that connects to a Circle Pad Pro gets its calibration when
-    /// it asks and its reports at the period it asks for, as packets in the
-    /// receive buffer, and lets go of them.
     #[test]
     fn a_circle_pad_pro_answers_and_reports() {
         let (mut system, buffer) = system_with_thread();
@@ -489,21 +408,17 @@ mod tests {
             handle_request(system, Target::service("ir:USER".into(), 0));
             buffer.get(&mut system.memory, 1)
         };
-        // InitializeIrNopShared(0x1000, receive 0x800 for 16, send 0x800 for 16, baud, block)
         assert_eq!(request(&mut system, &[0x0018_0182, 0x1000, 0x800, 16, 0x800, 16, 4, 0, handle]), 0);
-        // RequireConnection(Circle Pad Pro)
         assert_eq!(request(&mut system, &[0x0006_0040, 1]), 0);
         let mut status = [0u8; 0x10];
         system.memory.read_physical(block.addr, &mut status);
         assert_eq!((status[8], status[0xC], status[0xE]), (2, 1, 1));
 
-        // ReadCalibrationData(0x10 bytes at 0)
         let data = 0x0800_0000;
         let page = system.memory.phys.allocate(crate::memory::MemoryRegion::Base, 0x1000).unwrap();
         system.memory.map(data, page.addr, 0x1000, crate::memory::Permission::RW, crate::memory::MemoryState::Private);
         system.memory.write_bytes(data, &[READ_CALIBRATION, 0, 0, 0, 0x10, 0]);
         assert_eq!(request(&mut system, &[0x000D_0042, 6, (6 << 14) | 2, data]), 0);
-        // ReadInput every 10 ms
         system.memory.write_bytes(data, &[READ_INPUT, 10, 0]);
         assert_eq!(request(&mut system, &[0x000D_0042, 3, (3 << 14) | 2, data]), 0);
         system.set_input(InputState { c_stick_x: -1.0, ..InputState::default() });
@@ -521,7 +436,6 @@ mod tests {
             bytes
         };
         let first = packet(&mut system, 0);
-        // 0xA5, the network, the size, the payload and the checksum
         assert_eq!(&first[..4], &[0xA5, 0, 0x15, CALIBRATION]);
         assert_eq!(first.len(), 3 + 0x15 + 1);
         assert_eq!(crc8(&first[..first.len() - 1]), *first.last().unwrap());
@@ -529,7 +443,6 @@ mod tests {
         assert_eq!(&second[..4], &[0xA5, 0, 6, INPUT]);
         assert_eq!(u32::from_le_bytes([second[4], second[5], second[6], 0]) & 0xFFF, 51);
 
-        // ReleaseReceivedData(1)
         assert_eq!(request(&mut system, &[0x0019_0040, 1]), 0);
         system.memory.read_physical(block.addr + RECEIVE_INFO, &mut info);
         assert_eq!((word(&info, 0), word(&info, 4), word(&info, 8)), (1, 2, 1));

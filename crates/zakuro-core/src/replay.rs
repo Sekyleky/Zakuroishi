@@ -1,8 +1,3 @@
-//! a run's inputs written down frame by frame, with the clock it started
-//! at, so the run can be played back exactly. a line per change of input,
-//! the frame it starts at, the buttons, the circle pad, the touch, the tilt
-//! and the C-stick, which recordings from before them leave out.
-
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
@@ -16,7 +11,6 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// starts a recording of a run whose clock starts at clock.
     pub fn create(path: &Path, clock: u64) -> std::io::Result<Recorder> {
         let mut out = BufWriter::new(File::create(path)?);
         writeln!(out, "clock {clock}")?;
@@ -24,7 +18,6 @@ impl Recorder {
         Ok(Recorder { out, last: None, frame: 0 })
     }
 
-    /// takes the input of the frame about to run.
     pub fn record(&mut self, input: InputState) {
         if self.last != Some(input) {
             let (x, y) = input.touch.map_or((-1, -1), |(x, y)| (x as i32, y as i32));
@@ -43,7 +36,6 @@ impl Recorder {
                     line.push_str(&format!(" {value:?}"));
                 }
             }
-            // written through at once, the run may end in a crash
             if writeln!(self.out, "{line}").and_then(|()| self.out.flush()).is_err() {
                 log::warn!("could not write to the input recording");
             }
@@ -106,12 +98,10 @@ impl Replay {
         Ok(Replay { clock, changes, next: 0, current: InputState::default() })
     }
 
-    /// the clock the recorded run started at.
     pub fn clock(&self) -> u64 {
         self.clock
     }
 
-    /// the input of a frame, frames asked for in order.
     pub fn input(&mut self, frame: u64) -> InputState {
         while let Some(&(start, input)) = self.changes.get(self.next) {
             if start > frame {
@@ -128,7 +118,6 @@ impl Replay {
 mod tests {
     use super::*;
 
-    /// what a recording writes, a replay of it gives back frame for frame.
     #[test]
     fn a_recording_plays_back() {
         let path = std::env::temp_dir().join(format!("zakuro-replay-{}.txt", std::process::id()));
@@ -156,7 +145,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// a recording from before tilt was written down plays back untilted.
     #[test]
     fn an_old_recording_has_no_tilt() {
         let path = std::env::temp_dir().join(format!("zakuro-replay-old-{}.txt", std::process::id()));

@@ -1,5 +1,3 @@
-//! cargo run -p zakuro-core --example trace -- <rom> [max-instructions]
-
 use std::collections::VecDeque;
 
 use zakuro_core::{loader, Config, StepOutcome};
@@ -38,9 +36,6 @@ fn main() {
             return;
         }
 
-        // executing from an unmapped page means a jump through a pointer
-        // that was never filled in, which is far more informative than the
-        // data faults that follow it.
         let pc = system.cpu.regs[15];
         if system.memory.mapping_at(pc).is_none() {
             println!("execution left mapped memory at 0x{pc:08X}");

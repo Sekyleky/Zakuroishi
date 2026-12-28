@@ -1,7 +1,3 @@
-//! soc:U, the console's BSD sockets, on the host's own. Every host socket
-//! is non-blocking; a title's blocking call sleeps its thread, and [tick]
-//! tries the call again until it's done or its time is up.
-
 use std::collections::BTreeMap;
 
 use crate::kernel::ipc::{CommandBuffer, Descriptor, Header};
@@ -9,7 +5,6 @@ use crate::kernel::thread::{nanos_to_ticks, ThreadId, ThreadStatus};
 use zakuro_common::VAddr;
 use crate::System;
 
-/// the console's errno values, in order from 1.
 const ERRNOS: [i32; 76] = [
     libc::E2BIG, libc::EACCES, libc::EADDRINUSE, libc::EADDRNOTAVAIL, libc::EAFNOSUPPORT, libc::EAGAIN, libc::EALREADY, libc::EBADF,
     libc::EBADMSG, libc::EBUSY, libc::ECANCELED, libc::ECHILD, libc::ECONNABORTED, libc::ECONNREFUSED, libc::ECONNRESET, libc::EDEADLK,
@@ -38,12 +33,9 @@ const HOSTENT_SIZE: usize = 8 + 256 + HOSTS * 256 + HOSTS * 16;
 const O_NONBLOCK: u32 = 4;
 const MSG_DONTWAIT: u32 = 4;
 
-/// how long a blocking call with no time of its own waits, near enough
-/// forever, and one connecting, about what the host gives up after.
 const FOREVER: u64 = nanos_to_ticks(3_600_000_000_000);
 const CONNECTING: u64 = nanos_to_ticks(30_000_000_000);
 
-/// the console's error for one host call, negative as soc:U answers it.
 fn errno(error: i32) -> i32 {
     -ERRNOS.iter().position(|&known| known == error).map_or(EINVAL, |index| index as i32 + 1)
 }
@@ -63,7 +55,6 @@ impl Drop for Socket {
     }
 }
 
-/// a title's thread asleep in a blocking call: the request to try again.
 struct Waiting {
     thread: ThreadId,
     request: Vec<u32>,
@@ -77,7 +68,6 @@ pub struct SocState {
 }
 
 impl SocState {
-    /// the lowest number free, as the console hands them out.
     fn add(&mut self, fd: i32) -> u32 {
         let number = (0..).find(|number| !self.sockets.contains_key(number)).unwrap();
         self.sockets.insert(number, Socket { fd, blocking: true });
@@ -93,7 +83,6 @@ impl SocState {
     }
 }
 
-/// what a call did: answered, or a blocking one not done before this tick.
 enum Done {
     Now,
     Until(u64),
@@ -120,7 +109,6 @@ fn empty_sockaddr() -> (libc::sockaddr_in, libc::socklen_t) {
     (unsafe { std::mem::zeroed() }, std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)
 }
 
-/// the console's send and receive flags as the host's.
 fn flags(flags: u32) -> i32 {
     let mut host = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
     if flags & 1 != 0 {
@@ -132,7 +120,6 @@ fn flags(flags: u32) -> i32 {
     host
 }
 
-/// the console's socket option as the host's level and name, if it has one.
 fn option(level: u32, name: u32) -> Option<(i32, i32)> {
     Some(match (level, name) {
         (0xFFFF, 0x0004) => (libc::SOL_SOCKET, libc::SO_REUSEADDR),
@@ -152,7 +139,6 @@ fn option(level: u32, name: u32) -> Option<(i32, i32)> {
     })
 }
 
-/// the console's poll events as the host's, and back.
 fn poll_events(events: u32) -> i16 {
     let mut host = 0;
     if events & 0x01 != 0 {
@@ -190,13 +176,11 @@ fn console_events(host: i16, asked: u32) -> u32 {
     events
 }
 
-/// whether a host socket can go on with events, now.
 fn ready(fd: i32, events: i16) -> bool {
     let mut poll = libc::pollfd { fd, events, revents: 0 };
     unsafe { libc::poll(&mut poll, 1, 0) > 0 }
 }
 
-/// the host's addresses for a name, IPv4 only, as the console has.
 fn lookup(name: &str, service: Option<&str>, kind: i32) -> Result<Vec<(libc::sockaddr_in, i32, i32)>, i32> {
     let name = std::ffi::CString::new(name).map_err(|_| -305)?;
     let service = service.map(std::ffi::CString::new).transpose().map_err(|_| -305)?;
@@ -234,8 +218,6 @@ fn read_text(system: &mut System, address: VAddr, length: u32) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-/// writes data to the receiving thread's static buffer id, as much as fits,
-/// and gives its descriptor and address.
 fn to_static(system: &mut System, buffer: &CommandBuffer, tls: VAddr, id: u32, data: &[u8]) -> [u32; 2] {
     let (address, capacity) = buffer.static_buffer(&mut system.memory, tls, id);
     let size = data.len().min(capacity as usize);
@@ -269,7 +251,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
     true
 }
 
-/// the waiting threads' calls again, each answered and woken once done.
 pub fn tick(system: &mut System) {
     if system.services.soc.waiting.is_empty() {
         return;
@@ -293,22 +274,17 @@ pub fn tick(system: &mut System) {
     }
 }
 
-/// one try at a request, again when it blocked before; for one that blocks,
-/// the answer it has if its time runs out is already written.
 fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) -> Option<Done> {
     let buffer = CommandBuffer::new(tls);
     let command = header.command_id();
     let w: Vec<u32> = (0..16).map(|index| buffer.get(&mut system.memory, index)).collect();
     let now = system.cpu.cycles;
     match command {
-        // InitializeSockets / CloseSockets / AddGlobalSocket
         0x0001 | 0x0021 | 0x0023 => buffer.reply(&mut system.memory, command, &[]),
-        // ShutdownSockets
         0x0019 => {
             system.services.soc.sockets.clear();
             buffer.reply(&mut system.memory, command, &[]);
         }
-        // Socket(domain, type, protocol)
         0x0002 => {
             let (domain, kind, protocol) = (w[1], w[2], w[3]);
             let ret = match (domain, kind, protocol) {
@@ -322,7 +298,6 @@ fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) ->
             log::debug!("soc:U: socket({domain}, {kind}, {protocol}) = {ret}");
             buffer.reply(&mut system.memory, command, &[ret as u32]);
         }
-        // Listen(socket, backlog)
         0x0003 => {
             let ret = match system.services.soc.fd(w[1]) {
                 Some(fd) if unsafe { libc::listen(fd, w[2] as i32) } == 0 => 0,
@@ -331,7 +306,6 @@ fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) ->
             };
             buffer.reply(&mut system.memory, command, &[ret as u32]);
         }
-        // Accept(socket, address size), the address to static buffer 0
         0x0004 => {
             let (number, size) = (w[1], w[2] as usize);
             let Some(socket) = system.services.soc.sockets.get(&number) else {
@@ -350,7 +324,6 @@ fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) ->
             }
             reply(system, &buffer, command, &[ret as u32], &address);
         }
-        // Bind(socket, size, address) / Connect(socket, size, address)
         0x0005 | 0x0006 => {
             let (number, size, at) = (w[1], w[2], w[6]);
             let mut bytes = vec![0u8; (size as usize).min(0x1C)];
@@ -369,7 +342,6 @@ fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) ->
             let ret = if command == 0x0005 {
                 if unsafe { libc::bind(fd, pointer, length) } == 0 { 0 } else { last_error() }
             } else if again {
-                // connected once the socket can be written, to what SO_ERROR says
                 if !ready(fd, libc::POLLOUT) {
                     -EINPROGRESS
                 } else {
@@ -390,9 +362,6 @@ fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) ->
             }
             buffer.reply(&mut system.memory, command, &[ret as u32]);
         }
-        // RecvFromOther(socket, size, flags, address size, buffer) /
-        // RecvFrom(socket, size, flags, address size), data to static
-        // buffer 0 and the address to 1
         0x0007 | 0x0008 => {
             let (number, size, flag, address_size) = (w[1], w[2] as usize, w[3], w[4] as usize);
             let mapped = (w[7], w[8]);
@@ -424,8 +393,6 @@ fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) ->
                 return Some(Done::Until(now + FOREVER));
             }
         }
-        // SendToOther(socket, size, flags, address size, address, buffer) /
-        // SendTo(socket, size, flags, address size, data, address)
         0x0009 | 0x000A => {
             let (number, size, flag, address_size) = (w[1], w[2] as usize, w[3], w[4] as usize);
             let (data_at, address_at) = if command == 0x0009 { (w[10], w[8]) } else { (w[8], w[10]) };
@@ -460,12 +427,10 @@ fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) ->
                 return Some(Done::Until(now + FOREVER));
             }
         }
-        // Close(socket)
         0x000B => {
             let ret = if system.services.soc.sockets.remove(&w[1]).is_some() { 0 } else { -EBADF };
             buffer.reply(&mut system.memory, command, &[ret as u32]);
         }
-        // Shutdown(socket, how)
         0x000C => {
             let how = match w[2] {
                 0 => libc::SHUT_RD,
@@ -479,7 +444,6 @@ fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) ->
             };
             buffer.reply(&mut system.memory, command, &[ret as u32]);
         }
-        // GetHostByName(name size, out size, name)
         0x000D => {
             let name = read_text(system, w[4], w[1]);
             let (ret, data) = match lookup(&name, None, 0) {
@@ -504,8 +468,6 @@ fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) ->
             let out = to_static(system, &buffer, tls, 0, &data);
             reply(system, &buffer, command, &[ret as u32], &out);
         }
-        // GetAddrInfo(node size, service size, hints size, out size, node,
-        // service, hints): the count, and as many as fit to static buffer 0
         0x000F => {
             let (node_size, service_size, hints_size, out_size) = (w[1], w[2], w[3], w[4] as usize);
             let node = read_text(system, w[6], node_size);
@@ -540,7 +502,6 @@ fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) ->
             let out = to_static(system, &buffer, tls, 0, &data);
             reply(system, &buffer, command, &[ret as u32, count], &out);
         }
-        // GetSockOpt(socket, level, name, size)
         0x0011 => {
             let (number, level, name, size) = (w[1], w[2], w[3], w[4] as usize);
             let mut value = vec![0u8; size.min(0x100)];
@@ -567,7 +528,6 @@ fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) ->
             let out = to_static(system, &buffer, tls, 0, &value);
             reply(system, &buffer, command, &[ret as u32, value.len() as u32], &out);
         }
-        // SetSockOpt(socket, level, name, size, value)
         0x0012 => {
             let (number, level, name, size) = (w[1], w[2], w[3], w[4] as usize);
             let mut value = vec![0u8; size.min(0x100)];
@@ -584,7 +544,6 @@ fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) ->
             };
             buffer.reply(&mut system.memory, command, &[ret as u32]);
         }
-        // Fcntl(socket, command, value): only O_NONBLOCK, which is the title's
         0x0013 => {
             let (number, what, value) = (w[1], w[2], w[3]);
             let ret = match (system.services.soc.sockets.get_mut(&number), what) {
@@ -598,7 +557,6 @@ fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) ->
             };
             buffer.reply(&mut system.memory, command, &[ret as u32]);
         }
-        // Poll(count, timeout ms, fds): fd, events, revents in each
         0x0014 => {
             let (count, timeout) = (w[1] as usize, w[2] as i32);
             let mut fds = vec![0u8; count.min(0x100) * 12];
@@ -626,9 +584,7 @@ fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) ->
                 return Some(Done::Until(until));
             }
         }
-        // SockAtMark(socket)
         0x0015 => buffer.reply(&mut system.memory, command, &[0]),
-        // GetHostId, this device's address
         0x0016 => {
             let address = crate::room::local_address().and_then(|address| match address {
                 std::net::IpAddr::V4(address) => Some(u32::from_ne_bytes(address.octets())),
@@ -636,7 +592,6 @@ fn request_once(system: &mut System, tls: VAddr, header: Header, again: bool) ->
             });
             buffer.reply(&mut system.memory, command, &[address.unwrap_or(u32::from_ne_bytes([127, 0, 0, 1]))]);
         }
-        // GetSockName(socket, size) / GetPeerName(socket, size)
         0x0017 | 0x0018 => {
             let (number, size) = (w[1], w[2] as usize);
             let (mut address, mut length) = empty_sockaddr();
@@ -671,8 +626,6 @@ mod tests {
         (0..8).map(|index| buffer.get(&mut system.memory, index)).collect()
     }
 
-    /// a title's UDP socket sends to and hears from a host socket, through
-    /// the console's own structures.
     #[test]
     fn a_datagram_goes_out_and_comes_back() {
         let (mut system, buffer) = system_with_thread();
@@ -694,7 +647,6 @@ mod tests {
         assert_eq!(&got[..size], b"ping");
         host.send_to(b"pong!", from).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        // the thread's static buffers, at 0x180 in its TLS
         for (index, address) in [(0u32, at + 0x100), (1, at + 0x180)] {
             buffer.set(&mut system.memory, 0x40 + index * 2, Descriptor::static_buffer(0x40, index));
             buffer.set(&mut system.memory, 0x41 + index * 2, address);
@@ -708,11 +660,9 @@ mod tests {
         system.memory.read_bytes(at + 0x180, &mut address);
         assert_eq!(address[..2], [8, 2]);
         assert_eq!(address[4..], [127, 0, 0, 1]);
-        // nothing more: a blocking socket's thread waits, one that doesn't hears EAGAIN
         call(&mut system, &buffer, &[Header::new(0x0013, 3, 2).0, socket, 4, 4, 0x20, 0]);
         let again = call(&mut system, &buffer, &[Header::new(0x0008, 4, 2).0, socket, 0x40, 0, 8, 0x20, 0]);
         assert_eq!(again[2] as i32, -EAGAIN);
-        // and a blocking one's thread sleeps until the datagram is there
         call(&mut system, &buffer, &[Header::new(0x0013, 3, 2).0, socket, 4, 0, 0x20, 0]);
         call(&mut system, &buffer, &[Header::new(0x0008, 4, 2).0, socket, 0x40, 0, 8, 0x20, 0]);
         let thread = system.kernel.current_thread.unwrap();
