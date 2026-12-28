@@ -2028,6 +2028,19 @@ mod saved_tests {
 
     #[test]
     fn a_restart_during_warming_ends_with_nothing_left_to_warm() {
+        const CHILD: &str = "ZAKURO_WARM_RESTART_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let name = thread.name().expect("test name");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains(name), "{output:?}");
+            return;
+        }
+
         const PROGRAMS: u32 = 300;
         let saved: Vec<Saved> = (0..PROGRAMS)
             .map(|n| {
@@ -2046,9 +2059,11 @@ mod saved_tests {
                 std::thread::yield_now();
             }
         };
+        let paused = queue().jobs.lock().unwrap();
         start_title(Some(folder.0.join("title.bin")));
         wait_until(&|left| left > 1);
         start_title(Some(folder.0.join("title.bin")));
+        drop(paused);
         wait_until(&|left| left == 0);
         let all_warmed = || saved.iter().all(|saved| matches!(codes().get(&saved.key), Some(Slot::Done(_))));
         while !all_warmed() {
