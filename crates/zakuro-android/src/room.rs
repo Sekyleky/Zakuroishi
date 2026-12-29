@@ -73,7 +73,7 @@ pub fn name(settings: &Advanced) -> String {
 
 pub fn join_address(settings: &Advanced) -> Result<String, String> {
     match settings.room_address.trim() {
-        "" => Err("Room not joined: set the host's address in Settings → Advanced → Room address.".into()),
+        "" => Err("Room not joined: set the host's address in Settings → System → Room address.".into()),
         address if address.contains(':') => Ok(address.to_owned()),
         address => Ok(format!("{address}:{DEFAULT_PORT}")),
     }
@@ -100,7 +100,7 @@ pub fn host_error(port: u16, error: &std::io::Error) -> String {
 
 pub fn join_error(error: &str) -> String {
     let hint = if error.contains("has that nickname") {
-        " Set another Nickname in Settings → Advanced."
+        " Set another Nickname in Settings → System."
     } else if error.contains("password is wrong") {
         " Check Room password; the host and guests use the same one."
     } else if error.contains("another version") {
@@ -148,7 +148,7 @@ mod tests {
     fn errors_say_what_to_change() {
         let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
         assert!(host_error(24873, &in_use).contains("in use by another app"));
-        assert!(join_error("the room turned you away, someone in the room has that nickname").ends_with("Set another Nickname in Settings → Advanced."));
+        assert!(join_error("the room turned you away, someone in the room has that nickname").ends_with("Set another Nickname in Settings → System."));
         assert!(join_error("the room turned you away, the password is wrong").contains("Check Room password"));
         assert!(join_error("could not reach 10.0.0.2:24873, refused").contains("same network"));
         assert_eq!(join_error("the room turned you away, the room is full"), "Room not joined: the room turned you away, the room is full.");

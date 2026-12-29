@@ -122,7 +122,7 @@ Two consoles play a game's local wireless mode together through a room: one host
 joins it over the network. The other side can be another Zakuroishi or the Zakuro PC build. Both
 need the same game. Host-checked, not run on device.
 
-In a game's **Settings → Advanced → Local wireless**:
+In a game's **Settings → System → Local wireless**:
 
 - **Local wireless room**: Off, Join or Host. It takes effect when the game starts.
 - **Room address**: to join, the host's address and port, like `192.168.0.10:24873` (no port
@@ -338,7 +338,7 @@ of the settings here are not: the app shows only the settings this mode uses.
 as in the normal mode, with ten save state slots. The page has this mode's own options sorted into the usual tabs,
 next to the on-screen console, the on-screen info, the game speed limit and Mute. A change applies at once. For a
 setting that needs a restart the app asks **Restart now** or **Later** when you close the page. **Engine's own menu**,
-the last row under **Advanced**, opens the other menu for what is not on the page yet, such as typing cheats or names,
+the last row under **Troubleshooting**, opens the other menu for what is not on the page yet, such as typing cheats or names,
 shortcuts and playing with others nearby. Rewind, clips, video, touch buttons and Reset motion are not part of this
 mode. A build made without the app's interface files keeps the engine's menu instead.
 
@@ -355,7 +355,7 @@ main threads off the slowest cores, tells the system about all of them, and buil
 play. New effects may then appear later. With **Power** on Saver only the shader part applies. Restart the game to
 apply it fully.
 
-**Draw display copies** (the game's menu, **Settings → Advanced**, under Graphics, `drawn_transfers`; off by default)
+**Draw display copies** (the game's menu, **Settings → Graphics**, `drawn_transfers`; off by default)
 draws finished pictures to the screen buffers instead of computing them, which may be faster on Mali graphics chips.
 It is untested on a device and does nothing on other chips. On any chip it also writes a `draw counts` line to the log now
 and then, for testing. Turn it off for wrong colors. Restart the game to apply it.
@@ -388,7 +388,7 @@ They are off until you turn them on, and not tested with every game they fit.
 
 ### True widescreen
 
-With **Display → Top screen shape** at 16:9 or 21:9, 3D scenes are drawn wider instead of
+With **Graphics → Top screen shape** at 16:9 or 21:9, 3D scenes are drawn wider instead of
 stretched, so you see more at the sides. Menus, text and other 2D still stretch, and things a
 game leaves out at the edge of the normal screen can pop in. **Show more 3D in wide shapes**
 turns it off, for a game that looks wrong or one with an external widescreen code. Built-in 16:9
@@ -469,11 +469,12 @@ Never touched: games, saves, quick states, mods, texture packs, cheats, artwork,
 time. **Restore all settings** also keeps the automatic save export and its folder, artwork keys, your own background files
 and song, and in Low-performance mode your name, play coins, favourite and blocked players.
 
-All settings are grouped as Display (resolution, HD pack, screen layout and second
-display, scaling, on-screen info, 3D), Performance (speed and fast-forward, frame
-cap, shader warm-up, custom driver), Controls, Button mapping, Motion,
-Audio, System, and Advanced (renderer, shader, HD-texture and driver
-troubleshooting switches, and switches kept for testing). Save
+All settings are grouped as Graphics (resolution, HD pack, effects, widescreen view), Screen
+(layout, second display, background, on-screen info, 3D), Performance (speed, skip right eye,
+low-performance mode, frame generation, frame timing, custom driver), Controls (buttons, sticks,
+touch screen, motion), Button mapping, Audio, System (saves and rewind, console, local wireless)
+and Troubleshooting (switches for misbehaving games, experiments, texture dumping and, at the
+very end, switches kept only for comparing). Save
 applies changes; Cancel discards them. Runtime-affecting changes need a restart:
 in a running game the button then says **Save & restart**. Display, sound, speed
 and most control settings apply without one.
@@ -498,7 +499,7 @@ multiplayer, camera and microphone use, and frames that would write to storage.
 When prediction is too slow, it pauses for 3 to 30 seconds before trying again.
 Lowering rendering resolution can help.
 
-**Advanced → Compile built-in mods** (Auto, On or Off; default Auto) turns the code changed by
+**Troubleshooting → Compile built-in mods** (Auto, On or Off; default Auto) turns the code changed by
 built-in mods into native code. Auto skips slower devices; Off runs the changed code in the
 interpreter. After changing mods, use **Settings → Mods → Build mod code…** (also under **Files**). The Mods tab says when the code is not built, and the game says it once if a mod is running without it.
 Not used in Low-performance mode. In Super Mario 3D Land (World 1-1, 1x, AYN Thor)
@@ -510,16 +511,16 @@ Some 120 FPS mods can also run at 60. With such a mod, if the game stays below 9
 seconds at the 100% speed setting, it goes on at 60 FPS and says so; 120 FPS returns at the next
 start. Tried on an AYN Thor with Super Mario 3D Land.
 
-**Display → Screen refresh rate** (Auto, 60 or 120; default Auto) asks the screen for that mode from the next game start. At 120 each picture of a 60 FPS game is held for two refreshes, as on Auto once the screen has stayed at 120 Hz for a second and a half; a game that cannot hold full speed that way goes back to showing each picture once, less evenly, and this is tried again after one to eight minutes; a screen without 120 Hz is left as it is, and 144 Hz is never asked for. On an AYN Thor at 120 Hz no picture came late in three minutes of one game, on Auto or with 120 chosen.
+**Performance → Screen refresh rate** (Auto, 60 or 120; default Auto) asks the screen for that mode from the next game start. At 120 each picture of a 60 FPS game is held for two refreshes, as on Auto once the screen has stayed at 120 Hz for a second and a half; a game that cannot hold full speed that way goes back to showing each picture once, less evenly, and this is tried again after one to eight minutes; a screen without 120 Hz is left as it is, and 144 Hz is never asked for. On an AYN Thor at 120 Hz no picture came late in three minutes of one game, on Auto or with 120 chosen.
 
-**Display → Follow the screen** (`follow_screen`, off by default, applies without a restart) runs the game in step with the
+**Performance → Follow the screen** (`follow_screen`, off by default, applies without a restart) runs the game in step with the
 screen's real refresh rate so motion is even. Game speed changes by less than 1 %. Where the screen has 120 Hz it asks for it,
 which costs some battery, unless **Screen refresh rate** is 60; if Android holds the screen at 60 Hz, the app says so once.
 It needs **Pace to display refresh** and the 60 FPS cap, and waits during fast-forward, slow motion, wireless rooms, clips and
 frame generation. On an AYN Thor at 120 Hz no picture was repeated in 3 minutes, at 99.7 % speed. At 60 Hz it does not
 remove the repeated pictures of a 60 FPS game on a device whose two screens run on different clocks.
 
-**Display → Delay second display by one frame** (off by default) lets the second display show the
+**Screen → Delay second display by one frame** (off by default) lets the second display show the
 previous frame, to wait less for the GPU. It helped in Rhythm Paradise Megamix at 3x
 on an AYN Thor and is recommended for that game at 3x.
 
@@ -527,15 +528,15 @@ A game without native code runs in the interpreter whatever its compiled-code sw
 The [feature matrix](feature-parity.md) identifies supported backend behavior
 and settings still requiring a port.
 
-- **Screen gap** (Display, 0-40, default 0): space between the two screens, in console pixels, in Stacked and Side by side; touch follows the moved bottom screen. A 30 px gap was seen on the AYN Thor in Stacked; touch on it and Side by side were not run on device.
-- **Dump textures** (Advanced, default off): saves each new texture the game uses as a PNG, named as a texture pack names it (`tex1_WxH_HASH_FORMAT_mip0.png`), in `Android/data/io.github.zakuro.android/files/dump/textures/<title id>/`, which a computer reaches over USB. A start for making a pack; it uses storage and can slow the game. Host-checked, not run on device.
+- **Screen gap** (Screen, 0-40, default 0): space between the two screens, in console pixels, in Stacked and Side by side; touch follows the moved bottom screen. A 30 px gap was seen on the AYN Thor in Stacked; touch on it and Side by side were not run on device.
+- **Dump textures** (Troubleshooting, default off): saves each new texture the game uses as a PNG, named as a texture pack names it (`tex1_WxH_HASH_FORMAT_mip0.png`), in `Android/data/io.github.zakuro.android/files/dump/textures/<title id>/`, which a computer reaches over USB. A start for making a pack; it uses storage and can slow the game. Host-checked, not run on device.
 - **Microphone** (Audio, default Off): Off gives games silence, as before; Handheld microphone lets a game that listens (voice, blowing) hear the handheld's microphone through AAudio, open only while the game samples it. The app asks for the `RECORD_AUDIO` permission when such a game starts; refused, the game hears silence. A held Blow into microphone button replaces the sound with blowing either way. Host-checked, not run on device.
-- **Small screen size** (Display, 25-100%, default 50): size of the bottom screen in Large top and of both small screens in Hybrid; 100% is the console's 320x240. Host-checked, not run on device.
-- **Hybrid** (Display → Screen layout): the top screen large on the left and, in a column on the right, a small copy of it above the small bottom screen; touch uses the small bottom screen. Host-checked, not run on device.
-- **Custom** (Display → Screen layout): each screen where the six Custom settings put it, in percent of the display: left and top edge (0-100) and width (10-100) of the top and of the bottom screen; heights follow each screen's shape, a screen too big for the display shrinks to fit and is moved back inside, and the bottom screen is drawn over the top one where they overlap. Defaults are centred, top over bottom. Touch uses the bottom screen; Screen rotation turns the arrangement with the screens. Host-checked, not run on device.
-- **Screen rotation** (Display, default Normal): Upright (90° clockwise), Upright (counter-clockwise) or Upside down turns both screens inside the display, to hold the handheld sideways for book-style games; touch and the touch cursor turn with them, device motion does not. Host-checked, not run on device.
-- **Picture effect** (Display, default None) and **Effect strength** (0-100%, default 50): Sharpen, Vivid colours, Scanlines or Smooth edges over the final picture, in the present shader's single pass; None leaves the picture as before. Host-checked, not run on device.
-- **Background colour** (Display, default Black): the colour around the screens, Black, Dark grey, Grey, White or Custom; Custom reads **Custom background colour** as exactly `#RRGGBB` and anything else shows black. This is not the library background under [Appearance](#appearance). Host-checked, not run on device.
+- **Small screen size** (Screen, 25-100%, default 50): size of the bottom screen in Large top and of both small screens in Hybrid; 100% is the console's 320x240. Host-checked, not run on device.
+- **Hybrid** (Screen → Screen layout): the top screen large on the left and, in a column on the right, a small copy of it above the small bottom screen; touch uses the small bottom screen. Host-checked, not run on device.
+- **Custom** (Screen → Screen layout): each screen where the six Custom settings put it, in percent of the display: left and top edge (0-100) and width (10-100) of the top and of the bottom screen; heights follow each screen's shape, a screen too big for the display shrinks to fit and is moved back inside, and the bottom screen is drawn over the top one where they overlap. Defaults are centred, top over bottom. Touch uses the bottom screen; Screen rotation turns the arrangement with the screens. Host-checked, not run on device.
+- **Screen rotation** (Screen, default Normal): Upright (90° clockwise), Upright (counter-clockwise) or Upside down turns both screens inside the display, to hold the handheld sideways for book-style games; touch and the touch cursor turn with them, device motion does not. Host-checked, not run on device.
+- **Picture effect** (Graphics, default None) and **Effect strength** (0-100%, default 50): Sharpen, Vivid colours, Scanlines or Smooth edges over the final picture, in the present shader's single pass; None leaves the picture as before. Host-checked, not run on device.
+- **Background colour** (Screen, default Black): the colour around the screens, Black, Dark grey, Grey, White or Custom; Custom reads **Custom background colour** as exactly `#RRGGBB` and anything else shows black. This is not the library background under [Appearance](#appearance). Host-checked, not run on device.
 - **D-pad mode** (Controls, default D-pad): Circle Pad makes the physical D-pad push the Circle Pad at full tilt (diagonals evened out) instead of pressing the 3DS D-pad, for games that only read the stick; a held D-pad direction wins over the real stick. Host-checked, not run on device.
 - **Custom picture shaders** (Picture effect → Custom shader, plus **Custom shader file**): draws the screens with your own GLSL picture shader. Put a `.glsl` file in `Android/data/io.github.zakuro.android/files/shaders/` (reachable over USB) and type its file name (letters, digits, spaces, `.`, `-`, `_`, up to 64 characters, no folders) in Custom shader file. The file (up to 64 KiB) holds one function, with no `#version` line and no `main`:
 
@@ -553,13 +554,13 @@ and settings still requiring a port.
 
   It is compiled when the game's window opens. If the file is missing, too large or does not compile, the normal picture shows and a message names the file and the first error with its line. The shader applies in 2D only: with 3D on, the 3D picture shows without it. The Picture filter setting does not apply to it (screen_at is plain bilinear). Host-checked (the example compiles to SPIR-V; broken and oversized files are refused), not run on device.
 
-- **Inset** (Display → Screen layout): one screen small in a corner of the other; **Inset corner**, **Inset size** and **Inset opacity** set where, how big and how see-through.
-- **Texture upscaling** (Display: Off, Smooth, Crisp or Crisp 4x; default Off) makes the game's own textures twice as large (Crisp 4x: four times, for textures up to 512x256) where no HD pack has a picture; HD-pack pictures always win. It costs speed and memory.
-- **Redraw text** (Display, default Off) traces the letters of a game's text textures and draws them as smooth, sharp outlines, with or without texture upscaling; text too small or thin to redraw well stays as it is.
-- **Anisotropic filtering** (Display, 1 to 16, default 1) keeps floors and roads sharp at a distance.
+- **Inset** (Screen → Screen layout): one screen small in a corner of the other; **Inset corner**, **Inset size** and **Inset opacity** set where, how big and how see-through.
+- **Texture upscaling** (Graphics: Off, Smooth, Crisp or Crisp 4x; default Off) makes the game's own textures twice as large (Crisp 4x: four times, for textures up to 512x256) where no HD pack has a picture; HD-pack pictures always win. It costs speed and memory.
+- **Redraw text** (Graphics, default Off) traces the letters of a game's text textures and draws them as smooth, sharp outlines, with or without texture upscaling; text too small or thin to redraw well stays as it is.
+- **Anisotropic filtering** (Graphics, 1 to 16, default 1) keeps floors and roads sharp at a distance.
 - **Upscale** (Picture effect) redraws the edges of the finished picture more sharply.
-- **Field of view** (Display, 80 to 130%, default 100) widens or narrows the top screen's 3D. Above 100, games can miss objects at the edges.
-- **Ambient occlusion** (Display, experimental, default Off) adds soft shade where 3D surfaces meet. It needs the hardware renderer and applies from the next game start.
+- **Field of view** (Graphics, 80 to 130%, default 100) widens or narrows the top screen's 3D. Above 100, games can miss objects at the edges.
+- **Ambient occlusion** (Graphics, experimental, default Off) adds soft shade where 3D surfaces meet. It needs the hardware renderer and applies from the next game start.
 
 A selects and B cancels in the library. In play, open the pause menu for resume,
 save and load states (quick slot and slots 1-9; X quick-saves and Y quick-loads),
@@ -602,7 +603,7 @@ speed for a few seconds, the app says once for that game that a lower resolution
 nothing itself.
 
 Keep
-Advanced → Vertex shader processing on **Auto**: on the stock Qualcomm driver
+Troubleshooting → Vertex shader processing on **Auto**: on the stock Qualcomm driver
 **GPU** crashes the game, and on Turnip it was slower. Leave the presentation cap
 at 60. At 100% speed frames are paced to the display refresh (FIFO); fast-forward
 uses mailbox, with the guest timer controlling game speed. The app asks Android for
@@ -610,7 +611,7 @@ a 60 Hz panel mode and steady CPU clocks. Expect more battery use and heat at
 3×. If a game stutters, report the logcat `benchmark` line (see the
 [benchmark protocol](benchmark.md#reading-the-benchmark-line)).
 
-**Lighter render passes** (Advanced, on by default) joins the drawing a game splits up and
+**Lighter render passes** (Troubleshooting, on by default) joins the drawing a game splits up and
 clears screens as a pass starts, which mobile GPUs do for free. The picture is the same; turn
 it off only to compare or if something draws wrong.
 
@@ -625,8 +626,7 @@ images. The HUD's `game` number counts game pictures per second; `distinct` coun
 can drop samples when emulation runs faster than playback.
 
 Switches for A/B testing (all apply at the next launch). They are under
-**Advanced**, except vsync, warm-up and the custom driver (Performance) and
-sound/tap latching (Audio/Controls):
+**Troubleshooting**, except vsync, warm-up before start and the custom driver (Performance):
 
 - **Pace to display refresh (vsync)**, on: even frame times at normal speed. Off
   restores 0.1.8's mailbox presentation (more 33 ms hitches on the Thor).
@@ -669,7 +669,7 @@ sound/tap latching (Audio/Controls):
     100.1-100.5% at 4× on a 120 Hz panel (two launches per side, one device; other games not
     measured). It is on by default because it was the better side in every measured window and changed nothing in 30 FPS scenes.
     A game that already had the setting stored keeps its stored value.
-  - **Prepare while the game loads** (`frame_generation_prebuild`, Advanced, on by default): builds the graph before the game's first picture (at 400x240 times the render scale; a first picture of another size rebuilds it there), so Ultra Moon's intro no longer stalls ~0.5 s on the build; the log shows `prebuilt before the first frame in N ms`. Off builds it at the first picture. Not yet A/B measured on a device.
+  - **Prepare while the game loads** (`frame_generation_prebuild`, Troubleshooting, on by default): builds the graph before the game's first picture (at 400x240 times the render scale; a first picture of another size rebuilds it there), so Ultra Moon's intro no longer stalls ~0.5 s on the build; the log shows `prebuilt before the first frame in N ms`. Off builds it at the first picture. Not yet A/B measured on a device.
 - **Frame interpolation** (`interpolate`, Performance, off by default): for games that
   draw every other refresh, such as Ultra Moon, it draws a picture in between from the
   game's own draws with positions halfway, so game speed does not change. Use it with a
@@ -688,7 +688,7 @@ sound/tap latching (Audio/Controls):
 - **Measure graphics chip time** (`gpu_timing`), off: adds `gpu_ms`, the graphics chip's busy time
   per frame, to the benchmark line in the log. For testing; with it off nothing is measured.
 
-- **Speed experiments** (Advanced), all off:
+- **Speed experiments** (Troubleshooting; the half resolution step is under Graphics), all off:
   **Draw rotated for the screen** (`pre_rotate`),
   **Lower the resolution after a slow session** (`fit_resolution`),
   **Add half a resolution step** (`half_step_resolution`),
@@ -711,18 +711,17 @@ sound/tap latching (Audio/Controls):
   cores they run on change. Off, there are always three, on any core. It may also cost speed: the game can end up
   waiting longer for the helpers.
 
-- **Skip the unseen right eye** (`skip_unseen_right_eye`), off, experimental: some games draw a
-  second picture for the right eye even with 3D off. With every 3D output off, this leaves those
-  draws out. It does nothing in games on a short built-in list whose second picture is something
-  else, or with frame interpolation or run-ahead on. It turns itself off until the game is
-  started again when the game reads or copies the right eye's picture, draws over it without
-  clearing it first, or a wrong guess left something out. Many games do one of these, so
-  expect no gain in most of them. A wrong guess can still drop a picture. The figures of 0.11.2 (150 to 84
-  draws per frame in one title demo) no longer hold: that game now leaves out nothing.
-  **Follow copies** (`follow_right_eye_copies`), off, experimental: with the setting above on, a game may copy
-  the right eye's picture without ending the skip, as long as only the right eye uses the copy. In PC runs of 13 games
-  one of them gained from it, leaving out 49% of its draws; no picture differed. In one game on an AYN Thor it added
-  nothing to the setting above.
+- **Skip right eye** (`skip_unseen_right_eye`, Performance), off: some games draw a
+  second picture for the right eye even with 3D off. Leaving it out makes some games much faster,
+  but others flicker or lose parts of the picture; turn it off if that happens. It does nothing
+  in games on a short built-in list whose second picture is something else, or with frame
+  interpolation or run-ahead on. It turns itself off until the game is started again when the
+  game reads or copies the right eye's picture, draws over it without clearing it first, or a
+  wrong guess left something out. Many games gain nothing.
+  **Skip right eye: follow copies** (`follow_right_eye_copies`), off, shown while the switch above
+  is on: a game may copy the right eye's picture without ending the skip, as long as only the
+  right eye uses the copy. In PC runs of 13 games one of them gained from it, leaving out 49% of
+  its draws; no picture differed. In one game on an AYN Thor it added nothing to the setting above.
 
 - **Warm up vertex programs / GPU pipelines at launch**, on: compiles what earlier
   sessions used in the background at start; battle-start worst frame 66.7 → 41.3 ms.
@@ -922,7 +921,7 @@ Files app. Back up saves before uninstalling or clearing app data.
 
 ## Rewind, clips, resume and videos
 
-- **Rewind** (Advanced, default off) adds Rewind to the pause menu and to Button mapping. Each press goes back about 5 seconds. It turns Run-ahead off, and in-game saves stay as they are.
+- **Rewind** (System, default off) adds Rewind to the pause menu and to Button mapping. Each press goes back about 5 seconds. It turns Run-ahead off, and in-game saves stay as they are.
 - **Clips:** **Record clip** in the pause menu records, and **Clips…** plays a clip back without changing your save. With Rewind on, **Save the last moments** (Button mapping) keeps what just happened as a clip.
 - **Quick Resume** (System, default off) keeps your spot when you leave a game and offers it at the next start. It keeps the 3, 5 or 10 games played last (**Games kept**, All games). A spot is used once. It is dropped when the game's saves have changed since you left, and all spots are dropped when the app is updated. Saving inside the game is still the safe way. Quick Resume needs the official build: a build from the public source does not have it.
 - **Videos:** save a clip as a video, or choose **Record video** in the pause menu. Videos are 800x960 MP4 files with the top screen above the bottom one and the game's sound, without the clock or on-screen buttons. They hold only picture and sound. A 120 FPS game is saved at 60. They are saved in `Movies/Zakuroishi`.

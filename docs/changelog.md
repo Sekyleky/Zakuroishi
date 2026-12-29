@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.12.2 — Settings in a new order, and menu fixes (2026-12-30)
+
+Release notes: [0.12.2](releases/android-0.12.2.md). Installs over 0.12.1 and keeps games, settings and saves. Quick Resume spots are cleared, as with every update. Only the menus change; emulation is the same as in 0.12.1.
+
+- **Settings are sorted by what you want to do:** Graphics, Screen, Performance, Controls, Button mapping, Audio, System and Troubleshooting. Your values stay.
+- **Skip right eye** is now under Performance and no longer called experimental: it helps a lot in some games and breaks others.
+- **Menus do less work:** parts that stand still are drawn once and reused while the background moves. The picture is the same. The gain in heat and battery was not measured.
+- **A background video** pauses while Settings covers it.
+- **Library:** a game's icon and publisher are read again when its file changes, games with equal sort values keep a fixed order, and changing the sorting no longer reads the storage again.
+- **Artwork:** the newest choice wins when an earlier download finishes late, and downloads no longer hold up other file work.
+- **Settings:** a tap during the slide between tabs hits the tab you see, the focus lands on the right row after a tab change, and empty text settings show the value in effect.
+- Clearing the shader cache and listing drivers no longer hold up the menu.
+- The button on a save picture says **Play**, and safe questions no longer show a controller hint on the button that confirms.
+
 ## 0.12.1 — Storage, resets and a loading bar (2026-12-29)
 
 Release notes: [0.12.1](releases/android-0.12.1.md). Installs over 0.12.0 and keeps games, settings and saves. Quick Resume spots are cleared, as with every update. Checked on a PC; this version as released was not run on a real graphics chip.
