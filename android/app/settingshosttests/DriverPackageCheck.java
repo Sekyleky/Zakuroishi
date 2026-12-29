@@ -44,7 +44,7 @@ public final class DriverPackageCheck {
             require(Files.isRegularFile(folder.resolve("licenses/LICENSE")));
         } finally { remove(folder); }
         byte[] header=new byte[64]; header[0]=127; header[1]='E'; header[2]='L'; header[3]='F'; header[4]=2; header[5]=1; header[16]=3; header[18]=(byte)183;
-        require(Launcher.arm64Driver(header)); header[18]=62; require(!Launcher.arm64Driver(header)); require(!Launcher.arm64Driver(new byte[10]));
+        require(CustomDriver.arm64(header)); header[18]=62; require(!CustomDriver.arm64(header)); require(!CustomDriver.arm64(new byte[10]));
         System.out.println("Driver package checks passed: ZIP traversal, entry limit, read-only synced extraction, ARM64 header, basename/minApi/schema validation.");
     }
 }

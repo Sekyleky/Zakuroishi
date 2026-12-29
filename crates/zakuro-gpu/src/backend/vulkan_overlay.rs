@@ -1,3 +1,4 @@
+use crate::hitch::{self, Part};
 use std::collections::HashMap;
 
 use ash::vk;
@@ -156,7 +157,7 @@ impl OverlayPainter {
             }
             let Some(target) = self.textures.get_mut(&texture.id) else { continue };
             let staging = make_buffer(device, memory, texture.pixels.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
-            unsafe { std::ptr::copy_nonoverlapping(texture.pixels.as_ptr(), staging.mapped, texture.pixels.len()) };
+            hitch::measure(Part::ScreenUpload, || unsafe { std::ptr::copy_nonoverlapping(texture.pixels.as_ptr(), staging.mapped, texture.pixels.len()) });
             let [x, y] = texture.offset.unwrap_or([0, 0]);
             let from = if target.fresh { vk::ImageLayout::UNDEFINED } else { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL };
             transition(device, command_buffer, target.image, from, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
@@ -288,7 +289,7 @@ impl OverlayPainter {
     ) -> Result<Texture, PresentError> {
         let format = vk::Format::R8G8B8A8_UNORM;
         unsafe {
-            let image = device
+            let image = hitch::measure(Part::Image, || device
                 .create_image(
                     &vk::ImageCreateInfo::default()
                         .image_type(vk::ImageType::TYPE_2D)
@@ -301,19 +302,19 @@ impl OverlayPainter {
                         .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
                         .initial_layout(vk::ImageLayout::UNDEFINED),
                     None,
-                )
+                ))
                 .map_err(vk_fail("creating an overlay texture"))?;
             let requirements = device.get_image_memory_requirements(image);
             let type_index = find_memory_type(memory, requirements.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
                 .ok_or_else(|| fail("no device memory for an overlay texture"))?;
-            let memory = device
+            let memory = hitch::measure(Part::Allocate, || device
                 .allocate_memory(
                     &vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(type_index),
                     None,
-                )
+                ))
                 .map_err(vk_fail("allocating an overlay texture"))?;
-            device.bind_image_memory(image, memory, 0).map_err(vk_fail("binding an overlay texture"))?;
-            let view = device
+            hitch::measure(Part::Image, || device.bind_image_memory(image, memory, 0)).map_err(vk_fail("binding an overlay texture"))?;
+            let view = hitch::measure(Part::Image, || device
                 .create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
@@ -326,7 +327,7 @@ impl OverlayPainter {
                                 .layer_count(1),
                         ),
                     None,
-                )
+                ))
                 .map_err(vk_fail("creating an overlay texture view"))?;
             let layouts = [self.descriptor_layout];
             let descriptor = device
@@ -382,7 +383,7 @@ fn destroy(device: &ash::Device, pool: vk::DescriptorPool, garbage: Garbage) {
                 let _ = device.free_descriptor_sets(pool, &[texture.descriptor]);
             }
             Garbage::Buffer(buffer) => {
-                device.unmap_memory(buffer.memory);
+                hitch::measure(Part::Mapping, || device.unmap_memory(buffer.memory));
                 device.destroy_buffer(buffer.buffer, None);
                 device.free_memory(buffer.memory, None);
             }
@@ -397,8 +398,8 @@ fn make_buffer(
     usage: vk::BufferUsageFlags,
 ) -> Result<Buffer, PresentError> {
     unsafe {
-        let buffer = device
-            .create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)
+        let buffer = hitch::measure(Part::Buffer, || device
+            .create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None))
             .map_err(vk_fail("creating an overlay buffer"))?;
         let requirements = device.get_buffer_memory_requirements(buffer);
         let type_index = find_memory_type(
@@ -407,15 +408,15 @@ fn make_buffer(
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )
         .ok_or_else(|| fail("no host memory for an overlay buffer"))?;
-        let allocation = device
+        let allocation = hitch::measure(Part::Allocate, || device
             .allocate_memory(
                 &vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(type_index),
                 None,
-            )
+            ))
             .map_err(vk_fail("allocating an overlay buffer"))?;
-        device.bind_buffer_memory(buffer, allocation, 0).map_err(vk_fail("binding an overlay buffer"))?;
-        let mapped = device
-            .map_memory(allocation, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+        hitch::measure(Part::Buffer, || device.bind_buffer_memory(buffer, allocation, 0)).map_err(vk_fail("binding an overlay buffer"))?;
+        let mapped = hitch::measure(Part::Mapping, || device
+            .map_memory(allocation, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()))
             .map_err(vk_fail("mapping an overlay buffer"))? as *mut u8;
         Ok(Buffer { buffer, memory: allocation, size, mapped })
     }
@@ -491,7 +492,7 @@ fn create_pipeline(
         .layout(pipeline_layout)
         .render_pass(render_pass)
         .subpass(0);
-    let pipelines = unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }
+    let pipelines = unsafe { hitch::measure(Part::Pipeline, || device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)) }
         .map_err(|(_, error)| vk_fail("creating the overlay pipeline")(error))?;
     unsafe {
         device.destroy_shader_module(vertex, None);

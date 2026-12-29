@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use zakuro_core::services::cfg::{LANGUAGE_ENGLISH, REGION_USA};
+use zakuro_core::services::cfg::{language_for, REGION_EUROPE, REGION_JAPAN, REGION_USA};
 
 #[path = "../../recompiler/src/phone.rs"]
 #[allow(dead_code)]
@@ -269,7 +269,10 @@ pub struct Settings {
     pub rotation: Rotation,
     #[serde(skip_serializing_if = "is_default_frame_cap")]
     pub frame_cap: u32,
-    pub follow_screen: bool,
+    #[serde(rename = "screen_lock", skip_serializing_if = "Option::is_none")]
+    pub follow_screen: Option<bool>,
+    #[serde(rename = "follow_screen", skip_serializing)]
+    pub(crate) followed_before: bool,
     pub game_threads_first: bool,
     pub power: Power,
     pub fast_forward: u32,
@@ -345,7 +348,8 @@ impl Default for Settings {
             show_saving: true,
             rotation: Rotation::Auto,
             frame_cap: default_frame_cap(),
-            follow_screen: false,
+            follow_screen: None,
+            followed_before: false,
             game_threads_first: false,
             power: Power::Performance,
             fast_forward: 2,
@@ -386,6 +390,9 @@ pub const UNLIMITED: u32 = 1000;
 impl Settings {
     pub fn upgrade(&mut self) {
         self.resolution = crate::tier::resolution(self.resolution, self.resolution_follows, strong());
+        if std::mem::take(&mut self.followed_before) {
+            self.follow_screen.get_or_insert(true);
+        }
         if self.interpolate_to > 0 {
             (self.interpolation, self.frame_cap) = (true, self.frame_cap.max(self.interpolate_to));
             self.interpolate_to = 0;
@@ -534,8 +541,14 @@ pub fn crashed() -> Crashed {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameSettings {
-    pub language: u8,
-    pub region: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<u8>,
+    #[serde(skip)]
+    pub device_language: String,
+    #[serde(skip)]
+    pub game_region: u8,
     pub options: BTreeMap<String, bool>,
     pub advanced: Option<Advanced>,
     pub screens: Option<Screens>,
@@ -586,11 +599,23 @@ fn known_keys<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTree
 
 impl Default for GameSettings {
     fn default() -> Self {
-        GameSettings { language: LANGUAGE_ENGLISH, region: REGION_USA, options: BTreeMap::new(), advanced: None, screens: None, layout: None, swapped: None, frame_cap: None, power: None, buttons: BTreeMap::new(), cheats: BTreeMap::new(), flat: None }
+        GameSettings { language: None, region: None, device_language: String::new(), game_region: REGION_USA, options: BTreeMap::new(), advanced: None, screens: None, layout: None, swapped: None, frame_cap: None, power: None, buttons: BTreeMap::new(), cheats: BTreeMap::new(), flat: None }
     }
 }
 
 impl GameSettings {
+    pub fn region(&self) -> u8 {
+        self.region.unwrap_or(self.game_region)
+    }
+
+    pub fn language(&self) -> u8 {
+        self.language.unwrap_or_else(|| language_for(&self.device_language, self.region()))
+    }
+
+    pub fn follows_screen(&self, settings: &Settings) -> bool {
+        settings.follow_screen.unwrap_or_else(|| self.frame_cap(settings) == 30)
+    }
+
     pub fn frame_cap(&self, settings: &Settings) -> u32 {
         self.frame_cap.unwrap_or(settings.frame_cap)
     }
@@ -771,8 +796,32 @@ impl Advanced {
     }
 }
 
+pub fn device_language(app_settings: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(app_settings).ok()?["device_language"].as_str().map(str::to_owned)
+}
+
 pub fn asks_to_prepare_from_game(app_settings: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(app_settings).is_ok_and(|settings| settings["prepare_from_game"] == true)
+}
+
+pub fn app_touchpad(app_settings: &str) -> crate::touchpad::Mode {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct AppSettings {
+        dualsense_touchpad: crate::touchpad::Mode,
+    }
+
+    serde_json::from_str::<AppSettings>(app_settings).unwrap_or_default().dualsense_touchpad
+}
+
+#[cfg(test)]
+#[test]
+fn app_touchpad_reads_the_same_setting_as_the_normal_engine() {
+    use crate::touchpad::Mode;
+    assert_eq!(app_touchpad("{}"), Mode::Off);
+    assert_eq!(app_touchpad(r#"{"dualsense_touchpad":"not_a_mode"}"#), Mode::Off);
+    assert_eq!(app_touchpad(r#"{"dualsense_touchpad":"point_and_press","volume":1.0}"#), Mode::PointAndPress);
+    assert_eq!(app_touchpad(r#"{"dualsense_touchpad":"direct"}"#), Mode::Direct);
 }
 
 #[derive(Debug, PartialEq)]
@@ -901,9 +950,11 @@ pub fn load<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
     }
 }
 
-pub fn told(path: &Path) -> (bool, bool) {
-    let file: toml::Table = std::fs::read_to_string(path).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default();
-    (file.contains_key("language"), file.contains_key("region"))
+pub fn region_of_lockout(regions: u32) -> u8 {
+    [(2, REGION_USA), (0xC, REGION_EUROPE), (1, REGION_JAPAN), (0x20, 5), (0x10, 4), (0x40, 6)]
+        .into_iter()
+        .find(|(bits, _)| regions & bits != 0)
+        .map_or(REGION_USA, |(_, region)| region)
 }
 
 pub fn save<T: Serialize>(path: &Path, value: &T) {
@@ -940,14 +991,31 @@ mod tests {
     }
 
     #[test]
-    fn a_file_from_the_app_may_not_name_the_region() {
-        let path = std::env::temp_dir().join(format!("pocket-native-told-{}.toml", std::process::id()));
-        assert_eq!(told(&path), (false, false));
-        std::fs::write(&path, "language = 5\n[advanced]\nnew3ds = false\n").unwrap();
-        assert_eq!(told(&path), (true, false));
-        save(&path, &GameSettings::default());
-        assert_eq!(told(&path), (true, true));
-        std::fs::remove_file(&path).unwrap();
+    fn language_and_region_follow_the_device_and_the_game_until_chosen() {
+        let mut game = GameSettings { device_language: "fr-FR".into(), game_region: region_of_lockout(0xC), ..GameSettings::default() };
+        assert_eq!((game.language(), game.region()), (2, REGION_EUROPE));
+        let text = toml::to_string(&game).unwrap();
+        assert!(!text.contains("language") && !text.contains("region"), "{text}");
+        assert_eq!([2, 0x7F, 4, 1, 0x20, 0].map(region_of_lockout), [1, 1, 2, 0, 5, 1]);
+        game.language = Some(5);
+        assert_eq!((game.language(), game.region()), (5, REGION_EUROPE));
+        let old: GameSettings = toml::from_str("language = 1\nregion = 1\n").unwrap();
+        assert_eq!((old.language, old.region), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn the_screen_is_followed_at_a_30_cap_until_the_player_chooses() {
+        let game = GameSettings::default();
+        let at = |frame_cap, follow_screen| game.follows_screen(&Settings { frame_cap, follow_screen, ..Settings::default() });
+        assert!(at(30, None) && !at(60, None) && !at(20, None) && !at(30, Some(false)) && at(60, Some(true)));
+        let mut before: Settings = toml::from_str("follow_screen = false\n").unwrap();
+        before.upgrade();
+        assert_eq!(before.follow_screen, None);
+        let mut before: Settings = toml::from_str("follow_screen = true\n").unwrap();
+        before.upgrade();
+        assert_eq!(before.follow_screen, Some(true));
+        let off = toml::to_string(&Settings { follow_screen: Some(false), ..Settings::default() }).unwrap();
+        assert_eq!(toml::from_str::<Settings>(&off).unwrap().follow_screen, Some(false));
     }
 
     #[test]
@@ -1090,7 +1158,7 @@ mod tests {
     fn mappings_saved_before_still_load() {
         let game: GameSettings = toml::from_str("language = 1\n[buttons]\nA = \"Y\"\nStart = \"Off\"\nL = \"R\"\nZL = \"Z9\"\n").unwrap();
         assert_eq!(game.buttons, BTreeMap::from([("A".to_owned(), Key::Y), ("Start".to_owned(), Key::Off), ("L".to_owned(), Key::R)]));
-        assert_eq!(game.language, 1);
+        assert_eq!(game.language(), 1);
         let settings: Settings = toml::from_str("left_stick = \"Touch\"\nright_stick = \"CStick\"\ndpad = \"CirclePad\"\nbuttons = \"Xbox\"\n").unwrap();
         assert_eq!((settings.left_stick, settings.right_stick, settings.dpad, settings.buttons), (Stick::Touch, RightStick::CStick, Dpad::CirclePad, Buttons::Xbox));
         assert!(settings.mapping.is_empty() && settings.shortcuts.is_empty() && settings.left_dead_zone == 11);
@@ -1185,10 +1253,4 @@ mod tests {
         assert_eq!(lists.each_ref().map(|lists| lists.stay(false)), [false, false, true], "lists made with the game's build are used as before");
     }
 
-    #[test]
-    fn following_the_screen_is_off_until_chosen() {
-        assert!(!toml::from_str::<Settings>("frame_cap = 30\n").unwrap().follow_screen);
-        let chosen = toml::to_string(&Settings { follow_screen: true, ..Settings::default() }).unwrap();
-        assert!(toml::from_str::<Settings>(&chosen).unwrap().follow_screen);
-    }
 }

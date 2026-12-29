@@ -16,6 +16,15 @@ pub const COMPILE_WORK_NAMES: [&str; 8] = ["pipelines", "programs", "on_draw", "
 
 static PLAYING: AtomicBool = AtomicBool::new(false);
 static AHEAD_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static APP_BUILD: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_app_build(build: &str) {
+    *APP_BUILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = build.to_owned();
+}
+
+pub fn app_build() -> String {
+    APP_BUILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+}
 
 pub fn set_playing(playing: bool) {
     PLAYING.store(playing, Ordering::Relaxed);

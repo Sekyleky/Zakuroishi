@@ -1,3 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use super::{key_of, unique, Dynamic, FragmentInputs, PipelineKey, VertexStage, MOST_KEY_BYTES};
@@ -10,22 +13,102 @@ pub(super) fn trying_path(cache: &Path) -> PathBuf {
     cache.with_extension("trying")
 }
 
-pub(super) fn mark_trying(cache: &Path) {
-    let mark = trying_path(cache);
-    if mark.exists() {
-        return;
+const ENDS_BEFORE_LEFT_OUT: u8 = 2;
+
+#[derive(Default)]
+struct Trial {
+    ends: u8,
+    making: bool,
+}
+
+pub(super) struct Trials {
+    path: PathBuf,
+    stamp: String,
+    entries: BTreeMap<u64, Trial>,
+    in_background: bool,
+}
+
+impl Trials {
+    pub(super) fn open(cache: &Path, stamp: String) -> Trials {
+        let path = trying_path(cache);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut lines = text.lines();
+        let kept = lines.next() == Some(stamp.as_str());
+        let entries = lines
+            .filter(|_| kept)
+            .filter_map(|line| {
+                let mut fields = line.split(' ');
+                let id = u64::from_str_radix(fields.next()?, 16).ok()?;
+                let ends: u8 = fields.next()?.parse().ok()?;
+                let ended_while_making = fields.next()? == "1";
+                Some((id, Trial { ends: ends.saturating_add(ended_while_making as u8), making: false }))
+            })
+            .collect();
+        let trials = Trials { path, stamp, entries, in_background: false };
+        trials.save();
+        trials
     }
-    let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&mark, b""));
-    if let Err(error) = written {
-        log::warn!("could not write {}, {error}", mark.display());
+
+    pub(super) fn leaves_out(&self, key: &PipelineKey) -> bool {
+        self.entries.get(&id_of(key)).is_some_and(|trial| trial.ends >= ENDS_BEFORE_LEFT_OUT)
+    }
+
+    pub(super) fn begin(&mut self, key: &PipelineKey) {
+        if !self.in_background {
+            self.entries.entry(id_of(key)).or_default().making = true;
+            self.save();
+        }
+    }
+
+    pub(super) fn made(&mut self, key: &PipelineKey) {
+        if self.entries.remove(&id_of(key)).is_some() {
+            self.save();
+        }
+    }
+
+    pub(super) fn set_in_background(&mut self, in_background: bool) {
+        self.in_background = in_background;
+        if in_background {
+            for trial in self.entries.values_mut() {
+                trial.making = false;
+            }
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        let lines: String = self
+            .entries
+            .iter()
+            .filter(|(_, trial)| trial.ends > 0 || trial.making)
+            .map(|(id, trial)| format!("{id:x} {} {}\n", trial.ends, trial.making as u8))
+            .collect();
+        let written = if lines.is_empty() {
+            match std::fs::remove_file(&self.path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            }
+        } else {
+            let partial = self.path.with_extension("trying.new");
+            self.path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&partial, format!("{}\n{lines}", self.stamp)))
+                .and_then(|()| std::fs::rename(&partial, &self.path))
+        };
+        if let Err(error) = written {
+            log::warn!("could not update {}, {error}", self.path.display());
+        }
     }
 }
 
-pub(super) fn keys_to_try(cache: &Path, scan: &Path, dynamic: Dynamic) -> Vec<PipelineKey> {
-    if trying_path(cache).exists() {
-        log::warn!("pipelines from the game's files are left out, the game ended while they were made");
-        return Vec::new();
-    }
+fn id_of(key: &PipelineKey) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub(super) fn keys_to_try(scan: &Path, dynamic: Dynamic) -> Vec<PipelineKey> {
     let list = scan.join("precache.txt");
     match std::fs::metadata(&list) {
         Ok(meta) if meta.len() <= MOST_KEY_BYTES => std::fs::read_to_string(&list).map(|text| scanned_keys(&text, dynamic)).unwrap_or_default(),
@@ -119,17 +202,33 @@ mod tests {
     }
 
     #[test]
-    fn a_mark_left_behind_leaves_the_scan_out() {
+    fn a_pipeline_is_left_out_only_after_two_starts_ended_while_making_it() {
         let dir = std::env::temp_dir().join(format!("zakuro-trying-{}", std::process::id()));
         let cache = dir.join("pipelines/game.bin");
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(keys_to_try(&cache, &dir, FIXED).is_empty(), "no list");
-        std::fs::write(dir.join("precache.txt"), format!("{HEADER}\n0 2001 c0=1\n")).unwrap();
-        assert_eq!(keys_to_try(&cache, &dir, FIXED).len(), 1);
-        mark_trying(&cache);
-        assert!(trying_path(&cache).exists() && keys_to_try(&cache, &dir, FIXED).is_empty());
-        std::fs::remove_file(trying_path(&cache)).unwrap();
-        assert_eq!(keys_to_try(&cache, &dir, FIXED).len(), 1);
+        assert!(keys_to_try(&dir, FIXED).is_empty(), "no list");
+        std::fs::write(dir.join("precache.txt"), format!("{HEADER}\n0 2001 c0=1\n0 2001 c0=2\n")).unwrap();
+        let keys = keys_to_try(&dir, FIXED);
+        let (bad, good) = (keys[0], keys[1]);
+        let open = || Trials::open(&cache, "build 1".to_owned());
+        open().begin(&bad);
+        let mut after_one = open();
+        assert!(!after_one.leaves_out(&bad), "killed once, tried again");
+        after_one.begin(&bad);
+        let after_two = open();
+        assert!(after_two.leaves_out(&bad) && !after_two.leaves_out(&good), "killed twice, the rest still made");
+        assert!(open().leaves_out(&bad), "stays left out");
+        assert!(!Trials::open(&cache, "build 2".to_owned()).leaves_out(&bad), "a new build or driver tries again");
+
+        let mut exited = open();
+        exited.begin(&good);
+        exited.made(&good);
+        assert!(!trying_path(&cache).exists(), "no mark after a normal exit");
+        let mut paused = open();
+        paused.begin(&good);
+        paused.set_in_background(true);
+        paused.begin(&bad);
+        assert!(!trying_path(&cache).exists(), "no mark after a pause");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

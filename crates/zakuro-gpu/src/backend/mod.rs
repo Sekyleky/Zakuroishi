@@ -1,3 +1,6 @@
+#[cfg(all(feature = "vulkan", any(test, target_os = "android")))]
+mod present_schedule;
+
 use crate::upscale::TextureUpscale;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +27,6 @@ pub struct RendererOptions {
     pub anisotropy: u8,
     pub texture_upscale: TextureUpscale,
     pub redraw_text: bool,
-    pub pooled_textures: bool,
     pub descriptor_sets: Option<bool>,
     pub share_vertex_code: bool,
     pub exact_ahead: bool,
@@ -44,7 +46,6 @@ impl RendererOptions {
             | ((self.tile_passes as u32) << 19) | (self.anisotropy.clamp(1, 16).ilog2() << 20)
             | ((self.texture_upscale as u32) << 23) | ((self.redraw_text as u32) << 25) | ((self.share_vertex_code as u32) << 26)
             | ((self.exact_ahead as u32) << 27)
-            | ((self.pooled_textures as u32) << 28)
             | (match self.descriptor_sets { None => 0, Some(false) => 1, Some(true) => 2 } << 29)
     }
     fn decode(bits: u32) -> Option<Self> {
@@ -65,7 +66,6 @@ impl RendererOptions {
             redraw_text: bits & (1 << 25) != 0,
             share_vertex_code: bits & (1 << 26) != 0,
             exact_ahead: bits & (1 << 27) != 0,
-            pooled_textures: bits & (1 << 28) != 0,
             descriptor_sets: match bits >> 29 & 3 { 1 => Some(false), 2 => Some(true), _ => None },
         })
     }
@@ -596,7 +596,6 @@ mod tests {
                     tile_passes: flags & 131072 != 0, anisotropy: 1 << (flags % 5),
                     texture_upscale: [TextureUpscale::Off, TextureUpscale::Smooth, TextureUpscale::Crisp, TextureUpscale::Crisp4x][flags as usize % 4],
                     redraw_text: flags & 262144 != 0,
-                    pooled_textures: flags & 5 == 5,
                     share_vertex_code: flags & (1 << 19) != 0,
                     exact_ahead: flags & (1 << 20) != 0,
                     descriptor_sets: [None, Some(false), Some(true)][flags as usize % 3],

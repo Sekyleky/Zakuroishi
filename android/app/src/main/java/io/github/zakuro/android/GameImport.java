@@ -880,18 +880,21 @@ final class GameImport {
             live.add(target);
         }
         for (File dir : marked) if (!live.contains(dir.getName()) && !Files.isSymbolicLink(dir.toPath())
-                && Files.isRegularFile(new File(dir, UNFINISHED).toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) found.add(dir);
+                && Files.isRegularFile(new File(dir, UNFINISHED).toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) && !StorageUse.holdsSaves(dir)) found.add(dir);
         return found;
     }
     /* Call only while no import or build runs. */
     static void sweep(File filesDir) {
         List<File> left = unfinishedAddons(filesDir);
         try { left.addAll(unfinished(filesDir)); } catch (IOException unsure) { }
-        if (!left.isEmpty()) new Thread(() -> { synchronized (GameImport.class) { left.forEach(GameImport::remove); } }, "sweep").start();
+        new Thread(() -> { synchronized (GameImport.class) { GameStorage.sweep(filesDir); left.forEach(GameImport::remove); } }, "sweep").start();
     }
     static void remove(File file) {
         if (file.isDirectory() && !Files.isSymbolicLink(file.toPath())) {
-            File[] files = file.listFiles(); if (files != null) for (File child : files) remove(child);
+            File mark = new File(file, UNFINISHED);
+            File[] files = file.listFiles(); if (files != null) for (File child : files) if (!child.equals(mark)) remove(child);
+            String[] left = file.list();
+            if (left != null && left.length == 1) mark.delete();
         }
         file.delete();
     }

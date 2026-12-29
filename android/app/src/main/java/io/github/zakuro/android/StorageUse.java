@@ -37,21 +37,22 @@ final class StorageUse {
     /* An import whose data/user is a real folder may hold the only saves: never offer it. */
     static boolean holdsSaves(File import_) {
         File[] data = new File(import_, "data").listFiles();
-        if (data != null) for (File file : data) if (file.getName().startsWith("user") && !Files.isSymbolicLink(file.toPath())) return true;
+        if (data != null) for (File file : data) if (file.getName().startsWith("user") && !SaveArchive.links.is(file.toPath())) return true;
         return false;
     }
 
     static final class Usage {
         final String id, name;
-        long rom, code, states, mods, cache, addons, saves, other;
-        Usage(String id, String name) { this.id = id; this.name = name; }
-        long total() { return rom + code + states + mods + cache + addons + saves + other; }
+        final boolean installed;
+        long rom, code, states, textures, mods, cache, addons, saves, copies, other;
+        Usage(String id, String name, boolean installed) { this.id = id; this.name = name; this.installed = installed; }
+        long total() { return rom + code + states + textures + mods + cache + addons + saves + copies + other; }
     }
     private static List<File> shaderCache(File filesDir, String id) throws IOException {
         List<File> found = new ArrayList<>();
         if (!id.matches("[0-9A-F]{16}")) return found;
         File root = new File(filesDir.getCanonicalFile(), "cache/zakuro");
-        for (String name : new String[]{"pipelines/" + id + ".bin", "pipelines/" + id + ".keys", "programs/" + id + ".bin"}) {
+        for (String name : new String[]{"pipelines/" + id + ".bin", "pipelines/" + id + ".keys", "pipelines/" + id + ".trying", "programs/" + id + ".bin"}) {
             File file = new File(root, name);
             if (file.getParentFile().getCanonicalFile().equals(file.getParentFile()) && Files.isRegularFile(file.toPath(), NOFOLLOW)) found.add(file);
         }
@@ -73,6 +74,20 @@ final class StorageUse {
         });
         return total[0];
     }
+    private static long lowStates(File root, String id) {
+        long bytes = 0;
+        File[] states = new File(root, "lowpower/" + id).listFiles((dir, name) -> name.matches("state-[0-9]+\\.bin(\\.new)?"));
+        if (states != null) for (File state : states) if (Files.isRegularFile(state.toPath(), NOFOLLOW)) bytes += state.length();
+        return bytes;
+    }
+    private static void countSaves(File root, Usage game) throws IOException {
+        File folder = new File(root, "savedata/" + game.id);
+        game.saves = used(new File(folder, "user")) + used(new File(folder, "user.previous"));
+        List<Path> copies = new ArrayList<>(SaveArchive.backups(root, game.id));
+        copies.addAll(SaveArchive.autoCopies(root, game.id)); copies.addAll(SaveArchive.lowCopies(root, game.id));
+        for (Path copy : copies) game.copies += used(copy.toFile());
+        game.other += Math.max(0, used(folder) - game.saves - game.copies);
+    }
     static List<Usage> usage(File filesDir) throws IOException {
         File root = filesDir.getCanonicalFile(), imports = new File(root, "imports");
         Map<String, Usage> games = new TreeMap<>();
@@ -82,16 +97,26 @@ final class StorageUse {
             if (!plainDir(dir)) continue;
             File pointer = new File(imports, id + ".active");
             if (pointer.isFile() && !entry.getKey().equals(new String(Files.readAllBytes(pointer.toPath()), StandardCharsets.UTF_8))) continue;
-            Usage game = new Usage(id, GameMetadata.name(dir, id));
+            Usage game = new Usage(id, GameMetadata.name(dir, id), true);
             game.rom = used(new File(dir, "game"));
             game.code = used(new File(dir, "code"));
-            game.states = used(new File(dir, "data/states"));
-            game.mods = used(new File(dir, "data/mods"));
-            game.other = Math.max(0, used(dir) - game.rom - game.code - game.states - game.mods);
+            long states = used(new File(dir, "data/states")), allMods = used(new File(dir, "data/mods"));
+            long inside = plainDir(new File(dir, "data/user")) ? used(new File(dir, "data/user")) : 0;
+            game.textures = used(new File(GameImport.modsDir(dir, id), "textures"));
+            game.mods = allMods - game.textures;
+            game.states = states + lowStates(root, id);
+            game.other = Math.max(0, used(dir) - game.rom - game.code - states - allMods - inside) + used(new File(root, "lowpower/" + id)) - lowStates(root, id);
             for (File file : shaderCache(root, id)) game.cache += file.length();
             game.addons = used(new File(root, "addons/" + id));
-            game.saves = used(new File(root, "savedata/" + id));
+            countSaves(root, game);
+            game.saves += inside;
             games.put(id, game);
+        }
+        for (String id : SaveExport.titles(root)) {
+            if (games.containsKey(id)) continue;
+            Usage left = new Usage(id, GameMetadata.name(new File(root, "savedata/" + id), id), false);
+            countSaves(root, left);
+            if (left.saves + left.copies > 0) games.put(id, left);
         }
         List<Usage> found = new ArrayList<>(games.values());
         found.sort((a, b) -> Long.compare(b.total(), a.total()));

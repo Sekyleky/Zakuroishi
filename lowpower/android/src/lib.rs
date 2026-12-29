@@ -4,6 +4,7 @@ mod bridge;
 mod generate;
 mod keys;
 mod shader_scan;
+mod touchpad;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -19,6 +20,7 @@ use jni::sys::{jboolean, jfloat, jint, JNI_TRUE};
 use jni::{JNIEnv, JavaVM, NativeMethod};
 
 use pocket_native::host;
+use pocket_native::touchpad as touchpad_state;
 use pocket_native::input::{self, Pad, A, B, DOWN, FN, L1, L2, L3, LEFT, R1, R2, R3, RIGHT, SELECT, START, UP, X, Y};
 
 const STICK: f32 = 1800.0;
@@ -86,7 +88,12 @@ fn android_main(app: AndroidApp) {
         let _ = std::thread::Builder::new().name("motion".into()).spawn(move || read_motion(&pad));
     }
     let rom = rom.to_string_lossy().into_owned();
-    let game = std::thread::Builder::new().name("game".into()).spawn(move || pocket_native::run(vec![rom])).expect("a thread for the game");
+    let touchpad_mode = extra(&app, "advanced").ok().flatten().map_or_else(touchpad_state::Mode::default, |settings| pocket_native::app_touchpad(&settings));
+    let game = std::thread::Builder::new().name("game".into()).spawn(move || {
+        pocket_native::run_with_touchpad(vec![rom], touchpad_mode, |playing| {
+            call_activity("captureTouchpad", "(Z)V", playing.into());
+        });
+    }).expect("a thread for the game");
 
     let mut window = Some(window);
     let mut last_size = None;
@@ -174,8 +181,12 @@ fn set_up(app: &AndroidApp, at: &Places) {
         std::env::set_var(name, place);
     }
     std::env::set_var("ZAKURO_FAST", "1");
-    if extra(app, "advanced").ok().flatten().is_some_and(|settings| pocket_native::asks_to_prepare_from_game(&settings)) {
+    let app_settings = extra(app, "advanced").ok().flatten().unwrap_or_default();
+    if pocket_native::asks_to_prepare_from_game(&app_settings) {
         std::env::set_var("ZAKURO_PREPARE_FROM_GAME", "1");
+    }
+    if let Some(language) = pocket_native::device_language(&app_settings) {
+        std::env::set_var("ZAKURO_DEVICE_LANGUAGE", language);
     }
     if let Ok(Some(_)) = extra(app, "weak") {
         std::env::set_var("ZAKURO_STRONG", "0");
@@ -236,6 +247,9 @@ fn handle(event: &InputEvent, pad: &std::sync::Mutex<Pad>, size: (i32, i32)) -> 
             InputStatus::Handled
         }
         InputEvent::MotionEvent(motion) => {
+            if let Some(status) = touchpad::motion(motion) {
+                return status;
+            }
             let source: u32 = motion.source().into();
             let mut pad = pad.lock().unwrap();
             if source & TOUCHSCREEN == TOUCHSCREEN {
@@ -309,6 +323,19 @@ fn handle(event: &InputEvent, pad: &std::sync::Mutex<Pad>, size: (i32, i32)) -> 
         }
         _ => InputStatus::Unhandled,
     }
+}
+
+#[no_mangle]
+extern "system" fn Java_io_github_zakuro_android_LowPowerGame_nativeTouchpadDevice(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    id: jint,
+    min_x: jfloat,
+    max_x: jfloat,
+    min_y: jfloat,
+    max_y: jfloat,
+) {
+    touchpad::set_device(id, min_x, max_x, min_y, max_y);
 }
 
 static HATS_AS_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

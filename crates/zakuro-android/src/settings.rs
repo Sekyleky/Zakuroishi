@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+pub use crate::touchpad_state::Mode as DualSenseTouchpad;
 
 pub type TouchBindings = std::collections::BTreeMap<i32, [u16; 2]>;
 
@@ -76,9 +77,35 @@ choice!(ShaderMode, Auto, Auto, Gpu, Cpu);
 choice!(ShaderExecution, Compiled, Compiled, Interpreted);
 choice!(ShaderCompilation, Async, Async, Wait);
 choice!(DescriptorSets, Auto, Auto, On, Off);
+choice!(ShortVsyncQueue, Auto, Auto, On, Off);
 choice!(TiltButton, L3, Always, L1, L2, R1, R2, L3, R3);
 choice!(RoomMode, Off, Off, Join, Host);
 choice!(MicrophoneSource, Off, Off, Device);
+
+fn short_vsync_queue<'de, D: serde::Deserializer<'de>>(from: D) -> Result<ShortVsyncQueue, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SavedQueue {
+        Choice(ShortVsyncQueue),
+        Legacy(bool),
+    }
+
+    Ok(match SavedQueue::deserialize(from)? {
+        SavedQueue::Choice(choice) => choice,
+        SavedQueue::Legacy(true) => ShortVsyncQueue::On,
+        SavedQueue::Legacy(false) => ShortVsyncQueue::Off,
+    })
+}
+
+impl ShortVsyncQueue {
+    pub fn enabled(self, turnip: bool) -> bool {
+        match self {
+            Self::Auto => turnip,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
 
 impl Layout {
     pub fn next(self) -> Self {
@@ -249,7 +276,6 @@ pub struct Advanced {
     pub hardware_renderer: bool,
     pub gpu_readback: bool,
     pub late_screens: bool,
-    pub performance_hints_helpers: bool,
     pub performance_hints_tight: bool,
     pub shader_mode: ShaderMode,
     pub shader_execution: ShaderExecution,
@@ -277,6 +303,7 @@ pub struct Advanced {
     pub left_stick: LeftStick,
     pub dpad_mode: DpadMode,
     pub right_stick: RightStick,
+    pub dualsense_touchpad: DualSenseTouchpad,
     pub cursor_speed: f32,
     pub deadzone: f32,
     pub volume: f32,
@@ -324,7 +351,6 @@ pub struct Advanced {
     pub warm_vertex_programs: bool,
     pub warm_pipelines: bool,
     pub warm_before_start: bool,
-    pub ready_fallbacks: bool,
     pub prepare_from_game: bool,
     pub share_vertex_code: bool,
     pub exact_ahead: bool,
@@ -338,8 +364,9 @@ pub struct Advanced {
     pub audio_queue_managed: bool,
     pub low_latency_audio: bool,
     pub latch_short_presses: bool,
-    pub raised_thread_priority: bool,
-    pub short_vsync_queue: bool,
+    #[serde(deserialize_with = "short_vsync_queue")]
+    pub short_vsync_queue: ShortVsyncQueue,
+    pub timed_presents: bool,
     pub request_wait_idle: bool,
     pub microphone: MicrophoneSource,
     pub room_mode: RoomMode,
@@ -352,17 +379,17 @@ pub struct Advanced {
     pub game_mods: String,
     pub refill_vsync_queue: bool,
     pub rest_added_pictures: bool,
-    pub pooled_textures: bool,
     pub keep_audio_stream: bool,
     pub background_state_save: bool,
     pub read_ahead: bool,
     pub gpu_timing: bool,
-    pub third_frame_in_flight: bool,
     pub pre_rotate: bool,
     pub fit_resolution: bool,
     pub half_step_resolution: bool,
     pub lean_passes: bool,
-    pub cull_first: bool,
+    pub force_blending: bool,
+    pub image_block_prefetch: bool,
+    pub compiler_background: bool,
     pub lean_helpers: bool,
 }
 impl Default for Advanced {
@@ -402,7 +429,6 @@ impl Default for Advanced {
             hardware_renderer: true,
             gpu_readback: false,
             late_screens: false,
-            performance_hints_helpers: false,
             performance_hints_tight: false,
             shader_mode: ShaderMode::Auto,
             shader_execution: ShaderExecution::Compiled,
@@ -429,6 +455,7 @@ impl Default for Advanced {
             left_stick: LeftStick::CirclePad,
             dpad_mode: DpadMode::Dpad,
             right_stick: RightStick::CStick,
+            dualsense_touchpad: DualSenseTouchpad::Off,
             cursor_speed: 1.0,
             deadzone: 0.15,
             volume: 1.0,
@@ -474,8 +501,7 @@ impl Default for Advanced {
             async_pack_lookup: true,
             warm_vertex_programs: true,
             warm_pipelines: true,
-            warm_before_start: false,
-            ready_fallbacks: false,
+            warm_before_start: true,
             prepare_from_game: false,
             share_vertex_code: false,
             exact_ahead: false,
@@ -489,8 +515,8 @@ impl Default for Advanced {
             audio_queue_managed: true,
             low_latency_audio: false,
             latch_short_presses: true,
-            raised_thread_priority: false,
-            short_vsync_queue: false,
+            short_vsync_queue: ShortVsyncQueue::Auto,
+            timed_presents: false,
             request_wait_idle: false,
             microphone: MicrophoneSource::Off,
             room_mode: RoomMode::Off,
@@ -502,18 +528,18 @@ impl Default for Advanced {
             enhancements: Vec::new(),
             game_mods: String::new(),
             refill_vsync_queue: false,
-            rest_added_pictures: false,
-            pooled_textures: false,
+            rest_added_pictures: true,
             keep_audio_stream: true,
             background_state_save: false,
             read_ahead: false,
             gpu_timing: false,
-            third_frame_in_flight: false,
             pre_rotate: false,
             fit_resolution: false,
             half_step_resolution: false,
             lean_passes: false,
-            cull_first: false,
+            force_blending: false,
+            image_block_prefetch: false,
+            compiler_background: false,
             lean_helpers: false,
         }
     }
@@ -553,7 +579,6 @@ impl Advanced {
                 TextureUpscale::Crisp4x => zakuro_gpu::TextureUpscale::Crisp4x,
             },
             frame_generation: self.frame_generation,
-            pooled_textures: self.pooled_textures,
             share_vertex_code: self.share_vertex_code,
             exact_ahead: self.exact_ahead,
             descriptor_sets: match self.stock_driver_descriptor_sets {
@@ -584,6 +609,12 @@ impl Advanced {
     pub fn follows_screen(&self) -> bool {
         self.follow_screen && self.vsync_pacing && self.frame_cap == 60
     }
+
+    #[cfg(target_os = "android")]
+    pub fn times_pictures(&self, display_paced: bool) -> bool {
+        self.timed_presents && display_paced && self.vsync_pacing && !self.follow_screen
+            && !self.interpolate && !self.frame_generation
+    }
     pub fn interpolate_on_main(&self, split: bool) -> bool {
         self.interpolate
             && !self.frame_generation
@@ -603,13 +634,14 @@ impl Advanced {
     #[cfg(any(target_os = "android", test))]
     pub fn perf_switches(&self) -> zakuro_gpu::perf::Switches {
         zakuro_gpu::perf::Switches {
-            third_frame_in_flight: self.third_frame_in_flight,
             pre_rotate: self.pre_rotate,
             fit_resolution: self.fit_resolution,
             half_step_resolution: self.half_step_resolution,
             lean_passes: self.lean_passes,
-            cull_first: self.cull_first,
             lean_helpers: self.lean_helpers,
+            force_blending: self.force_blending,
+            image_block_prefetch: self.image_block_prefetch,
+            compiler_background: self.compiler_background,
         }
     }
     pub fn background_rgb(&self) -> [u8; 3] {
@@ -827,13 +859,45 @@ live_settings!(
     filter, integer_scale, stretch, screen_gap, small_screen, background, background_hex,
     top_x, top_y, top_size, bottom_x, bottom_y, bottom_size, picture_effect, effect_strength, custom_shader,
     stereo, stereo_swap,
-    controller_bindings, button_mapping, dpad_mode, left_stick, deadzone, cursor_speed, gyro_sensitivity,
+    controller_bindings, button_mapping, dpad_mode, left_stick, dualsense_touchpad, deadzone, cursor_speed, gyro_sensitivity,
     gyro_invert_x, gyro_invert_y, gyro_invert_z, stick_motion, stick_motion_sensitivity, stick_motion_gate,
     tilt_button, reverse_tilt_x, reverse_tilt_y,
 );
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dualsense_touchpad_defaults_off_and_updates_during_play() {
+        use super::{Advanced, DualSenseTouchpad};
+        let mut settings = Advanced::parse("{}").unwrap();
+        assert_eq!(settings.dualsense_touchpad, DualSenseTouchpad::Off);
+        settings.apply_live(r#"{"dualsense_touchpad":"point_and_press"}"#);
+        assert_eq!(settings.dualsense_touchpad, DualSenseTouchpad::PointAndPress);
+        settings.apply_live(r#"{"dualsense_touchpad":"direct"}"#);
+        assert_eq!(settings.dualsense_touchpad, DualSenseTouchpad::Direct);
+        settings.apply_live(r#"{"dualsense_touchpad":"off"}"#);
+        assert_eq!(settings.dualsense_touchpad, DualSenseTouchpad::Off);
+    }
+
+    #[test]
+    fn vsync_queue_auto_uses_the_driver_and_legacy_values_are_explicit() {
+        use super::{Advanced, ShortVsyncQueue};
+        for (value, queue, enabled) in [
+            ("\"auto\"", ShortVsyncQueue::Auto, [false, true]),
+            ("\"on\"", ShortVsyncQueue::On, [true, true]),
+            ("\"off\"", ShortVsyncQueue::Off, [false, false]),
+            ("true", ShortVsyncQueue::On, [true, true]),
+            ("false", ShortVsyncQueue::Off, [false, false]),
+        ] {
+            let json = format!(r#"{{"short_vsync_queue":{value}}}"#);
+            let mut settings = Advanced::parse("{}").unwrap();
+            assert!(settings.apply_live(&json));
+            assert_eq!(settings.short_vsync_queue, queue);
+            assert_eq!([false, true].map(|turnip| queue.enabled(turnip)), enabled);
+        }
+        assert!(Advanced::parse(r#"{"timed_presents":true}"#).unwrap().timed_presents);
+    }
+
     #[test]
     fn only_switches_away_from_the_picture_keep_a_finger_down() {
         use super::moves_touch;
@@ -867,6 +931,18 @@ mod tests {
         assert!(shared.share_vertex_code && !shared.exact_ahead);
         let exact = Advanced::parse(r#"{"exact_ahead":true}"#).unwrap().renderer_options();
         assert!(exact.exact_ahead && !exact.share_vertex_code);
+    }
+    #[test]
+    fn the_default_set_hands_the_scan_to_the_renderer_and_builds_its_pipelines() {
+        let data = std::env::temp_dir().join(format!("zakuro-scan-default-{}", std::process::id()));
+        std::fs::create_dir_all(data.join("vertex")).unwrap();
+        std::fs::write(data.join("vertex").join("scan.txt"), "zakuro-scan 1\n1000\n9\n0\n").unwrap();
+        let sent_by_default = Advanced::parse(r#"{"prepare_from_game":true,"exact_ahead":true}"#).unwrap();
+        let options = sent_by_default.renderer_options();
+        assert!(sent_by_default.warm_before_start && sent_by_default.cpu_shader_jit);
+        assert!(options.warm_vertex_programs && options.warm_pipelines && options.exact_ahead && !options.share_vertex_code);
+        assert_eq!(sent_by_default.shader_scan(&data), Some(data.join("vertex")));
+        std::fs::remove_dir_all(&data).unwrap();
     }
     #[test]
     fn only_a_finished_scan_is_used_and_only_when_asked() {
@@ -1012,9 +1088,7 @@ mod tests {
         assert!(Advanced::parse(r#"{"dual_display":"auto"}"#).is_err());
         let enabled = Advanced::parse(r#"{"late_screens":true,"native_mods":true}"#).unwrap();
         assert!(enabled.late_screens && enabled.native_mods);
-        assert!(!settings.performance_hints_helpers && !settings.performance_hints_tight);
-        let hints = Advanced::parse(r#"{"performance_hints_helpers":true,"performance_hints_tight":true}"#).unwrap();
-        assert!(hints.performance_hints_helpers && hints.performance_hints_tight);
+        assert!(!settings.performance_hints_tight && Advanced::parse(r#"{"performance_hints_tight":true}"#).unwrap().performance_hints_tight);
         assert!(settings.vsync_pacing && settings.safe_gpu_shaders && !settings.turnip_sysmem);
         assert!(!settings.skip_unseen_right_eye && Advanced::parse(r#"{"skip_unseen_right_eye":true}"#).unwrap().skip_unseen_right_eye);
         assert!(!settings.follow_right_eye_copies && Advanced::parse(r#"{"follow_right_eye_copies":true}"#).unwrap().follow_right_eye_copies);
@@ -1027,8 +1101,6 @@ mod tests {
         assert!(Advanced::parse(r#"{"low_latency_audio":true}"#).unwrap().low_latency_audio);
         assert!(settings.latch_short_presses);
         assert!(!Advanced::parse(r#"{"latch_short_presses":false}"#).unwrap().latch_short_presses);
-        assert!(!settings.raised_thread_priority);
-        assert!(Advanced::parse(r#"{"raised_thread_priority":true}"#).unwrap().raised_thread_priority);
         assert!(!settings.frame_generation && settings.frame_generation_multiplier == 4 && settings.frame_generation_flow == 100);
         assert!(Advanced::parse(r#"{"frame_generation":true}"#).unwrap().renderer_options().frame_generation);
         assert!(settings.frame_generation_rest && !Advanced::parse(r#"{"frame_generation_rest":false}"#).unwrap().frame_generation_rest);
@@ -1037,10 +1109,10 @@ mod tests {
         assert!(!settings.run_ahead);
         assert!(Advanced::parse(r#"{"run_ahead":true}"#).unwrap().run_ahead);
         assert!(Advanced::parse(r#"{"request_wait_idle":true}"#).unwrap().request_wait_idle);
-        assert!(!settings.short_vsync_queue);
+        assert_eq!(settings.short_vsync_queue, super::ShortVsyncQueue::Auto);
+        assert!(!settings.timed_presents);
         assert!(!settings.background_state_save);
         assert!(Advanced::parse(r#"{"background_state_save":true}"#).unwrap().background_state_save);
-        assert!(Advanced::parse(r#"{"short_vsync_queue":true}"#).unwrap().short_vsync_queue);
         assert!(!Advanced::parse(r#"{"audio_queue_managed":false}"#).unwrap().audio_queue_managed);
         let options = settings.renderer_options();
         assert!(options.pooled_uploads && options.upload_size_budget && options.threaded_picture_copy && options.fast_texture_decode && options.async_pack_lookup);
@@ -1048,10 +1120,8 @@ mod tests {
         assert!(options.warm_vertex_programs && options.warm_pipelines);
         let cold = Advanced::parse(r#"{"warm_vertex_programs":false,"warm_pipelines":false}"#).unwrap().renderer_options();
         assert!(!cold.warm_vertex_programs && !cold.warm_pipelines);
-        assert!(!settings.warm_before_start);
-        assert!(Advanced::parse(r#"{"warm_before_start":true}"#).unwrap().warm_before_start);
-        assert!(!settings.ready_fallbacks);
-        assert!(Advanced::parse(r#"{"ready_fallbacks":true}"#).unwrap().ready_fallbacks);
+        assert!(settings.warm_before_start);
+        assert!(!Advanced::parse(r#"{"warm_before_start":false}"#).unwrap().warm_before_start);
         assert!(options.shade_ahead);
         assert!(!Advanced::parse(r#"{"shade_ahead":false}"#).unwrap().renderer_options().shade_ahead);
         assert!(options.kept_arrays && options.tile_passes);
@@ -1060,7 +1130,6 @@ mod tests {
         assert!(!settings.dump_textures && Advanced::parse(r#"{"dump_textures":true}"#).unwrap().dump_textures);
         let off = Advanced::parse(r#"{"pooled_uploads":false,"upload_size_budget":false,"threaded_picture_copy":false,"fast_texture_decode":false}"#).unwrap().renderer_options();
         assert!(!off.pooled_uploads && !off.upload_size_budget && !off.threaded_picture_copy && !off.fast_texture_decode);
-        assert!(!options.pooled_textures && Advanced::parse(r#"{"pooled_textures":true}"#).unwrap().renderer_options().pooled_textures);
         assert!(settings.helper_threads_give_way && !Advanced::parse(r#"{"helper_threads_give_way":false}"#).unwrap().helper_threads_give_way);
     }
     #[test]
@@ -1110,9 +1179,9 @@ mod tests {
     #[test]
     fn the_overload_switches_are_off_unless_chosen() {
         let off = Advanced::default();
-        assert!(!off.refill_vsync_queue && !off.rest_added_pictures);
-        let on = Advanced::parse(r#"{"refill_vsync_queue":true,"rest_added_pictures":true}"#).unwrap();
-        assert!(on.refill_vsync_queue && on.rest_added_pictures);
+        assert!(!off.refill_vsync_queue && off.rest_added_pictures);
+        let on = Advanced::parse(r#"{"refill_vsync_queue":true,"rest_added_pictures":false}"#).unwrap();
+        assert!(on.refill_vsync_queue && !on.rest_added_pictures);
     }
     #[test]
     fn field_of_view_defaults_and_clamps() {
@@ -1326,7 +1395,7 @@ mod tests {
     #[test]
     fn each_perf_switch_is_off_until_asked_for() {
         assert_eq!(Advanced::parse("{}").unwrap().perf_switches(), zakuro_gpu::perf::Switches::default());
-        let keys = ["third_frame_in_flight", "pre_rotate", "fit_resolution", "half_step_resolution", "lean_passes", "cull_first", "lean_helpers"];
+        let keys = ["pre_rotate", "fit_resolution", "half_step_resolution", "lean_passes", "lean_helpers", "force_blending", "image_block_prefetch", "compiler_background"];
         let named: Vec<String> = keys.iter().map(|key| format!("{:?}", Advanced::parse(&format!(r#"{{"{key}":true}}"#)).unwrap().perf_switches())).collect();
         for (key, switches) in keys.iter().zip(&named) {
             assert!(switches.contains(&format!("{key}: true")) && switches.matches("true").count() == 1, "{key}: {switches}");
@@ -1334,9 +1403,12 @@ mod tests {
     }
     #[test]
     fn settings_saved_with_removed_switches_still_load() {
-        let saved = r#"{"sampled_surfaces":true,"structured_gpu_vertices":true,"cull_first":true}"#;
-        let expected = zakuro_gpu::perf::Switches { cull_first: true, ..Default::default() };
-        assert_eq!(Advanced::parse(saved).unwrap().perf_switches(), expected);
+        let removed = ["sampled_surfaces", "structured_gpu_vertices", "cull_first", "third_frame_in_flight", 
+            "performance_hints_helpers", "raised_thread_priority", "pooled_textures", "ready_fallbacks"];
+        let saved: String = removed.iter().map(|key| format!(r#""{key}":true,"#)).collect();
+        let loaded = Advanced::parse(&format!(r#"{{{saved}"lean_passes":true,"warm_before_start":true,"rest_added_pictures":false,"volume":0.5}}"#)).unwrap();
+        let expected = Advanced { lean_passes: true, warm_before_start: true, rest_added_pictures: false, volume: 0.5, ..Advanced::default() };
+        assert_eq!(loaded, expected);
     }
     #[test]
     fn read_ahead_is_off_until_asked_for() {

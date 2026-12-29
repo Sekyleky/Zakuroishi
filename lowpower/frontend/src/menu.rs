@@ -589,7 +589,7 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             crate::settings::UNLIMITED => "Unlimited".into(),
             cap => format!("{cap} fps"),
         }),
-        Field::FollowScreen => ("Follow the screen", ON_OFF[settings.follow_screen as usize].into()),
+        Field::FollowScreen => ("Follow the screen", ON_OFF[game.follows_screen(settings) as usize].into()),
         Field::GameThreadsFirst => ("Game threads first", ON_OFF[settings.game_threads_first as usize].into()),
         Field::FastForward => ("Fast forward speed", match crate::pacing::fast_speed(settings.fast_forward) {
             Some(speed) => format!("{speed}x"),
@@ -696,8 +696,8 @@ fn label(field: Field, settings: &Settings, game: &GameSettings, profile: &Profi
             let skip = Advanced::of(game, profile).frame_skip;
             ("Frame skip", if skip == 0 { "Off".into() } else { format!("Up to {skip}") })
         }
-        Field::Language => ("Language", LANGUAGES.get(game.language as usize).copied().unwrap_or("?").into()),
-        Field::Region => ("Region", REGIONS.get(game.region as usize).copied().unwrap_or("?").into()),
+        Field::Language => ("Language", LANGUAGES.get(game.language() as usize).copied().unwrap_or("?").into()),
+        Field::Region => ("Region", REGIONS.get(game.region() as usize).copied().unwrap_or("?").into()),
         Field::Name => ("Your name", settings.name.clone()),
         Field::PlayCoins => ("Play Coins", play_coins(settings).to_string()),
         Field::Wireless => ("Local wireless", if settings.local_wireless { "On" } else { "Off" }.into()),
@@ -915,7 +915,7 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
         Field::Identity => settings.wireless_mac = Some(zakuro_core::wireless::mac_string(&zakuro_core::wireless::new_mac())),
         Field::Rotation => settings.rotation = step(&[Rotation::Auto, Rotation::Clockwise, Rotation::CounterClockwise, Rotation::UpsideDown, Rotation::Off], settings.rotation, by),
         Field::FrameCap => game.frame_cap = Some(step(&crate::pacing::caps(zakuro_gpu::refresh_rate()), frame_cap(game, settings), by)),
-        Field::FollowScreen => settings.follow_screen = !settings.follow_screen,
+        Field::FollowScreen => settings.follow_screen = Some(!game.follows_screen(settings)),
         Field::GameThreadsFirst => settings.game_threads_first = !settings.game_threads_first,
         Field::FastForward => settings.fast_forward = step(&crate::pacing::FAST_SPEEDS, settings.fast_forward, by),
         Field::Power => game.power = Some(step(&[Power::Saver, Power::Balanced, Power::Performance], game.power(settings), by)),
@@ -952,8 +952,8 @@ fn change(field: Field, by: isize, settings: &mut Settings, game: &mut GameSetti
             advanced.frame_skip = step(&[0, 1, 2, 3], advanced.frame_skip, by);
             game.advanced = Some(advanced);
         }
-        Field::Language => game.language = (game.language as isize + by).rem_euclid(LANGUAGES.len() as isize) as u8,
-        Field::Region => game.region = (game.region as isize + by).rem_euclid(REGIONS.len() as isize) as u8,
+        Field::Language => game.language = Some((game.language() as isize + by).rem_euclid(LANGUAGES.len() as isize) as u8),
+        Field::Region => game.region = Some((game.region() as isize + by).rem_euclid(REGIONS.len() as isize) as u8),
         Field::PlayCoins => {
             let coins = play_coins(settings) as isize;
             let coins = if by > 0 { coins / 10 * 10 + 10 } else { (coins + 9) / 10 * 10 - 10 };

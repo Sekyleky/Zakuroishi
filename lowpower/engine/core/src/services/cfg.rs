@@ -7,6 +7,38 @@ pub const REGION_EUROPE: u8 = 2;
 
 pub const LANGUAGE_ENGLISH: u8 = 1;
 
+pub fn language_for(device_tag: &str, region: u8) -> u8 {
+    let mut parts = device_tag.split(['-', '_']);
+    let primary = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let wanted = match primary.as_str() {
+        "ja" => 0,
+        "fr" => 2,
+        "de" => 3,
+        "it" => 4,
+        "es" => 5,
+        "zh" => {
+            let rest: Vec<String> = parts.map(str::to_ascii_lowercase).collect();
+            let has = |part: &str| rest.iter().any(|p| p == part);
+            if has("hant") || !has("hans") && (has("tw") || has("hk") || has("mo")) { 11 } else { 6 }
+        }
+        "ko" => 7,
+        "nl" => 8,
+        "pt" => 9,
+        "ru" => 10,
+        _ => LANGUAGE_ENGLISH,
+    };
+    let offered: &[u8] = match region {
+        REGION_JAPAN => &[0],
+        REGION_USA => &[1, 2, 5, 9],
+        REGION_EUROPE | 3 => &[1, 2, 3, 4, 5, 8, 9, 10],
+        4 => &[6],
+        5 => &[7],
+        6 => &[11],
+        _ => &[1],
+    };
+    if offered.contains(&wanted) { wanted } else { offered[0] }
+}
+
 pub const CONSOLE_HASH: u64 = 0x0000_5255_3341_5A55;
 
 pub const EULA_VERSION: [u8; 2] = [0x7F, 0x7F];

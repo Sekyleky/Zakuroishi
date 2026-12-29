@@ -1,15 +1,52 @@
 use std::time::{Duration, Instant};
 use zakuro_gpu::{CACHE_LOOKS, CACHE_LOOK_NS, COMPILED_PIPELINES, COMPILED_PROGRAMS, COMPILE_WORK, GENERAL_DRAWS, ON_DRAW_COMPILES, ON_DRAW_NS, WAITING_BATCHES};
 
-const LONGEST_FIRST_FRAME_HOLD: Duration = Duration::from_secs(30);
+pub(crate) const SHADER_WAIT_LIMIT: Duration = Duration::from_secs(20);
+pub(crate) const SHOW_SHADER_WAIT_AFTER: Duration = Duration::from_millis(300);
 
-pub(crate) fn shaders_to_wait_for(left: [usize; 3], warm_before_start: bool) -> usize {
-    let [programs, recorded, general] = left.map(|count| if count > isize::MAX as usize { 0 } else { count });
-    if warm_before_start { programs + recorded + general } else { general }
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ShaderWait {
+    Scan,
+    Compile { done: usize, total: usize, bar: usize },
+    Ready,
+    Limit,
+    StartNow,
 }
 
-pub(crate) fn holds_first_frame(shaders_left: usize, held: Duration) -> bool {
-    shaders_left != 0 && held < LONGEST_FIRST_FRAME_HOLD
+#[derive(Default)]
+pub(crate) struct ShaderProgress {
+    done: usize,
+    total: usize,
+    bar: usize,
+    compiling_since: Option<Duration>,
+}
+
+impl ShaderProgress {
+    pub fn lasts_long_enough_to_show(&self, held: Duration) -> bool {
+        self.compiling_since.is_some_and(|since| held.saturating_sub(since) >= SHOW_SHADER_WAIT_AFTER)
+    }
+
+    pub fn update<const N: usize>(&mut self, held: Duration, scanning: bool, skipped: bool, left: [usize; N], queued: [usize; N]) -> ShaderWait {
+        let left = left.map(|count| if count > isize::MAX as usize { 0 } else { count });
+        if skipped {
+            return ShaderWait::StartNow;
+        }
+        if !scanning && left.iter().all(|&count| count == 0) {
+            return ShaderWait::Ready;
+        }
+        if held >= SHADER_WAIT_LIMIT {
+            return ShaderWait::Limit;
+        }
+        if scanning {
+            return ShaderWait::Scan;
+        }
+        self.compiling_since.get_or_insert(held);
+        let done = queued.iter().zip(left).map(|(&total, left)| total.saturating_sub(left)).sum();
+        self.done = self.done.max(done);
+        self.total = self.total.max(queued.iter().sum()).max(self.done + 1);
+        self.bar = self.bar.max(self.done * 1000 / self.total);
+        ShaderWait::Compile { done: self.done, total: self.total, bar: self.bar }
+    }
 }
 
 pub(crate) type CompileWork = [u64; COMPILE_WORK.len()];
@@ -98,6 +135,24 @@ impl Drop for CompileReport {
     }
 }
 
+const LOGS_A_SECOND: u32 = 5;
+
+#[derive(Default)]
+pub(crate) struct LogBudget {
+    since: Option<Instant>,
+    used: u32,
+}
+
+impl LogBudget {
+    pub(crate) fn allows(&mut self, now: Instant) -> bool {
+        if self.since.is_none_or(|since| now.saturating_duration_since(since) >= Duration::from_secs(1)) {
+            (self.since, self.used) = (Some(now), 0);
+        }
+        self.used += 1;
+        self.used <= LOGS_A_SECOND
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RunAheadBudget {
     cooldown: u32,
@@ -148,10 +203,6 @@ pub(crate) fn hint_target(interval: Duration, frame_time: Duration, tight: bool)
     if interval.is_zero() { frame_time / 4 } else if tight { interval / 4 } else { interval }
 }
 
-pub(crate) fn hint_reports(interval: Duration, helpers: bool) -> bool {
-    !(helpers && interval.is_zero())
-}
-
 #[test]
 fn hint_target_follows_the_pacing() {
     let frame = Duration::from_micros(16_000);
@@ -160,8 +211,6 @@ fn hint_target_follows_the_pacing() {
     assert_eq!(hint_target(frame, frame, true), frame / 4);
     assert_eq!(hint_target(Duration::ZERO, frame, false), frame / 4);
     assert_eq!(hint_target(Duration::ZERO, frame, true), frame / 4);
-    assert!(hint_reports(Duration::ZERO, false) && hint_reports(frame, true));
-    assert!(!hint_reports(Duration::ZERO, true));
 }
 
 pub(crate) fn emulation_rates(cycles: u64, elapsed: Duration, frame_cycles: u64) -> (f64, f64) {
@@ -255,6 +304,26 @@ impl LateFrames {
 
 pub(crate) fn catch_up_steps(refill: bool, vsync: bool, panel_outruns_60: bool) -> u32 {
     if refill && vsync && !panel_outruns_60 { 3 } else { 1 }
+}
+
+pub(crate) struct PictureRate {
+    pub(crate) cap: i32,
+    pub(crate) paced: bool,
+    pub(crate) speed: i32,
+    pub(crate) guest_rate: u32,
+    pub(crate) added_or_timed: bool,
+}
+
+pub(crate) fn shows_every_other_frame(rate: &PictureRate) -> bool {
+    rate.cap == 30 && rate.paced && rate.speed == 100 && rate.guest_rate == 60 && !rate.added_or_timed
+}
+
+pub(crate) fn next_picture(due: Instant, shown: Instant, pace: Duration, every_other_frame: bool) -> Instant {
+    if every_other_frame {
+        shown + pace
+    } else {
+        (due + pace).max(shown)
+    }
 }
 
 pub(crate) fn next_deadline(deadline: Instant, now: Instant, step: Duration, debt: u32) -> Instant {
@@ -487,6 +556,14 @@ pub(crate) fn helper_plan(lean: bool, capacities: &[Option<u32>], max_frequencie
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_slow_device_logs_only_a_few_hitches_a_second() {
+        let (mut budget, start) = (super::LogBudget::default(), std::time::Instant::now());
+        let allowed = (0..60).filter(|&i| budget.allows(start + std::time::Duration::from_millis(i * 16))).count();
+        assert_eq!(allowed, super::LOGS_A_SECOND as usize);
+        assert!(budget.allows(start + std::time::Duration::from_secs(1)));
+    }
+
     use super::*;
 
     const BUDGET: Duration = Duration::from_millis(16);
@@ -512,20 +589,35 @@ mod tests {
     }
 
     #[test]
-    fn the_first_frame_is_never_held_past_the_limit() {
-        assert!(!holds_first_frame(0, Duration::ZERO));
-        assert!(holds_first_frame(1, Duration::ZERO));
-        assert!(holds_first_frame(1, LONGEST_FIRST_FRAME_HOLD - Duration::from_millis(1)));
-        assert!(!holds_first_frame(1, LONGEST_FIRST_FRAME_HOLD));
-        assert!(!holds_first_frame(usize::MAX, LONGEST_FIRST_FRAME_HOLD));
+    fn scan_and_compile_share_the_wait_limit_and_start_now() {
+        let mut progress = ShaderProgress::default();
+        let just_before = SHADER_WAIT_LIMIT - Duration::from_millis(1);
+        assert_eq!(progress.update(just_before, true, false, [0], [0]), ShaderWait::Scan);
+        assert_eq!(progress.update(SHADER_WAIT_LIMIT, true, false, [0], [0]), ShaderWait::Limit);
+        assert_eq!(progress.update(SHADER_WAIT_LIMIT, false, false, [1], [1]), ShaderWait::Limit);
+        assert_eq!(progress.update(just_before, true, true, [0], [0]), ShaderWait::StartNow);
+        assert_eq!(progress.update(just_before, false, true, [1], [1]), ShaderWait::StartNow);
     }
 
     #[test]
-    fn the_hold_waits_for_what_the_settings_ask() {
-        assert_eq!(shaders_to_wait_for([5, 3, 2], true), 10);
-        assert_eq!(shaders_to_wait_for([5, 3, 2], false), 2);
-        assert_eq!(shaders_to_wait_for([5, 3, 0], false), 0);
-        assert_eq!(shaders_to_wait_for([0usize.wrapping_sub(4), 3, 2], true), 5, "a count below zero holds nothing");
+    fn the_loading_screen_waits_for_a_wait_that_lasts() {
+        let mut progress = ShaderProgress::default();
+        let loaded = Duration::from_secs(2);
+        assert!(!progress.lasts_long_enough_to_show(loaded));
+        progress.update(loaded, false, false, [1], [1]);
+        assert!(!progress.lasts_long_enough_to_show(loaded + SHOW_SHADER_WAIT_AFTER - Duration::from_millis(1)));
+        assert!(progress.lasts_long_enough_to_show(loaded + SHOW_SHADER_WAIT_AFTER));
+    }
+
+    #[test]
+    fn more_work_never_moves_the_shader_bar_backwards() {
+        let mut progress = ShaderProgress::default();
+        let update = |p: &mut ShaderProgress, left, total| p.update(Duration::ZERO, false, false, left, total);
+        assert_eq!(update(&mut progress, [2, 1], [10, 0]), ShaderWait::Compile { done: 8, total: 10, bar: 800 });
+        assert_eq!(update(&mut progress, [1, 21], [10, 22]), ShaderWait::Compile { done: 10, total: 32, bar: 800 });
+        assert_eq!(update(&mut progress, [0, 2], [10, 22]), ShaderWait::Compile { done: 30, total: 32, bar: 937 });
+        assert_eq!(update(&mut progress, [0, 0], [10, 22]), ShaderWait::Ready);
+        assert_eq!(update(&mut ShaderProgress::default(), [0, 0], [0, 0]), ShaderWait::Ready);
     }
 
     #[test]
@@ -764,6 +856,35 @@ mod tests {
         assert!((p50 - 8.33).abs() < 0.02 && (p95 - 8.33).abs() < 0.02 && (worst - 25.0).abs() < 0.02, "{p50} {p95} {worst}");
         assert_eq!(on_time, 80.0);
         assert_eq!(cadence(&[5], 8.3, 8.3), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_30_cap_shows_every_other_frame_however_late_a_frame_wakes() {
+        let (frame, pace) = (Duration::from_micros(16_713), Duration::from_secs_f64(1.0 / 30.0));
+        let start = Instant::now();
+        let (mut due, mut shown) = (start, Vec::new());
+        for tick in 0..2000u32 {
+            let now = start + frame * tick + Duration::from_micros([0, 3000, 500, 2500, 100][tick as usize % 5]);
+            if now + frame / 2 >= due {
+                shown.push(tick);
+                due = next_picture(due, now, pace, true);
+            }
+        }
+        assert!(shown.windows(2).all(|pair| pair[1] - pair[0] == 2));
+    }
+
+    #[test]
+    fn only_a_paced_30_cap_at_normal_speed_shows_every_other_frame() {
+        let rate = |cap, paced, speed, guest_rate, added_or_timed| shows_every_other_frame(&PictureRate { cap, paced, speed, guest_rate, added_or_timed });
+        assert!(rate(30, true, 100, 60, false));
+        for cap in [0, 20, 29, 31, 40, 60, 120] {
+            assert!(!rate(cap, true, 100, 60, false));
+        }
+        assert!(!rate(30, false, 100, 60, false) && !rate(30, true, 150, 60, false) && !rate(30, true, 100, 120, false) && !rate(30, true, 100, 60, true));
+        let start = Instant::now();
+        let step = Duration::from_millis(10);
+        assert_eq!(next_picture(start, start + step * 3, step, false), start + step * 3);
+        assert_eq!(next_picture(start + step * 5, start, step, false), start + step * 6);
     }
 
     #[test]

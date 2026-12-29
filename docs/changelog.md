@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.12.1 — Storage, resets and a loading bar (2026-12-29)
+
+Release notes: [0.12.1](releases/android-0.12.1.md). Installs over 0.12.0 and keeps games, settings and saves. Quick Resume spots are cleared, as with every update. Checked on a PC; this version as released was not run on a real graphics chip.
+
+- **Storage** (Menu) lists every game with its size. You can delete a game, its save, quick states, texture pack, mods or shader cache, and back up or restore a save. Deleting a game keeps its save.
+- **Restore defaults** for one game, for every game, or for the whole app. Games and saves are not touched.
+- **One Vulkan driver for all games.** A game can still pick its own. If the driver is missing, damaged or stopped a game before its first picture, that game starts with the system driver and says so.
+- **Loading bar:** a game prepares its shaders before it starts, for 20 seconds at most; **Start now** skips it. On by default, off in low-performance mode.
+- **Shorter input delay with Turnip:** **Vsync: show frames sooner** is now Auto, On or Off, and Auto turns it on for Turnip drivers. About 17 ms less was measured on one device, with the setting turned on by hand.
+- **Resolution:** new installations get 2x on an Adreno 740 and 1x elsewhere. Your own choice stays.
+- **Low-performance mode:** language and region follow the device and the game, and with a 30 FPS cap motion is kept even by following the screen. Your own choices stay.
+- **Battery preset** now shows every second game frame at its 30 FPS cap.
+- **DualSense touchpad as the stylus** (off by default, experimental, not tried on a controller).
+- A game started from a shortcut or another frontend **returns there** when it ends.
+- **Old settings backups** import again; unknown settings are skipped and named.
+- **Removed** settings that showed no gain or did nothing: Skip hidden triangles early, Queue a third frame, Performance hints: helper threads, Raised thread priority, Game textures: pooled memory, Wait for the fallback shaders at launch.
+- **New experiments, off by default and not measured:** Prepare picture memory early, Build shaders in the background (both against stutter), Show pictures on time.
+- **Pause added pictures when too slow** is now on by default.
+
 ## 0.12.0 — Follow the screen, and one menu for both modes (2026-12-28)
 
 Release notes: [0.12.0](releases/android-0.12.0.md). Installs over 0.11.2 and keeps games, settings and saves. Quick Resume spots are cleared, as with every update. Checked with automated tests on a PC, and in part with test builds on an AYN Thor.

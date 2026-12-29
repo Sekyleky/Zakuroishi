@@ -35,8 +35,10 @@ public final class ShaderScanCheck {
     private static void onlyAGameThatIsSwitchedOnIsScanned(File version) throws Exception {
         write(new File(version, "game/game.3ds"), "rom");
         String other = "0004000000000001", allGames = GameSettings.DEFAULTS + SWITCH;
-        require(!ShaderScan.needed(Map.of(), ID, version, "1 1"), "off by default");
-        require(!ShaderScan.needed(Map.of(other + SWITCH, true), ID, version, "1 1"), "another game's switch does not count");
+        require(ShaderScan.needed(Map.of(), ID, version, "1 1"), "on by default");
+        require(!ShaderScan.needed(Map.of(ID + ".advanced.warm_before_start", false), ID, version, "1 1"), "off with the loading switch");
+        require(!ShaderScan.needed(Map.of(ID + ".advanced.low_power", true), ID, version, "1 1"), "off by default in low-performance mode");
+        require(ShaderScan.needed(Map.of(other + SWITCH, false), ID, version, "1 1"), "another game's switch does not count");
         require(ShaderScan.needed(ON, ID, version, "1 1"), "a game switched on is picked up by the next pass");
         require(ShaderScan.needed(Map.of(allGames, true), ID, version, "1 1"), "the all-games default counts");
         require(!ShaderScan.needed(Map.of(allGames, true, ID + SWITCH, false), ID, version, "1 1"), "a game's own off wins");

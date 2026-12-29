@@ -1,12 +1,18 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 macro_rules! switches {
-    ($($name:ident)*) => {
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    ($($name:ident = $default:literal),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct Switches { $(pub $name: bool,)* }
 
+        impl Default for Switches {
+            fn default() -> Self {
+                Self { $($name: $default,)* }
+            }
+        }
+
         struct Live { $($name: AtomicBool,)* }
-        static LIVE: Live = Live { $($name: AtomicBool::new(false),)* };
+        static LIVE: Live = Live { $($name: AtomicBool::new($default),)* };
 
         pub fn set(switches: Switches) {
             $(LIVE.$name.store(switches.$name, Relaxed);)*
@@ -19,13 +25,14 @@ macro_rules! switches {
 }
 
 switches! {
-    third_frame_in_flight
-    pre_rotate
-    fit_resolution
-    half_step_resolution
-    lean_passes
-    cull_first
-    lean_helpers
+    pre_rotate = false,
+    fit_resolution = false,
+    half_step_resolution = false,
+    lean_passes = false,
+    lean_helpers = false,
+    force_blending = false,
+    image_block_prefetch = false,
+    compiler_background = false,
 }
 
 fn forced_in_tests(name: &str) -> bool {
@@ -39,13 +46,14 @@ mod tests {
     #[test]
     fn every_switch_is_off_by_default() {
         assert_eq!(Switches::default(), Switches {
-            third_frame_in_flight: false,
             pre_rotate: false,
             fit_resolution: false,
             half_step_resolution: false,
             lean_passes: false,
-            cull_first: false,
             lean_helpers: false,
+            force_blending: false,
+            image_block_prefetch: false,
+            compiler_background: false,
         });
     }
 }

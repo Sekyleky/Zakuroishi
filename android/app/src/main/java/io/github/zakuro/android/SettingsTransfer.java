@@ -12,7 +12,8 @@ import org.json.JSONObject;
 final class SettingsTransfer {
     static final int MAX_BYTES = 1 << 20;
     static final String FORMAT = "zakuroishi-settings";
-    private static final int MAX_GAMES = 64;
+    private static final int MAX_GAMES = 64, MOST_NAMED = 10;
+    private static final List<String> NEVER_IN_THIS_LIST = Arrays.asList("custom_driver", "driver", "game_mods", "resolution", "textures", "controller_bindings", "touch_bindings", "enhancements");
     private SettingsTransfer() {}
 
     static Map<String, Object> toMap(Collection<GameSettings> games) {
@@ -21,7 +22,8 @@ final class SettingsTransfer {
             Map<String, Object> advanced = new LinkedHashMap<>();
             for (GameSettings.Setting setting : GameSettings.ALL) if (!setting.key.equals("custom_driver") && !room(setting.key)) advanced.put(setting.key, s.values.get(setting.key));
             Map<String, Object> game = new LinkedHashMap<>();
-            game.put("resolution", s.resolution); game.put("textures", s.textures); game.put("advanced", advanced);
+            if (!s.automaticResolution()) game.put("resolution", s.resolution);
+            game.put("textures", s.textures); game.put("advanced", advanced);
             game.put("controller_bindings", new LinkedHashMap<>(s.controllerBindings)); game.put("touch_bindings", new LinkedHashMap<>(s.touchBindings)); game.put("enhancements", new ArrayList<>(s.enhancements));
             all.put(s.id, game);
         }
@@ -30,7 +32,8 @@ final class SettingsTransfer {
         return root;
     }
 
-    static Map<String, GameSettings> parse(Map<String, Object> root, Function<String, GameSettings> current) {
+    static Map<String, GameSettings> parse(Map<String, Object> root, Function<String, GameSettings> current) { return parse(root, current, new TreeSet<>()); }
+    static Map<String, GameSettings> parse(Map<String, Object> root, Function<String, GameSettings> current, Set<String> skipped) {
         only(root, "settings file", "format", "version", "games", "menu_music");
         if (root.containsKey("menu_music")) MenuMusic.parse(root.get("menu_music"));
         if (!FORMAT.equals(root.get("format"))) throw new IllegalArgumentException("This is not a Zakuroishi settings file.");
@@ -47,12 +50,12 @@ final class SettingsTransfer {
             Map<String, Object> changes = new LinkedHashMap<>();
             for (String key : new String[]{"resolution", "textures"}) if (game.containsKey(key)) changes.put(key, game.get(key));
             if (game.containsKey("advanced")) for (Map.Entry<String, Object> setting : object(game.get("advanced"), "advanced").entrySet()) {
-                boolean known = false;
-                for (GameSettings.Setting candidate : GameSettings.ALL) known |= candidate.key.equals(setting.getKey());
-                if (!known || setting.getKey().equals("custom_driver")) throw new IllegalArgumentException("Unknown setting " + setting.getKey());
-                if (room(setting.getKey())) continue; // a shared file must never open or join a room
-                boolean old = setting.getKey().equals("dual_display") && Boolean.FALSE.equals(setting.getValue());
-                changes.put(setting.getKey(), old ? SecondScreen.AUTO : setting.getValue());
+                String key = setting.getKey();
+                if (NEVER_IN_THIS_LIST.contains(key) || !key.matches("[a-z0-9_]{1,64}")) throw new IllegalArgumentException("Unknown setting " + key);
+                GameSettings.Setting known = null;
+                for (GameSettings.Setting candidate : GameSettings.ALL) if (candidate.key.equals(key)) known = candidate;
+                if (known == null) skipped.add(key);
+                else if (!room(key)) changes.put(key, switchNowChoice(known, setting.getValue()));
             }
             if (game.containsKey("touch_bindings")) changes.put("touch_bindings", object(game.get("touch_bindings"), "touch_bindings"));
             DebugSettings.apply(s, changes);
@@ -80,6 +83,11 @@ final class SettingsTransfer {
         }
         return result;
     }
+    private static Object switchNowChoice(GameSettings.Setting setting, Object value) {
+        if (!(value instanceof Boolean) || setting.choices == null || !Arrays.asList(setting.choices).containsAll(Arrays.asList("on", "off"))) return value;
+        if (setting.key.equals("dual_display") && !(Boolean) value) return SecondScreen.AUTO;
+        return (Boolean) value ? "on" : "off";
+    }
     private static boolean room(String key) { return key.startsWith("room_"); }
     @SuppressWarnings("unchecked")
     private static Map<String, Object> object(Object value, String what) {
@@ -98,15 +106,29 @@ final class SettingsTransfer {
         root.put("menu_music", MenuMusic.exported(context));
         return ((JSONObject) wrap(root)).toString(2);
     }
-    static int importJson(Context context, String text) throws IOException {
-        try { return save(context, object(unwrap(new JSONObject(text)), "file")); }
+    static int importJson(Context context, String text) throws IOException { return importJson(context, text, new TreeSet<>()); }
+    static String importReport(Context context, String text) throws IOException {
+        Set<String> skipped = new TreeSet<>();
+        return imported(importJson(context, text, skipped), skipped);
+    }
+    private static int importJson(Context context, String text, Set<String> skipped) throws IOException {
+        try {
+            return save(context, object(unwrap(new JSONObject(text)), "file"), skipped);
+        }
         catch (JSONException | IllegalArgumentException e) {
             throw new IOException("Nothing was changed. " + (e instanceof JSONException ? "This is not a valid settings file." : e.getMessage()), e);
         }
     }
-    static int save(Context context, Map<String, Object> root) {
+    static String imported(int games, Set<String> skipped) {
+        String done = "Settings imported for " + (games == 0 ? "All games" : games + (games == 1 ? " game" : " games")) + ". They apply the next time each game starts.";
+        if (skipped.isEmpty()) return done;
+        String names = skipped.stream().limit(MOST_NAMED).collect(java.util.stream.Collectors.joining(", ")) + (skipped.size() > MOST_NAMED ? ", \u2026" : "");
+        return done + "\n\n" + (skipped.size() == 1 ? "1 setting was skipped, because this version does not have it: " : skipped.size() + " settings were skipped, because this version does not have them: ") + names;
+    }
+    static int save(Context context, Map<String, Object> root) { return save(context, root, new TreeSet<>()); }
+    private static int save(Context context, Map<String, Object> root, Set<String> skipped) {
         Function<String, GameSettings> stored = id -> GameSettings.load(context, id);
-        Map<String, GameSettings> parsed = parse(root, stored);
+        Map<String, GameSettings> parsed = parse(root, stored, skipped);
         GameSettings all = parsed.remove(GameSettings.DEFAULTS);
         if (all != null) { all.save(context); parsed = parse(root, stored); parsed.remove(GameSettings.DEFAULTS); }
         for (GameSettings s : parsed.values()) s.save(context);

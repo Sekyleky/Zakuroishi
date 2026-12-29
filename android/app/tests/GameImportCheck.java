@@ -276,7 +276,7 @@ public final class GameImportCheck {
         java.util.List<StorageUse.Usage> games = StorageUse.usage(files);
         require(games.size() == 1);
         StorageUse.Usage game = games.get(0);
-        require(game.name.equals("Game") && game.rom == 3 && game.code == 2 && game.states == 5 && game.cache == 6 && game.saves == 7 && game.other == 4);
+        require(game.name.equals("Game") && game.rom == 3 && game.code == 2 && game.states == 5 && game.cache == 6 && game.saves == 4 && game.other == 7);
         require(StorageUse.clearShaderCache(files, "../../savedata") == -1 && StorageUse.clearShaderCache(files, id) == 6 && StorageUse.clearShaderCache(files, id) == -1);
         require(new File(files, "cache/zakuro/pipelines/0004000000AAAA00.bin").isFile() && new File(files, "savedata/" + id + "/user/save.bin").isFile()
                 && new File(now, "data/states/" + id + "/0.state").isFile());
@@ -307,7 +307,7 @@ public final class GameImportCheck {
         GameSettings current = fresh.apply("00040000001B5100"); current.resolution = 2; current.driver = "01234567-89ab-cdef-0123-456789abcdef";
         GameSettings merged = SettingsTransfer.parse(small, id -> current).get("00040000001B5100");
         require(merged.resolution == 2 && merged.driver.equals(current.driver) && merged.number("volume") == 0.5f && current.number("volume") == 1f);
-        String[] bad = {"surprise", "resolution=6", "volume=2", "filter=blurry", "touch_controls=1", "nonsense=1", "custom_driver=true", "resolution=1", "binding 99999=a", "binding 5=teleport", "binding x=a", "enhancements=", "id"};
+        String[] bad = {"surprise", "resolution=6", "volume=2", "filter=blurry", "touch_controls=1", "driver=x", "custom_driver=true", "resolution=1", "binding 99999=a", "binding 5=teleport", "binding x=a", "enhancements=", "id"};
         for (String change : bad) {
             java.util.Map<String, Object> allGames = new java.util.LinkedHashMap<>((java.util.Map<String, Object>) exported.get("games")), root = new java.util.LinkedHashMap<>(exported);
             java.util.Map<String, Object> first = new java.util.LinkedHashMap<>((java.util.Map<String, Object>) allGames.get("00040000001B5100"));

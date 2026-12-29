@@ -86,8 +86,9 @@ Each line says what can happen and what you can do about it.
   your screen has a 120 Hz mode, use it.
 - **Follow the screen** (off by default) does not remove these repeats for a 60 FPS game at 60 Hz on a device whose two
   screens run on different clocks.
-- **Preparing shaders before play** (off by default, experimental) was not tried on a device. If a game starts badly
-  with it, turn it off.
+- **Preparing shaders before the game starts** (on by default) has not been tried on a device with the loading bar.
+  Preparing from the game's files was tried in one game only, with no drop in visible stutter measured. If a game starts
+  badly, turn it off.
 - **Stock Qualcomm driver:** it can write to memory it already freed, which may crash a game or garble its picture. The
   setting "Stock driver: safer resource binding" is a precaution against that. Its default is Auto, which uses it on that driver.
 - **Skip the unseen right eye** (off by default) can drop pictures or make them flicker. Turn it off if you see that.

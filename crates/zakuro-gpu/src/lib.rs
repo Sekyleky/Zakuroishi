@@ -4,6 +4,8 @@ pub mod blend;
 mod device;
 #[cfg(feature = "vulkan")]
 mod instance;
+#[cfg(feature = "vulkan")]
+pub mod hitch;
 mod pattern;
 pub mod proctex;
 pub mod fog;
@@ -44,6 +46,7 @@ pub static WARM_LEFT: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::
 pub static WARM_QUEUED: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
 
 pub static DRAW_PIPELINES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub static BLENDS_ELIDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub static FRAME_NS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 pub const FRAME_PARTS: [&str; 8] = ["gpu", "decode", "vertices", "upload", "submit", "flush", "pack", "readback"];
@@ -60,8 +63,8 @@ impl Drop for Timed {
     }
 }
 
-pub static TEXTURE_WORK: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
-const TEXTURE_WORK_NAMES: [&str; 12] = ["uploaded", "destroyed", "sweeps_capped", "replaced_early", "cache_evicted", "own_allocs", "own_alloc_us", "block_allocs", "block_alloc_us", "block_frees", "staging_made", "copies_put_off"];
+pub static TEXTURE_WORK: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+const TEXTURE_WORK_NAMES: [&str; 16] = ["uploaded", "destroyed", "sweeps_capped", "replaced_early", "cache_evicted", "own_allocs", "own_alloc_us", "block_allocs", "block_alloc_us", "block_frees", "staging_made", "copies_put_off", "block_requests", "block_hits", "block_misses", "block_failures"];
 fn tally(slot: usize, add: u64) {
     TEXTURE_WORK[slot].fetch_add(add, std::sync::atomic::Ordering::Relaxed);
 }
@@ -775,6 +778,13 @@ impl Gpu {
     }
 
     #[cfg(feature = "vulkan")]
+    pub fn release_image_reserve(&mut self) {
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.release_image_reserve();
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
     pub fn enable_hardware_renderer(
         &mut self,
         scale: u32,
@@ -833,6 +843,15 @@ impl Gpu {
         #[cfg(not(feature = "vulkan"))]
         let _ = screen;
         None
+    }
+
+    pub fn set_in_background(&self, in_background: bool) {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_ref() {
+            hardware.set_in_background(in_background);
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = in_background;
     }
 
     pub fn set_interpolation(&mut self, on: bool) -> bool {

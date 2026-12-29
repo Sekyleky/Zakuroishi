@@ -235,16 +235,29 @@ fn slot_key(program: &Program, entry: u32, shares: bool) -> SlotKey {
     (shared.unwrap_or(program.fingerprint), entry)
 }
 
+fn key_in(slots: &HashMap<SlotKey, Slot>, program: &Program, entry: u32, shares: bool) -> SlotKey {
+    let own = slot_key(program, entry, shares);
+    if shares || slots.contains_key(&own) {
+        return own;
+    }
+    let scanned = slot_key(program, entry, true);
+    if slots.contains_key(&scanned) { scanned } else { own }
+}
+
 pub(super) fn pending(unit: &ShaderUnit, program: &Program) -> bool {
-    enabled() && matches!(codes().get(&slot_key(program, unit.entry_point, shares_code())), Some(Slot::Compiling))
+    if !enabled() {
+        return false;
+    }
+    let slots = codes();
+    matches!(slots.get(&key_in(&slots, program, unit.entry_point, shares_code())), Some(Slot::Compiling))
 }
 
 pub(super) fn compiled(unit: &ShaderUnit, program: &Arc<Program>) -> Option<Arc<Compiled>> {
     if !enabled() {
         return None;
     }
-    let key = slot_key(program, unit.entry_point, shares_code());
     let mut kept = codes();
+    let key = key_in(&kept, program, unit.entry_point, shares_code());
     match kept.get(&key) {
         Some(Slot::Done(found)) => {
             let found = found.clone().filter(|compiled| !compiled.given_up.load(Ordering::Relaxed))?;
@@ -350,35 +363,34 @@ fn queue() -> &'static Arc<Queue> {
         let queue = Arc::new(Queue::new());
         for worker in 0..WORKERS {
             let queue = queue.clone();
-            let spawned = std::thread::Builder::new().name("shader jit".to_owned()).spawn(move || loop {
-                if worker == 0 {
-                    static GIVEN_WAY: std::sync::Once = std::sync::Once::new();
-                    GIVEN_WAY.call_once(crate::threads::give_way);
-                }
-                let Job { source, key, record, warm, tier, quick } = queue.take(|| takes_warm_jobs(worker, crate::playing()));
-                let program = match source {
-                    Source::Ready(program) => program,
-                    Source::Saved(saved) => Arc::new(Program::from_saved(&saved.program, &saved.descriptors)),
-                };
-                let found = compile_logged(&program, key.1, tier);
-                crate::count_compile_work(crate::COMPILED_PROGRAMS, 1);
-                if let (Some(record), Some(_)) = (record, &found) {
-                    record_saved(record);
-                }
-                match quick {
-                    Some(quick) => {
-                        let mut kept = codes();
-                        let given_up = quick.given_up.load(Ordering::Relaxed);
-                        if found.is_some() && !given_up && matches!(kept.get(&key), Some(Slot::Done(Some(current))) if Arc::ptr_eq(current, &quick)) {
-                            kept.insert(key, Slot::Done(found));
+            let spawned = std::thread::Builder::new().name("shader jit".to_owned()).spawn(move || {
+                crate::threads::background_jit(worker);
+                loop {
+                    let Job { source, key, record, warm, tier, quick } = queue.take(|| takes_warm_jobs(worker, crate::playing()));
+                    let program = match source {
+                        Source::Ready(program) => program,
+                        Source::Saved(saved) => Arc::new(Program::from_saved(&saved.program, &saved.descriptors)),
+                    };
+                    let found = compile_logged(&program, key.1, tier);
+                    crate::count_compile_work(crate::COMPILED_PROGRAMS, 1);
+                    if let (Some(record), Some(_)) = (record, &found) {
+                        record_saved(record);
+                    }
+                    match quick {
+                        Some(quick) => {
+                            let mut kept = codes();
+                            let given_up = quick.given_up.load(Ordering::Relaxed);
+                            if found.is_some() && !given_up && matches!(kept.get(&key), Some(Slot::Done(Some(current))) if Arc::ptr_eq(current, &quick)) {
+                                kept.insert(key, Slot::Done(found));
+                            }
+                        }
+                        None => {
+                            codes().insert(key, Slot::Done(found));
                         }
                     }
-                    None => {
-                        codes().insert(key, Slot::Done(found));
+                    if warm {
+                        warmed_one();
                     }
-                }
-                if warm {
-                    warmed_one();
                 }
             });
             if let Err(error) = spawned {
@@ -1871,6 +1883,7 @@ pub(crate) fn start_title(path: Option<std::path::PathBuf>) {
     *memory() = Memory { path: path.clone(), ..Memory::default() };
     let Some(path) = path else { return };
     crate::WARM_LEFT[0].fetch_add(1, Ordering::Relaxed);
+    crate::WARM_QUEUED[0].store(0, Ordering::Relaxed);
     static SAVER: OnceLock<()> = OnceLock::new();
     SAVER.get_or_init(|| {
         let spawned = std::thread::Builder::new().name("shader programs".to_owned()).spawn(|| loop {
@@ -1891,7 +1904,7 @@ pub(crate) fn start_title(path: Option<std::path::PathBuf>) {
         let found = decode(&bytes);
         let shares = shares_code();
         let recorded = found.iter().map(|saved| (warm_key(saved, shares), saved.clone())).collect();
-        let scanned = crate::ahead_dir().filter(|_| shares).map(|dir| scanned_to_warm(&dir)).unwrap_or_default();
+        let scanned = crate::ahead_dir().map(|dir| scanned_to_warm(&dir)).unwrap_or_default();
         let (mut jobs, scanned) = {
             let mut kept = codes();
             let recorded = warm_jobs(&mut kept, KEPT / 2, recorded);
@@ -2010,6 +2023,39 @@ mod saved_tests {
             assert!(slots.contains_key(&slot_key(&drawn, entry, true)));
             assert!(!slots.contains_key(&slot_key(&drawn, entry, false)));
         }
+    }
+
+    #[test]
+    fn without_sharing_a_scanned_program_is_compiled_before_a_draw_asks_for_it() {
+        const CHILD: &str = "ZAKURO_SCAN_WARM_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let name = thread.name().expect("test name");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains(name), "{output:?}");
+            return;
+        }
+
+        let folder = super::super::ahead::ScanFolder::new("warmed-unshared");
+        folder.write("index.tsv", b"0\t2\tv0-1\t/a\n");
+        folder.write("0.bin", &[0x13u32 << 26, 0x22 << 26, 0x0000_036F].map(u32::to_le_bytes).concat());
+        assert!(!shares_code());
+        crate::set_ahead_dir(Some(folder.0.clone()));
+        start_title(Some(folder.0.join("title.bin")));
+        let started = std::time::Instant::now();
+        while crate::WARM_LEFT[0].load(Ordering::Relaxed) != 0 {
+            assert!(started.elapsed().as_secs() < 60, "programs were never warmed");
+            std::thread::yield_now();
+        }
+        let unit = moves_an_input(77);
+        let drawn = Arc::new(Program::decode(&unit));
+        let before = crate::PROGRAMS_COMPILED.load(Ordering::Relaxed);
+        assert!(compiled(&unit, &drawn).is_some());
+        assert_eq!(crate::PROGRAMS_COMPILED.load(Ordering::Relaxed), before, "the draw compiled it again");
     }
 
     #[test]

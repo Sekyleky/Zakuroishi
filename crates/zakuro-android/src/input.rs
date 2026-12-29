@@ -215,6 +215,7 @@ pub struct VirtualInput {
     pub over: Option<(u16, u16)>,
     pub sticks: [Option<[f32; 2]>; 2],
     pub keys: BTreeSet<i32>,
+    pub touchpad: Option<crate::touchpad_state::Sample>,
 }
 
 #[cfg(test)]
@@ -986,9 +987,11 @@ pub struct Input {
     frame: u32,
     #[cfg(target_os = "android")]
     pub finger: Option<i32>,
+    pub touchscreen_down: bool,
     #[cfg(any(test, target_os = "android"))]
     pub edge: EdgeSwipe,
     pub cursor: [f32; 2],
+    pub touchpad_cursor: bool,
 }
 impl Default for Input {
     fn default() -> Self {
@@ -1014,15 +1017,18 @@ impl Default for Input {
             frame: 0,
             #[cfg(target_os = "android")]
             finger: None,
+            touchscreen_down: false,
             #[cfg(any(test, target_os = "android"))]
             edge: EdgeSwipe::default(),
             cursor: [160.0, 120.0],
+            touchpad_cursor: false,
         }
     }
 }
 impl Input {
     #[cfg(any(test, target_os = "android"))]
     pub fn let_go_all(&mut self) {
+        self.touchscreen_down = false;
         *self = Self {
             edge: std::mem::take(&mut self.edge),
             toggled: self.toggled,
@@ -1314,6 +1320,13 @@ impl Input {
         if let Some((code, [x, y])) = spot.filter(|_| !finger) {
             input.touch = Some((x, y));
             pen = Pen::Spot(code);
+        }
+        self.touchpad_cursor = virtual_input.touchpad.is_some_and(|sample| sample.show_cursor);
+        if let Some(touch) = virtual_input.touchpad.and_then(|sample| {
+            sample.apply(finger || self.touchscreen_down || virtual_input.screen.is_some(), &mut self.cursor)
+        }) {
+            input.touch = Some(touch);
+            pen = Pen::Cursor;
         }
         if let Some(touch) = virtual_input.over {
             input.touch = Some(touch);

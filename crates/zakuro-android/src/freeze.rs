@@ -135,12 +135,12 @@ fn settings_line(settings: &Advanced, resolution: u32) -> String {
     add!(hardware_renderer custom_driver gpu_readback shader_mode shader_execution shader_compilation
         cpu_shader_jit shade_ahead kept_arrays tile_passes safe_gpu_shaders turnip_sysmem
         stock_driver_descriptor_sets vsync_pacing follow_screen
-        short_vsync_queue pooled_uploads upload_size_budget threaded_picture_copy fast_texture_decode skip_unseen_right_eye follow_right_eye_copies
+        short_vsync_queue timed_presents pooled_uploads upload_size_budget threaded_picture_copy fast_texture_decode skip_unseen_right_eye follow_right_eye_copies
         async_pack_lookup texture_upscale anisotropy warm_vertex_programs warm_pipelines
-        warm_before_start ready_fallbacks prepare_from_game share_vertex_code exact_ahead interpolate
+        warm_before_start prepare_from_game share_vertex_code exact_ahead interpolate
         frame_generation run_ahead rewind skip_idle_loops aot native_mods new_3ds request_wait_idle
-        speed_limit frame_cap third_frame_in_flight pre_rotate fit_resolution half_step_resolution
-        lean_passes cull_first lean_helpers);
+        speed_limit frame_cap pre_rotate fit_resolution half_step_resolution
+        lean_passes lean_helpers);
     line
 }
 

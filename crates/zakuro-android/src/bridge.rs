@@ -16,6 +16,7 @@ pub enum Command {
     Recalibrate,
     Swap,
     Exit,
+    StartNow,
     LeaveRoom,
     JoinRoom,
     ReloadCheats,
@@ -55,6 +56,7 @@ static STATE: Mutex<State> = Mutex::new(State {
         sticks: [None; 2],
         over: None,
         keys: std::collections::BTreeSet::new(),
+        touchpad: None,
     },
     waker: None,
     second_window: None,
@@ -119,6 +121,19 @@ pub fn clear_input() {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     state.input = VirtualInput::default();
     state.second_touch = None;
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativeTouchpadDevice(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    id: jint,
+    min_x: jfloat,
+    max_x: jfloat,
+    min_y: jfloat,
+    max_y: jfloat,
+) {
+    crate::touchpad::set_device(id, min_x, max_x, min_y, max_y);
 }
 
 pub fn console() -> Option<[[f32; 3]; 2]> {
@@ -275,6 +290,7 @@ fn decode(command: i32) -> Option<Command> {
         13 if slot <= 5 => Command::Clip(slot),
         14 => Command::Rewind(0),
         15 if slot == 0 => Command::SaveResume,
+        15 if slot == 1 => Command::StartNow,
         _ => return None,
     })
 }

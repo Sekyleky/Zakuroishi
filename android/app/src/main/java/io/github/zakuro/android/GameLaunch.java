@@ -6,13 +6,19 @@ import java.io.File;
 import java.io.FileInputStream;
 
 final class GameLaunch {
+    static Intent keepOrigin(android.app.Activity from, Intent next) {
+        return next.putExtra("outside", from.getIntent().getBooleanExtra("outside", false));
+    }
+    static void backToOrigin(android.app.Activity game) {
+        if (!game.isFinishing() && !game.isDestroyed() && game.getIntent().getBooleanExtra("outside", false)) game.moveTaskToBack(true);
+    }
     static Intent intent(Context context, String id) throws Exception {
         if (id == null || !id.matches("[0-9A-F]{16}")) throw new java.io.IOException("Invalid game ID");
         SaveExport.giveWay(id);
         File version = GameImport.active(context,id);
         GameSettings settings = GameSettings.load(context,id);
         if (settings.flag("low_power")) return lowPower(context,id,version,settings);
-        boolean customDriver = settings.flag("custom_driver") && !settings.driver.isEmpty();
+        boolean customDriver = settings.driverStart(context.getFilesDir()).folder != null;
         if (!DeviceSpecs.normalAllowed(DeviceSpecs.vulkan(context), customDriver))
             throw new java.io.IOException("This device has no Vulkan 1.3, which the normal mode needs. "
                     + (DeviceSpecs.adreno() ? "Import a newer driver in this game's Performance settings, or turn on Low-performance mode there."
@@ -124,12 +130,12 @@ final class GameLaunch {
             NativeLibrary.Info info = NativeLibrary.inspect(file); info.requireUsable();
             if (!info.fastMemory) throw new java.io.IOException("This game code is not for low-performance mode. Import it again.");
             try { NativeLibrary.requireTitle(info.title, id); } catch (java.io.IOException anotherGame) {
-                return new Intent(Intent.ACTION_VIEW, android.net.Uri.parse("zakuro://game/" + id), context, FrontendLaunch.class).putExtra("stale", true);
+                return new Intent(Intent.ACTION_VIEW, android.net.Uri.parse("zakuro://game/" + id), context, FrontendLaunch.class).putExtra("stale", true).putExtra("outside", false);
             }
             unchecked = info.title == 0;
         }
         if (SaveArchive.lowMayAsk(context.getFilesDir(), id, SaveArchive.addonsUsed(GameImport.addonsDir(context, id))))
-            return new Intent(Intent.ACTION_VIEW, android.net.Uri.parse("zakuro://game/" + id), context, FrontendLaunch.class);
+            return new Intent(Intent.ACTION_VIEW, android.net.Uri.parse("zakuro://game/" + id), context, FrontendLaunch.class).putExtra("outside", false);
         File data = new File(context.getFilesDir(), "lowpower/" + id);
         java.nio.file.Files.createDirectories(data.toPath());
         Intent intent = new Intent(context, LowPowerGame.class);

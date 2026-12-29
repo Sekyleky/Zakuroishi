@@ -50,6 +50,11 @@ pub mod settings;
 #[cfg(any(target_os = "android", test))]
 mod storage;
 mod transform;
+#[path = "../../../lowpower/frontend/src/touchpad.rs"]
+mod touchpad_state;
+#[cfg(target_os = "android")]
+#[path = "../../../lowpower/android/src/touchpad.rs"]
+mod touchpad;
 
 #[cfg(target_os = "android")]
 #[no_mangle]

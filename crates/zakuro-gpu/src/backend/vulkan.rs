@@ -1,3 +1,4 @@
+use crate::hitch::{self, Part};
 use std::ffi::CStr;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
@@ -8,6 +9,8 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use super::framegen::{self, FrameGen, FrameGenOptions};
 use super::lateness::{self, Lateness, ScreenTimes};
+#[cfg(target_os = "android")]
+use super::present_schedule::PresentSchedule;
 use super::vulkan_overlay::OverlayPainter;
 use super::{place_configured, GpuScreen, Overlay, PictureEffect, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, ScreenSpacing, Shown, Stereo, StereoMode, Viewport};
 use crate::raster::hardware::{can_render, render_device};
@@ -26,12 +29,12 @@ const FRAG_CONSTANTS_OFFSET: u32 = 16;
 const CONSTANTS: u32 = 44;
 const STEREO_CONSTANTS: u32 = 88;
 
-fn frames_in_flight(third: bool, deep: bool) -> usize {
-    2 + usize::from(third) + usize::from(deep)
+fn frames_in_flight(deep: bool) -> usize {
+    2 + usize::from(deep)
 }
 
-fn image_count(capabilities: &vk::SurfaceCapabilitiesKHR, spare: bool, third_frame: bool, deep: bool) -> u32 {
-    let wanted = capabilities.min_image_count + u32::from(spare) + u32::from(third_frame) + 2 * u32::from(deep);
+fn image_count(capabilities: &vk::SurfaceCapabilitiesKHR, spare: bool, deep: bool) -> u32 {
+    let wanted = capabilities.min_image_count + u32::from(spare) + 2 * u32::from(deep);
     if capabilities.max_image_count > 0 { wanted.min(capabilities.max_image_count) } else { wanted }
 }
 
@@ -231,6 +234,7 @@ pub struct VulkanPresenter {
     surface: vk::SurfaceKHR,
 
     physical_device: vk::PhysicalDevice,
+    turnip: bool,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     device: ash::Device,
     queue_family: u32,
@@ -238,6 +242,8 @@ pub struct VulkanPresenter {
 
     swapchain_device: ash::khr::swapchain::Device,
     timing: Option<ash::google::display_timing::Device>,
+    #[cfg(target_os = "android")]
+    schedule: PresentSchedule,
     present_id: u32,
     shown_at: Vec<u64>,
     lateness: Lateness,
@@ -267,7 +273,6 @@ pub struct VulkanPresenter {
     waits: bool,
     vsync: bool,
     short_queue: bool,
-    third_frame: bool,
     deep_queue: bool,
     rotated: bool,
     pre_rotate: bool,
@@ -422,6 +427,11 @@ impl VulkanPresenter {
 
         let properties = unsafe { instance.get_physical_device_properties(physical_device) };
         let name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) };
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        if properties.api_version >= vk::API_VERSION_1_2 {
+            let mut reported = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+            unsafe { instance.get_physical_device_properties2(physical_device, &mut reported) };
+        }
 
         let memory_properties =
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
@@ -474,8 +484,7 @@ impl VulkanPresenter {
         let (stereo_pipeline_layout, stereo_pipeline) =
             create_pipeline(&device, render_pass, stereo_layout, STEREO_FRAGMENT_SPIRV, STEREO_CONSTANTS, false)?;
         let srgb = matches!(surface_format.format, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB);
-        let third_frame = crate::perf::third_frame_in_flight();
-        let frames = frames_in_flight(third_frame, true);
+        let frames = frames_in_flight(true);
         let overlay = OverlayPainter::new(&device, render_pass, frames, srgb)?;
 
         let sampler = unsafe {
@@ -514,15 +523,10 @@ impl VulkanPresenter {
         .map_err(vk_fail("allocating command buffers"))?;
 
         let mut image_available = Vec::with_capacity(frames);
-        let mut render_finished = Vec::with_capacity(frames);
         let mut in_flight = Vec::with_capacity(frames);
         for _ in 0..frames {
             let semaphore_info = vk::SemaphoreCreateInfo::default();
             image_available.push(
-                unsafe { device.create_semaphore(&semaphore_info, None) }
-                    .map_err(vk_fail("creating a semaphore"))?,
-            );
-            render_finished.push(
                 unsafe { device.create_semaphore(&semaphore_info, None) }
                     .map_err(vk_fail("creating a semaphore"))?,
             );
@@ -576,12 +580,15 @@ impl VulkanPresenter {
             surface_instance,
             surface,
             physical_device,
+            turnip: driver.driver_id == vk::DriverId::MESA_TURNIP,
             memory_properties,
             device,
             queue_family,
             queue,
             swapchain_device,
             timing,
+            #[cfg(target_os = "android")]
+            schedule: PresentSchedule::default(),
             present_id: 0,
             shown_at: Vec::new(),
             lateness: Lateness::default(),
@@ -613,7 +620,6 @@ impl VulkanPresenter {
             waits: true,
             vsync: false,
             short_queue: false,
-            third_frame,
             deep_queue: false,
             rotated: false,
             pre_rotate: crate::perf::pre_rotate(),
@@ -622,10 +628,10 @@ impl VulkanPresenter {
             command_pool,
             command_buffers,
             image_available,
-            render_finished,
+            render_finished: Vec::new(),
             in_flight,
             frame: 0,
-            frames: frames_in_flight(third_frame, false),
+            frames: frames_in_flight(false),
             waited: PresentWaits::default(),
             screens,
             overlay: Some(overlay),
@@ -657,6 +663,7 @@ impl VulkanPresenter {
     }
 
     fn build_swapchain(&mut self) -> Result<(), PresentError> {
+        let _time = hitch::time(Part::Swapchain);
         let capabilities = unsafe {
             self.surface_instance
                 .get_physical_device_surface_capabilities(self.physical_device, self.surface)
@@ -670,8 +677,8 @@ impl VulkanPresenter {
             return Ok(());
         }
 
-        let frames = frames_in_flight(self.third_frame, self.deep_queue);
-        let image_count = image_count(&capabilities, !(self.vsync && self.short_queue), self.third_frame, self.deep_queue);
+        let frames = frames_in_flight(self.deep_queue);
+        let image_count = image_count(&capabilities, !(self.vsync && self.short_queue), self.deep_queue);
         let transform = presentation_transform(&capabilities, self.turning());
         let turn = Turn::new(transform, extent);
         let target = turn.target();
@@ -725,6 +732,12 @@ impl VulkanPresenter {
         if old != vk::SwapchainKHR::null() {
             unsafe { self.swapchain_device.destroy_swapchain(old, None) };
         }
+        self.destroy_present_semaphores();
+        #[cfg(target_os = "android")]
+        {
+            self.schedule.reset();
+            self.ask_refresh = true;
+        }
 
         self.swapchain = swapchain;
         self.frames = frames;
@@ -739,6 +752,10 @@ impl VulkanPresenter {
             .map_err(vk_fail("getting swapchain images"))?;
 
         for image in images {
+            self.render_finished.push(
+                unsafe { self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+                    .map_err(vk_fail("creating a present semaphore"))?,
+            );
             let view = unsafe {
                 self.device.create_image_view(
                     &vk::ImageViewCreateInfo::default()
@@ -797,6 +814,12 @@ impl VulkanPresenter {
         }
     }
 
+    fn destroy_present_semaphores(&mut self) {
+        for semaphore in self.render_finished.drain(..) {
+            unsafe { self.device.destroy_semaphore(semaphore, None) };
+        }
+    }
+
     fn upload(&mut self, index: usize, image: &ScreenImage<'_>) -> Result<(), PresentError> {
         if self.screens[index].width != image.width || self.screens[index].height != image.height
         {
@@ -817,6 +840,7 @@ impl VulkanPresenter {
             old.destroy(&self.device, self.descriptor_pool);
         }
 
+        let _time = hitch::time(Part::ScreenUpload);
         let screen = &mut self.screens[index];
         let bytes = (image.width * image.height * 4) as usize;
         let count = bytes.min(image.pixels.len());
@@ -844,6 +868,9 @@ impl VulkanPresenter {
             self.surface_instance.destroy_surface(self.surface, None);
             self.surface = vk::SurfaceKHR::null();
         }
+        self.destroy_present_semaphores();
+        #[cfg(target_os = "android")]
+        self.schedule.reset();
         self.stale = true;
     }
 
@@ -888,6 +915,10 @@ impl VulkanPresenter {
         }
     }
 
+    pub fn is_turnip(&self) -> bool {
+        self.turnip
+    }
+
     pub fn set_deep_queue(&mut self, deep: bool) {
         if self.deep_queue != deep {
             self.deep_queue = deep;
@@ -909,6 +940,32 @@ impl VulkanPresenter {
 
     pub fn set_period(&mut self, period: Option<std::time::Duration>) {
         self.lateness.set_period(period.filter(|_| self.waits), self.present_id);
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn timed_frame_wait(&mut self, period: Option<Duration>) -> Option<Duration> {
+        let drawable = !self.stale && !self.resized && self.extent.width != 0 && self.extent.height != 0;
+        if let Some(period) = period.filter(|_| self.waits && self.timing.is_some() && drawable) {
+            self.schedule.wait(period, self.refresh_ns, self.present_id)
+        } else {
+            self.schedule.cancel();
+            None
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn begin_timed_frame(&mut self) -> bool {
+        self.schedule.begin()
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn reset_timed_pacing(&mut self) {
+        self.schedule.reset();
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn take_timing_report(&mut self) -> String {
+        self.schedule.take_report()
     }
 
     pub fn set_frame_generation(&mut self, options: Option<&FrameGenOptions>) {
@@ -952,6 +1009,7 @@ impl VulkanPresenter {
     }
 
     fn generated_pictures(&mut self, top: &ScreenImage<'_>, right: &ScreenImage<'_>) -> Option<Vec<(GpuScreen, bool)>> {
+        let _time = hitch::time(Part::Framegen);
         let options = self.frame_generation.as_ref()?;
         let gpu = top.gpu?;
         if !right.is_empty() || self.framegen_failed || self.shared.is_none() {
@@ -1239,7 +1297,9 @@ impl VulkanPresenter {
                 .map_err(vk_fail("waiting for a fence"))?;
         }
         let fence_done = Instant::now();
-        self.waited.gpu_fence += fence_done - started;
+        let fence_time = fence_done - started;
+        self.waited.gpu_fence += fence_time;
+        hitch::record(Part::PresentFence, fence_time);
 
         let acquired = unsafe {
             self.swapchain_device.acquire_next_image(
@@ -1249,7 +1309,9 @@ impl VulkanPresenter {
                 vk::Fence::null(),
             )
         };
-        self.waited.swapchain_image += fence_done.elapsed();
+        let image_time = fence_done.elapsed();
+        self.waited.swapchain_image += image_time;
+        hitch::record(Part::Acquire, image_time);
         let (image_index, suboptimal) = match acquired {
             Ok(result) => result,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
@@ -1292,7 +1354,7 @@ impl VulkanPresenter {
         }
 
         let wait = [self.image_available[frame]];
-        let signal = [self.render_finished[frame]];
+        let signal = [self.render_finished[image_index as usize]];
         let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
         let buffers = [command_buffer];
         let submit = vk::SubmitInfo::default()
@@ -1305,8 +1367,7 @@ impl VulkanPresenter {
             self.device
                 .reset_fences(&[fence])
                 .map_err(vk_fail("resetting a fence"))?;
-            self.device
-                .queue_submit(self.queue, &[submit], fence)
+            hitch::measure(Part::PresentSubmit, || self.device.queue_submit(self.queue, &[submit], fence))
                 .map_err(vk_fail("submitting"))?;
         }
 
@@ -1322,12 +1383,16 @@ impl VulkanPresenter {
             self.refresh_ns = unsafe { timing.get_refresh_cycle_duration(self.swapchain) }.map_or(0, |cycle| cycle.refresh_duration);
             self.screen_times.refresh_reported(self.refresh_ns);
         }
-        let times = [vk::PresentTimeGOOGLE { present_id: self.present_id, desired_present_time: 0 }];
+        #[cfg(target_os = "android")]
+        let desired_present_time = if self.timing.is_some() { self.schedule.submitted(self.present_id) } else { 0 };
+        #[cfg(not(target_os = "android"))]
+        let desired_present_time = 0;
+        let times = [vk::PresentTimeGOOGLE { present_id: self.present_id, desired_present_time }];
         let mut timed = vk::PresentTimesInfoGOOGLE::default().times(&times);
         if self.timing.is_some() {
             present = present.push_next(&mut timed);
         }
-        let result = unsafe { self.swapchain_device.queue_present(self.queue, &present) };
+        let result = hitch::measure(Part::Present, || unsafe { self.swapchain_device.queue_present(self.queue, &present) });
 
         self.frame = (self.frame + 1) % self.frames;
         if let Some(timing) = &self.timing {
@@ -1336,6 +1401,8 @@ impl VulkanPresenter {
                 self.shown_at.clear();
             }
             for shown in past {
+                #[cfg(target_os = "android")]
+                self.schedule.shown(shown);
                 self.shown_at.push(shown.actual_present_time);
                 let wanted = self.lateness.wanted_refreshes(shown.present_id, self.refresh_ns);
                 self.screen_times.shown(shown.present_id, shown.actual_present_time, wanted);
@@ -1443,9 +1510,7 @@ impl Drop for VulkanPresenter {
             for semaphore in self.image_available.drain(..) {
                 self.device.destroy_semaphore(semaphore, None);
             }
-            for semaphore in self.render_finished.drain(..) {
-                self.device.destroy_semaphore(semaphore, None);
-            }
+            self.destroy_present_semaphores();
             for fence in self.in_flight.drain(..) {
                 self.device.destroy_fence(fence, None);
             }
@@ -2250,15 +2315,15 @@ mod present_shader_tests {
 }
 
 #[cfg(test)]
-mod third_frame_tests {
+mod frame_queue_tests {
     use super::*;
 
     #[test]
     fn every_frame_in_flight_has_its_own_sets_and_memory() {
         let Ok(shared) = crate::raster::hardware::own_device() else { return };
         let device = &shared.device;
-        for third in [false, true] {
-            let frames = frames_in_flight(third, true);
+        for deep in [false, true] {
+            let frames = frames_in_flight(deep);
             let layout = create_descriptor_layout(device, 1).unwrap();
             let stereo_layout = create_descriptor_layout(device, 2).unwrap();
             let (pool, gpu_sets, stereo_sets) = create_frame_sets(device, layout, stereo_layout, frames).unwrap();
@@ -2286,104 +2351,19 @@ mod third_frame_tests {
     }
 
     #[test]
-    fn a_third_frame_brings_one_more_image_within_the_limit() {
-        let surface = vk::SurfaceCapabilitiesKHR { min_image_count: 3, ..Default::default() };
-        let count = |spare, third| image_count(&surface, spare, third, false);
-        assert_eq!((count(true, false), count(false, false), count(true, true), count(false, true)), (4, 3, 5, 4));
-        assert_eq!(image_count(&vk::SurfaceCapabilitiesKHR { max_image_count: 4, ..surface }, true, true, false), 4);
-        assert_eq!((frames_in_flight(false, false), frames_in_flight(true, false)), (2, 3));
-    }
-
-    #[test]
     fn a_deep_queue_adds_two_images_and_one_frame_within_the_limit() {
-        for third in [false, true] {
-            assert_eq!(frames_in_flight(third, true), frames_in_flight(third, false) + 1);
-            for (least, spare) in [(2, false), (3, true), (4, true)] {
-                let surface = |most| vk::SurfaceCapabilitiesKHR { min_image_count: least, max_image_count: most, ..Default::default() };
-                let normal = image_count(&surface(0), spare, third, false);
-                assert_eq!(image_count(&surface(0), spare, third, true), normal + 2);
-                for most in least..=normal + 3 {
-                    let deep = image_count(&surface(most), spare, third, true);
-                    assert_eq!(deep, (normal + 2).min(most));
-                    assert!(deep >= image_count(&surface(most), spare, third, false));
-                }
+        assert_eq!(frames_in_flight(true), frames_in_flight(false) + 1);
+        for (least, spare) in [(2, false), (3, true), (4, true)] {
+            let surface = |most| vk::SurfaceCapabilitiesKHR { min_image_count: least, max_image_count: most, ..Default::default() };
+            let normal = image_count(&surface(0), spare, false);
+            assert_eq!(image_count(&surface(0), spare, true), normal + 2);
+            for most in least..=normal + 3 {
+                let deep = image_count(&surface(most), spare, true);
+                assert_eq!(deep, (normal + 2).min(most));
+                assert!(deep >= image_count(&surface(most), spare, false));
             }
         }
         let handheld = vk::SurfaceCapabilitiesKHR { min_image_count: 3, max_image_count: 64, ..Default::default() };
-        assert_eq!([false, true].map(|deep| (image_count(&handheld, true, false, deep), frames_in_flight(false, deep))), [(4, 2), (6, 3)]);
-    }
-
-    struct Pace {
-        waited: f64,
-        late_per_minute: f64,
-        delay: f64,
-    }
-
-    struct Display {
-        refresh: f64,
-        tick: f64,
-        composition: f64,
-        release_lag: f64,
-    }
-
-    fn paced(third: bool, core: [f64; 2], gpu: [f64; 2], display: &Display) -> Pace {
-        const FRAMES: usize = 3600;
-        let surface = vk::SurfaceCapabilitiesKHR { min_image_count: 3, ..Default::default() };
-        let (frames, images) = (frames_in_flight(third, false), image_count(&surface, true, third, false) as usize);
-        let (mut rendered, mut shown): (Vec<f64>, Vec<f64>) = Default::default();
-        let (mut waited, mut late, mut delay) = (0.0, 0, 0.0);
-        let (mut gpu_free, mut now, mut deadline) = (0.0f64, 0.0f64, 0.0f64);
-        for i in 0..FRAMES {
-            let start = now.max(deadline);
-            let ready = start + core[i % 2] * [0.88, 1.07, 1.12, 0.93, 1.0][i % 5] + if i % 53 == 0 { 6.0 } else { 0.0 };
-            let fence = i.checked_sub(frames).map_or(0.0, |older| rendered[older]);
-            let replaced = (i + 1).checked_sub(images).map_or(0.0, |newer| shown[newer]);
-            let submitted = ready.max(fence).max(replaced) + 0.7;
-            waited += submitted - 0.7 - ready;
-            gpu_free = gpu_free.max(submitted).max(replaced + display.release_lag) + gpu[i % 2] * [1.1, 0.9, 1.0][i % 3];
-            rendered.push(gpu_free);
-            let refresh = (((gpu_free + display.composition) / display.refresh).floor() + 1.0) * display.refresh;
-            let before = shown.last().copied().unwrap_or(f64::MIN);
-            let at = refresh.max(before + display.refresh);
-            late += u32::from(i > 0 && at > before + 1.5 * display.refresh);
-            shown.push(at);
-            delay += at - start;
-            now = submitted;
-            deadline = (deadline + display.tick).max(now - display.tick);
-        }
-        Pace { waited: waited / FRAMES as f64, late_per_minute: f64::from(late) * 60_000.0 / now, delay: delay / FRAMES as f64 }
-    }
-
-    #[test]
-    fn a_third_frame_adds_at_most_one_frame_of_delay() {
-        const LOADS: [([f64; 2], [f64; 2]); 7] = [
-            ([18.0, 1.2], [22.5, 0.8]),
-            ([18.0, 1.2], [16.0, 0.8]),
-            ([18.0, 1.2], [6.0, 0.8]),
-            ([9.8, 9.8], [11.6, 11.6]),
-            ([9.0, 9.0], [20.0, 20.0]),
-            ([19.0, 19.0], [8.0, 8.0]),
-            ([18.0, 1.2], [34.0, 0.8]),
-        ];
-        for (refresh, tick) in [(1000.0 / 60.23, 1000.0 / 60.0), (1000.0 / 60.0, 1000.0 / 61.0)] {
-            for (composition, release_lag) in [(2.0, 0.0), (12.0, 17.0)] {
-                let display = Display { refresh, tick, composition, release_lag };
-                for (core, gpu) in LOADS {
-                    let (two, three) = (paced(false, core, gpu, &display), paced(true, core, gpu, &display));
-                    let one_frame = refresh.max((gpu[0] + gpu[1]) / 2.0) + 0.5;
-                    let load = format!("{core:?} {gpu:?} refresh {refresh:.2} lag {release_lag}");
-                    assert!(three.delay - two.delay <= one_frame, "{load}: {:.1} to {:.1} ms", two.delay, three.delay);
-                    assert!(three.late_per_minute <= two.late_per_minute + 1.0, "{load}: {:.0} to {:.0}", two.late_per_minute, three.late_per_minute);
-                    assert!(three.waited <= two.waited + 0.1, "{load}: {:.2} to {:.2} ms", two.waited, three.waited);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_third_frame_ends_the_wait_when_the_gpu_keeps_up() {
-        let display = Display { refresh: 1000.0 / 60.23, tick: 1000.0 / 60.0, composition: 2.0, release_lag: 0.0 };
-        let (two, three) = (paced(false, [18.0, 1.2], [22.5, 0.8], &display), paced(true, [18.0, 1.2], [22.5, 0.8], &display));
-        assert!(two.waited > 1.0 && three.waited < 0.1, "{:.2} to {:.2} ms", two.waited, three.waited);
+        assert_eq!([false, true].map(|deep| (image_count(&handheld, true, deep), frames_in_flight(deep))), [(4, 2), (6, 3)]);
     }
 }

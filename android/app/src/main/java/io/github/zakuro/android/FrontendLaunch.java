@@ -10,6 +10,7 @@ import java.io.FileInputStream;
 import java.io.IOException;
 
 public final class FrontendLaunch extends Activity {
+    private boolean outside;
     private void again(String id, int tries) {
         if(isFinishing()) return;
         try(SaveArchive.Guard free=SaveArchive.lock(getFilesDir(),id)) { tries=0; } catch(IOException busy) { }
@@ -21,6 +22,7 @@ public final class FrontendLaunch extends Activity {
         if(game.getBooleanExtra("stale",false)) { stale(id); return; }
         if(game.getComponent()!=null && FrontendLaunch.class.getName().equals(game.getComponent().getClassName())) ask(id);
         else {
+            game.putExtra("outside",outside);
             GameLaunch.askResume(this,id,resume -> { startActivity(GameLaunch.resume(game,resume)); finish(); },this::finish);
             android.content.Context app=getApplicationContext();
             new Thread(()->GameLaunch.tidySpots(app),"quick-resume").start();
@@ -98,6 +100,7 @@ public final class FrontendLaunch extends Activity {
         super.onCreate(state);
         try {
             Intent request=getIntent();
+            outside=request.getBooleanExtra("outside",true);
             if (!Intent.ACTION_VIEW.equals(request.getAction())) throw new IOException("Expected a game launch request");
             Uri uri=request.getData();
             if(uri==null) throw new IOException("No game reference supplied");

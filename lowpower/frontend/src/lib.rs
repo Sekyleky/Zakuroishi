@@ -21,8 +21,9 @@ mod settings;
 mod sound;
 mod tier;
 mod touch;
+pub mod touchpad;
 
-pub use settings::asks_to_prepare_from_game;
+pub use settings::{app_touchpad, asks_to_prepare_from_game, device_language};
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -163,7 +164,13 @@ fn apply_power(power: Power, game_threads_first: bool) {
 const MODS_NOTE: &str = if cfg!(target_os = "android") { "Code mods changed, rebuild the game" } else { "Code mods changed, rebuild on the PC" };
 const LEFT_OUT_NOTE: &str = "A code mod was left out, see log.txt";
 
-pub fn run(mut args: Vec<String>) {
+pub fn run(args: Vec<String>) {
+    run_with_touchpad(args, touchpad::Mode::Off, |_| {});
+}
+
+pub fn run_with_touchpad(mut args: Vec<String>, touchpad_mode: touchpad::Mode, capture: fn(bool)) {
+    use touchpad::{Mode, Session};
+    let mut touchpad = Session::new(capture);
     let probing = args.first().is_some_and(|arg| arg == "--probe");
     if probing {
         args.remove(0);
@@ -199,26 +206,9 @@ pub fn run(mut args: Vec<String>) {
     DOWNLOAD_PLAY.store(download_play || rebooted.is_some(), std::sync::atomic::Ordering::Relaxed);
     let game_path = data.join("settings.toml");
     let mut game: GameSettings = settings::load(&game_path);
-    let told = settings::told(&game_path);
     layout::set_flat(game.flat == Some(true));
-    if let (false, Some(regions)) = (told.1, loader::region_lockout(&path)) {
-        let (region, language, name) = match regions {
-            _ if regions & 2 != 0 => (game.region, game.language, ""),
-            _ if regions & 0xC != 0 => (zakuro_core::services::cfg::REGION_EUROPE, game.language, "Europe"),
-            _ if regions & 1 != 0 => (game.region, game.language, ""),
-            _ if regions & 0x20 != 0 => (5, 7, "Korea"),
-            _ if regions & 0x10 != 0 => (4, 6, "China"),
-            _ if regions & 0x40 != 0 => (6, 11, "Taiwan"),
-            _ => (game.region, game.language, ""),
-        };
-        if !name.is_empty() {
-            game.region = region;
-            if !told.0 {
-                game.language = language;
-            }
-            log::info!("a game for {name}, it starts on a console of its region");
-        }
-    }
+    game.device_language = std::env::var("ZAKURO_DEVICE_LANGUAGE").unwrap_or_default();
+    game.game_region = settings::region_of_lockout(loader::region_lockout(&path).unwrap_or_default());
     let profile = profile::find(&profile::titles_dir(), title_id_of(&path)).unwrap_or_default();
     let advanced = Advanced::of(&game, &profile);
     advanced.export();
@@ -271,8 +261,8 @@ pub fn run(mut args: Vec<String>) {
         hardware_renderer: true,
         software_draws: !advanced.gpu_drawing,
         data_dir: Some(data.clone()),
-        language: game.language,
-        region: game.region,
+        language: game.language(),
+        region: game.region(),
         user_name: settings.name.clone(),
         new3ds: advanced.new3ds,
         resolution: std::env::var("ZAKURO_RESOLUTION").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.resolution),
@@ -449,7 +439,7 @@ pub fn run(mut args: Vec<String>) {
     let mut next = Instant::now();
     let fixed_cap: Option<f64> = std::env::var("ZAKURO_FPS_CAP").ok().and_then(|v| v.parse().ok()).filter(|&n: &f64| n > 0.0);
     let (mut presented, mut waiting) = (0u64, false);
-    let mut cursor = (160.0f32, 120.0f32);
+    let mut cursor = [160.0f32, 120.0f32];
     let mut cursor_moved: Option<Instant> = None;
     let mut held = HashSet::new();
     let fixed_skip: Option<u32> = std::env::var("ZAKURO_FRAMESKIP").ok().and_then(|value| value.parse().ok());
@@ -556,6 +546,7 @@ pub fn run(mut args: Vec<String>) {
             break;
         }
         if input::PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
+            touchpad.set(Mode::Off);
             system.present_panel(layout::shown(&settings), None, Vec::new(), settings.smooth, None);
             std::thread::sleep(frame);
             next = Instant::now();
@@ -570,6 +561,9 @@ pub fn run(mut args: Vec<String>) {
         }
         if ordered.is_some() && menu.open && !host::holding() {
             menu.set_slots(saved_slots(&data));
+        }
+        if menu.open || host::holding() || controls.editing() || arranging.is_some() || typing.is_some() || leaving.is_some() {
+            touchpad.set(Mode::Off);
         }
         host::engine_in_front(menu.open && !host::holding() || controls.editing() || arranging.is_some());
         if host::was_let_go() {
@@ -643,6 +637,9 @@ pub fn run(mut args: Vec<String>) {
         let menu_asked = shortcuts.contains(&Shortcut::Menu) && leaving.is_none();
         let ours = menu_asked && host::in_front() && !menu.open && typing.is_none() && host::takes_menu(host::OPEN_MENU.get());
         let tapped = menu_asked && !ours;
+        if menu_asked {
+            touchpad.set(Mode::Off);
+        }
         for shortcut in host::shortcuts() {
             note = rearrange(shortcut, &mut settings).map(|said| (said, Instant::now())).or(note);
             menu_drawn = false;
@@ -1160,7 +1157,7 @@ pub fn run(mut args: Vec<String>) {
         }
         in_play = true;
         let conditions = pacing::LockConditions {
-            follows_screen: settings.follow_screen,
+            follows_screen: game.follows_screen(&settings),
             plain_speed: fast.is_none(),
             in_room: !zakuro_core::services::uds::room(&system).is_empty(),
             probing: probe.is_some(),
@@ -1180,7 +1177,7 @@ pub fn run(mut args: Vec<String>) {
         zakuro_gpu::set_presents(plan.presents);
         sound::set_pace(plan.sound_pace);
         lock_asks = match plan.ask_hz {
-            _ if !settings.follow_screen => 0.0,
+            _ if !game.follows_screen(&settings) => 0.0,
             Some(hz) => pacing::refresh_to_ask(hz, OFFERED_REFRESH_RATES.get().map_or(&[], Vec::as_slice), settings::strong()),
             None => lock_asks,
         };
@@ -1206,22 +1203,30 @@ pub fn run(mut args: Vec<String>) {
         let step = input::cursor_step(settings.touch_speed);
         let (across, down) = input::cursor_move(&keys, &axes, &settings);
         let was = cursor;
-        cursor.0 = (cursor.0 + across * step).clamp(0.0, 319.0);
-        cursor.1 = (cursor.1 + down * step).clamp(0.0, 239.0);
+        cursor[0] = (cursor[0] + across * step).clamp(0.0, 319.0);
+        cursor[1] = (cursor[1] + down * step).clamp(0.0, 239.0);
+        let mut touching = input::touching(&game_keys, &settings, &game.buttons);
+        let mut touchpad_cursor = false;
+        if touchpad_mode != Mode::Off && !menu.open && !ours && !host::holding() && typing.is_none() && leaving.is_none() {
+            touchpad.set(touchpad_mode);
+            if let Some(sample) = touchpad.sample() {
+                touchpad_cursor = sample.show_cursor;
+                touching |= sample.apply(!fingers.is_empty() || second_touch.is_some(), &mut cursor).is_some();
+            }
+        }
         if cursor != was {
             cursor_moved = Some(Instant::now());
         }
-        let mut touching = input::touching(&game_keys, &settings, &game.buttons);
         let bottom_alone = zakuro_gpu::second_window() && !settings.screens.swapped;
         if let Some((across, down)) = second_touch.filter(|_| bottom_alone) {
-            cursor = ((across * 320.0).clamp(0.0, 319.0), (down * 240.0).clamp(0.0, 239.0));
+            cursor = [(across * 320.0).clamp(0.0, 319.0), (down * 240.0).clamp(0.0, 239.0)];
             touching = true;
         }
         if let Some((x, y)) = screen_touch.filter(|_| !bottom_alone) {
             if let Some([left, top, width, height]) = layout::shown(&settings)[1] {
                 let (across, down) = ((x - left as f32) / width as f32, (y - top as f32) / height as f32);
                 if (0.0..1.0).contains(&across) && (0.0..1.0).contains(&down) {
-                    cursor = (across * 320.0, down * 240.0);
+                    cursor = [across * 320.0, down * 240.0];
                     touching = true;
                 }
             }
@@ -1231,7 +1236,7 @@ pub fn run(mut args: Vec<String>) {
         } else if probe.is_some() && script.is_empty() {
             InputState { buttons: probe::Probe::buttons(console as u64), ..Default::default() }
         } else if script.is_empty() {
-            host::merge(InputState { buttons, circle_x, circle_y, c_stick_x, c_stick_y, touch: touching.then_some((cursor.0 as u16, cursor.1 as u16)), tilt, motion: motion.filter(|_| tilt == (0.0, 0.0)), blow: !hotkeys.holding() && input::blowing(&game_keys, &settings, &game.buttons) })
+            host::merge(InputState { buttons, circle_x, circle_y, c_stick_x, c_stick_y, touch: touching.then_some((cursor[0] as u16, cursor[1] as u16)), tilt, motion: motion.filter(|_| tilt == (0.0, 0.0)), blow: !hotkeys.holding() && input::blowing(&game_keys, &settings, &game.buttons) })
         } else {
             scripted_input(&script, console as u64)
         };
@@ -1418,9 +1423,9 @@ pub fn run(mut args: Vec<String>) {
                 let cursor_shown = match settings.cursor {
                     Cursor::Shown => true,
                     Cursor::Hidden => false,
-                    Cursor::Auto => !two_screens || cursor_moved.is_some_and(|moved| moved.elapsed() < Duration::from_secs(2)),
+                    Cursor::Auto => touchpad_cursor || !two_screens || cursor_moved.is_some_and(|moved| moved.elapsed() < Duration::from_secs(2)),
                 };
-                let pointer = areas[1].filter(|_| cursor_shown).map(|[x, y, width, height]| (x + (cursor.0 * width as f32 / 320.0) as i32, y + (cursor.1 * height as f32 / 240.0) as i32));
+                let pointer = areas[1].filter(|_| cursor_shown).map(|[x, y, width, height]| (x + (cursor[0] * width as f32 / 320.0) as i32, y + (cursor[1] * height as f32 / 240.0) as i32));
                 let timing = interpolating.then(|| zakuro_gpu::Timing { at: frame_number as f64 + at, step: if per_frame > 1.0 { 1.0 / per_frame } else if filling { 1.0 } else { every as f64 } });
                 let shown_over = if menu.open && menu_shown.is_some() { &menu_shown } else { &overlay };
                 system.present_panel(areas, pointer, overlays(shown_over, &controls_overlay), settings.smooth, timing);
@@ -1453,7 +1458,7 @@ pub fn run(mut args: Vec<String>) {
         if !paced {
             continue;
         }
-        let timing = zakuro_gpu::panel_timing(settings.follow_screen);
+        let timing = zakuro_gpu::panel_timing(game.follows_screen(&settings));
         frame = timing.map_or(console_frame, |(period, _)| period);
         if let Some((period, slack)) = timing {
             if let Some(slack) = slack.filter(|_| !behind && fast.is_none()) {
@@ -1469,10 +1474,11 @@ pub fn run(mut args: Vec<String>) {
         } else if screen_holds {
             next = next.max(pacing::furthest_behind_the_screen(now, pace));
         } else {
-            let one_frame_after_a_stall = settings.follow_screen && !(skipping_helps && most_skipped > 0);
+            let one_frame_after_a_stall = game.follows_screen(&settings) && !(skipping_helps && most_skipped > 0);
             next = now - pacing::still_behind(now - next, pace, one_frame_after_a_stall);
         }
     }
+    touchpad.set(Mode::Off);
     read_ahead.finish();
     if exit_code != NEXT {
         zakuro_core::services::uds::configure(&mut system, None);

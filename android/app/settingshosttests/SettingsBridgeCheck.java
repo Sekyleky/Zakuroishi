@@ -58,8 +58,6 @@ public final class SettingsBridgeCheck {
             throw new AssertionError("A command can overtake a slot still being written");
         if(!runtime.contains("catch_up_steps(settings.refill_vsync_queue || locked, vsync, panel_outruns_60)") || !runtime.contains("if settings.rest_added_pictures && "))
             throw new AssertionError("Runtime does not apply refill_vsync_queue or rest_added_pictures");
-        if(!runtime.contains("if settings.raised_thread_priority {"))
-            throw new AssertionError("Runtime does not apply raised_thread_priority");
         if(!runtime.contains("HELPERS_GIVE_WAY.store(settings.helper_threads_give_way"))
             throw new AssertionError("Runtime does not apply helper_threads_give_way");
         if(!runtime.contains("filter(|_| settings.dump_textures)") || !runtime.contains("zakuro_gpu::pack::set_dump_folder(dump);"))
@@ -117,12 +115,11 @@ public final class SettingsBridgeCheck {
             throw new AssertionError("skip_unseen_right_eye is not off by default and given to the GPU");
         if(!settings.contains("follow_right_eye_copies: false,") || !runtime.contains("follow_right_eye_copies(settings.follow_right_eye_copies);"))
             throw new AssertionError("follow_right_eye_copies is not off by default or not given to the GPU");
-        if(!settings.contains("pooled_textures: self.pooled_textures,")) throw new AssertionError("pooled_textures is not given to the renderer");
-        if(!settings.contains("pub ready_fallbacks: bool,") || !runtime.contains("settings.warm_before_start || settings.ready_fallbacks"))
-            throw new AssertionError("ready_fallbacks is not a Rust setting or does not hold the first frame");
         for(String key:new String[]{"follow_screen","prepare_from_game","share_vertex_code","exact_ahead"})
             if(Arrays.stream(GameSettings.ALL).noneMatch(setting->setting.key.equals(key) && Boolean.FALSE.equals(setting.initial)) || !settings.contains("pub "+key+": bool,") || !settings.contains(key+": false,"))
                 throw new AssertionError(key+" is not off by default in both Java and Rust");
+        if(Arrays.stream(GameSettings.ALL).noneMatch(setting->setting.key.equals("warm_before_start") && Boolean.TRUE.equals(setting.initial)) || !settings.contains("warm_before_start: true,"))
+            throw new AssertionError("warm_before_start is not on by default in both Java and Rust");
         if(!settings.contains("self.follow_screen && self.vsync_pacing && self.frame_cap == 60") || !runtime.contains("follows_screen: settings.follows_screen(),"))
             throw new AssertionError("Runtime does not apply follow_screen");
         if(!settings.contains("(self.prepare_from_game && ") || !runtime.contains("zakuro_gpu::set_ahead_dir(shader_scan);")
@@ -151,6 +148,27 @@ public final class SettingsBridgeCheck {
         if(!launch.contains("intent.putExtra(\"camera\",GameImport.cameraFile(context,id)") || !platform.contains("extra(\"camera\")") || !runtime.contains("loaded.camera = Some(Box::new(picture));"))
             throw new AssertionError("The camera picture does not reach the core");
         String lowAndroid=Files.readString(root.resolve("lowpower/android/src/lib.rs")), lowSettings=Files.readString(root.resolve("lowpower/frontend/src/settings.rs"));
+        String lowGame=Files.readString(root.resolve("android/app/src/main/java/io/github/zakuro/android/LowPowerGame.java"));
+        String touchpadGame=closed ? Files.readString(root.resolve("android/app/src/main/java/io/github/zakuro/android/TouchpadGame.java")) : "";
+        GameSettings lowTouchpad=GameSettings.from(Map.of(),"0004000000175E00");
+        lowTouchpad.values.put("low_power",true);
+        lowTouchpad.values.put("dualsense_touchpad","direct");
+        if(Arrays.stream(GameSettings.ALL).noneMatch(s -> s.key.equals("dualsense_touchpad") && "off".equals(s.initial) && String.join("|",s.choices).equals("off|point_and_press|direct"))
+                || !GameSettings.visible("dualsense_touchpad",lowTouchpad.values,false) || !lowTouchpad.json().contains("\"dualsense_touchpad\":\"direct\"")
+                || !settings.contains("dualsense_touchpad: DualSenseTouchpad::Off,")
+                || (closed && (!java.contains("extends TouchpadGame") || !lowGame.contains("extends TouchpadGame")
+                        || !touchpadGame.contains("void captureTouchpad(boolean playing)") || !lowGame.contains("void nativeTouchpadDevice(")))
+                || !platform.contains("\"captureTouchpad\", \"(Z)V\"") || !lowAndroid.contains("\"captureTouchpad\", \"(Z)V\"")
+                || !lowAndroid.contains("LowPowerGame_nativeTouchpadDevice(")
+                || !lowAndroid.contains("pocket_native::app_touchpad(&settings)") || !lowSettings.contains("dualsense_touchpad: crate::touchpad::Mode"))
+            throw new AssertionError("DualSense touchpad setting or capture bridge differs between the engines");
+        String entry=Files.readString(root.resolve("android/app/src/main/java/io/github/zakuro/android/FrontendLaunch.java"));
+        String lowOrigin=Files.readString(root.resolve("android/app/src/main/java/io/github/zakuro/android/LowPowerGame.java"));
+        if(!entry.contains("outside=request.getBooleanExtra(\"outside\",true);") || !entry.contains("game.putExtra(\"outside\",outside);")
+                || (closed && lowOrigin.split("FrontendLaunch\\.class",-1).length!=lowOrigin.split("GameLaunch\\.keepOrigin\\(this",-1).length)
+                || launch.split("context, FrontendLaunch\\.class",-1).length!=launch.split("putExtra\\(\"outside\", false\\)",-1).length
+                || (closed && (!java.contains("if (pendingRestart == null) GameLaunch.backToOrigin(this);") || !lowOrigin.contains("if (!replaced) GameLaunch.backToOrigin(this);"))))
+            throw new AssertionError("A restart or a library start can lose where the game was started from");
         if(!launch.contains("if (DeviceSpecs.slow(context)) intent.putExtra(\"weak\", \"1\");")
                 || !lowAndroid.contains("extra(app, \"weak\")") || !lowAndroid.contains("set_var(\"ZAKURO_STRONG\", \"0\")"))
             throw new AssertionError("The weak-device verdict does not reach the low-performance engine");
@@ -215,8 +233,8 @@ public final class SettingsBridgeCheck {
         Matcher hotkey=Pattern.compile("=> Some\\(\"([a-z_]+)\"\\)").matcher(settings); int hotkeys=0;
         while(hotkey.find()) { hotkeys++; if((closed || !Arrays.asList("rewind","record_clip","save_moment").contains(hotkey.group(1))) && !java.contains("case \""+hotkey.group(1)+"\":")) throw new AssertionError("Game.runHotkey does not handle "+hotkey.group(1)); }
         if(hotkeys!=9) throw new AssertionError("Expected nine hotkeys, found "+hotkeys);
-        for(String method:new String[]{"nativeCommand","nativeSpeedLimit","nativeRewind","nativeTouch","nativeStick","nativeButton","nativeSecondSurface","nativeSecondTouch","nativeKeyboard","nativeClip","nativeTouchBindings","nativeExport","nativeLiveSettings"})
-            if((closed || !Arrays.asList("nativeLiveSettings","nativeSpeedLimit","nativeRewind","nativeClip","nativeTouchBindings","nativeExport").contains(method)) && (!java.contains("void "+method+"(") || !rust.contains("Game_"+method+"(")))
+        for(String method:new String[]{"nativeCommand","nativeSpeedLimit","nativeRewind","nativeTouch","nativeStick","nativeButton","nativeSecondSurface","nativeSecondTouch","nativeKeyboard","nativeClip","nativeTouchBindings","nativeExport","nativeLiveSettings","nativeTouchpadDevice"})
+            if((closed || !Arrays.asList("nativeLiveSettings","nativeSpeedLimit","nativeRewind","nativeClip","nativeTouchBindings","nativeExport","nativeTouchpadDevice").contains(method)) && (!java.contains("void "+method+"(") || !rust.contains("Game_"+method+"(")))
                 throw new AssertionError("Missing JNI export: "+method);
         if(!java.contains("native String nativeRoomStatus(") || !rust.contains("Game_nativeRoomStatus("))
             throw new AssertionError("Missing JNI export: nativeRoomStatus");

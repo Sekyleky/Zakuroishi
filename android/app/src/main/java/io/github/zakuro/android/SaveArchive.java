@@ -53,7 +53,51 @@ final class SaveArchive {
         Path parent = parent(filesDir, titleId), user = parent.resolve("user"), previous = parent.resolve("user.previous");
         checkDirectory(user); checkDirectory(previous);
         if (!exists(user) && exists(previous)) Files.move(previous, user);
+        List<Path> deleted = named(parent, DELETED);
+        if (!exists(user) && !deleted.isEmpty()) Files.createDirectory(user);
+        for (Path path : deleted) cleanup(path);
         // never sweep unknown staging/retired directories: they may be the only surviving copy
+    }
+
+    private static final String DELETED = "user\\.deleted-[0-9a-f-]{36}";
+    private static List<Path> named(Path parent, String name) throws IOException {
+        List<Path> found = new ArrayList<>();
+        try (DirectoryStream<Path> children = Files.newDirectoryStream(parent)) {
+            for (Path child : children) if (child.getFileName().toString().matches(name) && Files.isDirectory(child, NOFOLLOW)) found.add(child);
+        }
+        return found;
+    }
+
+    static final String INSIDE_IMPORT = "This game keeps its saves inside its imported files, where that is not safe. Nothing was changed. Back up its save, add the game again, then restore the backup.";
+    /* The caller must hold the save lock. */
+    static void deleteSaves(File filesDir, String titleId) throws IOException {
+        recover(filesDir, titleId);
+        Path parent = parent(filesDir, titleId), user = parent.resolve("user"), previous = parent.resolve("user.previous");
+        if (!userDir(filesDir, titleId).equals(user)) throw new IOException(INSIDE_IMPORT);
+        forgetLowConsent(parent);
+        QuickResume.drop(filesDir, titleId);
+        if (exists(previous)) Files.move(previous, parent.resolve("user.deleted-" + UUID.randomUUID()), StandardCopyOption.ATOMIC_MOVE);
+        if (exists(user)) Files.move(user, parent.resolve("user.deleted-" + UUID.randomUUID()), StandardCopyOption.ATOMIC_MOVE);
+        recover(filesDir, titleId);
+    }
+    /* The caller must hold the save lock. */
+    static void deleteCopies(File filesDir, String titleId) throws IOException {
+        List<Path> copies = new ArrayList<>(backups(filesDir, titleId));
+        copies.addAll(autoCopies(filesDir, titleId)); copies.addAll(lowCopies(filesDir, titleId));
+        for (Path copy : copies) deleteTree(copy);
+    }
+    /* The caller must hold the save lock. */
+    static void takeSavesOutOf(File filesDir, String titleId, File importData) throws IOException {
+        Path inside = dataOf(filesDir, importData.toPath()).resolve("user"), saves = parent(filesDir, titleId).resolve("user");
+        if (links.is(inside) || !exists(inside)) return;
+        checkDirectory(inside);
+        if (exists(saves)) {
+            try (java.util.stream.Stream<Path> all = Files.walk(saves)) {
+                if (all.anyMatch(path -> !Files.isDirectory(path, NOFOLLOW))) throw new IOException(INSIDE_IMPORT);
+            }
+            deleteTree(saves);
+        }
+        Files.move(inside, saves, StandardCopyOption.ATOMIC_MOVE);
     }
 
     interface Links {

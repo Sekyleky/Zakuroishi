@@ -89,7 +89,9 @@ adb -s DEVICE_SERIAL shell am start -n io.github.zakuro.android/.Launcher
    build leaves the previous import active. To rebuild an existing game, use
    **Settings → Game files → Native code → Build on device**. It builds from the base ROM, without code
    changes from mods and updates, and replaces the code of the game's current mode. The other mode's code stays.
-5. Choose **Play**. Settings are saved per game; resolution starts at 1x.
+5. Choose **Play**. Settings are saved per game. Resolution starts on
+   **Automatic**: 2x on an Adreno 740 graphics chip, the only one measured for it, and 1x on every other chip. A value
+   you choose stays. An update keeps an existing installation at 1x unless All games already holds another value.
 
 The importer accepts a nested build folder but rejects multiple games or multiple
 compatible native libraries. If the folder holds a usable `title.so`, the app shows its SHA-256 before
@@ -327,8 +329,8 @@ they are ordinary save ZIPs that **Restore ZIP** accepts.
 
 In-game saves are shared with the normal mode: both read and write the same folder, and Export, the
 backups and **Zakuroishi saves** in the Files app use that folder too. A few older or hand-placed imports
-keep saves inside their own imported files: Restore refuses there (export, add the game again, then
-restore). If an earlier build of this mode wrote separate saves for such a game, they are kept and can be
+keep saves inside their own imported files: Restore and Delete save refuse there (export, add the game again, then
+restore). **Delete game** first moves such a save to the shared folder, and refuses if another save is already there. If an earlier build of this mode wrote separate saves for such a game, they are kept and can be
 copied out of **Zakuroishi saves → the game → Older low-performance saves**. Save states, updates, DLC, rooms and most
 of the settings here are not: the app shows only the settings this mode uses.
 
@@ -340,7 +342,7 @@ the last row under **Advanced**, opens the other menu for what is not on the pag
 shortcuts and playing with others nearby. Rewind, clips, video, touch buttons and Reset motion are not part of this
 mode. A build made without the app's interface files keeps the engine's menu instead.
 
-**Follow the screen** (the game's menu, **Settings → Performance**, `follow_screen`; off by default)
+**Follow the screen** (the game's menu, **Settings → Performance**, `follow_screen`; until you choose, on with a 30 FPS frame cap and off otherwise)
 runs the game in step with the screen's measured refresh rate, for more even motion. Speed changes by less than 1 %. On a
 120 Hz screen each picture of a 60 FPS game is held for two refreshes, and stronger devices ask for 120 Hz where the screen
 has it, which costs some battery. With the 30 FPS frame cap on a 60 Hz screen, an AYN Thor repeated 0.6 pictures
@@ -446,13 +448,26 @@ low performance, Play always plays it, and reduced motion shows its first pictur
 A game's settings open on a simple page: preset, resolution, HD pack, twelve
 everyday settings, then **All settings…**, **Button mapping…** and **Game files…**
 (texture pack, mods, native code, saves, shader cache, driver import).
+Balanced uses this device's automatic resolution. Battery keeps its 30 FPS cap and, with **Pace to display refresh**
+at normal speed, shows every second game frame (not measured on a device; it does not lock to the screen).
 Presets (Battery, Balanced, Quality) set resolution, HD textures, frame cap and
 in-between pictures at once and store nothing of their own; the row shows the
 matching preset or Custom. Their values are proposals not yet measured on a device.
 Rendering resolution goes from 0.5× to 5× the console's; 4× and 5× need much more GPU memory and can slow the game. 0.5× draws the screens at 200x120 and 160x120 for the lowest GPU load, blurrier; on a GPU that can't blit depth buffers it draws at 1× and the log says so (host-checked, not run on device).
 **Default settings** (in **Menu**, also called Settings for all games) apply to every game; a game keeps only what it changes,
-marked *changed*, and **Use defaults for this game** drops those. Name, HD pack
-switch, driver and enhancements stay per game.
+marked *changed*.
+
+The **Restore** page puts settings back to default. It needs every game to be closed.
+
+- In a game's settings, **Restore this game's settings to default** drops everything the game changed, with its
+  driver choice, HD pack switch, built-in mods, enhancements and its own Low-performance mode settings. It follows All games again.
+- In the settings for all games, **Restore every game's settings to default** does that for every game.
+- In the settings for all games, **Restore all settings to default** resets the settings for all games, the interface, the
+  update check and the settings and touch layout of Low-performance mode. Games keep what they changed themselves.
+
+Never touched: games, saves, quick states, mods, texture packs, cheats, artwork, imported drivers, game names and play
+time. **Restore all settings** also keeps the automatic save export and its folder, artwork keys, your own background files
+and song, and in Low-performance mode your name, play coins, favourite and blocked players.
 
 All settings are grouped as Display (resolution, HD pack, screen layout and second
 display, scaling, on-screen info, 3D), Performance (speed and fast-forward, frame
@@ -472,7 +487,8 @@ If it may still be saving after that, the question before leaving says so.
 
 **System → Console language** defaults to *Device*: at each start the game gets the
 device's language if its region offers it, else English (Japanese for Japanese
-games). A chosen language stays; low-performance mode has its own and ignores this.
+games). A chosen language stays. Low-performance mode has its own language and region and ignores this; until you
+choose them there, they follow the device and the game too. A game that already has them saved keeps them.
 
 **Performance → Run-ahead (1 frame)** predicts the next picture using the current
 input. If input changes, the game replays that frame before advancing. Sound stays
@@ -582,7 +598,7 @@ Only the flagship line has been measured. Native code means the game's processor
 translated ahead of time, which lowers the processor's work. It gives the graphics chip no
 extra headroom: 2× still draws four
 times the pixels of 1×, and 3× nine times. If a game above 1× stays below full
-speed for a few seconds, the app says once that a lower resolution may help; it changes
+speed for a few seconds, the app says once for that game that a lower resolution may help; it changes
 nothing itself.
 
 Keep
@@ -668,35 +684,32 @@ sound/tap latching (Audio/Controls):
 - **HD textures: pooled upload memory / limit upload size per frame / copy pictures
   in the background**, on: remove HD picture allocations and copies from the game
   thread; no single one measurably changes the worst frame.
-- **Game textures: pooled memory** (`pooled_textures`), off: the game's own textures share
-  memory blocks as HD pictures do. An earlier try made no difference at battle start; scene
-  changes are not measured yet.
 
 - **Measure graphics chip time** (`gpu_timing`), off: adds `gpu_ms`, the graphics chip's busy time
   per frame, to the benchmark line in the log. For testing; with it off nothing is measured.
 
-- **Speed experiments** (Advanced), all off: **Queue a third frame** (`third_frame_in_flight`),
+- **Speed experiments** (Advanced), all off:
   **Draw rotated for the screen** (`pre_rotate`),
   **Lower the resolution after a slow session** (`fit_resolution`),
   **Add half a resolution step** (`half_step_resolution`),
   **Leaner render passes** (`lean_passes`),
-  **Skip hidden triangles early** (`cull_first`),
   **Fewer helper threads on small processors** (`lean_helpers`).
-  The first, the fifth and the last showed no gain in a light scene on an AYN Thor. The others are not measured yet.
-  **Queue a third frame** keeps one more frame and one more screen picture ready. It can add up to one frame of input
-  delay when the graphics chip is overloaded, or all the time on a screen at or under 60 Hz (from a model, not measured).
+  In one game on an AYN Thor with the stock driver, **Leaner render passes** gained about half a point of speed in a
+  heavy scene and **Fewer helper threads** gained nothing. The first two are not measured.
   **Draw rotated for the screen** only matters where the screen is mounted turned from the way the game is shown.
   **Lower the resolution after a slow session** needs **Measure graphics chip time** on, and a graphics chip that
   reports its time. After about a minute of play slowed down by the graphics chip, the next start is one step lower,
   never below 1x, and the app says so once. It never goes back up by itself: turning it off restores your resolution.
-  A game with its own resolution, different from the one for all games, is left alone.
+  It only works for a game with no resolution of its own set.
   **Leaner render passes** loads and stores less picture data in the graphics chip. It needs
   **Lighter render passes** (`tile_passes`) on, its default. If you see square blocks of old or random picture, turn it off.
-  **Add half a resolution step** draws half a step above the chosen resolution: 1.5x instead of 1x, 2.5x instead of 2x.
-  8x stays 8x. Text or edges may shift by a pixel. The gain over the next whole step is not measured.
+  **Add half a resolution step** is a picture quality step, not a speed-up: it draws half a step above the chosen
+  resolution, 1.5x instead of 1x, 2.5x instead of 2x, and needs more from the graphics chip.
+  8x stays 8x. Text or edges may shift by a pixel.
   **Fewer helper threads on small processors** uses one to three helper threads, by the number of fast cores, and
-  where one core is the fastest it keeps the helpers off it. Off, there are always three, on any core. It
-  may also cost speed: the game can end up waiting longer for the helpers.
+  where one core is the fastest it keeps the helpers off it. On bigger processors the number stays three and only the
+  cores they run on change. Off, there are always three, on any core. It may also cost speed: the game can end up
+  waiting longer for the helpers.
 
 - **Skip the unseen right eye** (`skip_unseen_right_eye`), off, experimental: some games draw a
   second picture for the right eye even with 3D off. With every 3D output off, this leaves those
@@ -708,47 +721,58 @@ sound/tap latching (Audio/Controls):
   draws per frame in one title demo) no longer hold: that game now leaves out nothing.
   **Follow copies** (`follow_right_eye_copies`), off, experimental: with the setting above on, a game may copy
   the right eye's picture without ending the skip, as long as only the right eye uses the copy. In PC runs of 13 games
-  one of them gained from it, leaving out 49% of its draws; no picture differed. Not tried on a device.
+  one of them gained from it, leaving out 49% of its draws; no picture differed. In one game on an AYN Thor it added
+  nothing to the setting above.
 
 - **Warm up vertex programs / GPU pipelines at launch**, on: compiles what earlier
   sessions used in the background at start; battle-start worst frame 66.7 → 41.3 ms.
   The first session of a game still compiles as it goes.
-- **Finish shader warm-up before the game starts** (`warm_before_start`), off: holds
-  the first emulated frame until both warm-ups above are done (vertex programs and
-  GPU pipelines, 30 s at most; "Preparing shaders..." shows meanwhile). Not measured
-  on a device yet.
-- **Wait for the fallback shaders at launch** (`ready_fallbacks`), off: holds the first frame only until the general shaders that stand in for unfinished ones are made (30 s at most), so no draw builds one. Not measured on a device yet.
-- **Prepare shaders from the game's files** (`prepare_from_game`), off, experimental: finds the game's shaders before you play, so new scenes stutter less; the first start takes a little longer. Not measured on a device yet. It works in low-performance mode too: there the game starts after 60 seconds of preparing even if shaders are left, and the next start goes on with them.
-- **Share matching vertex programs** (`share_vertex_code`), off, experimental: vertex programs that differ only in unused code are compiled once. Not measured on a device yet.
-- **Build pipelines from the game's materials** (`exact_ahead`), off, experimental: with the game's shaders prepared, also builds the GPU pipelines for its materials ahead of play. Not measured on a device yet.
+- **Prepare shaders before the game starts** (`warm_before_start`, Performance), on: the game
+  waits until the vertex programs and GPU pipelines from earlier runs and from the game's own
+  files are ready, 20 s at most. A wait longer than a moment shows a loading bar with **Start now**
+  and **Exit**; what is left is prepared in the background. The first start of a game reads its
+  files first (step 1 of 2) if the library has not done it yet; a scan cut off by the limit
+  starts again another time. It needs hardware rendering and does nothing with shader
+  compilation set to Wait. In one game on an AYN Thor, a second start with the older wait had a
+  worst frame of 43 to 44 ms, against 69 to 99 ms without it. The loading bar and the first start
+  have not been tried on a device.
+- **Low-performance mode:** preparing from the game's files (`prepare_from_game`) is off by
+  default. When on, the game starts after 60 seconds of preparing even if shaders are left, and
+  the next start goes on with them.
+- **The list of GPU pipelines** is saved a few seconds after new ones stop appearing, at most every
+  15 s (at least every 60 s while they keep coming), when the app goes to the background and on exit.
+- **A pipeline from the game's files** is left out only after two starts ended while it was being
+  made. An exit or going to the background does not count; Clear shader cache, a new app version or
+  a new driver tries it again.
+- **Share matching vertex programs** (`share_vertex_code`), off, experimental: vertex programs that differ only in unused code are compiled once. In one game on an AYN Thor, with the game's shaders prepared, draws no longer waited for vertex programs; no drop in visible stutter was measured.
+- **Build pipelines from the game's materials** (`exact_ahead`, no switch of its own): comes with the preparation above unless it was turned off before. In one game on an AYN Thor, fewer draws used the general shaders; no drop in visible stutter was measured.
 - **Shade draws on other threads**, on: the shade-ahead for the CPU vertex path,
   ported from upstream 0.2.31; off only to compare.
 - **Keep vertex arrays on the GPU** (`kept_arrays`), on: upstream's vertex-array heap after 0.2.32,
   which keeps unchanged model data in GPU memory across batches; off stages every array each draw,
-  to compare. Not measured on the Thor.
+  to compare. With the stock driver on an AYN Thor it has no effect.
 - **Keep sound in step with the picture** (`audio_queue_managed`), on: the desktop
   queue (~125 ms, drift trim, time stretch, fades); off is 0.2.0's, ~230 ms behind.
 - **Low-latency sound output** (`low_latency_audio`), off: asks AAudio for a FAST track
   (allocated session, Game usage); on the Thor a global software equalizer denies FAST.
 - **Never miss a quick tap** (`latch_short_presses`), on: a button or touch pressed and
   released between two frames counts as pressed for one frame, on-screen buttons included.
-- **Raised thread priority** (`raised_thread_priority`), off: nice -8 for the emulation thread and
-  the frame's helper threads. Not measured; what Android granted is logged once.
-- **Vsync: fewer frames waiting** (`short_vsync_queue`), off: 3 swapchain images instead
-  of 4 under FIFO; Turnip shows frames 57 → 40 ms after they are ready, the stock driver
-  is unchanged (16 ms) with a few more late frames. Worth turning on with Turnip.
+- **Vsync: show frames sooner** (`short_vsync_queue`), Auto: use the surface's minimum
+  image count with Turnip. On and Off override Auto. Saved switches retain their values.
+- **Show pictures on time** (`timed_presents`), off: experimental. Schedule the main
+  display at normal speed with Vsync and driver timing feedback. Follow the screen,
+  interpolation and frame generation use their own pacing. Applies when the game starts next.
 - **Service requests wait for the reply even when idle** (`request_wait_idle`), off: a
   request to a system service is answered at once when no other game thread could run;
-  on brings back the old wait on every request, to compare. Not measured on a device yet.
-- **Performance hints: helper threads** (`performance_hints_helpers`), off: adds the vertex helpers to the
-  Android 12+ hint session, which has only the emulation thread otherwise; also no reports at unlimited speed. Not measured on a device yet.
-- **Performance hints: keep cores fast** (`performance_hints_tight`), off: the session's target is a quarter
-  of the frame time, so cores do not idle between frames; more heat and battery use. Not measured yet.
-- **Catch up further after a stutter** (`refill_vsync_queue`), off: under vsync a slow frame is made up for by up to three frames at once, not one. Not measured yet.
-- **Pause added pictures when too slow** (`rest_added_pictures`), off: interpolation and frame generation pause for 10 s or more after two seconds under 95% speed. Not measured yet.
+  on brings back the old wait on every request, to compare. No gain measured on an AYN Thor.
+- **Performance hints: keep cores fast** (`performance_hints_tight`), off: the Android 12+ hint session's target
+  is a quarter of the frame time, so the processor stays faster between frames. No gain on an AYN Thor in one
+  game; it may help on devices with a Mali graphics chip (not tested by us). Uses more battery.
+- **Catch up further after a stutter** (`refill_vsync_queue`), off: under vsync a slow frame is made up for by up to three frames at once, not one. It does nothing on a 120 Hz screen. Not measured yet.
+- **Pause added pictures when too slow** (`rest_added_pictures`), on: interpolation and frame generation pause for 10 s or more after two seconds under 95% speed. It does nothing with both off. In a heavy scene of one game on an AYN Thor with interpolation, speed went from 37% to 76%.
 - **Background work gives way to the game** (`helper_threads_give_way`), on: the warm-up and hot-recompile
   threads, pipeline compilers, and texture pack reading and lookup run at nice 4 and on any core
-  (the texture upscaler, already lower, only gains the cores). Off only to compare. Not measured on a device yet.
+  (the texture upscaler, already lower, only gains the cores). Off only to compare. No difference measured on an AYN Thor.
 - **Keep the sound output open** (`keep_audio_stream`), on: the menu, a lost focus, quick states
   and rewind pause or empty one output instead of closing it and opening it again; a changed output
   device still opens it anew. Off is the old way, to compare. On an AYN Thor one output lasted through a launch, a state save and load, and five menu visits.
@@ -801,11 +825,12 @@ the normal main-screen layout. The external presenter currently uses GPU
 readback. Main/top and secondary/bottom routing have been checked on the Thor;
 other display configurations still need device testing.
 
-In Performance settings, import a trusted ARM64 Android Vulkan driver ZIP and
-select it for the game. Imports are bounded and private, with metadata/API and
-ELF checks; the system driver remains the default. Driver load failures are
-reported rather than silently selecting a different driver. Recover by turning
-off the custom-driver option and restarting. Driver/GPU compatibility still
+In Performance settings, import a trusted ARM64 Android Vulkan driver ZIP. Imported from a game's settings it is
+chosen for that game; imported from the settings for all games it is chosen for every game without its own choice.
+**Vulkan driver** then offers **Same as All games**, **System driver** and the imported ones. Imports are bounded and
+private, with metadata/API and ELF checks; the system driver remains the default. A game starts with the system driver,
+and says so, when the chosen driver is missing or damaged, or when it stopped that game before its first picture. To try
+such a driver again, choose it again in the list. A driver that fails later in a game is not noticed: choose another one yourself. Driver/GPU compatibility still
 requires testing on the handheld. No driver pack is included with the APK.
 Imported drivers are made by third parties; you use them at your own risk.
 
@@ -885,6 +910,8 @@ Each save also writes a small `N.png` thumbnail beside `N.state` (the game as th
 **Fast-forward (toggle)** (a Button mapping action): one press turns fast-forward on, the next turns it off, with a short message; it runs at the Fast-forward speed setting, and the hold-to-run Fast-forward button still works alongside it. Host-checked, not run on device.
 **Button mapping** can also bind **Enlarge small screen**, **Stylus down (hold)** and **Slow motion** (speed: **Slow motion speed**, under Controls). Enlarge in Stacked or Side by side shows the bottom screen big. With **Right stick** set to stylus drag, the stick drags the stylus on the bottom screen. **Touch buttons…** makes a gamepad button tap a chosen spot of the bottom screen.
 
+**Controls → DualSense touchpad** works in normal and low-performance mode when Android exposes the controller's touchpad. It defaults to **Off**. **Point and press** moves the cursor with one finger. Press the pad to hold the stylus down and release it to lift. **Direct** touches the bottom screen while your finger is on the pad. The middle of the pad maps to the 3DS screen and the sides stop at its edges. A finger on the touchscreen takes priority. Menus release capture. In low-performance mode a change applies at the next start. Untested on a real controller.
+
 Reimport keeps in-game saves; quick states are not a substitute for in-game saving. Low-performance mode loads
 states made by version 0.9.0 or later; if an update changes what a state holds, older ones are refused. Component replacement keeps the current import's
 state files. Adding a game again frees the earlier import's copy of the game and its native code once the new one is
@@ -905,11 +932,18 @@ Files app. Back up saves before uninstalling or clearing app data.
 In 0.4.0 and 0.5.0 the library header has a **Tools** menu; from 0.6.0 the same items are in
 **Menu**:
 
-- **Storage** shows what each game takes (game copy, native code, save states, textures and mods, shader cache,
-  saves) and can clear a game's shader cache. It also lists old imports, previous native code, texture and mod backups and
-  unfinished imports with their sizes, and deletes one at a time after a confirm. It never
-  deletes an active import or anything in `savedata`. Deleting an old import also deletes
-  its quick states. It refuses while a game or an import runs.
+- **Storage** shows the free space and every installed game, largest first. Choose a game to see what takes the space
+  (game files, native code, updates and DLC, texture pack, mods, shader cache, quick states, saves) and to
+  clear or delete one part of it.
+  - **Delete game** removes the app's copy of the game with its updates, DLC, cheats, mods, texture pack and quick states.
+    Its in-game save and settings stay, and are there again after you import the game again. The file you added the game
+    from is never touched. A delete that is cut off is finished at the next start of the app.
+  - **Back up save**, **Restore save** and **Delete save** work with the in-game save. Deleting asks twice and offers a
+    backup first. The automatic copies stay until you delete them too.
+  - Saves of games that are no longer installed are listed below the games, with the same save actions.
+  - Old imports, previous native code, texture and mod backups and unfinished imports are listed last, and deleted one at
+    a time after a confirm. Deleting an old import also deletes its quick states.
+  - Nothing is deleted while a game or an import runs.
 - **Export diagnostics** writes app, device and log details to a text file. Picker
   and IPv4 addresses are removed; file paths, game IDs and nicknames can remain, so read it before sharing.
 - **Crash reports**: when a panic in the emulator ends a game, a text file is written to the app's
@@ -918,7 +952,7 @@ In 0.4.0 and 0.5.0 the library header has a **Tools** menu; from 0.6.0 the same 
   write none.
 - **Export settings** / **Import settings** use a JSON file of the All games settings, per-game settings,
   controller mappings, enhancements and the menu music choice (not your own song). No drivers, saves, ROMs or wireless room settings; room settings in an older file are ignored. Import refuses the
-  whole file if any value is invalid.
+  whole file if any value is invalid. Settings that this version no longer has are skipped, and the message names them.
 
 **Read game data ahead** (`read_ahead`, off until measured): large game reads and
 the recompiled code are asked of the storage before they are used. The `frame

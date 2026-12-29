@@ -9,6 +9,7 @@ use ash::vk;
 use super::{BoundTexture, DepthMap, DrawnTexture, Pass, Screen, Wrap, TEXTURE_UNIT_BASES};
 use crate::blend::LogicOp;
 use crate::fog;
+use crate::hitch::{self, Part};
 use crate::pack::Material;
 use crate::proctex;
 use crate::{Picture, ScreenRef};
@@ -91,6 +92,8 @@ use crate::GpuMemory;
 use hasher::{QuickMap, QuickSet};
 
 mod ahead;
+mod image_reserve;
+use image_reserve::{allocate_block, ImageReserve, PREFETCH_HEADROOM};
 mod hasher;
 #[cfg(test)]
 mod half_step_tests;
@@ -267,6 +270,7 @@ struct Recorded {
     writable: bool,
     blend_constants: [f32; 4],
     blend: Option<u32>,
+    blend_elided: bool,
     color_mask: u32,
     logic_op: Option<LogicOp>,
     views: [vk::ImageView; 3],
@@ -758,6 +762,7 @@ fn read_pipeline_cache(path: &std::path::Path) -> Option<Vec<u8>> {
 }
 
 fn save_pipeline_cache(device: &ash::Device, cache: vk::PipelineCache, path: &std::path::Path) {
+    let _time = hitch::time(Part::Cache);
     let data = match unsafe { device.get_pipeline_cache_data(cache) } {
         Ok(data) => data,
         Err(error) => {
@@ -781,7 +786,16 @@ fn save_pipeline_cache(device: &ash::Device, cache: vk::PipelineCache, path: &st
     }
 }
 
-const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+const SAVE_AFTER_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
+const SAVE_AT_MOST_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+const SAVE_AT_LEAST_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn save_due_in(since_newest: std::time::Duration, since_saved: std::time::Duration) -> std::time::Duration {
+    SAVE_AFTER_QUIET
+        .saturating_sub(since_newest)
+        .max(SAVE_AT_MOST_EVERY.saturating_sub(since_saved))
+        .min(SAVE_AT_LEAST_EVERY.saturating_sub(since_saved))
+}
 
 fn warms_pipelines() -> bool {
     crate::backend::renderer_options().map_or(true, |options| options.warm_pipelines)
@@ -893,6 +907,7 @@ fn read_keys(path: &std::path::Path) -> Vec<PipelineKey> {
 }
 
 fn save_keys(path: &std::path::Path, keys: &[PipelineKey]) {
+    let _time = hitch::time(Part::Cache);
     let partial = path.with_extension(format!("{}.partial", std::process::id()));
     let written = path
         .parent()
@@ -1023,10 +1038,10 @@ impl Staging {
     fn wait(&self) -> Result<&[u8], String> {
         let device = &self.device.device;
         unsafe {
-            device.wait_for_fences(&[self.fence], true, u64::MAX).map_err(vk_error("wait for the GPU"))?;
+            hitch::measure(Part::RasterFence, || device.wait_for_fences(&[self.fence], true, u64::MAX)).map_err(vk_error("wait for the GPU"))?;
             if self.buffer.incoherent {
                 let range = [vk::MappedMemoryRange::default().memory(self.buffer.memory).offset(0).size(vk::WHOLE_SIZE)];
-                device.invalidate_mapped_memory_ranges(&range).map_err(vk_error("invalidate memory"))?;
+                hitch::measure(Part::Mapping, || device.invalidate_mapped_memory_ranges(&range)).map_err(vk_error("invalidate memory"))?;
             }
             Ok(std::slice::from_raw_parts(self.buffer.mapped, self.buffer.size as usize))
         }
@@ -1038,7 +1053,7 @@ impl Drop for Staging {
         let device = &self.device.device;
         unsafe {
             if self.submitted {
-                let _ = device.wait_for_fences(&[self.fence], true, u64::MAX);
+                let _ = hitch::measure(Part::RasterFence, || device.wait_for_fences(&[self.fence], true, u64::MAX));
             }
             device.destroy_fence(self.fence, None);
             device.destroy_buffer(self.buffer.buffer, None);
@@ -1145,6 +1160,7 @@ fn set_layout_flags(pushes: bool) -> vk::DescriptorSetLayoutCreateFlags {
 }
 
 fn set_pool(device: &ash::Device) -> Result<vk::DescriptorPool, String> {
+    let _time = hitch::time(Part::DriverObjects);
     let sizes = SET_SIZES.map(|(kind, count)| vk::DescriptorPoolSize::default().ty(kind).descriptor_count(count * POOL_SETS as u32));
     let info = vk::DescriptorPoolCreateInfo::default().max_sets(POOL_SETS as u32).pool_sizes(&sizes);
     unsafe { device.create_descriptor_pool(&info, None) }.map_err(vk_error("create a descriptor pool"))
@@ -1371,6 +1387,18 @@ struct PipelineKey {
 }
 
 impl PipelineKey {
+    fn elide_blend(&mut self, constant: [u8; 4], reads_target: impl FnOnce() -> bool) -> bool {
+        if self.mask != 0xF
+            || self.logic_op.is_some()
+            || !self.blend.is_some_and(|config| blend_copies_source(blend_equation(config), constant))
+            || reads_target()
+        {
+            return false;
+        }
+        self.blend = None;
+        true
+    }
+
     fn is_generic(&self) -> bool {
         self.fragment[FRAGMENT_CONSTANTS - 1] != 0
     }
@@ -1510,6 +1538,30 @@ fn blend_equation(config: u32) -> vk::ColorBlendEquationEXT {
         .dst_alpha_blend_factor(factor(config >> 28))
 }
 
+fn blend_copies_source(equation: vk::ColorBlendEquationEXT, constant: [u8; 4]) -> bool {
+    use vk::BlendFactor as Factor;
+    let matches_factor = |factor, alpha, one| {
+        let value = if one { 255 } else { 0 };
+        let channels = if alpha { &constant[3..] } else { &constant[..3] };
+        match factor {
+            Factor::ZERO => !one,
+            Factor::ONE => one,
+            Factor::CONSTANT_COLOR => channels.iter().all(|&c| c == value),
+            Factor::ONE_MINUS_CONSTANT_COLOR => channels.iter().all(|&c| c == 255 - value),
+            Factor::CONSTANT_ALPHA => constant[3] == value,
+            Factor::ONE_MINUS_CONSTANT_ALPHA => constant[3] == 255 - value,
+            Factor::SRC_ALPHA_SATURATE => alpha && one,
+            _ => false,
+        }
+    };
+    equation.color_blend_op == vk::BlendOp::ADD
+        && equation.alpha_blend_op == vk::BlendOp::ADD
+        && matches_factor(equation.src_color_blend_factor, false, true)
+        && matches_factor(equation.dst_color_blend_factor, false, false)
+        && matches_factor(equation.src_alpha_blend_factor, true, true)
+        && matches_factor(equation.dst_alpha_blend_factor, true, false)
+}
+
 fn fragment_module([plain, writing]: [vk::ShaderModule; 2], key: &PipelineKey) -> vk::ShaderModule {
     if key.fragment[28] & WRITES_DEPTH != 0 {
         writing
@@ -1580,7 +1632,54 @@ enum Made {
     Helped(Helper, Result<Compute, String>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PipelineWork {
+    Graphics(PipelineKey),
+    Compute(Helper),
+}
+
+impl Job {
+    fn pipeline_work(&self) -> Option<PipelineWork> {
+        match self {
+            Self::Compile(key, _) => Some(PipelineWork::Graphics(*key)),
+            Self::Help { helper, .. } => Some(PipelineWork::Compute(*helper)),
+            Self::Translate(..) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CompilerWorker {
+    priority: crate::threads::CompilerPriority,
+    work: Option<PipelineWork>,
+    boosted: bool,
+}
+
+impl CompilerWorker {
+    fn boost_for(&mut self, work: PipelineWork, boost: impl FnOnce(&crate::threads::CompilerPriority) -> bool) -> bool {
+        if self.work != Some(work) {
+            return false;
+        }
+        self.boosted = boost(&self.priority);
+        self.boosted
+    }
+
+    fn take_up(&mut self, work: Option<PipelineWork>, playing: bool) {
+        self.work = work;
+        self.boosted = !playing && self.priority.boost();
+    }
+
+    fn end_boost(&mut self) -> bool {
+        if std::mem::take(&mut self.boosted) {
+            self.priority.background();
+            return true;
+        }
+        false
+    }
+}
+
 struct Queue {
+    workers: [CompilerWorker; 3],
     translations: VecDeque<Job>,
     generic: VecDeque<Job>,
     compiles: Vec<Job>,
@@ -1594,8 +1693,11 @@ struct Queue {
     keys: Option<Vec<PipelineKey>>,
     keys_saved: usize,
     stopped: bool,
+    trials: Option<Arc<Mutex<ahead::Trials>>>,
     compiled: usize,
     saved: std::time::Instant,
+    newest: std::time::Instant,
+    save_now: bool,
 }
 
 impl Queue {
@@ -1632,6 +1734,7 @@ impl Compiler {
         depth_format: vk::Format,
     ) -> Compiler {
         let waiting = Queue {
+            workers: Default::default(),
             translations: VecDeque::new(),
             generic: VecDeque::new(),
             compiles: Vec::new(),
@@ -1645,19 +1748,22 @@ impl Compiler {
             keys: (kept.is_some() && warms_pipelines()).then(Vec::new),
             keys_saved: 0,
             stopped: false,
+            trials: None,
             compiled: 0,
             saved: std::time::Instant::now(),
+            newest: std::time::Instant::now(),
+            save_now: false,
         };
         let queue = Arc::new((Mutex::new(waiting), Condvar::new()));
         let (sent, made) = mpsc::channel();
         let count = thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(2).clamp(1, 3));
         queue.0.lock().unwrap_or_else(PoisonError::into_inner).warm_limit = count.saturating_sub(1).max(1);
         let threads = (0..count)
-            .map_while(|_| {
+            .map_while(|worker| {
                 let (jobs, sent, device, kept) = (queue.clone(), sent.clone(), device.clone(), kept.clone());
                 thread::Builder::new()
                     .name("shader compiler".into())
-                    .spawn(move || { crate::threads::give_way(); compile(&jobs, &sent, &device, cache, kept.as_deref(), layout, fragments, dynamic, depth_format) })
+                    .spawn(move || compile(&jobs, &sent, &device, cache, kept.as_deref(), layout, fragments, dynamic, depth_format, worker))
                     .ok()
             })
             .collect();
@@ -1700,6 +1806,23 @@ impl Compiler {
         self.outstanding += count;
     }
 
+    fn try_scanned(&mut self, trials: Arc<Mutex<ahead::Trials>>) {
+        self.queue.0.lock().unwrap_or_else(PoisonError::into_inner).trials = Some(trials);
+    }
+
+    fn set_in_background(&self, in_background: bool) {
+        let (queue, ready) = &*self.queue;
+        let trials = {
+            let mut waiting = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            waiting.save_now |= in_background;
+            waiting.trials.clone()
+        };
+        if let Some(trials) = trials {
+            trials.lock().unwrap_or_else(PoisonError::into_inner).set_in_background(in_background);
+        }
+        ready.notify_all();
+    }
+
     fn warm_scanned(&mut self, jobs: Vec<Job>) {
         if self.threads.is_empty() || jobs.is_empty() {
             return;
@@ -1709,6 +1832,8 @@ impl Compiler {
         let mut waiting = queue.lock().unwrap_or_else(PoisonError::into_inner);
         self.outstanding += jobs.len();
         waiting.scanned_left = jobs.len();
+        crate::WARM_QUEUED[1].fetch_add(jobs.len(), std::sync::atomic::Ordering::Relaxed);
+        crate::WARM_LEFT[1].fetch_add(jobs.len(), std::sync::atomic::Ordering::Relaxed);
         waiting.scanned.extend(jobs);
         ready.notify_all();
     }
@@ -1719,6 +1844,7 @@ impl Compiler {
         if let Some(keys) = waiting.keys.as_mut() {
             if keys.len() < MOST_KEYS && !matches!(key.vertex, VertexStage::Translated(_)) && !keys.contains(&key) {
                 keys.push(key);
+                waiting.newest = std::time::Instant::now();
                 ready.notify_one();
             }
         }
@@ -1739,7 +1865,22 @@ impl Compiler {
         None
     }
 
-    fn finish(&mut self, kept: Option<&std::path::Path>) -> Vec<Made> {
+    fn wait_if_building(&self, work: PipelineWork) -> bool {
+        if self.threads.is_empty() || !crate::perf::compiler_background() {
+            return false;
+        }
+        let (queue, changed) = &*self.queue;
+        let mut state = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(index) = state.workers.iter_mut().position(|worker| worker.boost_for(work, crate::threads::CompilerPriority::boost)) else { return false };
+        let _time = hitch::time(Part::CompilerWait);
+        log::debug!("shader compiler promoted for a waiting draw");
+        drop(changed
+            .wait_timeout_while(state, std::time::Duration::from_millis(4), |state| state.workers[index].boosted)
+            .unwrap_or_else(PoisonError::into_inner));
+        true
+    }
+
+    fn finish(&mut self) -> Vec<Made> {
         let (queue, ready) = &*self.queue;
         let mut waiting = queue.lock().unwrap_or_else(PoisonError::into_inner);
         waiting.stopped = true;
@@ -1748,17 +1889,14 @@ impl Compiler {
         waiting.compiles.clear();
         waiting.warm.clear();
         waiting.scanned.clear();
-        let scan_cut_short = std::mem::take(&mut waiting.scanned_left) > 0;
+        waiting.scanned_left = 0;
         ready.notify_all();
         drop(waiting);
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
-        if let Some(path) = kept.filter(|_| scan_cut_short) {
-            let _ = std::fs::remove_file(ahead::trying_path(path));
-        }
-        for left in &crate::WARM_LEFT[1..] {
-            left.store(0, std::sync::atomic::Ordering::Relaxed);
+        for count in crate::WARM_LEFT[1..].iter().chain(&crate::WARM_QUEUED[1..]) {
+            count.store(0, std::sync::atomic::Ordering::Relaxed);
         }
         self.made.try_iter().filter(|made| !matches!(made, Made::Translated(..))).collect()
     }
@@ -1775,9 +1913,12 @@ fn compile(
     fragments: [vk::ShaderModule; 2],
     dynamic: Dynamic,
     depth_format: vk::Format,
+    worker: usize,
 ) {
     let (queue, ready) = jobs;
     let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
+    let priority = crate::threads::CompilerPriority::start();
+    lock().workers[worker].priority = priority;
     loop {
         let mut waiting = lock();
         let (job, origin) = loop {
@@ -1787,9 +1928,10 @@ fn compile(
             if let Some(next) = waiting.next() {
                 break next;
             }
+            let asked_now = std::mem::take(&mut waiting.save_now);
             if waiting.compiled == 0 && waiting.keys.as_ref().map_or(0, Vec::len) == waiting.keys_saved {
                 waiting = ready.wait(waiting).unwrap_or_else(PoisonError::into_inner);
-            } else if let Some(left) = SAVE_EVERY.checked_sub(waiting.saved.elapsed()).filter(|left| !left.is_zero()) {
+            } else if let Some(left) = Some(save_due_in(waiting.newest.elapsed(), waiting.saved.elapsed())).filter(|left| !asked_now && !left.is_zero()) {
                 waiting = ready.wait_timeout(waiting, left).unwrap_or_else(PoisonError::into_inner).0;
             } else {
                 (waiting.compiled, waiting.saved) = (0, std::time::Instant::now());
@@ -1805,21 +1947,31 @@ fn compile(
                 waiting = lock();
             }
         };
+        waiting.workers[worker].take_up(job.pipeline_work(), crate::playing());
+        let waiting_trials = waiting.trials.clone();
         drop(waiting);
         let compiles = !matches!(job, Job::Translate(..));
-        if let Some(path) = kept.filter(|_| origin == Origin::Scanned) {
-            ahead::mark_trying(path);
+        let trial = match (&job, origin) {
+            (Job::Compile(key, _), Origin::Scanned) => waiting_trials.map(|trials| (trials, *key)),
+            _ => None,
+        };
+        if let Some((trials, key)) = &trial {
+            trials.lock().unwrap_or_else(PoisonError::into_inner).begin(key);
         }
         let made = work(job, device, cache, layout, fragments, dynamic, depth_format);
+        if let Some((trials, key)) = &trial {
+            trials.lock().unwrap_or_else(PoisonError::into_inner).made(key);
+        }
         let mut waiting = lock();
         waiting.compiled += compiles as usize;
+        if compiles {
+            waiting.newest = std::time::Instant::now();
+        }
         crate::count_compile_work(crate::COMPILED_PIPELINES, compiles as u64);
         if origin == Origin::Scanned {
             waiting.warm_running -= 1;
             waiting.scanned_left = waiting.scanned_left.saturating_sub(1);
-            if let Some(path) = kept.filter(|_| waiting.scanned_left == 0) {
-                let _ = std::fs::remove_file(ahead::trying_path(path));
-            }
+            crate::WARM_LEFT[1].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
         if origin == Origin::Recorded {
             waiting.warm_running -= 1;
@@ -1831,8 +1983,15 @@ fn compile(
                 }
             }
         }
+        let worker = &mut waiting.workers[worker];
+        worker.work = None;
+        let sent = sent.send(made);
+        let wake_draw = worker.end_boost();
         drop(waiting);
-        if sent.send(made).is_err() {
+        if wake_draw {
+            ready.notify_all();
+        }
+        if sent.is_err() {
             return;
         }
         if origin == Origin::General && crate::WARM_LEFT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed) == 1 {
@@ -2098,11 +2257,12 @@ pub struct Hardware {
     replacing: (std::time::Duration, u64),
     staged: Vec<(u64, Buffer)>,
     pooled_uploads: bool,
-    pooled_textures: bool,
     upload_size_budget: bool,
     threaded_picture_copy: bool,
     kept_arrays: bool,
     picture_heap: std::cell::RefCell<Vec<HeapBlock>>,
+    image_reserve: Option<ImageReserve>,
+    image_low_memory: bool,
     spare: Vec<Buffer>,
     copying: HashMap<u64, Copying>,
     films: Option<Films>,
@@ -2146,6 +2306,7 @@ pub struct Hardware {
     occlusion: Option<occlusion::Occlusion>,
     pipeline_cache: vk::PipelineCache,
     kept_pipelines: Option<Arc<std::path::Path>>,
+    driver_stamp: String,
 }
 
 impl Hardware {
@@ -2167,6 +2328,7 @@ impl Hardware {
         let chosen = crate::backend::renderer_options()
             .map_or_else(|| std::env::var("ZAKURO_DESCRIPTOR_SETS").ok().map(|v| v != "0"), |options| options.descriptor_sets);
         let mut pushes = !uses_sets(chosen, driver.driver_id);
+        let driver_stamp = format!("{name} {} {}", driver.driver_id.as_raw(), properties.driver_version);
         let mut pools = Vec::with_capacity(IN_FLIGHT + 1);
         while !pushes && pools.len() <= IN_FLIGHT {
             match set_pool(&device) {
@@ -2272,6 +2434,7 @@ impl Hardware {
             let compiler = Compiler::start(device.clone(), pipeline_cache, kept_pipelines.clone(), layout, [fragment_shader, depth_fragment_shader], dynamic, depth_format);
             let blend_state = dynamic.blend.then(|| ash::ext::extended_dynamic_state3::Device::new(&instance, &device));
             let logic_op_state = dynamic.logic_op.then(|| ash::ext::extended_dynamic_state2::Device::new(&instance, &device));
+            let image_reserve = crate::perf::image_block_prefetch().then(|| ImageReserve::start(&device)).flatten();
             let mut hardware = Hardware {
                 ring: unmade(),
                 sets: pools.next().unwrap_or_default(),
@@ -2353,11 +2516,12 @@ impl Hardware {
                 replacing: (std::time::Duration::ZERO, 0),
                 staged: Vec::new(),
                 pooled_uploads: crate::backend::renderer_options().map_or(true, |options| options.pooled_uploads),
-                pooled_textures: crate::backend::renderer_options().is_some_and(|options| options.pooled_uploads && options.pooled_textures),
                 upload_size_budget: crate::backend::renderer_options().map_or(true, |options| options.upload_size_budget),
                 threaded_picture_copy: crate::backend::renderer_options().map_or(true, |options| options.threaded_picture_copy),
                 kept_arrays: crate::backend::renderer_options().map_or(true, |options| options.kept_arrays),
                 picture_heap: std::cell::RefCell::new(Vec::new()),
+                image_reserve,
+                image_low_memory: false,
                 spare: Vec::new(),
                 copying: HashMap::new(),
                 films: None,
@@ -2417,6 +2581,7 @@ impl Hardware {
                 occlusion: occlusion::Occlusion::wanted(&instance, physical, depth_format),
                 pipeline_cache,
                 kept_pipelines,
+                driver_stamp,
             };
             let ring_usage = vk::BufferUsageFlags::VERTEX_BUFFER
                 | vk::BufferUsageFlags::INDEX_BUFFER
@@ -2471,10 +2636,16 @@ impl Hardware {
         self.recorded = usable.iter().copied().collect();
         self.compiler.warm(usable.iter().filter(|key| !key.is_generic()).map(|&key| self.compile_job(key)).collect());
         if let Some((path, scan)) = kept.zip(crate::ahead_dir()).filter(|_| exact_ahead()) {
-            let scanned = ahead::keys_to_try(&path, &scan, dynamic).into_iter().map(|key| key.for_driver(dynamic, logic_ops));
-            let new = unique(scanned.filter(|key| !self.recorded.contains(key)));
+            let trials = ahead::Trials::open(&path, format!("{} {}", crate::app_build(), self.driver_stamp));
+            let scanned = ahead::keys_to_try(&scan, dynamic).into_iter().map(|key| key.for_driver(dynamic, logic_ops));
+            let new = unique(scanned.filter(|key| !self.recorded.contains(key) && !trials.leaves_out(key)));
+            self.compiler.try_scanned(Arc::new(Mutex::new(trials)));
             self.compiler.warm_scanned(new.into_iter().take(ahead::MOST_SCANNED).map(|key| self.compile_job(key)).collect());
         }
+    }
+
+    pub(crate) fn set_in_background(&self, in_background: bool) {
+        self.compiler.set_in_background(in_background);
     }
 
     fn compile_job(&self, key: PipelineKey) -> Job {
@@ -2514,12 +2685,10 @@ impl Hardware {
 
     fn buffer(&self, size: u64, usage: vk::BufferUsageFlags, readback: bool) -> Result<Buffer, String> {
         unsafe {
-            let buffer = self
-                .device
-                .create_buffer(
+            let buffer = hitch::measure(Part::Buffer, || self.device.create_buffer(
                     &vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE),
                     None,
-                )
+                ))
                 .map_err(vk_error("create a buffer"))?;
             let requirements = self.device.get_buffer_memory_requirements(buffer);
             let visible = vk::MemoryPropertyFlags::HOST_VISIBLE;
@@ -2537,7 +2706,7 @@ impl Hardware {
                 }
             };
             let mapped = self.device.bind_buffer_memory(buffer, memory, 0).map_err(vk_error("bind buffer memory")).and_then(|()| {
-                self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(vk_error("map memory"))
+                hitch::measure(Part::Mapping, || self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())).map_err(vk_error("map memory"))
             });
             let mapped = match mapped {
                 Ok(mapped) => mapped as *mut u8,
@@ -2557,6 +2726,15 @@ impl Hardware {
         requirements: vk::MemoryRequirements,
         flags: vk::MemoryPropertyFlags,
     ) -> Result<(vk::DeviceMemory, vk::MemoryPropertyFlags), String> {
+        self.allocate_for(requirements, flags, None)
+    }
+
+    fn allocate_for(
+        &self,
+        requirements: vk::MemoryRequirements,
+        flags: vk::MemoryPropertyFlags,
+        dedicated: Option<vk::Image>,
+    ) -> Result<(vk::DeviceMemory, vk::MemoryPropertyFlags), String> {
         let types = &self.memory_types.memory_types[..self.memory_types.memory_type_count as usize];
         let index = types
             .iter()
@@ -2564,12 +2742,13 @@ impl Hardware {
             .position(|(i, t)| requirements.memory_type_bits & (1 << i) != 0 && t.property_flags.contains(flags))
             .ok_or("no memory type fits")?;
         let start = std::time::Instant::now();
-        let memory = unsafe {
-            self.device.allocate_memory(
-                &vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(index as u32),
-                None,
-            )
+        let mut info = vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(index as u32);
+        let mut image_info = vk::MemoryDedicatedAllocateInfo::default();
+        if let Some(image) = dedicated {
+            image_info.image = image;
+            info = info.push_next(&mut image_info);
         }
+        let memory = hitch::measure(Part::Allocate, || unsafe { self.device.allocate_memory(&info, None) })
         .map_err(vk_error("allocate memory"))?;
         crate::tally(5, 1);
         crate::tally(6, start.elapsed().as_micros() as u64);
@@ -2599,33 +2778,73 @@ impl Hardware {
         let (Some(index), true) = (index, requirements.size <= POOL_BLOCK) else {
             return self.allocate(requirements, flags).map(|(memory, _)| (memory, 0, false));
         };
+        let kind = index as u32;
         let mut heap = self.picture_heap.borrow_mut();
-        for block in heap.iter_mut().filter(|block| block.kind == index as u32) {
+        let mut carved = None;
+        for block in heap.iter_mut().filter(|block| block.kind == kind) {
             if let Some(at) = carve(&mut block.free, requirements.size, requirements.alignment) {
-                return Ok((block.memory, at, true));
+                carved = Some((block.memory, at, true));
+                break;
             }
         }
-        let start = std::time::Instant::now();
-        let made = unsafe {
-            self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(POOL_BLOCK).memory_type_index(index as u32), None)
+        if let Some(carved) = carved {
+            if let Some(reserve) = &self.image_reserve {
+                let room = heap.iter().filter(|block| block.kind == kind).flat_map(|block| &block.free).any(|&(_, size)| size >= PREFETCH_HEADROOM);
+                if !room {
+                    reserve.request(kind);
+                }
+            }
+            return Ok(carved);
+        }
+        let memory = if self.image_low_memory {
+            None
+        } else if let Some(reserve) = &self.image_reserve {
+            let memory = reserve.take(kind).map_err(vk_error("prefetch an image block"))?;
+            if memory.is_none() {
+                reserve.request(kind);
+            }
+            memory
+        } else {
+            match hitch::measure(Part::BlockAllocate, || allocate_block(&self.device, kind)) {
+                Ok(memory) => Some(memory),
+                Err(vk::Result::ERROR_DEVICE_LOST) => return Err(vk_error("allocate an image block")(vk::Result::ERROR_DEVICE_LOST)),
+                Err(_) => None,
+            }
         };
-        crate::tally(7, 1);
-        crate::tally(8, start.elapsed().as_micros() as u64);
-        let Ok(memory) = made else {
-            drop(heap);
+        let Some(memory) = memory else {
             return self.allocate(requirements, flags).map(|(memory, _)| (memory, 0, false));
         };
-        let mut block = HeapBlock { memory, kind: index as u32, size: POOL_BLOCK, free: vec![(0, POOL_BLOCK)] };
-        let at = carve(&mut block.free, requirements.size, requirements.alignment).unwrap_or(0);
+        let mut block = HeapBlock { memory, kind, size: POOL_BLOCK, free: vec![(0, POOL_BLOCK)] };
+        let at = carve(&mut block.free, requirements.size, requirements.alignment).expect("an image fits at the start of its block");
+        if POOL_BLOCK - requirements.size < PREFETCH_HEADROOM {
+            if let Some(reserve) = &self.image_reserve {
+                reserve.request(kind);
+            }
+        }
         heap.push(block);
         Ok((memory, at, true))
+    }
+
+    pub(crate) fn release_image_reserve(&mut self) {
+        let Some(reserve) = &self.image_reserve else { return };
+        reserve.close();
+        self.image_low_memory = true;
+        self.picture_heap.get_mut().retain(|block| {
+            if block.free != [(0, block.size)] {
+                return true;
+            }
+            unsafe { self.device.free_memory(block.memory, None) };
+            crate::tally(9, 1);
+            false
+        });
     }
 
     fn pool_free(&self, memory: vk::DeviceMemory, at: u64, size: u64) {
         let mut heap = self.picture_heap.borrow_mut();
         let Some(index) = heap.iter().position(|block| block.memory == memory) else { return };
         uncarve(&mut heap[index].free, at, size);
-        if surplus(&heap, index) {
+        let empty = heap[index].free == [(0, heap[index].size)];
+        if empty && (self.image_reserve.is_some() || self.image_low_memory || surplus(&heap, index)) {
             unsafe { self.device.free_memory(memory, None) };
             crate::tally(9, 1);
             heap.remove(index);
@@ -2645,9 +2864,7 @@ impl Hardware {
     ) -> Result<Image, String> {
         debug_assert!(self.rendering.is_none() || self.lean(), "an image made inside a pass");
         unsafe {
-            let image = self
-                .device
-                .create_image(
+            let image = hitch::measure(Part::Image, || self.device.create_image(
                     &vk::ImageCreateInfo::default()
                         .image_type(vk::ImageType::TYPE_2D)
                         .format(format)
@@ -2660,13 +2877,21 @@ impl Hardware {
                         .sharing_mode(vk::SharingMode::EXCLUSIVE)
                         .initial_layout(vk::ImageLayout::UNDEFINED),
                     None,
-                )
+                ))
                 .map_err(vk_error("create an image"))?;
-            let requirements = self.device.get_image_memory_requirements(image);
-            let made = if pooled {
+            let mut dedicated = vk::MemoryDedicatedRequirements::default();
+            let requirements = hitch::measure(Part::Image, || {
+                let info = vk::ImageMemoryRequirementsInfo2::default().image(image);
+                let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+                self.device.get_image_memory_requirements2(&info, &mut requirements);
+                requirements.memory_requirements
+            });
+            let wants_own = dedicated.requires_dedicated_allocation != 0 || dedicated.prefers_dedicated_allocation != 0;
+            let dedicated = (wants_own && self.image_reserve.is_some()).then_some(image);
+            let made = if pooled && dedicated.is_none() {
                 self.image_memory(requirements)
             } else {
-                self.allocate(requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL).map(|(memory, _)| (memory, 0, false))
+                self.allocate_for(requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL, dedicated).map(|(memory, _)| (memory, 0, false))
             };
             let (memory, at, carved) = match made {
                 Ok(made) => made,
@@ -2677,7 +2902,7 @@ impl Hardware {
             };
             let pooled = carved.then_some((at, requirements.size));
             let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(levels).layer_count(1);
-            let view = self.device.bind_image_memory(image, memory, at).map_err(vk_error("bind image memory")).and_then(|()| {
+            let view = hitch::measure(Part::Image, || self.device.bind_image_memory(image, memory, at).map_err(vk_error("bind image memory")).and_then(|()| {
                 if !takes_view(usage) {
                     return Ok(vk::ImageView::null());
                 }
@@ -2691,7 +2916,7 @@ impl Hardware {
                         None,
                     )
                     .map_err(vk_error("create an image view"))
-            });
+            }));
             let view = match view {
                 Ok(view) => view,
                 Err(error) => {
@@ -2717,6 +2942,7 @@ impl Hardware {
     }
 
     fn destroy_image(&self, image: &Image) {
+        let _time = hitch::time(Part::Release);
         crate::tally(1, 1);
         unsafe {
             self.device.destroy_image_view(image.view, None);
@@ -3296,7 +3522,7 @@ impl Hardware {
             None => {
                 self.end_passes();
                 let (format, usage, aspect) = surface_image(kind, self.depth_format);
-                let image = self.image(scaled(width, self.scale2), scaled(height, self.scale2), format, usage | self.occlusion_usage(kind), aspect)?;
+                let image = self.image_in(scaled(width, self.scale2), scaled(height, self.scale2), 1, format, usage | self.occlusion_usage(kind), aspect, self.image_reserve.is_some())?;
                 let native = match self.scale2 {
                     2 => None,
                     _ if matches!(kind, Kind::Depth(_)) && !self.depth_blits => None,
@@ -3456,7 +3682,7 @@ impl Hardware {
         };
         if self.surfaces[index].twin.is_none() {
             let (format, usage, aspect) = surface_image(kind, self.depth_format);
-            let image = self.image(width, height, format, usage | self.occlusion_usage(kind), aspect)?;
+            let image = self.image_in(width, height, 1, format, usage | self.occlusion_usage(kind), aspect, self.image_reserve.is_some())?;
             self.surfaces[index].twin = Some(image);
         }
         self.mark(Work::Copy, false);
@@ -3484,6 +3710,7 @@ impl Hardware {
     }
 
     fn upload(&mut self, index: usize, bytes: &[u8]) -> Result<(), String> {
+        let _time = hitch::time(Part::SurfaceUpload);
         self.end_rendering_to_use(&[]);
         self.forget_clears(index);
         self.barrier();
@@ -3673,7 +3900,7 @@ impl Hardware {
             COLOR_FORMAT,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
             vk::ImageAspectFlags::COLOR,
-            self.pooled_textures,
+            false,
         )?;
         crate::tally(0, 1);
         let size = bound.texels.len() as u64 * 4;
@@ -3910,6 +4137,7 @@ impl Hardware {
     }
 
     fn destroy_buffer(&self, buffer: &Buffer) {
+        let _time = hitch::time(Part::Release);
         unsafe {
             self.device.destroy_buffer(buffer.buffer, None);
             self.device.free_memory(buffer.memory, None);
@@ -4029,8 +4257,15 @@ impl Hardware {
         if let Some(&pipeline) = self.pipelines.get(&key) {
             return Ok(pipeline);
         }
+        if self.compiler.wait_if_building(PipelineWork::Graphics(key)) {
+            self.collect();
+            if let Some(&pipeline) = self.pipelines.get(&key) {
+                return Ok(pipeline);
+            }
+        }
         let modules = [self.vertex_module(key.vertex), fragment_module(self.fragment_modules(), &key)];
         let started = std::time::Instant::now();
+        let _time = hitch::time(if key.is_generic() { Part::General } else { Part::Pipeline });
         let pipeline = compile_pipeline(
             &self.device,
             self.pipeline_cache,
@@ -4056,6 +4291,7 @@ impl Hardware {
     fn cached(&mut self, key: PipelineKey) -> Option<vk::Pipeline> {
         let modules = [self.vertex_module(key.vertex), fragment_module(self.fragment_modules(), &key)];
         let started = std::time::Instant::now();
+        let _time = hitch::time(Part::Probe);
         let flags = vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
         let pipeline = compile_pipeline(&self.device, self.pipeline_cache, self.layout, modules, &key, flags, self.dynamic, self.depth_format);
         self.note_waited(2, started);
@@ -4387,7 +4623,7 @@ impl Hardware {
             },
         };
         let started = std::time::Instant::now();
-        let made = work(job, &self.device, self.pipeline_cache, self.layout, self.fragment_modules(), self.dynamic, self.depth_format);
+        let made = hitch::measure(Part::Pipeline, || work(job, &self.device, self.pipeline_cache, self.layout, self.fragment_modules(), self.dynamic, self.depth_format));
         self.note_waited(0, started);
         self.take(made);
     }
@@ -4410,7 +4646,7 @@ impl Hardware {
                     Some(&module) => module,
                     None => {
                         let info = vk::ShaderModuleCreateInfo::default().code(&words);
-                        match unsafe { self.device.create_shader_module(&info, None) } {
+                        match hitch::measure(Part::ShaderModule, || unsafe { self.device.create_shader_module(&info, None) }) {
                             Ok(module) => {
                                 self.modules.insert(source, module);
                                 module
@@ -4846,7 +5082,14 @@ impl Hardware {
             _ => r[REG_STENCIL_TEST],
         };
         let inputs = FragmentInputs { textures: enabled, lit: draw.lighting.is_some(), depth_flags, writes_depth };
-        let key = key_of(r, inputs, depth.is_some(), vertex);
+        let mut key = key_of(r, inputs, depth.is_some(), vertex);
+        let blend_constant = r[REG_BLEND_COLOR].to_le_bytes();
+        let blend_elided = !crate::perf::force_blending() && key.elide_blend(blend_constant, || {
+            draw.textures.iter().flatten().filter_map(|bound| bound.drawn).any(|texture| {
+                let bytes = texture.width * texture.height * Kind::Color(texture.format).bytes();
+                self.surfaces[color].overlaps(texture.addr, bytes)
+            })
+        });
         let blend = key.blend;
         let (color_mask, logic_op) = supported_logic(key.mask, key.logic_op, self.logic_ops);
         let pipeline = self.pipeline_for(key, translating)?;
@@ -4923,8 +5166,9 @@ impl Hardware {
             stencil_test,
             stencil: (stencil_compare, r[REG_STENCIL_OP]),
             writable,
-            blend_constants: r[REG_BLEND_COLOR].to_le_bytes().map(|c| c as f32 / 255.0),
+            blend_constants: blend_constant.map(|c| c as f32 / 255.0),
             blend,
+            blend_elided,
             color_mask,
             logic_op,
             views,
@@ -5083,6 +5327,9 @@ impl Hardware {
             }
             let device = &self.device;
             self.draws += 1;
+            if r.blend_elided {
+                crate::BLENDS_ELIDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             match vertex_infos {
                 Some(infos) => match r.shaded.and_then(|staged| staged.index_type) {
                     Some(index_type) => {
@@ -5195,7 +5442,7 @@ impl Hardware {
         self.submit()?;
         if std::mem::take(&mut staging.submitted) {
             unsafe {
-                self.device.wait_for_fences(&[staging.fence], true, u64::MAX).map_err(vk_error("wait for the GPU"))?;
+                hitch::measure(Part::RasterFence, || self.device.wait_for_fences(&[staging.fence], true, u64::MAX)).map_err(vk_error("wait for the GPU"))?;
                 self.device.reset_fences(&[staging.fence]).map_err(vk_error("reset a fence"))?;
             }
         }
@@ -5943,7 +6190,7 @@ impl Hardware {
         unsafe {
             if buffer.incoherent {
                 let range = [vk::MappedMemoryRange::default().memory(buffer.memory).offset(0).size(vk::WHOLE_SIZE)];
-                self.device.invalidate_mapped_memory_ranges(&range).map_err(vk_error("invalidate memory"))?;
+                hitch::measure(Part::Mapping, || self.device.invalidate_mapped_memory_ranges(&range)).map_err(vk_error("invalidate memory"))?;
             }
             let pixels = std::slice::from_raw_parts(buffer.mapped, (width * height * 4) as usize).to_vec();
             self.device.destroy_buffer(buffer.buffer, None);
@@ -6042,7 +6289,7 @@ impl Hardware {
         film.at = None;
         if film.buffer.incoherent {
             let range = [vk::MappedMemoryRange::default().memory(film.buffer.memory).offset(0).size(vk::WHOLE_SIZE)];
-            unsafe { self.device.invalidate_mapped_memory_ranges(&range) }.map_err(vk_error("invalidate memory"))?;
+            unsafe { hitch::measure(Part::Mapping, || self.device.invalidate_mapped_memory_ranges(&range)) }.map_err(vk_error("invalidate memory"))?;
         }
         let mut start = 0;
         let screens = [0, 1].map(|index| {
@@ -6200,7 +6447,7 @@ impl Hardware {
         let buffer = &capture.buffer;
         if buffer.incoherent {
             let range = [vk::MappedMemoryRange::default().memory(buffer.memory).offset(0).size(vk::WHOLE_SIZE)];
-            unsafe { self.device.invalidate_mapped_memory_ranges(&range) }.map_err(vk_error("invalidate memory"))?;
+            unsafe { hitch::measure(Part::Mapping, || self.device.invalidate_mapped_memory_ranges(&range)) }.map_err(vk_error("invalidate memory"))?;
         }
         let (row_pixels, rows) = screen.size;
         let data = unsafe { std::slice::from_raw_parts(buffer.mapped, (row_pixels * rows * 4) as usize) };
@@ -6212,7 +6459,7 @@ impl Hardware {
         let buffer = &capture.buffer;
         if buffer.incoherent {
             let range = [vk::MappedMemoryRange::default().memory(buffer.memory).offset(0).size(vk::WHOLE_SIZE)];
-            unsafe { self.device.invalidate_mapped_memory_ranges(&range) }.map_err(vk_error("invalidate memory"))?;
+            unsafe { hitch::measure(Part::Mapping, || self.device.invalidate_mapped_memory_ranges(&range)) }.map_err(vk_error("invalidate memory"))?;
         }
         let data = unsafe { std::slice::from_raw_parts(buffer.mapped, buffer.size as usize) };
         capture.pictures.push_back((capture.batch, Arc::new(data.to_vec())));
@@ -6229,12 +6476,15 @@ impl Hardware {
     fn helper(&mut self, helper: Helper) -> Result<Compute, String> {
         if self.helpers[helper as usize].is_none() {
             self.collect();
+            if self.helpers[helper as usize].is_none() && self.compiler.wait_if_building(PipelineWork::Compute(helper)) {
+                self.collect();
+            }
         }
         if let Some(made) = self.helpers[helper as usize] {
             return Ok(made);
         }
         let started = std::time::Instant::now();
-        let made = helper.make(&self.device, self.pipeline_cache, self.pushes);
+        let made = hitch::measure(Part::Pipeline, || helper.make(&self.device, self.pipeline_cache, self.pushes));
         self.note_waited(0, started);
         let made = made?;
         self.helpers[helper as usize] = Some(made);
@@ -6292,9 +6542,7 @@ impl Hardware {
         let size = size.next_power_of_two();
         unsafe {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
-            let buffer = self
-                .device
-                .create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE), None)
+            let buffer = hitch::measure(Part::Buffer, || self.device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE), None))
                 .map_err(vk_error("create a buffer"))?;
             let requirements = self.device.get_buffer_memory_requirements(buffer);
             let (memory, _) = self.allocate(requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
@@ -6487,6 +6735,7 @@ impl Hardware {
             let start = std::time::Instant::now();
             GPU_WAITING.store(true, Ordering::Relaxed);
             let waited = self.device.wait_for_fences(&[frame.fence], true, u64::MAX);
+            hitch::record(Part::RasterFence, start.elapsed());
             GPU_WAITING.store(false, Ordering::Relaxed);
             note_wait(&FENCE_WAITS, start);
             waited.map_err(vk_error("wait for the GPU"))?;
@@ -6552,7 +6801,7 @@ impl Hardware {
             let buffer = &capture.buffer;
             if buffer.incoherent {
                 let range = [vk::MappedMemoryRange::default().memory(buffer.memory).offset(0).size(vk::WHOLE_SIZE)];
-                unsafe { self.device.invalidate_mapped_memory_ranges(&range) }.map_err(vk_error("invalidate memory"))?;
+                unsafe { hitch::measure(Part::Mapping, || self.device.invalidate_mapped_memory_ranges(&range)) }.map_err(vk_error("invalidate memory"))?;
             }
             let data = unsafe { std::slice::from_raw_parts(buffer.mapped, buffer.size as usize) };
             self.store(memory, i, data);
@@ -6593,7 +6842,7 @@ impl Hardware {
         let Some(readback) = self.readback.as_ref() else { return Ok(()) };
         if readback.incoherent {
             let range = [vk::MappedMemoryRange::default().memory(readback.memory).offset(0).size(vk::WHOLE_SIZE)];
-            unsafe { self.device.invalidate_mapped_memory_ranges(&range) }.map_err(vk_error("invalidate memory"))?;
+            unsafe { hitch::measure(Part::Mapping, || self.device.invalidate_mapped_memory_ranges(&range)) }.map_err(vk_error("invalidate memory"))?;
         }
         let mapped = readback.mapped;
         for (&i, &offset) in dirty.iter().zip(&offsets) {
@@ -6897,7 +7146,8 @@ unsafe fn destroy_compute(device: &ash::Device, compute: &Compute) {
 
 impl Drop for Hardware {
     fn drop(&mut self) {
-        for made in self.compiler.finish(self.kept_pipelines.as_deref()) {
+        drop(self.image_reserve.take());
+        for made in self.compiler.finish() {
             self.take(made);
         }
         unsafe {
@@ -7505,6 +7755,20 @@ mod tests {
         assert!(hardware.textures.contains_key(&1) && !hardware.textures.contains_key(&2));
     }
 
+    #[test]
+    fn only_a_worker_already_building_the_needed_pipeline_can_be_boosted() {
+        let needed = PipelineWork::Graphics(sample_keys()[0]);
+        let mut worker = CompilerWorker::default();
+        assert!(!worker.boost_for(needed, |_| panic!("idle worker")));
+        worker.work = Some(PipelineWork::Compute(Helper::Depth));
+        assert!(!worker.boost_for(needed, |_| panic!("unrelated shader")));
+        worker.work = Some(needed);
+        assert!(!worker.boost_for(needed, |_| false));
+        assert!(worker.boost_for(needed, |_| true));
+        assert!(worker.end_boost());
+        assert!(!worker.end_boost());
+    }
+
     fn sample_keys() -> Vec<PipelineKey> {
         let mut fragment = GENERIC;
         fragment[3] = 0xDEAD_BEEF;
@@ -7553,6 +7817,65 @@ mod tests {
     const FREE: Dynamic = Dynamic { blend: true, logic_op: true };
 
     #[test]
+    fn blend_elision_checks_each_factor_and_equation_for_color_and_alpha() {
+        let copy = 0x0101_0000;
+        for rgb in [[0; 3], [255; 3], [127; 3], [0, 255, 0], [255, 0, 255]] {
+            for alpha in [0, 127, 255] {
+                let [r, g, b] = rgb;
+                let constant = [r, g, b, alpha];
+                for (is_alpha, shift) in [(false, 0), (true, 8)] {
+                    let (zero, full) = if is_alpha {
+                        (alpha == 0, alpha == 255)
+                    } else {
+                        (rgb == [0; 3], rgb == [255; 3])
+                    };
+                    let mut ones = vec![1, 15];
+                    let mut zeros = vec![0];
+                    for (factor, is_zero, is_one) in [
+                        (10, zero, full), (11, full, zero),
+                        (12, alpha == 0, alpha == 255), (13, alpha == 255, alpha == 0),
+                        (14, false, is_alpha),
+                    ] {
+                        if is_zero { zeros.push(factor); }
+                        if is_one { ones.push(factor); }
+                    }
+                    for op in 0..8 {
+                        for src in 0..16 {
+                            for dst in 0..16 {
+                                let bits = (op | src << 16 | dst << 20) << shift;
+                                let config = (copy & !(0x00FF_0007 << shift)) | bits;
+                                let expected = [0, 5, 6, 7].contains(&op) && ones.contains(&src) && zeros.contains(&dst);
+                                assert_eq!(blend_copies_source(blend_equation(config), constant), expected, "{config:#010x}, {constant:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn elided_blend_uses_the_unblended_key_and_preserves_old_keys() {
+        let blended = PipelineKey { blend: Some(0x0101_0000), mask: 0xF, ..sample_keys()[0] };
+        let mut key = blended;
+        assert!(key.elide_blend([0; 4], || false));
+        assert_eq!(key.for_driver(FIXED, true).blend, None);
+        assert_eq!(blended.for_driver(FIXED, true).blend, blended.blend);
+        assert_eq!(key.for_driver(FREE, true), blended.for_driver(FREE, true));
+        assert_eq!(decode_keys(&encode_keys(&[blended, key])), [blended, key]);
+        assert_eq!(decode_keys(&version_one_file(&[blended], 3)), [blended]);
+        for mask in 0..0xF {
+            assert!(!PipelineKey { mask, ..blended }.elide_blend([0; 4], || false));
+        }
+        for op in LOGIC_OPS {
+            assert!(!PipelineKey { logic_op: Some(op), ..blended }.elide_blend([0; 4], || false));
+        }
+        let mut reading_target = blended;
+        assert!(!reading_target.elide_blend([0; 4], || true));
+        assert_eq!(reading_target, blended);
+    }
+
+    #[test]
     fn a_change_of_driver_and_back_keeps_every_recorded_key() {
         let mut keys = sample_keys();
         keys.push(PipelineKey { blend: Some(0x0101_0000), ..keys[0] });
@@ -7596,6 +7919,7 @@ mod tests {
 
     fn idle_queue() -> Queue {
         Queue {
+            workers: Default::default(),
             translations: VecDeque::new(),
             generic: VecDeque::new(),
             compiles: Vec::new(),
@@ -7609,8 +7933,11 @@ mod tests {
             keys: None,
             keys_saved: 0,
             stopped: false,
+            trials: None,
             compiled: 0,
             saved: std::time::Instant::now(),
+            newest: std::time::Instant::now(),
+            save_now: false,
         }
     }
 
@@ -7629,6 +7956,15 @@ mod tests {
         assert_eq!(queue.next().map(|(_, origin)| origin), Some(Origin::Asked));
         queue.warm_running -= 1;
         assert_eq!(queue.next().map(|(_, origin)| origin), Some(Origin::Scanned));
+    }
+
+    #[test]
+    fn the_pipeline_list_is_saved_in_a_quiet_moment_but_not_too_often() {
+        let seconds = std::time::Duration::from_secs;
+        assert_eq!(save_due_in(seconds(0), seconds(20)), SAVE_AFTER_QUIET, "not while pipelines are still being made");
+        assert_eq!(save_due_in(SAVE_AFTER_QUIET, seconds(20)), seconds(0));
+        assert_eq!(save_due_in(seconds(30), seconds(5)), seconds(10), "at most once per 15 s");
+        assert_eq!(save_due_in(seconds(0), SAVE_AT_LEAST_EVERY), seconds(0), "a busy stretch cannot put it off for ever");
     }
 
     #[test]

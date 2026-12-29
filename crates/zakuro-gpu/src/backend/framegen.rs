@@ -1,3 +1,4 @@
+use crate::hitch::{self, Part};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -317,7 +318,7 @@ impl FrameGen {
         // SAFETY: the slot's fence is waited on before its buffers are reused, and all copies run on this one queue
         unsafe {
             if slot.used {
-                device.wait_for_fences(&[slot.fence], true, 2_000_000_000).map_err(vk_error("waiting for a pass"))?;
+                hitch::measure(Part::PresentFence, || device.wait_for_fences(&[slot.fence], true, 2_000_000_000)).map_err(vk_error("waiting for a pass"))?;
                 device.reset_fences(&[slot.fence]).map_err(vk_error("resetting a fence"))?;
                 let mut stamps = [0u64; 2];
                 if device.get_query_pool_results(self.queries, 2 * index as u32, &mut stamps, vk::QueryResultFlags::TYPE_64).is_ok() {
@@ -362,7 +363,7 @@ impl FrameGen {
                 vk::DependencyFlags::empty(), &[after], &[], &[]);
             device.end_command_buffer(slot.copy).map_err(vk_error("recording"))?;
             let buffers = [slot.copy];
-            device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&buffers)], vk::Fence::null()).map_err(vk_error("submitting"))?;
+            hitch::measure(Part::PresentSubmit, || device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&buffers)], vk::Fence::null())).map_err(vk_error("submitting"))?;
 
             if (self.bridge.run)(self.context) != 0 {
                 return Err("the graph failed".into());
@@ -372,7 +373,7 @@ impl FrameGen {
             device.cmd_write_timestamp(slot.stamp, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, 2 * index as u32 + 1);
             device.end_command_buffer(slot.stamp).map_err(vk_error("recording"))?;
             let buffers = [slot.stamp];
-            device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&buffers)], slot.fence).map_err(vk_error("submitting"))?;
+            hitch::measure(Part::PresentSubmit, || device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&buffers)], slot.fence)).map_err(vk_error("submitting"))?;
         }
         self.fed += 1;
         CPU_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
@@ -383,7 +384,7 @@ impl FrameGen {
 impl Drop for FrameGen {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.device.device_wait_idle();
+            let _ = hitch::measure(Part::PresentFence, || self.device.device_wait_idle());
             (self.bridge.finish)();
             for slot in self.slots.drain(..) {
                 self.device.destroy_fence(slot.fence, None);
@@ -402,7 +403,7 @@ impl Drop for FrameGen {
 fn make_image(device: &ash::Device, memory: &vk::PhysicalDeviceMemoryProperties, width: u32, height: u32) -> Result<OwnImage, String> {
     let vk_error = |what: &'static str| move |e: vk::Result| format!("{what}: {e}");
     unsafe {
-        let image = device.create_image(
+        let image = hitch::measure(Part::Image, || device.create_image(
             &vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
                 .format(vk::Format::R8G8B8A8_UNORM)
@@ -412,19 +413,19 @@ fn make_image(device: &ash::Device, memory: &vk::PhysicalDeviceMemoryProperties,
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .usage(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
             None,
-        ).map_err(vk_error("image"))?;
+        )).map_err(vk_error("image"))?;
         let needs = device.get_image_memory_requirements(image);
         let kind = find_memory_type(memory, needs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no memory for an image")?;
-        let bound = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind), None).map_err(vk_error("memory"))?;
-        device.bind_image_memory(image, bound, 0).map_err(vk_error("binding memory"))?;
-        let view = device.create_image_view(
+        let bound = hitch::measure(Part::Allocate, || device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind), None)).map_err(vk_error("memory"))?;
+        hitch::measure(Part::Image, || device.bind_image_memory(image, bound, 0)).map_err(vk_error("binding memory"))?;
+        let view = hitch::measure(Part::Image, || device.create_image_view(
             &vk::ImageViewCreateInfo::default()
                 .image(image)
                 .view_type(vk::ImageViewType::TYPE_2D)
                 .format(vk::Format::R8G8B8A8_UNORM)
                 .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)),
             None,
-        ).map_err(vk_error("view"))?;
+        )).map_err(vk_error("view"))?;
         Ok(OwnImage { image, memory: bound, view })
     }
 }

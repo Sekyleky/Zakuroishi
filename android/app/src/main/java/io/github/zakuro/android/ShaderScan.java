@@ -10,6 +10,9 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.Files;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -40,6 +43,22 @@ final class ShaderScan {
     }
 
     private static native String scan(String rom, String lists, String out, long largest) throws IOException;
+
+    static Thread atLaunch(Context context, File rom, File data) {
+        Context app = context.getApplicationContext();
+        File out = new File(data, "vertex"), tries = new File(data, "vertex.tries");
+        String build = GameLaunch.build(app);
+        if (!rom.isFile() || !data.isDirectory() && !data.mkdirs() || done(rom, out) || readTries(tries, build) >= MOST_TRIES) return null;
+        Thread task = new Thread(null, () -> {
+            try {
+                lockedScan(app, rom, out, tries, new File(app.getCacheDir(), "launch-shader-lists"), build, true);
+            } catch (Exception | LinkageError failure) {
+                if (!Thread.currentThread().isInterrupted()) Log.w("Zakuro", "Launch shader scan could not finish: " + failure.getClass().getSimpleName());
+            }
+        }, "launch-shader-scan", STACK_BYTES);
+        task.start();
+        return task;
+    }
 
     static void ensure(Context context, String id, File version) {
         try {
@@ -142,19 +161,10 @@ final class ShaderScan {
     private static void scanGame(Context app, Game game, File lists) throws Exception {
         String build = GameLaunch.build(app);
         if (!needed(settings(app), game.id, game.version, build)) return;
-        ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
-        app.getSystemService(ActivityManager.class).getMemoryInfo(memory);
-        if (memory.lowMemory) return;
-        copyLists(app, lists);
-        int tries = tries(game.version, build);
-        writeTries(game.version, build, tries + 1);
-
-        String[] summary = {null}; Throwable[] failure = {null};
+        Throwable[] failure = {null};
         Thread scanning = new Thread(null, () -> {
             try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
-                System.loadLibrary("zakuro_lowpower");
-                summary[0] = scan(rom(game.version).getPath(), lists.getPath(), folder(game.version).getPath(), largestFile(memory.availMem));
+                lockedScan(app, rom(game.version), folder(game.version), triesFile(game.version), lists, build, false);
             } catch (Throwable e) { failure[0] = e; }
         }, "shader-scanner", STACK_BYTES);
         long started = SystemClock.elapsedRealtime();
@@ -167,14 +177,48 @@ final class ShaderScan {
         }
         synchronized (waiting) { scanner = null; scanned = null; }
         long took = SystemClock.elapsedRealtime() - started;
-        if (failure[0] == null) {
-            Files.deleteIfExists(triesFile(game.version).toPath());
-            Log.i("Zakuro", "Shader scan in " + took + " ms: " + summary[0]);
-        } else if (game.gaveWay) {
-            writeTries(game.version, build, tries);
+        if (game.gaveWay) {
             synchronized (waiting) { if (waiting.stream().noneMatch(other -> other.id.equals(game.id))) waiting.addFirst(game); }
-        } else {
+        } else if (failure[0] != null) {
             Log.w("Zakuro", "Shader scan gave up after " + took + " ms: " + (failure[0] instanceof IOException ? failure[0].getMessage() : failure[0].getClass().getSimpleName()));
+        }
+    }
+
+    private static void lockedScan(Context app, File rom, File out, File tries, File lists, String build, boolean atLaunch) throws Exception {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+        File lockFile = new File(app.getCacheDir(), "shader-scan.lock");
+        try (FileChannel channel = FileChannel.open(lockFile.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+            FileLock acquired = channel.tryLock();
+            while (acquired == null && atLaunch) {
+                Thread.sleep(LOOK_MS);
+                acquired = channel.tryLock();
+            }
+            if (acquired == null) return;
+            try (FileLock held = acquired) {
+                ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+                app.getSystemService(ActivityManager.class).getMemoryInfo(memory);
+                int count = readTries(tries, build);
+                if (memory.lowMemory || out.getParentFile().getUsableSpace() < (128L << 20)
+                        || count >= MOST_TRIES || done(rom, out) || Thread.currentThread().isInterrupted()) return;
+                copyLists(app, lists);
+                System.loadLibrary("zakuro_lowpower");
+                if (Thread.currentThread().isInterrupted()) return;
+                writeAttempt(tries, build, count + 1);
+                long started = SystemClock.elapsedRealtime();
+                try {
+                    String summary = scan(rom.getPath(), lists.getPath(), out.getPath(), largestFile(memory.availMem));
+                    Files.deleteIfExists(tries.toPath());
+                    Log.i("Zakuro", "Shader scan in " + (SystemClock.elapsedRealtime() - started) + " ms: " + summary);
+                } catch (IOException e) {
+                    if (!Thread.interrupted()) throw e;
+                    try {
+                        writeAttempt(tries, build, count);
+                        Log.i("Zakuro", "Shader scan deferred");
+                    } finally {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
         }
     }
 
@@ -196,24 +240,36 @@ final class ShaderScan {
 
     private static Map<String, ?> settings(Context context) { return GameSettings.preferences(context).getAll(); }
 
-    static boolean switchedOn(Map<String, ?> settings, String id) { return GameSettings.from(settings, id).flag("prepare_from_game"); }
+    static boolean switchedOn(Map<String, ?> settings, String id) { return GameSettings.from(settings, id).prepareFromGame(); }
 
     static boolean needed(Map<String, ?> settings, String id, File version, String build) {
         return switchedOn(settings, id) && !done(version) && tries(version, build) < MOST_TRIES;
     }
 
     static boolean done(File version) {
-        String[] lines = read(new File(folder(version), "scan.txt")).split("\n", -1);
-        return lines.length == 5 && lines[0].equals(HEADER) && lines[1].equals(Long.toString(rom(version).length()));
+        return done(rom(version), folder(version));
+    }
+
+    private static boolean done(File rom, File folder) {
+        String[] lines = read(new File(folder, "scan.txt")).split("\n", -1);
+        return lines.length == 5 && lines[0].equals(HEADER) && lines[1].equals(Long.toString(rom.length()));
     }
 
     static int tries(File version, String build) {
-        String[] lines = read(triesFile(version)).split("\n", -1);
+        return readTries(triesFile(version), build);
+    }
+
+    private static int readTries(File file, String build) {
+        String[] lines = read(file).split("\n", -1);
         return lines.length == 2 && lines[0].equals(build) && lines[1].matches("[0-9]") ? Integer.parseInt(lines[1]) : 0;
     }
 
     static void writeTries(File version, String build, int tries) throws IOException {
-        Files.write(triesFile(version).toPath(), (build + "\n" + tries).getBytes(StandardCharsets.UTF_8));
+        writeAttempt(triesFile(version), build, tries);
+    }
+
+    private static void writeAttempt(File file, String build, int tries) throws IOException {
+        Files.write(file.toPath(), (build + "\n" + tries).getBytes(StandardCharsets.UTF_8));
     }
 
     static boolean owns(String nameInImport) { return nameInImport.matches("data/vertex(\\.new)?/[^/]+|data/vertex\\.tries"); }

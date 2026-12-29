@@ -76,8 +76,8 @@ public final class DebugSettings extends BroadcastReceiver {
                     if (!(value instanceof Boolean)) throw new IllegalArgumentException("textures must be true or false");
                     staged.put(key, value); break;
                 case "driver":
-                    if (!(value instanceof String) || !(((String) value).isEmpty() || ((String) value).matches("[0-9a-fA-F-]{36}")))
-                        throw new IllegalArgumentException("driver must be an imported driver id or empty");
+                    if (!(value instanceof String) || !(((String) value).isEmpty() || ((String) value).matches("[0-9a-fA-F-]{36}|" + GameSettings.SYSTEM_DRIVER)))
+                        throw new IllegalArgumentException("driver must be an imported driver id, " + GameSettings.SYSTEM_DRIVER + " or empty for All games");
                     staged.put(key, value); break;
                 case "controller_bindings":
                     if (!(value instanceof Map)) throw new IllegalArgumentException("controller_bindings must be an object of key code to target");

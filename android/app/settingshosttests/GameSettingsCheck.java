@@ -9,15 +9,17 @@ public final class GameSettingsCheck {
     private static Set<String> keysOf() { Set<String> keys=new HashSet<>(); for(GameSettings.Setting s:GameSettings.ALL) keys.add(s.key); return keys; }
     static Map<String,Object> persisted;
     static boolean commitOK = true;
+    static final Map<String,Object> upgrades = new HashMap<>();
     public static final class HostContext extends android.content.ContextWrapper {
         HostContext() { super(null); }
         @Override public android.content.SharedPreferences getSharedPreferences(String name,int mode) {
-            require(name.equals("games"));
+            require(name.equals("games") || name.equals("upgrades"));
             Map<String,Object> pending=new HashMap<>();
             android.content.SharedPreferences.Editor editor=(android.content.SharedPreferences.Editor)java.lang.reflect.Proxy.newProxyInstance(
                 getClass().getClassLoader(),new Class[]{android.content.SharedPreferences.Editor.class},(proxy,method,args) -> {
                     if(method.getName().equals("commit")) {
-                        if(commitOK) for(Map.Entry<String,Object> e:pending.entrySet()) { if(e.getValue()==null) persisted.remove(e.getKey()); else persisted.put(e.getKey(),e.getValue()); }
+                        Map<String,Object> target = name.equals("games") ? persisted : upgrades;
+                        if(commitOK) for(Map.Entry<String,Object> e:pending.entrySet()) { if(e.getValue()==null) target.remove(e.getKey()); else target.put(e.getKey(),e.getValue()); }
                         return commitOK;
                     }
                     if(method.getName().startsWith("put")) { pending.put((String)args[0],args[1]); return proxy; }
@@ -27,7 +29,7 @@ public final class GameSettingsCheck {
             return (android.content.SharedPreferences)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class[]{android.content.SharedPreferences.class},(proxy,method,args) -> {
                     if(method.getName().equals("edit")) return editor;
-                    if(method.getName().equals("getAll")) return persisted;
+                    if(method.getName().equals("getAll")) return name.equals("games") ? persisted : upgrades;
                     throw new UnsupportedOperationException(method.getName());
                 });
         }
@@ -47,6 +49,14 @@ public final class GameSettingsCheck {
         shown.put("picture_effect","custom"); require(GameSettings.visible("custom_shader",shown) && GameSettings.visible("effect_strength",shown));
         require(GameSettings.visible("layout",hidden) && GameSettings.visible("filter",hidden) && GameSettings.visible("unknown",hidden));
         GameSettings played = GameSettings.from(Map.of(), "0004000000175E00"), edited = played.copy();
+        require(played.json().contains("\"short_vsync_queue\":\"auto\"") && !played.flag("timed_presents"));
+        String queueKey = "0004000000175E00.advanced.short_vsync_queue";
+        for (boolean legacy : new boolean[]{true, false}) {
+            Map<String, Object> saved = Map.of(queueKey, legacy);
+            require(GameSettings.stale(saved).isEmpty());
+            GameSettings explicit = GameSettings.from(saved, "0004000000175E00");
+            require(played.liveChanges(explicit).contains("\"short_vsync_queue\":\"" + (legacy ? "on" : "off") + "\""));
+        }
         require("Save".equals(GameSettings.saveLabel(played, edited)));
         edited.values.put("volume", .5f); require("Save".equals(GameSettings.saveLabel(played, edited)));
         Object before = edited.values.get("anisotropy");
@@ -204,7 +214,21 @@ public final class GameSettingsCheck {
         require(fresh.number("resume_keep") == 3 && !GameSettings.visible("resume_keep", Collections.singletonMap("low_power", true)));
         require(!fresh.flag("resume_state") && !GameSettings.visible("resume_state", fresh.values) && !GameSettings.visible("resume_keep", fresh.values));
         require(GameSettings.visible("ambient_occlusion", fresh.values) && GameSettings.visible("field_of_view", fresh.values));
-        for (String key : new String[]{"follow_screen", "prepare_from_game", "share_vertex_code", "exact_ahead"}) require(!fresh.flag(key) && GameSettings.visible(key, fresh.values));
+        for (String key : new String[]{"follow_screen", "share_vertex_code"}) require(!fresh.flag(key) && GameSettings.visible(key, fresh.values));
+        for (String key : new String[]{"prepare_from_game", "exact_ahead"}) require(!fresh.flag(key) && !GameSettings.visible(key, fresh.values));
+        require(GameSettings.visible("prepare_from_game", Collections.singletonMap("low_power", true)) && fresh.flag("warm_before_start"));
+        { String game = "0004000000123400"; Map<String,Object> stored = new HashMap<>();
+            java.util.function.BiConsumer<Boolean, Boolean> prepared = (files, materials) -> {
+                String json = GameSettings.from(stored, game).json();
+                require(json.contains("\"prepare_from_game\":" + files) && json.contains("\"exact_ahead\":" + materials));
+            };
+            prepared.accept(true, true);
+            stored.put(game + ".advanced.low_power", true); prepared.accept(false, false);
+            stored.put(game + ".advanced.prepare_from_game", true); prepared.accept(true, true);
+            stored.clear(); stored.put(game + ".advanced.warm_before_start", false); prepared.accept(false, false);
+            stored.clear(); stored.put(game + ".advanced.prepare_from_game", false); prepared.accept(false, false);
+            stored.clear(); stored.put(game + ".advanced.exact_ahead", false); prepared.accept(true, false);
+            stored.clear(); stored.put(GameSettings.DEFAULTS + ".advanced.prepare_from_game", false); prepared.accept(false, false); }
         require(GameSettings.LIVE.contains("follow_screen") && Collections.disjoint(GameSettings.LIVE, Arrays.asList("prepare_from_game", "share_vertex_code", "exact_ahead")));
         for (String key : new String[]{"stereo", "slider_3d", "stereo_swap"}) require(GameSettings.visible(key, fresh.values) && !GameSettings.visible(key, Collections.singletonMap("low_power", true)));
         Map<String,Object> eyes = new HashMap<>(); eyes.put("stereo", "side_by_side"); eyes.put("slider_3d", 0f);
@@ -235,7 +259,7 @@ public final class GameSettingsCheck {
                 require(SettingsTransfer.parse(file, one -> GameSettings.from(new HashMap<>(), one)).get(game).values.get("dual_display").equals(on ? "on" : "auto"));
             } }
         { Map<String,Object> low = new HashMap<>(fresh.values); low.put("low_power", true);
-            List<String> without = Arrays.asList("low_power", "orientation", "dual_display", "prepare_from_game");
+            List<String> without = Arrays.asList("low_power", "orientation", "dual_display", "prepare_from_game", "dualsense_touchpad");
             List<String> with = new ArrayList<>(without);
             with.addAll(Arrays.asList("touch_controls", "console_style", "touch_auto_hide", "show_pause_button", "show_fps", "show_clock", "show_battery", "speed_limit", "mute"));
             for (GameSettings.Setting setting : GameSettings.ALL) {
@@ -261,7 +285,7 @@ public final class GameSettingsCheck {
             turned.values.put("low_power", true); turned.followClockDefault(); require(!turned.flag("show_clock"));
             turned.values.put("low_power", false); turned.followClockDefault(); require(turned.flag("show_clock")); }
         { GameSettings chosen = GameSettings.from(new HashMap<>(), "0004000000175E00");
-            chosen.values.put("custom_driver", true); require(chosen.loadsCustomDriver());
+            chosen.chooseDriver("01234567-89ab-cdef-0123-456789abcdef"); require(chosen.loadsCustomDriver());
             chosen.values.put("low_power", true); require(!chosen.loadsCustomDriver()); }
         { String one = "0004000000175E00", clock = one + ".advanced.show_clock";
             persisted = new HashMap<>(); persisted.put(clock, false);
@@ -277,7 +301,7 @@ public final class GameSettingsCheck {
             GameSettings untouched = GameSettings.load(context, one); untouched.values.put("low_power", true); untouched.save(context);
             require(!persisted.containsKey(clock));
             persisted.put(clock, false);
-            GameSettings reset = GameSettings.load(context, one); reset.values.put("low_power", true); reset.useDefaults(); reset.save(context);
+            GameSettings reset = GameSettings.load(context, one); reset.values.put("low_power", true); reset.save(context); persisted.keySet().removeIf(key -> key.startsWith(one + "."));
             require(!persisted.containsKey(clock));
             persisted = new HashMap<>();
             GameSettings on = GameSettings.load(context, one); on.values.put("low_power", true); on.followClockDefault(); on.values.put("show_clock", true); on.save(context);
@@ -348,7 +372,7 @@ public final class GameSettingsCheck {
         game=GameSettings.load(context,other); require(game.values.get("frame_cap").equals(60) && game.changed(cap));
         all=GameSettings.load(context,D); all.values.put("layout","top_only"); all.save(context);
         require(GameSettings.load(context,other).values.get("layout").equals("top_only"));
-        game.useDefaults(); require(game.values.get("frame_cap").equals(30) && !game.changed(cap)); game.save(context);
+        persisted.keySet().removeIf(key -> key.startsWith(other + ".")); game=GameSettings.load(context,other); require(game.values.get("frame_cap").equals(30) && !game.changed(cap)); game.save(context);
         require(!persisted.containsKey(other+".advanced.frame_cap"));
         for (boolean on : new boolean[]{true, false}) {
             GameSettings draft=GameSettings.load(context,other); draft.values.put("low_power",on);
@@ -409,6 +433,45 @@ public final class GameSettingsCheck {
         new File(version,"data").delete(); version.delete();
         try { GameSettings.from(prefs,"../bad"); throw new AssertionError(); }
         catch(IllegalArgumentException expected) {}
+        String[] removed={"cull_first","third_frame_in_flight","performance_hints_helpers","raised_thread_priority","pooled_textures","ready_fallbacks"};
+        Map<String,Object> withRemoved=new HashMap<>();
+        for(String key:removed) { withRemoved.put(GameSettings.DEFAULTS+".advanced."+key,true); withRemoved.put(id+".advanced."+key,true); }
+        withRemoved.put(GameSettings.DEFAULTS+".advanced.lean_passes",true); withRemoved.put(id+".advanced.volume",.5f); withRemoved.put(id+".advanced.rest_added_pictures",false);
+        GameSettings loaded=GameSettings.from(withRemoved,id);
+        require(loaded.flag("lean_passes") && loaded.number("volume")==.5f && !loaded.flag("rest_added_pictures"));
+        for(String key:removed) require(!keysOf().contains(key) && !loaded.json().contains("\""+key+"\""));
+        loaded.preset(0); require(loaded.preset(false)==0 && loaded.flag("lean_passes"));
+        require(GameSettings.from(new HashMap<>(),id).flag("rest_added_pictures"));
+        for (String strong : new String[]{"Adreno (TM) 740", "Turnip Adreno (TM) 740", "Turnip Adreno (TM) 740v2"}) require(DeviceSpecs.automaticResolution(strong) == 2);
+        for (String weaker : new String[]{"", "Adreno (TM) 730", "Adreno (TM) 7400", "Mali-G715", "llvmpipe"}) require(DeviceSpecs.automaticResolution(weaker) == 1);
+        android.content.SharedPreferences games = GameSettings.preferences(context), done = context.getSharedPreferences("upgrades", 0);
+        DeviceSpecs.gpu = "Adreno (TM) 740";
+        persisted = new HashMap<>(); upgrades.clear();
+        GameSettings.keepOldResolution(games, done, () -> true);
+        GameSettings.keepOldResolution(games, done, () -> false);
+        require(!persisted.containsKey(D + ".resolution"));
+        GameSettings automatic = GameSettings.from(persisted, id);
+        require(automatic.resolution == 2 && automatic.automaticResolution() && automatic.preset(true) == 1);
+        require(!((Map<?, ?>) ((Map<?, ?>) SettingsTransfer.toMap(Collections.singletonList(GameSettings.from(persisted, D))).get("games")).get(D)).containsKey("resolution"));
+        GameSettings everyGame = GameSettings.from(persisted, D);
+        everyGame.save(context); require(!persisted.containsKey(D + ".resolution"));
+        everyGame.chooseResolution(2); everyGame.save(context);
+        require(persisted.get(D + ".resolution").equals(2) && !GameSettings.from(persisted, D).automaticResolution() && !GameSettings.from(persisted, id).automaticResolution());
+        everyGame.resetResolution(); everyGame.save(context); require(!persisted.containsKey(D + ".resolution"));
+        persisted = new HashMap<>(); upgrades.clear();
+        GameSettings.keepOldResolution(games, done, () -> false);
+        require(persisted.get(D + ".resolution").equals(1) && GameSettings.from(persisted, id).resolution == 1);
+        persisted.remove(D + ".resolution");
+        GameSettings.keepOldResolution(games, done, () -> false);
+        require(!persisted.containsKey(D + ".resolution"));
+        persisted = new HashMap<>(); upgrades.clear(); persisted.put(D + ".resolution", 3); persisted.put(id + ".resolution", 4);
+        GameSettings.keepOldResolution(games, done, () -> false);
+        require(persisted.get(D + ".resolution").equals(3) && GameSettings.from(persisted, id).resolution == 4);
+        for (String gpu : new String[]{"Adreno (TM) 740", ""}) {
+            DeviceSpecs.gpu = gpu;
+            require(GameSettings.from(new HashMap<>(), id).preset(true) == 1 && GameSettings.from(new HashMap<>(), D).preset(false) == 1);
+        }
+        DeviceSpecs.gpu = null;
         System.out.println("GameSettings host checks passed: legacy preferences, draft isolation/cancel, types, JSON, optional pack, eight shader settings round-trip, all-games defaults (inherit, override, reset, migration, diff-only save), presets, ROM-only aot.");
     }
 }

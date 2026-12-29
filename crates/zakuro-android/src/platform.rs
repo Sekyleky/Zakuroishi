@@ -332,17 +332,39 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
 pub fn stats(app: &AndroidApp, text: &str) {
     java_text(app, "updateNativeStats", text);
 }
+
+pub fn shader_progress(app: &AndroidApp, stage: i32, done: usize, total: usize, bar: usize) {
+    let _ = with_activity(app, |env, activity| {
+        env.call_method(activity, "shaderProgress", "(IIII)V", &[
+            JValue::Int(stage), JValue::Int(done as i32), JValue::Int(total as i32), JValue::Int(bar as i32),
+        ]).map(|_| ())
+    });
+}
+
+pub fn start_shader_scan(app: &AndroidApp, launch: &Launch) -> bool {
+    with_activity(app, |env, activity| {
+        let rom = env.new_string(launch.game.to_string_lossy())?;
+        let data = env.new_string(launch.data.to_string_lossy())?;
+        env.call_method(activity, "startShaderScan", "(Ljava/lang/String;Ljava/lang/String;)Z",
+            &[JValue::Object(&rom), JValue::Object(&data)])?.z()
+    }).unwrap_or(false)
+}
+
+pub fn shader_scan_running(app: &AndroidApp) -> bool {
+    with_activity(app, |env, activity| env.call_method(activity, "shaderScanRunning", "()Z", &[])?.z()).unwrap_or(false)
+}
+
+pub fn stop_shader_scan(app: &AndroidApp) {
+    let _ = with_activity(app, |env, activity| env.call_method(activity, "stopShaderScan", "()V", &[]).map(|_| ()));
+}
 pub fn start_performance_hints(app: &AndroidApp, settings: &crate::settings::Advanced, interval: std::time::Duration, frame_time: std::time::Duration) {
     let target_nanos = crate::pacing::hint_target(interval, frame_time, settings.performance_hints_tight).as_nanos() as i64;
-    static HELPERS: std::sync::OnceLock<Vec<i32>> = std::sync::OnceLock::new();
-    let helpers: &[i32] = if settings.performance_hints_helpers { HELPERS.get_or_init(|| rayon::broadcast(|_| unsafe { libc::gettid() })) } else { &[] };
     let result = with_activity(app, |env, activity| {
         let tid = env
             .call_static_method("android/os/Process", "myTid", "()I", &[])?
             .i()?;
-        let all: Vec<i32> = std::iter::once(tid).chain(helpers.iter().copied()).collect();
-        let tids = env.new_int_array(all.len() as i32)?;
-        env.set_int_array_region(&tids, 0, &all)?;
+        let tids = env.new_int_array(1)?;
+        env.set_int_array_region(&tids, 0, &[tid])?;
         env.call_method(
             activity,
             "startPerformanceHints",
@@ -355,8 +377,25 @@ pub fn start_performance_hints(app: &AndroidApp, settings: &crate::settings::Adv
         log::warn!("performance hints: {error}");
     }
 }
+type Cores = libc::cpu_set_t;
+
+fn split_cores() -> &'static Option<(Vec<usize>, Cores)> {
+    static CORES: std::sync::OnceLock<Option<(Vec<usize>, Cores)>> = std::sync::OnceLock::new();
+    CORES.get_or_init(|| {
+        let capacities: Vec<u32> = (0..libc::CPU_SETSIZE as usize).map_while(|core| core_value(core, "cpu_capacity")).collect();
+        let slow = crate::pacing::slow_cores(&capacities);
+        let others = core_set((0..capacities.len()).filter(|core| !slow.contains(core)));
+        (!slow.is_empty()).then_some((slow, others))
+    })
+}
+
+pub fn tell_compiler_slow_cores() {
+    if let Some((slow, _)) = split_cores() {
+        zakuro_gpu::threads::set_compiler_slow_cores(slow);
+    }
+}
+
 pub fn avoid_slow_cores() {
-    type Cores = libc::cpu_set_t;
     const SIZE: usize = std::mem::size_of::<Cores>();
     static PLACED: std::sync::Once = std::sync::Once::new();
     PLACED.call_once(|| {
@@ -365,14 +404,7 @@ pub fn avoid_slow_cores() {
             log::info!("helpers keep off the fastest core: {} of {} threads moved", moved.iter().filter(|&&ok| ok).count(), moved.len());
         }
     });
-    static CORES: std::sync::OnceLock<Option<(Vec<usize>, Cores)>> = std::sync::OnceLock::new();
-    let cores = CORES.get_or_init(|| {
-        let capacities: Vec<u32> = (0..libc::CPU_SETSIZE as usize).map_while(|core| core_value(core, "cpu_capacity")).collect();
-        let slow = crate::pacing::slow_cores(&capacities);
-        let others = core_set((0..capacities.len()).filter(|core| !slow.contains(core)));
-        (!slow.is_empty()).then_some((slow, others))
-    });
-    let Some((slow, others)) = cores else { return };
+    let Some((slow, others)) = split_cores() else { return };
     let keep_off = move || run_on(others);
     let on_slow = unsafe {
         let mut allowed: Cores = std::mem::zeroed();
@@ -384,30 +416,7 @@ pub fn avoid_slow_cores() {
         log::info!("the emulation keeps off the slow cores {slow:?}");
     }
 }
-pub fn raise_thread_priority() {
-    const NICE: libc::c_int = -8;
-    fn raise() -> (bool, libc::c_int) {
-        const RESET_ON_FORK: libc::c_int = 0x4000_0000;
-        unsafe {
-            let param: libc::sched_param = std::mem::zeroed();
-            libc::sched_setscheduler(0, libc::SCHED_NORMAL | RESET_ON_FORK, &param);
-            let set = libc::setpriority(libc::PRIO_PROCESS, 0, NICE) == 0;
-            (set, libc::getpriority(libc::PRIO_PROCESS, 0))
-        }
-    }
-    rayon::spawn_broadcast(|context| {
-        let (set, nice) = raise();
-        if context.index() == 0 {
-            log::info!("thread priority, helpers: asked nice {NICE}, set: {set}, now {nice}");
-        }
-    });
-    let (set, nice) = raise();
-    log::info!("thread priority, emulation: asked nice {NICE}, set: {set}, now {nice}");
-}
-pub fn report_frame(app: &AndroidApp, settings: &crate::settings::Advanced, interval: std::time::Duration, nanos: i64) {
-    if !crate::pacing::hint_reports(interval, settings.performance_hints_helpers) {
-        return;
-    }
+pub fn report_frame(app: &AndroidApp, nanos: i64) {
     let _ = with_activity(app, |env, activity| {
         env.call_method(activity, "reportFrame", "(J)V", &[JValue::Long(nanos)])
             .map(|_| ())
@@ -417,6 +426,13 @@ pub fn pause_menu(app: &AndroidApp) {
     let _ = with_activity(app, |env, activity| {
         env.call_method(activity, "showPauseMenu", "()V", &[])
             .map(|_| ())
+    });
+}
+
+pub fn capture_touchpad(app: &AndroidApp, playing: bool) {
+    let _ = with_activity(app, |env, activity| {
+        env.call_method(activity, "captureTouchpad", "(Z)V", &[playing.into()])?;
+        Ok(())
     });
 }
 pub fn hotkey(app: &AndroidApp, name: &str) {
