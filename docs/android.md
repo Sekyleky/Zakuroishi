@@ -516,7 +516,7 @@ start. Tried on an AYN Thor with Super Mario 3D Land.
 **Performance → Follow the screen** (`follow_screen`, off by default, applies without a restart) runs the game in step with the
 screen's real refresh rate so motion is even. Game speed changes by less than 1 %. Where the screen has 120 Hz it asks for it,
 which costs some battery, unless **Screen refresh rate** is 60; if Android holds the screen at 60 Hz, the app says so once.
-It needs **Pace to display refresh** and the 60 FPS cap, and waits during fast-forward, slow motion, wireless rooms, clips and
+It needs the 60 FPS cap, and waits during fast-forward, slow motion, wireless rooms, clips and
 frame generation. On an AYN Thor at 120 Hz no picture was repeated in 3 minutes, at 99.7 % speed. At 60 Hz it does not
 remove the repeated pictures of a 60 FPS game on a device whose two screens run on different clocks.
 
@@ -605,8 +605,7 @@ nothing itself.
 Keep
 Troubleshooting → Vertex shader processing on **Auto**: on the stock Qualcomm driver
 **GPU** crashes the game, and on Turnip it was slower. Leave the presentation cap
-at 60. At 100% speed frames are paced to the display refresh (FIFO); fast-forward
-uses mailbox, with the guest timer controlling game speed. The app asks Android for
+at 60. Frames are shown without waiting for the display (mailbox) unless **Pace to display refresh** is on, with the guest timer controlling game speed. The app asks Android for
 a 60 Hz panel mode and steady CPU clocks. Expect more battery use and heat at
 3×. If a game stutters, report the logcat `benchmark` line (see the
 [benchmark protocol](benchmark.md#reading-the-benchmark-line)).
@@ -628,8 +627,8 @@ can drop samples when emulation runs faster than playback.
 Switches for A/B testing (all apply at the next launch). They are under
 **Troubleshooting**, except vsync, warm-up before start and the custom driver (Performance):
 
-- **Pace to display refresh (vsync)**, on: even frame times at normal speed. Off
-  restores 0.1.8's mailbox presentation (more 33 ms hitches on the Thor).
+- **Pace to display refresh (vsync)**, off since 0.12.2: on waits for each display
+  refresh at normal speed.
 - **Guard GPU vertex shaders on the system driver**, on: starts on Auto instead
   of crashing the stock Qualcomm driver. Turn off only to test GPU shaders.
 - **Stock driver: safer resource binding** (`stock_driver_descriptor_sets`), Auto: gives the GPU

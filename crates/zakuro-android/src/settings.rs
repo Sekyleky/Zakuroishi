@@ -487,7 +487,7 @@ impl Default for Advanced {
             frame_generation_flow: 100,
             frame_generation_rest: true,
             frame_generation_prebuild: true,
-            vsync_pacing: true,
+            vsync_pacing: false,
             follow_screen: false,
             safe_gpu_shaders: true,
             turnip_sysmem: false,
@@ -607,7 +607,7 @@ impl Advanced {
         }
     }
     pub fn follows_screen(&self) -> bool {
-        self.follow_screen && self.vsync_pacing && self.frame_cap == 60
+        self.follow_screen && self.frame_cap == 60
     }
 
     #[cfg(target_os = "android")]
@@ -968,7 +968,7 @@ mod tests {
         assert!(running.follow_screen && running.follows_screen());
         assert!(running.apply_live(r#"{"volume":0.5}"#) && running.follow_screen);
         assert!(running.apply_live(r#"{"follow_screen":false}"#) && !running.follows_screen());
-        for off in [r#"{"follow_screen":true,"vsync_pacing":false}"#, r#"{"follow_screen":true,"frame_cap":30}"#, r#"{"follow_screen":true,"frame_cap":120}"#] {
+        for off in [r#"{"follow_screen":true,"frame_cap":30}"#, r#"{"follow_screen":true,"frame_cap":120}"#] {
             let settings = Advanced::parse(off).unwrap();
             assert!(settings.follow_screen && !settings.follows_screen(), "{off}");
         }
@@ -1089,11 +1089,11 @@ mod tests {
         let enabled = Advanced::parse(r#"{"late_screens":true,"native_mods":true}"#).unwrap();
         assert!(enabled.late_screens && enabled.native_mods);
         assert!(!settings.performance_hints_tight && Advanced::parse(r#"{"performance_hints_tight":true}"#).unwrap().performance_hints_tight);
-        assert!(settings.vsync_pacing && settings.safe_gpu_shaders && !settings.turnip_sysmem);
+        assert!(!settings.vsync_pacing && settings.safe_gpu_shaders && !settings.turnip_sysmem);
         assert!(!settings.skip_unseen_right_eye && Advanced::parse(r#"{"skip_unseen_right_eye":true}"#).unwrap().skip_unseen_right_eye);
         assert!(!settings.follow_right_eye_copies && Advanced::parse(r#"{"follow_right_eye_copies":true}"#).unwrap().follow_right_eye_copies);
-        let off = Advanced::parse(r#"{"vsync_pacing":false,"safe_gpu_shaders":false,"turnip_sysmem":true}"#).unwrap();
-        assert!(!off.vsync_pacing && !off.safe_gpu_shaders && off.turnip_sysmem);
+        let changed = Advanced::parse(r#"{"vsync_pacing":true,"safe_gpu_shaders":false,"turnip_sysmem":true}"#).unwrap();
+        assert!(changed.vsync_pacing && !changed.safe_gpu_shaders && changed.turnip_sysmem);
         for (json, sets) in [("{}", None), (r#"{"stock_driver_descriptor_sets":"on"}"#, Some(true)), (r#"{"stock_driver_descriptor_sets":"off"}"#, Some(false))] {
             assert_eq!(Advanced::parse(json).unwrap().renderer_options().descriptor_sets, sets);
         }

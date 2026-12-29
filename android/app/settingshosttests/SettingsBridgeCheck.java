@@ -120,7 +120,7 @@ public final class SettingsBridgeCheck {
                 throw new AssertionError(key+" is not off by default in both Java and Rust");
         if(Arrays.stream(GameSettings.ALL).noneMatch(setting->setting.key.equals("warm_before_start") && Boolean.TRUE.equals(setting.initial)) || !settings.contains("warm_before_start: true,"))
             throw new AssertionError("warm_before_start is not on by default in both Java and Rust");
-        if(!settings.contains("self.follow_screen && self.vsync_pacing && self.frame_cap == 60") || !runtime.contains("follows_screen: settings.follows_screen(),"))
+        if(!settings.contains("self.follow_screen && self.frame_cap == 60") || !runtime.contains("follows_screen: settings.follows_screen(),"))
             throw new AssertionError("Runtime does not apply follow_screen");
         if(!settings.contains("(self.prepare_from_game && ") || !runtime.contains("zakuro_gpu::set_ahead_dir(shader_scan);")
                 || !settings.contains("share_vertex_code: self.share_vertex_code,") || !settings.contains("exact_ahead: self.exact_ahead,"))

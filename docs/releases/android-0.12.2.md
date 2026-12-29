@@ -1,7 +1,8 @@
-Zakuroishi 0.12.2 sorts the settings in a new order and fixes the menus. Emulation is the same as in 0.12.1.
+Zakuroishi 0.12.2 sorts the settings in a new order, fixes the menus and turns display pacing off by default.
 
 - **Settings in a new order:** Graphics, Screen, Performance, Controls, Button mapping, Audio, System and Troubleshooting. Your values stay.
 - **Skip right eye** is now under Performance. It helps a lot in some games and breaks others.
+- **Pace to display refresh** (Performance) is now off by default, also in installs that never changed it. Turn it on if motion looks uneven. **Follow the screen** no longer needs it.
 - **Menus do less work:** parts that stand still are drawn once and reused while the background moves. The picture is the same.
 - **A background video** pauses while Settings covers it.
 - **Library:** icons are read again when a game's file changes, and games with equal sort values keep a fixed order.
@@ -12,6 +13,7 @@ Zakuroishi 0.12.2 sorts the settings in a new order and fixes the menus. Emulati
 **Known issues**
 
 - The gain in heat and battery from the lighter menus was not measured.
+- The new pacing default was not measured on a device in this version.
 - At 60 Hz, Follow the screen does not remove the repeated pictures of a 60 FPS game on a device whose two screens run on different clocks.
 
 Checked with automated tests on a PC; the new library drawing was also looked at on an AYN Thor in a test build. See the [changelog](https://github.com/Sekyleky/Zakuroishi/blob/android-handheld/docs/changelog.md) and [known risks and limits](https://github.com/Sekyleky/Zakuroishi/blob/android-handheld/docs/known-issues.md#known-risks-and-limits).

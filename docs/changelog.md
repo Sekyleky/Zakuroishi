@@ -2,10 +2,11 @@
 
 ## 0.12.2 — Settings in a new order, and menu fixes (2026-12-30)
 
-Release notes: [0.12.2](releases/android-0.12.2.md). Installs over 0.12.1 and keeps games, settings and saves. Quick Resume spots are cleared, as with every update. Only the menus change; emulation is the same as in 0.12.1.
+Release notes: [0.12.2](releases/android-0.12.2.md). Installs over 0.12.1 and keeps games, settings and saves. Quick Resume spots are cleared, as with every update. Apart from the menus, only the display pacing default changes; emulation is the same as in 0.12.1.
 
 - **Settings are sorted by what you want to do:** Graphics, Screen, Performance, Controls, Button mapping, Audio, System and Troubleshooting. Your values stay.
 - **Skip right eye** is now under Performance and no longer called experimental: it helps a lot in some games and breaks others.
+- **Pace to display refresh** (Performance) is now off by default, also in installs that never changed it. Pictures are shown without waiting for the display. Turn it on if motion looks uneven. **Follow the screen** no longer needs it.
 - **Menus do less work:** parts that stand still are drawn once and reused while the background moves. The picture is the same. The gain in heat and battery was not measured.
 - **A background video** pauses while Settings covers it.
 - **Library:** a game's icon and publisher are read again when its file changes, games with equal sort values keep a fixed order, and changing the sorting no longer reads the storage again.
