@@ -88,6 +88,7 @@ Only the interface is closed source, because it isn't what this project is about
 - [Changelog](docs/changelog.md)
 - [Security](SECURITY.md), including [signing certificates](SECURITY.md#verify-the-signing-certificate)
 - [Feature matrix](docs/feature-parity.md) and [benchmark protocol](docs/benchmark.md)
+- Contact: [zakuroishi@protonmail.com](mailto:zakuroishi@protonmail.com)
 
 ## No warranty
 
